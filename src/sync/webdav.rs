@@ -144,7 +144,7 @@ impl WebDav {
                 config.push_str(&format!("header = {}\n", quoted(h)));
             }
             if let Some(b) = &r.body {
-                crate::sync::fsx::write(&file("in", i), b)?;
+                crate::sync::fsx::write(file("in", i), b)?;
                 config
                     .push_str(&format!("data-binary = {}\n", quoted(&format!("@{}", file("in", i).to_string_lossy()))));
             }
