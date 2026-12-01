@@ -1,12 +1,12 @@
 //! What cannot be rebuilt from the note files (`.pg/state.db`): the
 //! conversations that worked on the project and what they did.
 
-pub mod usage;
 pub mod conversation;
 pub mod journal;
 pub mod links;
 pub mod migrate;
 pub mod outcome;
+pub mod usage;
 
 use crate::output::now;
 use crate::project::Project;

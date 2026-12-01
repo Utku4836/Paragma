@@ -177,10 +177,14 @@ struct Gone {
 /// What took the place of a command that is gone (0.6).
 fn gone(name: &str) -> anyhow::Error {
     let now = match name {
-        "ask" => "pg write --ask \"...\" keeps a question for the user; pg write --answer <number> \"...\" answers it; pg steps lists them",
+        "ask" => {
+            "pg write --ask \"...\" keeps a question for the user; pg write --answer <number> \"...\" answers it; pg steps lists them"
+        }
         "answer" => "pg write --answer <number> \"...\" (pg steps lists the questions)",
         "tell" => "pg write --tell \"...\" (the other conversations here see it once)",
-        _ => "pg read <function> says what calls it and tests it; pg ls --changed what changed and what it reaches; pg run and pg finish say the callers a change left behind by themselves",
+        _ => {
+            "pg read <function> says what calls it and tests it; pg ls --changed what changed and what it reaches; pg run and pg finish say the callers a change left behind by themselves"
+        }
     };
     fail(USAGE, format!("pg {name} is gone: {now}"))
 }

@@ -263,7 +263,9 @@ pub fn of_changes(code: &CodeIndex, only: Option<&[(String, String)]>) -> Result
         let after = parse::symbols(lang, &now);
         let here = format!("{folder}:{}", path.rsplit_once('/').map(|(p, _)| p).unwrap_or(""));
         let elsewhere = |b: &parse::Symbol| {
-            moved_to.iter().find(|(at, p, s)| *at == here && p != path && s.qualified == b.qualified && s.kind == b.kind)
+            moved_to
+                .iter()
+                .find(|(at, p, s)| *at == here && p != path && s.qualified == b.qualified && s.kind == b.kind)
         };
         for b in before.iter().filter(|s| shaped(s.kind)) {
             let schema = schema_kind(lang, path, b);

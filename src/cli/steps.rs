@@ -161,7 +161,8 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         } else {
             " "
         };
-        let taken = if s.open() { crate::kernel::conversations::claim_mark(&facts, &claims, i + 1) } else { String::new() };
+        let taken =
+            if s.open() { crate::kernel::conversations::claim_mark(&facts, &claims, i + 1) } else { String::new() };
         println!("- [{mark}] {}. {}{}{taken}", i + 1, s.text, if s.deferred { " (deferred)" } else { "" });
     }
     if deferred > 0 && !a.all {

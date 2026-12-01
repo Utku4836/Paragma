@@ -33,10 +33,7 @@ pub fn outdated(f: &Facts) -> Vec<Hint> {
         out.push(Hint {
             key: format!("outdated:{path}:{why}"),
             weight: 60,
-            text: format!(
-                "{path}: {}; update the skill to the code as it is now, or pg rm it",
-                why.trim_end()
-            ),
+            text: format!("{path}: {}; update the skill to the code as it is now, or pg rm it", why.trim_end()),
             why: "a skill names code that is not there any more".into(),
         });
     }

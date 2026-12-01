@@ -5,8 +5,8 @@
 //! finish (code/ripple.rs). What reaches one function: pg read <function>.
 
 use super::{Context, NOT_FOUND, fail};
-use crate::code::ripple::{self, How};
 use crate::code::CodeIndex;
+use crate::code::ripple::{self, How};
 use crate::output::Budget;
 use crate::state::State;
 use anyhow::Result;
@@ -53,8 +53,7 @@ pub fn changes(cx: &Context) -> Result<()> {
         if !tested.is_empty() {
             b.add(&format!("changed inside, with tests: {}", tested.join("; ")));
         }
-        let untested: Vec<&str> =
-            body.iter().filter(|r| r.tests.is_empty()).map(|r| r.qualified.as_str()).collect();
+        let untested: Vec<&str> = body.iter().filter(|r| r.tests.is_empty()).map(|r| r.qualified.as_str()).collect();
         if !untested.is_empty() {
             b.add(&format!("changed inside, no test reaches them: {}", untested.join(", ")));
         }

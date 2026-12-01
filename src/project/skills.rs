@@ -73,7 +73,12 @@ fn walk(dir: &Path, rel: &str, out: &mut Vec<Skill>) {
 pub fn about(text: &str, name: &str) -> String {
     let note = crate::note::Note::parse(text);
     let said = |key: &str| note.props.text(key).filter(|v| !v.trim().is_empty()).map(str::to_string);
-    let heading = note.body.lines().map(str::trim).find_map(|l| l.strip_prefix('#')).map(|h| h.trim_start_matches('#').trim().to_string());
+    let heading = note
+        .body
+        .lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix('#'))
+        .map(|h| h.trim_start_matches('#').trim().to_string());
     let first = note.body.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string);
     let plain = |s: &str| s.to_lowercase().replace(['-', '_'], " ");
     let title = said("title").filter(|t| plain(t) != plain(name));

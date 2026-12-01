@@ -101,8 +101,7 @@ pub fn rule(project: &Project, text: &str, group: Option<&str>) -> Result<Writte
         ));
     }
     if same.is_none()
-        && let Some((piece, _)) =
-            near.as_ref().filter(|p| p.1 >= NEARLY_SAME && !contradicts(&p.0.text, &text))
+        && let Some((piece, _)) = near.as_ref().filter(|p| p.1 >= NEARLY_SAME && !contradicts(&p.0.text, &text))
     {
         notes.push(format!(
             "nearly the same as {} ({}): if it is that rule, keep one (pg rm {} or this one)",

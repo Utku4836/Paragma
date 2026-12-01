@@ -183,7 +183,11 @@ impl Args {
             "file"
         } else {
             match (project, self.path.as_deref()) {
-                (Some(p), Some(path)) if crate::project::skills::is_skill(p, path.trim_start_matches(&format!("{}/", p.name))) => "skill",
+                (Some(p), Some(path))
+                    if crate::project::skills::is_skill(p, path.trim_start_matches(&format!("{}/", p.name))) =>
+                {
+                    "skill"
+                }
                 _ => "note",
             }
         }

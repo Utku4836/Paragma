@@ -46,8 +46,7 @@ fn look(cx: &Context, project: &Project) -> Result<()> {
     }
     let state = State::open(project)?;
     let key = pending_key(conv);
-    let mut waiting: Vec<String> =
-        state.get(&key).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+    let mut waiting: Vec<String> = state.get(&key).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
     for l in lines {
         if !waiting.contains(&l) {
             waiting.push(l);

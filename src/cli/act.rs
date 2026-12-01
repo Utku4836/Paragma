@@ -134,7 +134,8 @@ pub fn repeated_errors(project: &Project, state: &State, facts: &Facts) -> Resul
         return Ok(Vec::new());
     }
     // the errors a rule or a skill names already ("from e12")
-    let mut texts = vec![crate::project::files::read_text(&project.note_file(crate::record::RULES_FILE)).unwrap_or_default()];
+    let mut texts =
+        vec![crate::project::files::read_text(&project.note_file(crate::record::RULES_FILE)).unwrap_or_default()];
     for s in crate::project::skills::list(project) {
         texts.push(crate::project::files::read_text(&project.dir.join(format!("{}.md", s.path))).unwrap_or_default());
     }

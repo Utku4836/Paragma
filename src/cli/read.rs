@@ -339,8 +339,11 @@ fn read_named(cx: &Context, code: &CodeIndex, name: &str) -> Result<Option<Strin
     }
     let mut out = String::new();
     if found.len() > 1 {
-        out.push_str(&format!("{} named {name}:
-", crate::output::count(found.len() as i64, "symbol")));
+        out.push_str(&format!(
+            "{} named {name}:
+",
+            crate::output::count(found.len() as i64, "symbol")
+        ));
     }
     for s in found.iter().take(3) {
         let at = format!("{}#{}", code.display(&s.folder, &s.path), s.qualified);
@@ -349,8 +352,11 @@ fn read_named(cx: &Context, code: &CodeIndex, name: &str) -> Result<Option<Strin
         }
     }
     if found.len() > 3 {
-        out.push_str(&format!("+{} more: pg ls --code
-", found.len() - 3));
+        out.push_str(&format!(
+            "+{} more: pg ls --code
+",
+            found.len() - 3
+        ));
     }
     Ok(Some(out))
 }

@@ -67,7 +67,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         }
         _ => {
             let names: Vec<&str> = skills::SKILLS.iter().map(|(n, _)| *n).collect();
-            Err(fail(NOT_FOUND, format!("no skill {name:?} (Paragma's: {}; the project's: pg skill)", names.join(", "))))
+            Err(fail(
+                NOT_FOUND,
+                format!("no skill {name:?} (Paragma's: {}; the project's: pg skill)", names.join(", ")),
+            ))
         }
     }
 }

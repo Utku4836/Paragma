@@ -51,11 +51,9 @@ pub fn keep(cx: &Context, question: &str) -> Result<()> {
     })?;
     let number = plan::questions(&read(project)).iter().position(|q| q.answer.is_none() && q.text == question);
     match (added, number) {
-        (true, Some(i)) => println!(
-            "ok question {} (it shows in the brief until pg write --answer {} \"<the answer>\")",
-            i + 1,
-            i + 1
-        ),
+        (true, Some(i)) => {
+            println!("ok question {} (it shows in the brief until pg write --answer {} \"<the answer>\")", i + 1, i + 1)
+        }
         _ => println!("ok already asked: question {}", number.map(|i| i + 1).unwrap_or(0)),
     }
     if let Some(w) = warning {
