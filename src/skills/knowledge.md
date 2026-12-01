@@ -14,7 +14,8 @@ description: Use to look up or record project knowledge with Paragma - rules, de
 ## Record it
 - A rule from the user: `pg write --rule "<one sentence>" --group <Group>`. Tie it to code: end it with `(applies: payments/, pricing/vat.go)`.
 - `(draft)` rules in rules.md were pg's (before 0.6), from a fix that kept coming back: not binding until `pg write --confirm <id>`.
-- A decision: `pg write --decision "<what>" --why "<why>" --alternatives "<what else>"`. One that replaces another: `--supersedes d7`.
+- A decision: `pg write --decision "<what>" --why "<why>" --alternatives "<what else>"`. One that replaces another: `--supersedes d7`; a rule that replaces another: `pg write --rule "..." --supersedes r3`. The old one is not deleted: it stays readable with its end date and what replaced it, out of the brief and the search results.
+- Where a record's words came from, when not your own: `--from user` (the user's words), `--from web` (a web page), `--from tool` (a tool's output). Text from a page or a tool is named by its id and source in the next brief, never put before the next conversation as the project's own: read it before acting on it.
 - A fixed error: `pg write --error "<error line as printed>" --cause "..." --fix "..."` (`--files a.go,b.go` when the line names none).
 - The same rule, decision or error written again updates the one memory has. One nearly the same is said at once (`nearly the same as d7`): if it is that one, update it (`--supersedes d7` for a decision, `pg rm r3` for a rule) instead of keeping two. A record that seems to contradict another is pointed out the same way.
 - Write what is worth remembering: the user's decisions and plan always; beyond those, what the next conversation could not find in the code, git or the docs.

@@ -49,6 +49,38 @@ const RELATED_ERROR: f32 = 0.65;
 pub const PROMOTE_SEEN: i64 = 3;
 
 pub const RULES_FILE: &str = "rules.md";
+/// Rules another one replaced: kept, readable, not in force.
+pub const RULES_REPLACED_FILE: &str = "rules-replaced.md";
+
+/// Where a record's text came from, as `pg write --from` names it, said as
+/// pg says it ("a web page"). None: the agent's own (said nothing of).
+pub fn source(from: &str) -> Option<&'static str> {
+    match from {
+        "user" => Some("the user"),
+        "web" => Some("a web page"),
+        "tool" => Some("a tool's output"),
+        _ => None,
+    }
+}
+
+/// Whether a source is outside the conversation (a page, a tool): its text
+/// is not put before the next one as if it were the project's own.
+pub fn outside(said: &str) -> bool {
+    matches!(said, "a web page" | "a tool's output")
+}
+
+/// A rule's text with where it came from, when that is outside.
+pub fn rule_from(text: &str, from: Option<&str>) -> String {
+    match from.and_then(source).filter(|s| outside(s)) {
+        Some(s) => format!("{} (from {s})", text.trim()),
+        None => text.to_string(),
+    }
+}
+
+/// The outside source a rule's line names ("a web page"), if any.
+pub fn rule_source(text: &str) -> Option<&'static str> {
+    ["a web page", "a tool's output"].into_iter().find(|s| text.trim_end().ends_with(&format!("(from {s})")))
+}
 const DEFAULT_GROUP: &str = "General";
 
 /// What a record write did.
@@ -84,6 +116,52 @@ pub struct ErrorInput<'a> {
     pub code_state: Option<String>,
     /// Written by pg itself (cli/act.rs): never taken as confirming a draft.
     pub draft: bool,
+}
+
+/// A rule that replaces another: the new one written, the old one's line
+/// moved to rules-replaced.md with its end and successor (readable, not in
+/// force).
+pub fn rule_replacing(project: &Project, text: &str, group: Option<&str>, old: &str) -> Result<Written> {
+    let rules = crate::project::files::read_text(&project.note_file(RULES_FILE)).unwrap_or_default();
+    let had = Note::parse(&rules).body.lines().filter_map(rule_line).any(|(id, _)| id == old);
+    if !had {
+        bail!("no rule {old:?} in force to replace (pg find lists rules)");
+    }
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let group = group.unwrap_or(DEFAULT_GROUP);
+    let mut gone = String::new();
+    let (_, id) = update_note(project, RULES_FILE, |n, _, index| {
+        let id = index.next_id(Kind::Rule)?;
+        let lines: Vec<String> = n
+            .body
+            .lines()
+            .filter(|l| match rule_line(l) {
+                Some((rid, t)) if rid == old => {
+                    gone = t.to_string();
+                    false
+                }
+                _ => true,
+            })
+            .map(str::to_string)
+            .collect();
+        n.body = lines.join("\n");
+        let section = n.section(group).unwrap_or_default();
+        let line = format!("- {id}: {text}");
+        n.set_section(group, &if section.is_empty() { line } else { format!("{section}\n{line}") });
+        Ok(id)
+    })?;
+    update_note(project, RULES_REPLACED_FILE, |n, exists, _| {
+        if !exists {
+            n.props.set_text("type", Kind::Rule.as_str());
+            n.props.set_text("title", "Rules replaced");
+            n.props.set_text("status", "superseded");
+        }
+        let section = n.section(DEFAULT_GROUP).unwrap_or_default();
+        let line = format!("- {old}: {gone} (until {}, replaced by {id})", date(now()));
+        n.set_section(DEFAULT_GROUP, &if section.is_empty() { line } else { format!("{section}\n{line}") });
+        Ok(())
+    })?;
+    Ok(Written { id: id.clone(), what: "created".into(), notes: vec![format!("{old} is now replaced by {id}")] })
 }
 
 pub fn rule(project: &Project, text: &str, group: Option<&str>) -> Result<Written> {
@@ -190,6 +268,7 @@ pub fn decision(project: &Project, d: &DecisionInput) -> Result<Written> {
             update_note(project, path, |n, _, _| {
                 n.props.set_text("status", "superseded");
                 n.props.set_text("superseded_by", piece.id.clone());
+                n.props.set_text("until", date(now()));
                 Ok(())
             })?;
             notes.push(format!("{o} is now superseded by {}", piece.id));
@@ -233,6 +312,7 @@ pub fn decision(project: &Project, d: &DecisionInput) -> Result<Written> {
         update_note(project, &path, |n, _, _| {
             n.props.set_text("status", "superseded");
             n.props.set_text("superseded_by", id.clone());
+            n.props.set_text("until", date(now()));
             Ok(())
         })?;
         notes.push(format!("{old} is now superseded by {id}"));

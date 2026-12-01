@@ -351,6 +351,9 @@ fn brief(
     }
     let now = now();
     crate::output::mark("brief: before since_last");
+    if let Some(line) = arrived(project, state)? {
+        b.add(&line);
+    }
     if let Some(line) = since_last(cx, project, state, now)? {
         b.add(&line);
     }
@@ -377,9 +380,11 @@ fn brief(
         std::iter::once(goal.as_str()).chain(open.iter().map(|s| s.text.as_str())).collect::<Vec<_>>().join(". ");
     if !query.trim().is_empty() {
         crate::output::mark("brief: search");
+        // only what holds now: a replaced decision or rule is history
         let mut found: Vec<search::Hit> = search::find(&index, &query)?
             .into_iter()
             .filter(|h| matches!(h.kind, Kind::Rule | Kind::Decision | Kind::Error))
+            .filter(|h| index.props_at(&h.path)["status"].as_str() != Some("superseded"))
             .collect();
         search::weigh_outcomes(&mut found, state);
         // rules first and apart (short and binding, they must not lose their
@@ -409,12 +414,19 @@ fn brief(
                 } else {
                     format!(" {}", h.heading)
                 };
-                b.add(&format!(
-                    "{} {}{place}: {}{changed}",
-                    h.id,
-                    h.kind.as_str(),
-                    one_line(&h.text, if h.kind == Kind::Rule { 240 } else { 110 })
-                ));
+                // text from a page or a tool is named, not put before the
+                // agent as the project's own
+                let from = match h.kind {
+                    Kind::Rule => crate::record::rule_source(&h.text),
+                    _ => index.props_at(&h.path)["from"]
+                        .as_str()
+                        .and_then(|f| ["a web page", "a tool's output"].into_iter().find(|s| *s == f)),
+                };
+                let said = match from {
+                    Some(s) => format!("(from {s}; pg read {})", h.id),
+                    None => one_line(&h.text, if h.kind == Kind::Rule { 240 } else { 110 }),
+                };
+                b.add(&format!("{} {}{place}: {said}{changed}", h.id, h.kind.as_str()));
             }
             state.shown(&hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>())?;
         }
@@ -446,6 +458,39 @@ fn brief(
 /// "since the last handoff (2 h ago): 3 commits (fix refund window; ...),
 /// files: a, b (+4); new in memory: r7, e12": what moved while no
 /// conversation was here.
+/// The notes changed outside pg (another computer's sync, a person's
+/// editor) since the last handoff: what the next conversation did not see
+/// written.
+fn arrived(project: &Project, state: &State) -> Result<Option<String>> {
+    let since = state.last_finish().unwrap_or(0);
+    let all = Index::open(project)?.arrived_since(since)?;
+    if all.is_empty() {
+        return Ok(None);
+    }
+    let name = |p: &str| p.trim_end_matches(".md").to_string();
+    let changed: Vec<String> = all.iter().filter(|(_, gone)| !gone).map(|(p, _)| name(p)).collect();
+    let gone: Vec<String> = all.iter().filter(|(_, gone)| *gone).map(|(p, _)| name(p)).collect();
+    let few = |v: &[String]| {
+        let more = v.len().saturating_sub(6);
+        format!(
+            "{}{}",
+            v.iter().take(6).cloned().collect::<Vec<_>>().join(", "),
+            if more > 0 { format!(" +{more}") } else { String::new() }
+        )
+    };
+    let mut parts = Vec::new();
+    if !changed.is_empty() {
+        parts.push(few(&changed));
+    }
+    if !gone.is_empty() {
+        parts.push(format!("taken out: {}", few(&gone)));
+    }
+    Ok(Some(format!(
+        "changed outside pg since the last handoff (another computer or an editor; pg read them): {}",
+        parts.join("; ")
+    )))
+}
+
 fn since_last(cx: &Context, project: &Project, state: &State, now: i64) -> Result<Option<String>> {
     let Some(at) = state.last_finish() else { return Ok(None) };
     let mut parts = Vec::new();

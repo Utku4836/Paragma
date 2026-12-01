@@ -87,9 +87,14 @@ pub struct Args {
     #[arg(long, requires = "decision", allow_hyphen_values = true)]
     alternatives: Option<String>,
 
-    /// The decision this one replaces (its id)
-    #[arg(long, value_name = "ID", requires = "decision")]
+    /// The decision or rule this one replaces (its id): the old one stays readable, with its end
+    #[arg(long, value_name = "ID")]
     supersedes: Option<String>,
+
+    /// Where the text came from, when not your own: user (their words), web (a page), tool (a tool's output).
+    /// Text from a page or a tool is named, not quoted, in the next brief
+    #[arg(long, value_name = "SOURCE", value_parser = ["user", "agent", "web", "tool"])]
+    from: Option<String>,
 
     /// A short title (default: the first sentence)
     #[arg(long, allow_hyphen_values = true)]
@@ -567,8 +572,19 @@ fn write_record(cx: &Context, a: &Args) -> Result<()> {
     }
     let project = cx.need_project()?;
     let usage = |e: anyhow::Error| fail(USAGE, e.to_string());
+    if a.supersedes.is_some() && a.rule.is_none() && a.decision.is_none() {
+        return Err(fail(USAGE, "--supersedes goes with --decision or --rule: the one that replaces it"));
+    }
     let (kind, w): (&str, Written) = if let Some(text) = &a.rule {
-        ("rule", record::rule(project, text, a.group.as_deref())?)
+        let text = record::rule_from(text, a.from.as_deref());
+        match &a.supersedes {
+            Some(old) => (
+                "rule",
+                record::rule_replacing(project, &text, a.group.as_deref(), old)
+                    .map_err(|e| fail(NOT_FOUND, e.to_string()))?,
+            ),
+            None => ("rule", record::rule(project, &text, a.group.as_deref())?),
+        }
     } else if let Some(text) = &a.decision {
         let d = DecisionInput {
             text,
@@ -600,6 +616,16 @@ fn write_record(cx: &Context, a: &Args) -> Result<()> {
         };
         ("error", record::error(project, &e).map_err(usage)?)
     };
+    // where a decision's or an error's text came from, on the record
+    if kind != "rule"
+        && let Some(said) = a.from.as_deref().and_then(record::source)
+        && let Some(row) = crate::index::Index::open(project)?.note_by_ref(&w.id)?
+    {
+        crate::index::update_note(project, &row.path, |n, _, _| {
+            n.props.set_text("from", said);
+            Ok(())
+        })?;
+    }
     let state = State::open(project)?;
     state.record(crate::state::journal::Did::Write {
         kind: kind.to_string(),

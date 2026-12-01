@@ -81,6 +81,33 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     }
     let top = hits.first().map(|h| h.1.score).unwrap_or(0.0);
     hits.retain(|h| h.1.score >= top * KEEP_RATIO);
+    // what another record replaced: named in a line, not shown as if it held
+    let mut replaced: Vec<(String, Option<String>)> = Vec::new();
+    hits.retain(|(p, h)| {
+        let props = indexes.iter().find(|i| i.0 == *p).map(|i| i.1.props_at(&h.path)).unwrap_or_default();
+        if props["status"].as_str() != Some("superseded") {
+            return true;
+        }
+        let by = props["superseded_by"].as_str().map(str::to_string).or_else(|| {
+            h.text
+                .rsplit("replaced by ")
+                .next()
+                .filter(|_| h.text.contains("replaced by "))
+                .map(|r| r.trim_end_matches(')').trim().to_string())
+        });
+        let id = if several { format!("{p}:{}", h.id) } else { h.id.clone() };
+        replaced.push((id, by));
+        false
+    });
+    // the one that replaced it among the results says so already
+    let replaced: Vec<String> = replaced
+        .into_iter()
+        .filter(|(_, by)| by.as_ref().is_none_or(|b| !hits.iter().any(|(_, h)| h.id == *b)))
+        .map(|(id, by)| match by {
+            Some(b) => format!("{id} (replaced by {b})"),
+            None => id,
+        })
+        .collect();
 
     let scope = if several { "all projects".to_string() } else { format!("project {}", projects[0].name) };
     let mut b = Budget::new(cx.budget);
@@ -111,18 +138,30 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         projects.iter().map(|p| (p.name.clone(), crate::code::stale::Staleness::new(&cx.home, p))).collect();
     for (project, h) in &hits {
         let id = if several { format!("{project}:{}", h.id) } else { h.id.clone() };
+        let props = indexes.iter().find(|i| i.0 == *project).map(|i| i.1.props_at(&h.path)).unwrap_or_default();
+        let from = props["from"].as_str().filter(|f| crate::record::outside(f)).map(|f| format!(" (from {f})"));
         let block = if seen.contains(&(project.clone(), h.id.clone())) {
-            format!("{id} {} {}: {} (shown above; pg read {id})", h.kind.as_str(), where_(h), one_line(&h.text, 70))
+            format!(
+                "{id} {} {}{}: {} (shown above; pg read {id})",
+                h.kind.as_str(),
+                where_(h),
+                from.clone().unwrap_or_default(),
+                one_line(&h.text, 70)
+            )
         } else {
             in_full.push((project.clone(), h.id.clone()));
-            let props = indexes.iter().find(|i| i.0 == *project).map(|i| i.1.props_at(&h.path)).unwrap_or_default();
             let warning = match stale.iter_mut().find(|s| s.0 == *project) {
                 Some((_, s)) => s.check(&props)?,
                 None => None,
             };
-            match warning {
+            let block = match warning {
                 Some(w) => full(&id, h).replacen('\n', &format!("\n({w})\n"), 1),
                 None => full(&id, h),
+            };
+            // where its text came from, when outside the project
+            match &from {
+                Some(f) => block.replacen('\n', &format!("{f}\n"), 1),
+                None => block,
             }
         };
         if b.add(&block) {
@@ -155,6 +194,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         if let Some(l) = crate::search::graph::line(&links) {
             b.add(&l.replacen("connected:", &format!("{} is connected to:", best.id), 1));
         }
+    }
+    if !replaced.is_empty() {
+        b.add(&format!("replaced, not in force: {} (pg read <id> for its history)", replaced.join(", ")));
     }
     // a note another conversation here left, once
     if !several && let Some(state) = &states[0] {

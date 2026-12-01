@@ -93,8 +93,12 @@ impl Index {
         };
         let wanted = format!("{SCHEMA_VERSION}/{}", crate::embed::fingerprint());
         if version(&self.db).as_deref() == Some(wanted.as_str()) {
-            // pieces by their id: what a conversation was shown (versions)
-            self.db.execute_batch("CREATE INDEX IF NOT EXISTS chunks_ref ON chunks(ref);")?;
+            // pieces by their id: what a conversation was shown (versions);
+            // notes changed from elsewhere (index/sync.rs)
+            self.db.execute_batch(
+                "CREATE INDEX IF NOT EXISTS chunks_ref ON chunks(ref);
+                 CREATE TABLE IF NOT EXISTS arrived(path TEXT PRIMARY KEY, at INTEGER NOT NULL, gone INTEGER NOT NULL DEFAULT 0);",
+            )?;
             return Ok(());
         }
         // one process builds it; the others wait for the write lock and find it done
@@ -108,6 +112,15 @@ impl Index {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Notes changed from elsewhere (another computer, an editor) since a
+    /// time: path, and whether it was taken out.
+    pub fn arrived_since(&self, since: i64) -> Result<Vec<(String, bool)>> {
+        // the same second as `since` counts: a sync right after a handoff
+        let mut st = self.db.prepare("SELECT path, gone FROM arrived WHERE at >= ?1 ORDER BY at DESC, path")?;
+        let rows = st.query_map([since], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     pub fn notes(&self) -> Result<Vec<NoteRow>> {
@@ -164,8 +177,12 @@ impl Index {
     }
 
     /// Every piece of a kind: what a new record is compared with.
+    /// The pieces of a kind that hold now (not those replaced).
     pub fn pieces_of(&self, kind: Kind) -> Result<Vec<Piece>> {
-        let mut st = self.db.prepare("SELECT ref, path, text FROM chunks WHERE kind = ?1")?;
+        let mut st = self.db.prepare(
+            "SELECT c.ref, c.path, c.text FROM chunks c JOIN notes n ON n.path = c.path
+             WHERE c.kind = ?1 AND COALESCE(n.status, '') != 'superseded'",
+        )?;
         let rows = st
             .query_map([kind.as_str()], |r| Ok(Piece { id: r.get(0)?, path: r.get(1)?, text: r.get(2)? }))?
             .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -89,6 +89,14 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     if let Some(w) = crate::code::stale::Staleness::new(&cx.home, &project).check(&props)? {
         b.add(&format!("({w})"));
     }
+    // its time: what it replaced, what replaced it and since when
+    if let Some(by) = note.props.text("superseded_by") {
+        let until = note.props.text("until").map(|u| format!(" on {u}")).unwrap_or_default();
+        b.add(&format!("not in force: replaced by {by}{until} (pg read {by})"));
+    }
+    if let Some(old) = note.props.text("supersedes") {
+        b.add(&format!("replaces {old} (pg read {old})"));
+    }
     for (k, v) in note.props.iter() {
         if matches!(k.as_str(), "id" | "type" | "title") {
             continue;

@@ -2,7 +2,9 @@
 //!
 //! Every command compares the directory listing with the index (times and
 //! sizes); only notes that changed outside pg (an editor, Obsidian) are
-//! read again. pg's own writes update the index at once (`Index::refresh`).
+//! read again. pg's own writes update the index at once (`Index::refresh`),
+//! so what is found changed here came from elsewhere: another computer by
+//! sync, or a person's editor. It is kept (`arrived`) for the brief.
 //! Reading notes and computing their vectors runs on every core; only the
 //! inserts are serial.
 
@@ -23,11 +25,27 @@ impl Index {
         // several pg may start together: the first to get the write lock does
         // the work, the others find it done when they look again
         let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // an index made now (a new project, a rebuild) has every note new: none arrived
+        let fresh: bool = tx.query_row("SELECT NOT EXISTS (SELECT 1 FROM notes)", [], |r| r.get(0))?;
+        let at = crate::output::now();
         let mut to_read = Vec::new();
         for change in changes_in(&tx, &disk)? {
-            match change {
-                Change::Gone(rel) => remove_file(&tx, &rel)?,
-                Change::New(rel) | Change::Edited(rel) => to_read.push(rel),
+            let (rel, gone) = match change {
+                Change::Gone(rel) => {
+                    remove_file(&tx, &rel)?;
+                    (rel, true)
+                }
+                Change::New(rel) | Change::Edited(rel) => {
+                    to_read.push(rel.clone());
+                    (rel, false)
+                }
+            };
+            if !fresh {
+                tx.execute(
+                    "INSERT INTO arrived(path, at, gone) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(path) DO UPDATE SET at = ?2, gone = ?3",
+                    params![rel, at, gone],
+                )?;
             }
         }
         for prepared in prepare_all(project, &to_read) {
