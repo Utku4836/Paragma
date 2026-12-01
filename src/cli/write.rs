@@ -17,6 +17,10 @@
 //! pg write --secret "Npm Api" <value>   a secret, by its title, to the
 //! project's env file: never shown again, used by pg run as $NPM_API.
 //! Secrets in any other text are masked and not kept: they need a title.
+//!
+//! pg write --tell "I am changing refund.go"   for the other conversations here
+//! pg write --ask "Which address goes on the invoices?"   a question for the user
+//! pg write --answer 2 "The registered office"   question 2 answered
 
 use super::{Context, NOT_FOUND, USAGE, fail};
 use crate::index::update_note;
@@ -35,7 +39,10 @@ use std::io::Read;
   pg write --rule \"Tests run with --release\" --group Tests
   pg write --decision \"Postgres, not SQLite\" --why \"several writers\"
   pg write --error \"<the error line>\" --cause \"...\" --fix \"...\"
-  pg write --secret \"Stripe key\" sk_test_...   then $STRIPE_KEY in pg run")]
+  pg write --secret \"Stripe key\" sk_test_...   then $STRIPE_KEY in pg run
+  pg write --tell \"I am changing refund.go, leave it\"   the other conversations here see it once
+  pg write --ask \"Which address goes on the invoices?\"   a question that waits on the user
+  pg write --answer 2 \"The registered office\"   the user's answer to question 2")]
 pub struct Args {
     /// Where: note, folder/ or project/ (a name ending in '/' is a folder)
     path: Option<String>,
@@ -128,9 +135,76 @@ pub struct Args {
     /// Open a ticked to-do again: <note id>.<number>
     #[arg(long, value_name = "TODO", value_delimiter = ',')]
     uncheck: Vec<String>,
+
+    /// A short note for the other conversations on this project: each sees it once, at its next pg command (for a day)
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with_all = ["rule", "decision", "error", "secret"])]
+    tell: Option<String>,
+
+    /// A question that waits on the user: the brief and pg steps list it until it is answered
+    #[arg(long, value_name = "QUESTION", allow_hyphen_values = true, conflicts_with_all = ["rule", "decision", "error", "secret", "tell"])]
+    ask: Option<String>,
+
+    /// The user's answer to a question: its number (or words only it has); the answer follows
+    #[arg(long, value_name = "QUESTION", conflicts_with_all = ["rule", "decision", "error", "secret", "tell", "ask"])]
+    answer: Option<String>,
+
+    /// Many answers at once, as JSON (or a file of it, - for stdin): [{"question": "2", "answer": "..."}] or {"2": "..."}
+    #[arg(long, value_name = "JSON", conflicts_with_all = ["rule", "decision", "error", "secret", "tell", "ask", "answer"])]
+    answers: Option<String>,
+}
+
+impl Args {
+    /// What it writes, for the usage count: rule, decision, error, skill,
+    /// note, tell, ask, answer, secret, file, confirm, due, table, check.
+    pub fn kind(&self, project: Option<&Project>) -> &'static str {
+        if self.tell.is_some() {
+            "tell"
+        } else if self.ask.is_some() {
+            "ask"
+        } else if self.answer.is_some() || self.answers.is_some() {
+            "answer"
+        } else if self.confirm.is_some() {
+            "confirm"
+        } else if !self.check.is_empty() || !self.uncheck.is_empty() {
+            "check"
+        } else if self.due.is_some() {
+            "due"
+        } else if !self.table.is_empty() {
+            "table"
+        } else if self.secret.is_some() {
+            "secret"
+        } else if self.rule.is_some() {
+            "rule"
+        } else if self.decision.is_some() {
+            "decision"
+        } else if self.error.is_some() {
+            "error"
+        } else if self.file.is_some() && self.attach {
+            "file"
+        } else {
+            match (project, self.path.as_deref()) {
+                (Some(p), Some(path)) if crate::project::skills::is_skill(p, path.trim_start_matches(&format!("{}/", p.name))) => "skill",
+                _ => "note",
+            }
+        }
+    }
 }
 
 pub fn run(cx: &Context, mut a: Args) -> Result<()> {
+    if let Some(text) = a.tell.clone() {
+        return super::tell::tell(cx, &text);
+    }
+    if let Some(q) = a.ask.clone() {
+        return super::ask::keep(cx, &q);
+    }
+    if let Some(json) = &a.answers {
+        return super::ask::answer_many(cx.need_project()?, json);
+    }
+    if let Some(q) = a.answer.clone() {
+        // the answer is everything after the question's number
+        let words: Vec<String> = a.path.iter().cloned().chain(a.text.iter().cloned()).collect();
+        return super::ask::answer(cx, &q, &words.join(" "));
+    }
     if let Some(id) = a.confirm.clone() {
         return confirm(cx, &id);
     }
@@ -214,6 +288,9 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     // a note that has grown to hold unrelated topics: one note each
     if let Some(t) = super::sleep::topics_of(&project, &rel) {
         println!("{t}");
+    }
+    for l in super::perceive::tail(&project) {
+        println!("{l}");
     }
     Ok(())
 }
@@ -529,6 +606,9 @@ fn write_record(cx: &Context, a: &Args) -> Result<()> {
     println!("ok {} ({kind} {})", w.id, w.what);
     for n in &w.notes {
         println!("{n}");
+    }
+    for l in super::perceive::tail(project) {
+        println!("{l}");
     }
     Ok(())
 }

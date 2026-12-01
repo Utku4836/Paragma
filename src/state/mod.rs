@@ -1,6 +1,7 @@
 //! What cannot be rebuilt from the note files (`.pg/state.db`): the
 //! conversations that worked on the project and what they did.
 
+pub mod usage;
 pub mod conversation;
 pub mod journal;
 pub mod links;
@@ -375,6 +376,12 @@ impl State {
 
     pub fn get(&self, key: &str) -> Option<String> {
         self.db.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).ok()
+    }
+
+    /// Sets a key only when it is not set yet: true when this call set it
+    /// (of several pg at once, one).
+    pub fn claim(&self, key: &str, value: &str) -> Result<bool> {
+        Ok(self.db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?1, ?2)", params![key, value])? == 1)
     }
 
     pub fn set(&self, key: &str, value: &str) -> Result<()> {

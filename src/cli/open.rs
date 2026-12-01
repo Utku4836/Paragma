@@ -74,6 +74,8 @@ const LIKELY: usize = 5;
 /// 0.05 changed nothing, 0.1 to 0.4 named the right file first less often
 /// (40 of 64, then 39, 35, 29). PG_RANK=<weight> tries it on other code.
 const CENTRAL: f32 = 0.0;
+/// Skills named in the brief.
+const SKILLS_SHOWN: usize = 12;
 /// Tokens of the brief for the kernel's hints.
 const HINT_TOKENS: usize = 250;
 /// Commits read for "usually changes with".
@@ -275,12 +277,12 @@ fn brief(
     let mut facts = super::perceive::facts(project, state, compacted)?;
     // a conversation that stopped without a handoff: pg writes it (cli/act.rs)
     let mut written_for = super::act::handoffs_for_stopped(project, state, &facts)?;
-    // a known error that keeps coming back: a draft rule
-    written_for.extend(super::act::rule_drafts(project, state, &facts)?);
+    // a known error that keeps coming back: said, a lesson worth a skill
+    written_for.extend(super::act::repeated_errors(project, state, &facts)?);
     if !written_for.is_empty() {
         facts = super::perceive::facts(project, state, compacted)?; // what is said now
     }
-    let claims = crate::kernel::experts::claims(&facts);
+    let claims = crate::kernel::conversations::claims(&facts);
     let note = files::read_text(&project.note_file(plan::FILE)).map(|t| Note::parse(&t)).unwrap_or_default();
     let goal = plan::goal(&note);
     let steps = plan::steps(&note);
@@ -302,7 +304,7 @@ fn brief(
         let numbered = steps.iter().enumerate().filter(|(_, s)| s.open()).take(STEPS_SHOWN);
         for (i, s) in numbered {
             // a long step in full: pg steps
-            let taken = crate::kernel::experts::claim_mark(&facts, &claims, i + 1);
+            let taken = crate::kernel::conversations::claim_mark(&facts, &claims, i + 1);
             b.add(&format!("- [ ] {}. {}{taken}", i + 1, one_line(&s.text, STEP_CHARS)));
         }
         if open.len() > STEPS_SHOWN {
@@ -313,12 +315,24 @@ fn brief(
     let questions: Vec<(usize, plan::Question)> =
         plan::questions(&note).into_iter().enumerate().filter(|(_, q)| q.answer.is_none()).collect();
     if !questions.is_empty() {
-        b.add(&format!("waiting on the user ({}; answered: pg ask <number> \"...\"):", questions.len()));
+        b.add(&format!("waiting on the user ({}; answered: pg write --answer <number> \"...\"):", questions.len()));
         for (i, q) in questions.iter().take(QUESTIONS_SHOWN) {
             b.add(&format!("? {}. {}", i + 1, q.text));
         }
         if questions.len() > QUESTIONS_SHOWN {
-            b.add(&format!("+{} more: pg ask", questions.len() - QUESTIONS_SHOWN));
+            b.add(&format!("+{} more: pg steps", questions.len() - QUESTIONS_SHOWN));
+        }
+    }
+    // the project's own skills, by name: read when the work needs one
+    crate::project::skills::ensure(project);
+    let skills = crate::project::skills::list(project);
+    if !skills.is_empty() {
+        b.add(&format!("skills ({}; pg read <path>):", skills.len()));
+        for s in skills.iter().take(SKILLS_SHOWN) {
+            b.add(&format!("- {}: {}", s.path, one_line(&s.about, 80)));
+        }
+        if skills.len() > SKILLS_SHOWN {
+            b.add(&format!("+{} more: pg skill", skills.len() - SKILLS_SHOWN));
         }
     }
     let handoffs = plan::handoffs(&note);
@@ -330,6 +344,10 @@ fn brief(
     }
     for line in &written_for {
         b.add(line);
+    }
+    // what the code's changes left behind, looked at after an earlier command
+    for line in super::look::pending(state) {
+        b.add(&line);
     }
     let now = now();
     crate::output::mark("brief: before since_last");
@@ -344,7 +362,7 @@ fn brief(
     }
     // no runs here yet (another computer): the commands kept in the project note
     if facts.runs.is_empty()
-        && let Some(kept) = note.section(crate::kernel::learn::RECIPE_SECTION)
+        && let Some(kept) = note.section(crate::kernel::errors::RECIPE_SECTION)
     {
         let lines: Vec<String> =
             kept.lines().filter_map(|l| l.trim().strip_prefix("- ")).map(|l| l.replace('`', "")).collect();

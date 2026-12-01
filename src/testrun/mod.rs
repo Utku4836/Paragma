@@ -77,16 +77,19 @@ pub fn normalized(command: &str) -> String {
 /// Earlier runs looked at for flaky tests.
 const FLAKY_WINDOW: usize = 6;
 
-/// `history`: earlier runs of the same command, newest first.
+/// `history`: earlier runs of the same command, newest first. Runs that
+/// ran no test (cut off, a build error) say nothing about one and are left
+/// out. A test is flaky when it fails now and passed with the same code
+/// (`Run::code`) in one of the last runs: not a change made it fail.
 pub fn judge(now: &Run, history: &[Run]) -> Verdict {
     let mut v = Verdict::default();
+    let ran = |r: &&Run| r.passed > 0 || !r.failing.is_empty();
+    let history: Vec<&Run> = history.iter().filter(ran).collect();
     let last = history.first();
     for t in &now.failing {
-        // failed, passed, failed: it comes and goes
-        let mut states: Vec<bool> = vec![true];
-        states.extend(history.iter().take(FLAKY_WINDOW).map(|r| r.failing.contains(t)));
-        let changes = states.windows(2).filter(|w| w[0] != w[1]).count();
-        if changes >= 2 {
+        let passed_same_code = !now.code.is_empty()
+            && history.iter().take(FLAKY_WINDOW).any(|r| r.code == now.code && !r.failing.contains(t));
+        if passed_same_code {
             v.flaky.push(t.clone());
         } else if last.is_some_and(|r| r.failing.contains(t)) {
             let streak = 1 + history.iter().take_while(|r| r.failing.contains(t)).count();

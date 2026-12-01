@@ -6,7 +6,10 @@
 //! - a close error is linked to the one it resembles;
 //! - a decision that seems to contradict one on the same subject is pointed
 //!   out, with how to mark it as replacing that one;
-//! - an error seen often, in many files, is proposed as a rule.
+//! - a record nearly the same as one memory has is said at once, with how
+//!   to update that one instead;
+//! - an error seen again and again is said to be worth a lesson (a skill in
+//!   the project's skills folder).
 
 pub mod secrets;
 pub mod signature;
@@ -34,14 +37,16 @@ const SAME_TITLED_DECISION: f32 = 0.85;
 /// Decisions this close are about the same subject: worth checking for a
 /// contradiction.
 const SAME_SUBJECT: f32 = 0.65;
+/// A rule or decision this close, not the same, is nearly the same: said,
+/// so the agent updates that one instead of keeping two.
+const NEARLY_SAME: f32 = 0.82;
 /// An error this close (or with the same signature) is the same error.
 const SAME_ERROR: f32 = 0.92;
 /// An error this close is related: linked, not merged.
 const RELATED_ERROR: f32 = 0.65;
-/// Errors seen this often in all, in at least `PROMOTE_FILES` files, are
-/// proposed as a rule.
-pub const PROMOTE_SEEN: i64 = 8;
-pub const PROMOTE_FILES: usize = 3;
+/// An error (with the errors linked to it) seen this often is worth a
+/// lesson: a skill in the project's skills folder.
+pub const PROMOTE_SEEN: i64 = 3;
 
 pub const RULES_FILE: &str = "rules.md";
 const DEFAULT_GROUP: &str = "General";
@@ -90,6 +95,17 @@ pub fn rule(project: &Project, text: &str, group: Option<&str>) -> Result<Writte
     if let Some((piece, _)) = near.as_ref().filter(|p| p.1 >= SAME_SUBJECT && contradicts(&p.0.text, &text)) {
         notes.push(format!(
             "may contradict {} ({}); if this one replaces it: pg rm {}",
+            piece.id,
+            one_line(&piece.text, 70),
+            piece.id
+        ));
+    }
+    if same.is_none()
+        && let Some((piece, _)) =
+            near.as_ref().filter(|p| p.1 >= NEARLY_SAME && !contradicts(&p.0.text, &text))
+    {
+        notes.push(format!(
+            "nearly the same as {} ({}): if it is that rule, keep one (pg rm {} or this one)",
             piece.id,
             one_line(&piece.text, 70),
             piece.id
@@ -182,6 +198,16 @@ pub fn decision(project: &Project, d: &DecisionInput) -> Result<Written> {
         return Ok(Written { id: piece.id.clone(), what: "updated: the same decision as before".into(), notes });
     }
     let mut notes = Vec::new();
+    if old.is_none()
+        && let Some((piece, _)) = near.as_ref().filter(|p| p.1 >= NEARLY_SAME && !contradicts(&p.0.text, d.text))
+    {
+        notes.push(format!(
+            "nearly the same as {} ({}): if this one replaces it: pg write --decision \"...\" --supersedes {}",
+            piece.id,
+            one_line(&piece.text, 70),
+            piece.id
+        ));
+    }
     if old.is_none()
         && let Some((piece, _)) = near.as_ref().filter(|p| p.1 >= SAME_SUBJECT && contradicts(&p.0.text, d.text))
     {
@@ -284,9 +310,9 @@ pub fn error(project: &Project, e: &ErrorInput) -> Result<Written> {
             n.props.set_text("last_seen", today.clone());
             merge_files(n);
             fill(n);
-            let promote = promotion(index, n)?;
+            let promote = promotion(index, n, &project.name)?;
             if promote.is_some() {
-                n.props.set_text("proposed_as_rule", today.clone());
+                n.props.set_text("proposed_as_skill", today.clone());
             }
             Ok((seen, promote, false))
         })?;
@@ -321,9 +347,9 @@ pub fn error(project: &Project, e: &ErrorInput) -> Result<Written> {
     if related.is_some() {
         // with the errors it is linked to, it may now be seen often enough
         let (_, promote) = update_note(project, &rel, |n, _, index| {
-            let promote = promotion(index, n)?;
+            let promote = promotion(index, n, &project.name)?;
             if promote.is_some() {
-                n.props.set_text("proposed_as_rule", today.clone());
+                n.props.set_text("proposed_as_skill", today.clone());
             }
             Ok(promote)
         })?;
@@ -423,16 +449,16 @@ fn same_signature(index: &Index, signature: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// "e45 and similar errors were seen 9 times in 4 files: make it a rule?"
-/// once, when an error and the errors linked to it cross the line.
-fn promotion(index: &Index, n: &Note) -> Result<Option<String>> {
+/// "e45 and the errors linked to it were seen 3 times: a lesson worth a
+/// skill?" once, when an error and the errors linked to it cross the line.
+/// pg counts; what the lesson is, the agent says.
+fn promotion(index: &Index, n: &Note, project: &str) -> Result<Option<String>> {
     let Some(id) = n.id() else { return Ok(None) };
-    if n.props.text("proposed_as_rule").is_some() {
+    if n.props.text("proposed_as_skill").is_some() {
         return Ok(None);
     }
     let mine = n.props.list("related");
     let mut seen = n.props.text("seen").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1);
-    let mut files = n.props.list("files");
     for other in index.notes_of(Kind::Error)? {
         let (other, props) = (other.id, other.props);
         let linked = props["related"].as_array().is_some_and(|l| l.iter().any(|v| v.as_str() == Some(id)));
@@ -440,20 +466,12 @@ fn promotion(index: &Index, n: &Note) -> Result<Option<String>> {
             continue;
         }
         seen += props["seen"].as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(1);
-        for f in props["files"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
-            if !files.iter().any(|x| x == f) {
-                files.push(f.to_string());
-            }
-        }
     }
-    if seen < PROMOTE_SEEN || files.len() < PROMOTE_FILES {
+    if seen < PROMOTE_SEEN {
         return Ok(None);
     }
-    let fix = n.section("Fix").map(|f| one_line(&f, 80)).unwrap_or_default();
     Ok(Some(format!(
-        "{id} and the errors linked to it were seen {seen} times in {} files: make it a rule? pg write --rule \"{}\"",
-        files.len(),
-        if fix.is_empty() { "..." } else { &fix }
+        "{id} and the errors linked to it were seen {seen} times: a lesson worth a skill? pg write {project}-skills/<topic>/<name> \"when it happens, the fix, the trap\""
     )))
 }
 

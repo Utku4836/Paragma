@@ -106,7 +106,7 @@ pub fn changed_ahead<P: AsRef<Path>>(dirs: impl IntoIterator<Item = P>) {
 }
 
 /// What `changed` found in this run of pg: asked again (the brief, then
-/// pg ripple's warnings), git is not run again.
+/// the code expert's warnings), git is not run again.
 static FOUND: std::sync::Mutex<Vec<(std::path::PathBuf, Changed)>> = std::sync::Mutex::new(Vec::new());
 
 /// Files changed since the last commit, with their changed lines.
@@ -138,12 +138,19 @@ fn find_changed(dir: &Path) -> Changed {
     let mut out: Vec<(String, Lines)> = Vec::new();
     if let Some(diff) = diff {
         let mut file: Option<String> = None;
+        let mut was: Option<String> = None;
         for line in diff.lines() {
-            if let Some(f) = line.strip_prefix("+++ b/") {
-                file = Some(f.to_string());
-                out.push((f.to_string(), Some(Vec::new())));
+            if let Some(f) = line.strip_prefix("--- ").and_then(|f| diff_path(f, "a/")) {
+                was = Some(f);
+            } else if let Some(f) = line.strip_prefix("+++ ").and_then(|f| diff_path(f, "b/")) {
+                file = Some(f.clone());
+                out.push((f, Some(Vec::new())));
             } else if line.starts_with("+++ /dev/null") {
-                file = None; // deleted
+                // deleted: all of it is a change
+                file = None;
+                if let Some(f) = was.take() {
+                    out.push((f, None));
+                }
             } else if let Some(h) = line.strip_prefix("@@ ")
                 && file.is_some()
                 && let Some(range) = hunk(h)
@@ -157,6 +164,47 @@ fn find_changed(dir: &Path) -> Changed {
         out.extend(untracked.lines().filter(|l| !l.is_empty()).map(|l| (l.to_string(), None)));
     }
     out
+}
+
+/// A path in a diff's ---/+++ line: after its "a/" or "b/", without the
+/// tab git adds when it has a space, and unquoted when git quoted it (a
+/// quote, a backslash or a control character in it).
+fn diff_path(f: &str, side: &str) -> Option<String> {
+    let f = f.trim_end_matches(['\t', '\r']);
+    if let Some(q) = f.strip_prefix('"').and_then(|q| q.strip_suffix('"')) {
+        return unquote(q).strip_prefix(side).map(str::to_string);
+    }
+    f.strip_prefix(side).map(str::to_string)
+}
+
+/// Git's C-style quoting taken off: \" \\ \t \n and octal bytes (UTF-8).
+fn unquote(q: &str) -> String {
+    let b = q.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            let c = b[i + 1];
+            if (b'0'..=b'7').contains(&c)
+                && i + 4 <= b.len()
+                && let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 4]).unwrap_or(""), 8)
+            {
+                out.push(v);
+                i += 4;
+                continue;
+            }
+            out.push(match c {
+                b't' => b'\t',
+                b'n' => b'\n',
+                other => other,
+            });
+            i += 2;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// "@@ -10,2 +12,3 @@" -> lines 12 to 14 of the new file.

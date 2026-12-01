@@ -22,12 +22,12 @@
 
 pub mod adapt;
 pub mod attention;
-pub mod experts;
+pub mod code;
+pub mod conversations;
+pub mod errors;
 pub mod gate;
-pub mod learn;
 pub mod rank;
 pub mod tidy;
-pub mod watch;
 
 use crate::state::journal::Entry;
 use crate::testrun::Run;
@@ -97,16 +97,16 @@ pub struct Hint {
 /// Every expert's hints for the brief, chosen by attention to fit `tokens`.
 /// A brief again after compacting is the middle of the work.
 pub fn brief_hints(f: &Facts, tokens: usize) -> Vec<Hint> {
-    let mut hints = experts::cut_short(f);
-    hints.extend(experts::told(f));
-    hints.extend(experts::at_work(f));
-    hints.extend(experts::recipes(f));
-    hints.extend(experts::outdated(f));
-    hints.extend(experts::tidier(f));
-    hints.extend(watch::stuck_steps(f));
-    hints.extend(watch::stale_drafts(f));
-    hints.extend(watch::archive_revival(f));
-    hints.extend(watch::due_soon(f));
+    let mut hints = conversations::cut_short(f);
+    hints.extend(conversations::told(f));
+    hints.extend(conversations::at_work(f));
+    hints.extend(errors::recipes(f));
+    hints.extend(code::outdated(f));
+    hints.extend(conversations::tidier(f));
+    hints.extend(conversations::stuck_steps(f));
+    hints.extend(conversations::stale_drafts(f));
+    hints.extend(conversations::archive_revival(f));
+    hints.extend(conversations::due_soon(f));
     let phase = if f.compacted { Phase::Middle } else { Phase::Start };
     decide(f, hints, phase, tokens)
 }
@@ -114,17 +114,17 @@ pub fn brief_hints(f: &Facts, tokens: usize) -> Vec<Hint> {
 /// What any command adds: notes the other conversations left, and what
 /// this conversation's own work calls for (a plan, a handoff), once.
 pub fn news_hints(f: &Facts, tokens: usize) -> Vec<Hint> {
-    let mut hints = experts::told(f);
-    hints.extend(watch::unplanned_work(f));
-    hints.extend(watch::long_work(f));
-    hints.extend(watch::keep_file(f));
+    let mut hints = conversations::told(f);
+    hints.extend(conversations::unplanned_work(f));
+    hints.extend(conversations::long_work(f));
+    hints.extend(conversations::keep_file(f));
     decide(f, hints, Phase::Middle, tokens)
 }
 
 /// What `pg finish` adds: what could be tidier, drafts waiting, once.
 pub fn finish_hints(f: &Facts, tokens: usize) -> Vec<Hint> {
-    let mut hints = experts::tidier(f);
-    hints.extend(watch::stale_drafts(f));
+    let mut hints = conversations::tidier(f);
+    hints.extend(conversations::stale_drafts(f));
     decide(f, hints, Phase::End, tokens)
 }
 

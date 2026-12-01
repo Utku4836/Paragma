@@ -61,7 +61,7 @@ pub enum Ask {
     Question,
     Attach,
     AttachTo(String),
-    /// A note to every conversation here (pg tell).
+    /// A note to every conversation here (pg write --tell).
     Tell,
     /// The name of a new private repository; moving the memory there or not.
     NewRepo {
@@ -1615,13 +1615,13 @@ impl App {
                 run(self, vec!["steps".into(), "--edit".into(), n.to_string(), text]);
             }
             Ask::Answer(n) => {
-                run(self, vec!["ask".into(), n.to_string(), text]);
+                run(self, vec!["write".into(), "--answer".into(), n.to_string(), text]);
             }
             Ask::Question => {
-                run(self, vec!["ask".into(), text]);
+                run(self, vec!["write".into(), "--ask".into(), text]);
             }
             Ask::Tell => {
-                run(self, vec!["tell".into(), text]);
+                run(self, vec!["write".into(), "--tell".into(), text]);
             }
             Ask::Attach => {
                 // the path first, then the note it goes with

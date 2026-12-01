@@ -493,10 +493,10 @@ pub fn agents(p: &Project) -> Vec<AgentRow> {
         };
     }
     for a in &mut by {
-        if a.state != AgentState::HandedOff && now - a.last < crate::kernel::experts::QUIET {
+        if a.state != AgentState::HandedOff && now - a.last < crate::kernel::conversations::QUIET {
             a.state = AgentState::AtWork;
         }
-        if a.state == AgentState::HandedOff || now - a.last >= crate::kernel::experts::HOLD {
+        if a.state == AgentState::HandedOff || now - a.last >= crate::kernel::conversations::HOLD {
             a.steps.clear();
         }
         a.did.reverse();

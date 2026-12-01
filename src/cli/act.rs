@@ -16,7 +16,7 @@
 
 use crate::index::update_note;
 use crate::kernel::Facts;
-use crate::kernel::experts::{QUIET, stopped};
+use crate::kernel::conversations::{QUIET, stopped};
 use crate::note::Note;
 use crate::output::{ago, date_time, now, one_line};
 use crate::project::{Project, plan};
@@ -120,101 +120,50 @@ pub fn draft_fix(
     )))
 }
 
-/// The section of rules.md pg's draft rules go to.
+/// The section of rules.md pg's draft rules went to (before 0.6: kept for
+/// the drafts written then).
 pub const DRAFT_RULES: &str = "Drafts (written by pg)";
 
-/// A known error shown in several conversations (kernel/learn.rs): a draft
-/// rule in rules.md, once an error; or, while the gate keeps it to saying,
-/// the line that proposes it. Lines to say in the brief.
-pub fn rule_drafts(project: &Project, state: &State, facts: &Facts) -> Result<Vec<String>> {
-    use crate::kernel::learn;
-    let rules_path = project.note_file(crate::record::RULES_FILE);
-    let rules = crate::project::files::read_text(&rules_path).unwrap_or_default();
-    // the errors a rule names already ("from e12")
-    let cited: Vec<String> = rules
-        .split("from ")
-        .skip(1)
-        .filter_map(|r| {
-            let id: String = r.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
-            (id.starts_with('e') && id.len() > 1).then_some(id)
-        })
-        .collect();
-    let mut said = Vec::new();
-    let index = crate::index::Index::open(project)?;
-    for c in learn::rule_candidates(facts, &cited) {
-        let key = format!("rule-draft:{}", c.error);
-        if state.get(&key).is_some() {
-            continue; // written (or taken back) once: not again
-        }
-        let Some(row) = index.note_by_ref(&c.error)? else { continue };
-        let note = Note::parse(&crate::project::files::read_text(&project.dir.join(&row.path)).unwrap_or_default());
-        if note.props.text("status") == Some("draft") {
-            continue; // a draft is no ground for a rule
-        }
-        // the line as it was seen (the title is its signature, numbers taken out)
-        let title = note
-            .section("Symptom")
-            .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string))
-            .unwrap_or_else(|| note.props.text("title").unwrap_or(&c.error).to_string());
-        let fix = note.section("Fix").unwrap_or_default();
-        let text = learn::rule_text(&c, &title, &fix);
-        if !crate::kernel::gate::may_write(facts, "rule-draft") {
-            if !state.said()?.contains(&key) {
-                state.say(std::slice::from_ref(&key))?;
-                said.push(format!(
-                    "{} keeps coming back ({} conversations): worth a rule? pg write --rule \"...\" (from {})",
-                    c.error, c.conversations, c.error
-                ));
-            }
-            continue;
-        }
-        let (_, id) = update_note(project, crate::record::RULES_FILE, |n, exists, index| {
-            // another pg, at the same moment, wrote it already
-            if n.body.contains(&format!("(from {}, in ", c.error)) {
-                return Ok(None);
-            }
-            if !exists {
-                n.props.set_text("type", crate::note::Kind::Rule.as_str());
-                n.props.set_text("title", "Rules");
-            }
-            let id = index.next_id(crate::note::Kind::Rule)?;
-            let section = n.section(DRAFT_RULES).unwrap_or_default();
-            let line = format!("- {id}: {text}");
-            n.set_section(DRAFT_RULES, &if section.is_empty() { line } else { format!("{section}\n{line}") });
-            Ok(Some(id))
-        })?;
-        let Some(id) = id else {
-            state.set(&key, "written by another pg")?;
-            continue;
-        };
-        state.set(&key, &id)?;
-        let seq = state.record_numbered(Did::Auto {
-            what: "rule-draft".into(),
-            target: id.clone(),
-            detail: c.error.clone(),
-        })?;
-        said.push(format!(
-            "{} came back in {} conversations: pg wrote {id}, a draft rule from its fix (not binding until confirmed: pg write --confirm {id}; reworded: pg write --rule \"...\"; not worth it: pg undo {seq})",
-            c.error, c.conversations
-        ));
+/// Errors whose known fix was shown in several conversations
+/// (kernel/errors.rs): the same mistake again and again. Said once each, with
+/// where a lesson goes; pg writes nothing (a lesson is the agent's to say).
+/// Lines to say in the brief.
+pub fn repeated_errors(project: &Project, state: &State, facts: &Facts) -> Result<Vec<String>> {
+    use crate::kernel::errors;
+    if !crate::kernel::gate::may_say("repeat") {
+        return Ok(Vec::new());
     }
-    Ok(said)
+    // the errors a rule or a skill names already ("from e12")
+    let mut texts = vec![crate::project::files::read_text(&project.note_file(crate::record::RULES_FILE)).unwrap_or_default()];
+    for s in crate::project::skills::list(project) {
+        texts.push(crate::project::files::read_text(&project.dir.join(format!("{}.md", s.path))).unwrap_or_default());
+    }
+    let cited: Vec<String> = texts.iter().flat_map(|t| errors::cited(t)).collect();
+    let mut out = Vec::new();
+    for r in errors::repeats(facts, &cited) {
+        // said once an error: the agent decides what the lesson is
+        if !state.claim(&format!("repeat:{}", r.error), &r.conversations.to_string())? {
+            continue;
+        }
+        out.push(errors::repeat_line(&r, &project.name));
+    }
+    Ok(out)
 }
 
-/// Tests that failed and passed with the same code (kernel/learn.rs): a
+/// Tests that failed and passed with the same code (kernel/errors.rs): a
 /// draft record for each, once; or the line saying it, while the gate keeps
 /// the expert to saying. Lines to say after the run.
 pub fn flaky_records(project: &Project, state: &State, facts: &Facts, command: &str) -> Result<Vec<String>> {
-    use crate::kernel::learn;
+    use crate::kernel::errors;
     let runs = state.runs(None, 200)?;
     let command = crate::testrun::normalized(command);
     let mut said = Vec::new();
-    for f in learn::flaky(&runs).into_iter().filter(|f| f.command == command) {
+    for f in errors::flaky(&runs).into_iter().filter(|f| f.command == command) {
         let key = format!("flaky:{}:{}", f.command, f.test);
         if state.get(&key).is_some() {
             continue;
         }
-        let line = learn::flaky_line(&f);
+        let line = errors::flaky_line(&f);
         let index = crate::index::Index::open(project)?;
         if index.error_with_signature(&crate::record::signature::normalize(&line))?.is_some() {
             state.set(&key, "known")?;
@@ -277,7 +226,7 @@ pub fn outcome_lines(
     let index = crate::index::Index::open(project)?;
     for (id, command, tests) in missed {
         let Some(row) = index.note_by_ref(id)? else { continue };
-        let line = crate::kernel::learn::outcome_line(&crate::output::date(now()), command, tests);
+        let line = crate::kernel::errors::outcome_line(&crate::output::date(now()), command, tests);
         update_note(project, &row.path, |n, _, _| {
             let section = n.section("Outcomes").unwrap_or_default();
             n.set_section("Outcomes", &if section.is_empty() { line.clone() } else { format!("{section}\n{line}") });
@@ -296,7 +245,7 @@ pub fn outcome_lines(
 /// runs" (state.db is not synced: another computer reads them there). Not
 /// when someone changed what pg wrote: then theirs stays.
 pub fn keep_recipes(project: &Project, state: &State, facts: &Facts) -> Result<()> {
-    use crate::kernel::learn::{RECIPE_SECTION, recipe_section};
+    use crate::kernel::errors::{RECIPE_SECTION, recipe_section};
     let Some(text) = recipe_section(facts) else { return Ok(()) };
     if !crate::kernel::gate::may_write(facts, "recipe") {
         return Ok(()); // the brief says them from the runs

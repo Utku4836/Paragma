@@ -159,7 +159,7 @@ fn take_back(project: &Project, state: &State, e: &Entry) -> Result<String> {
             Ok(if found { format!("the line on {target} is out") } else { "that line was already gone".into() })
         }
         "recipe" => {
-            use crate::kernel::learn::RECIPE_SECTION;
+            use crate::kernel::errors::RECIPE_SECTION;
             let before = detail.replace('\u{1f}', "\n");
             let mine = state.get("recipe:written").unwrap_or_default();
             let (_, done) = update_note(project, plan::FILE, |n, _, _| {

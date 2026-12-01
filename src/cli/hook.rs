@@ -175,7 +175,7 @@ fn before_edit(cx: &Context, project: &crate::project::Project, event: &Value) -
     }
     let conflict = (!conflicts.is_empty()).then(|| {
         format!(
-            "Not a refusal: Paragma: {}. Check with it first (pg tell \"...\" reaches it; pg steps shows the step it took), \
+            "Not a refusal: Paragma: {}. Check with it first (pg write --tell \"...\" reaches it; pg steps shows the step it took), \
              so neither undoes the other's change. If the edit still fits, make it again unchanged.",
             conflicts.join("; ")
         )
@@ -629,7 +629,7 @@ fn fixed_here(
     // the functions changed after the failing run, when it kept them (kernel)
     let kept = !before.symbols.is_empty() || before.changed.is_empty();
     let functions =
-        crate::kernel::experts::fix_changes(kept.then_some(before.symbols.as_slice()), now).filter(|f| !f.is_empty());
+        crate::kernel::errors::fix_changes(kept.then_some(before.symbols.as_slice()), now).filter(|f| !f.is_empty());
     let changed = match &functions {
         Some(f) => f.clone(),
         None => changed,

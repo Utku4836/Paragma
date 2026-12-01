@@ -132,7 +132,7 @@ fn answer(cx: &Context, msg: &Value, hooked: bool) -> Option<Value> {
 fn instructions(cx: &Context, hooked: bool) -> String {
     let core = crate::skills::CORE;
     let tools = "Here the pg commands are tools (pg_open, pg_find, pg_read, pg_write, pg_run, pg_steps, pg_finish, \
-                 pg_tell, pg_ask, pg_answer, pg_ripple, pg_tree, pg_undo; pg for any other command), each taking \
+                 pg_ls, pg_undo; pg for any other command), each taking \
                  project and budget. Several lookups at once: one pg_batch call, or calls sent together; they run \
                  side by side.";
     let brief = match &cx.project {
@@ -227,6 +227,15 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
                 flag(&mut v, "--fix", s(a, "fix"));
             } else if let Some(c) = s(a, "confirm") {
                 flag(&mut v, "--confirm", Some(c));
+            } else if let Some(x) = s(a, "tell") {
+                flag(&mut v, "--tell", Some(x));
+            } else if let Some(q) = s(a, "ask") {
+                flag(&mut v, "--ask", Some(q));
+            } else if !a["answers"].is_null() {
+                flag(&mut v, "--answers", Some(a["answers"].to_string()));
+            } else if let Some(q) = s(a, "question") {
+                flag(&mut v, "--answer", Some(q));
+                v.push(s(a, "answer")?);
             } else {
                 v.push(s(a, "path")?);
                 v.push(s(a, "text")?);
@@ -262,34 +271,52 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
                 flag(&mut v, "--left", Some(l));
             }
         }
+        // the tools of before 0.6, for a client that still has their names:
+        // what took their place
         "pg_tell" => {
-            v.push("tell".into());
-            v.push(s(a, "text")?);
+            v.push("write".into());
+            flag(&mut v, "--tell", Some(s(a, "text")?));
         }
-        "pg_ask" => {
-            v.push("ask".into());
-            v.extend(s(a, "question"));
-        }
+        "pg_ask" => match s(a, "question") {
+            Some(q) => {
+                v.push("write".into());
+                flag(&mut v, "--ask", Some(q));
+            }
+            None => v.push("steps".into()),
+        },
         "pg_answer" => {
-            v.push("answer".into());
+            v.push("write".into());
             match &a["answers"] {
                 Value::Null => {
-                    v.push(s(a, "question")?);
+                    flag(&mut v, "--answer", Some(s(a, "question")?));
                     v.push(s(a, "answer")?);
                 }
-                many => {
-                    v.push("--json".into());
-                    v.push(many.to_string());
-                }
+                many => flag(&mut v, "--answers", Some(many.to_string())),
             }
         }
-        "pg_ripple" => {
-            v.push("ripple".into());
-            v.extend(s(a, "target"));
-        }
+        "pg_ripple" => match s(a, "target") {
+            Some(t) => {
+                v.push("read".into());
+                v.push(t);
+            }
+            None => {
+                v.push("ls".into());
+                v.push("--changed".into());
+            }
+        },
         "pg_tree" => {
-            v.push("tree".into());
+            v.push("ls".into());
+            v.push("--code".into());
             v.extend(s(a, "path"));
+        }
+        "pg_ls" => {
+            v.push("ls".into());
+            v.extend(s(a, "path"));
+            for (key, f) in [("code", "--code"), ("changed", "--changed"), ("todo", "--todo"), ("due", "--due")] {
+                if a[key].as_bool() == Some(true) {
+                    v.push(f.into());
+                }
+            }
         }
         "pg_undo" => {
             v.push("undo".into());
@@ -379,20 +406,25 @@ fn tools() -> Value {
         ),
         t(
             "pg_read",
-            "Read a record (e12, r3, d7), a note's path, or code: file#Function, file:10-20.",
+            "Read a record (e12, r3, d7), a note's or a skill's path, or code: a function by name or file#Function (with what calls it and tests it), file:10-20.",
             json!({ "target": text("What to read") }),
             &["target"],
         ),
         t(
             "pg_write",
-            "Keep what the next conversation needs: a rule, a decision (with why), an error (with cause and fix), a note (path and text); confirm: a record still right, or a draft pg wrote kept.",
+            "Keep what the next conversation needs: a rule, a decision (with why), an error (with cause and fix), a note or a skill (path and text); confirm: a record still right; tell: a note for the other conversations; ask: a question for the user; question and answer: the user's answer.",
             json!({
                 "rule": text("A rule, in a sentence"),
                 "decision": text("A decision"), "why": text("Why it was decided"),
                 "error": text("The error line as printed"), "cause": text("What caused it"), "fix": text("How it was fixed"),
                 "path": text("A note's path: folder/name"), "text": text("The note's text"),
                 "append": { "type": "boolean", "description": "Add to the note instead of replacing it" },
-                "confirm": text("A record's id: still right as the code is now (or a draft kept)")
+                "confirm": text("A record's id: still right as the code is now (or a draft kept)"),
+                "tell": text("A short note for the other conversations on this project (each sees it once)"),
+                "ask": text("A question that waits on the user (the brief lists it until answered)"),
+                "question": text("With answer: the question's number, or words only it has"),
+                "answer": text("The user's answer to that question"),
+                "answers": { "type": "array", "items": { "type": "object" }, "description": "Many answers: [{\"question\": \"2\", \"answer\": \"...\"}]" }
             }),
             &[],
         ),
@@ -428,37 +460,15 @@ fn tools() -> Value {
             &["summary"],
         ),
         t(
-            "pg_tell",
-            "A short note for the other conversations on this project (each sees it once).",
-            json!({ "text": text("What they should know") }),
-            &["text"],
-        ),
-        t(
-            "pg_ask",
-            "Keep a question that waits on the user (the brief lists it until answered); without one: the open questions.",
-            json!({ "question": text("The question for the user") }),
-            &[],
-        ),
-        t(
-            "pg_answer",
-            "The user's answer to a kept question (by its number or words only it has); answers: many at once.",
+            "pg_ls",
+            "Projects, a project's notes and skills, its code map (code), what changed in the code and what it reaches (changed), to-dos, due dates.",
             json!({
-                "question": text("Its number, or words only it has"),
-                "answer": text("The user's answer"),
-                "answers": { "type": "array", "items": { "type": "object" }, "description": "Many: [{\"question\": \"2\", \"answer\": \"...\"}]" }
+                "path": text("A project, a folder of notes, or a folder or file of the code"),
+                "code": { "type": "boolean", "description": "The map of the code" },
+                "changed": { "type": "boolean", "description": "What changed since the last commit: callers not updated, the tests to run" },
+                "todo": { "type": "boolean", "description": "The to-dos of every note" },
+                "due": { "type": "boolean", "description": "The notes with a due date" }
             }),
-            &[],
-        ),
-        t(
-            "pg_ripple",
-            "Before changing a function's signature, name or existence: its callers and tests; without a target: callers a change left behind.",
-            json!({ "target": text("A function, method or type") }),
-            &[],
-        ),
-        t(
-            "pg_tree",
-            "The map of the project's code: files and their functions, with the notes about them marked.",
-            json!({ "path": text("A folder or file (default: all)") }),
             &[],
         ),
         t(
@@ -469,7 +479,7 @@ fn tools() -> Value {
         ),
         t(
             "pg_batch",
-            "Several calls at once, each answered in order: those that only look (find, read, ripple, tree) run side by side, one that writes waits for those before it.",
+            "Several calls at once, each answered in order: those that only look (find, read, ls) run side by side, one that writes waits for those before it.",
             json!({
                 "calls": {
                     "type": "array",

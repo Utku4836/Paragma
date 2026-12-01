@@ -1,7 +1,7 @@
 //! What a change reaches: for each function, method or type whose shape
 //! changed since the last commit (its signature, its name, or it is gone),
 //! the code that calls it, which of those the same change updated, and the
-//! tests that reach it. Read by `pg ripple`, and said by itself in `pg run`,
+//! tests that reach it. Read by `pg read <function>` and `pg ls --changed`, and said by itself in `pg run`,
 //! the hooks after an edit, and `pg finish`.
 //!
 //! Calls are known by name, so a caller is "sure" when its file uses the
@@ -239,6 +239,19 @@ pub fn of_changes(code: &CodeIndex, only: Option<&[(String, String)]>) -> Result
             files.push((f.key.clone(), f.dir.clone(), path));
         }
     }
+    // what the changed and new files hold now: a symbol gone from one file
+    // and found in another of its folder moved, it was not removed
+    let mut moved_to: Vec<(String, String, parse::Symbol)> = Vec::new();
+    for (folder, dir, path) in &files {
+        if let Some(lang) = Lang::of(path)
+            && let Ok(now) = std::fs::read_to_string(dir.join(path))
+        {
+            let parent = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("").to_string();
+            for sym in parse::symbols(lang, &now) {
+                moved_to.push((format!("{folder}:{parent}"), path.clone(), sym));
+            }
+        }
+    }
     for (folder, dir, path) in &files {
         if only.is_some_and(|o| !o.iter().any(|(fk, p)| fk == folder && p == path)) {
             continue;
@@ -248,6 +261,10 @@ pub fn of_changes(code: &CodeIndex, only: Option<&[(String, String)]>) -> Result
         let now = std::fs::read_to_string(dir.join(path)).unwrap_or_default();
         let before = parse::symbols(lang, &head);
         let after = parse::symbols(lang, &now);
+        let here = format!("{folder}:{}", path.rsplit_once('/').map(|(p, _)| p).unwrap_or(""));
+        let elsewhere = |b: &parse::Symbol| {
+            moved_to.iter().find(|(at, p, s)| *at == here && p != path && s.qualified == b.qualified && s.kind == b.kind)
+        };
         for b in before.iter().filter(|s| shaped(s.kind)) {
             let schema = schema_kind(lang, path, b);
             let how = match after.iter().find(|a| a.qualified == b.qualified && a.kind == b.kind) {
@@ -267,7 +284,14 @@ pub fn of_changes(code: &CodeIndex, only: Option<&[(String, String)]>) -> Result
                 None => match after.iter().find(|a| a.body_hash == b.body_hash && a.kind == b.kind && a.name != b.name)
                 {
                     Some(a) => How::Renamed { to: a.qualified.clone() },
-                    None => How::Removed,
+                    None => match elsewhere(b) {
+                        // moved to another file of its folder: as it is there
+                        Some((_, _, a)) if norm(&a.signature) != norm(&b.signature) => {
+                            How::Signature { was: norm(&b.signature), now: norm(&a.signature) }
+                        }
+                        Some(_) => continue,
+                        None => How::Removed,
+                    },
                 },
             };
             // where it is now: under its new name when renamed
@@ -305,7 +329,7 @@ pub fn of_changes(code: &CodeIndex, only: Option<&[(String, String)]>) -> Result
     Ok(out)
 }
 
-/// What reaches one symbol as it is now (`pg ripple Refund`).
+/// What reaches one symbol as it is now (`pg read Refund`).
 pub fn of_symbol(code: &CodeIndex, s: &Sym) -> Result<Ripple> {
     let private = match Lang::of(&s.path) {
         Some(lang @ Lang::Rust) => {
@@ -789,7 +813,7 @@ pub fn warning(code: &CodeIndex, r: &Ripple) -> Option<String> {
             let lost =
                 if removed.is_empty() { String::new() } else { format!(" (gone or renamed: {})", removed.join(", ")) };
             return Some(format!(
-                "{}: its fields changed{lost}; code that may fill or read it: {} (pg ripple {})",
+                "{}: its fields changed{lost}; code that may fill or read it: {} (pg read {})",
                 r.qualified,
                 at.join(", "),
                 r.name
@@ -823,5 +847,5 @@ pub fn warning(code: &CodeIndex, r: &Ripple) -> Option<String> {
         (false, false) => format!("not updated: {}; by name only: {}", few(&sure), few(&guess)),
         (true, _) => format!("maybe not updated (by name only, maybe another's): {}", few(&guess)),
     };
-    Some(format!("{}: {what}; {said} (pg ripple {})", r.qualified, r.name))
+    Some(format!("{}: {what}; {said} (pg read {})", r.qualified, r.name))
 }

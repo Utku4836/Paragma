@@ -36,7 +36,7 @@ fn acted(f: &Facts, conversation: &str, kind: &str, at: i64) -> Option<bool> {
     let after = f.journal.iter().filter(|e| e.conversation == conversation && e.at >= at);
     match kind {
         "recipes" => Some(after.into_iter().any(|e| {
-            matches!(&e.did, Did::Run { command, .. } if super::experts::purpose(command) != super::experts::Purpose::Other
+            matches!(&e.did, Did::Run { command, .. } if super::errors::purpose(command) != super::errors::Purpose::Other
                 || f.runs.iter().any(|r| r.command == *command && (r.passed > 0 || !r.failing.is_empty())))
         })),
         "outdated" => Some(after.into_iter().any(|e| {

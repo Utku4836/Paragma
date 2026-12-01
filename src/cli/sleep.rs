@@ -92,9 +92,59 @@ pub fn start(cx: &Context, project: &Project) {
     }
 }
 
-/// Every note that names its code and may be outdated, with why.
-fn outdated(cx: &Context, project: &Project, index: &Index) -> Result<Vec<(String, String)>> {
+/// The code a skill names in its text: `file#Symbol` (as pg read takes
+/// it), each once.
+pub fn code_named(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || matches!(c, '`' | '(' | ')' | '[' | ']' | ',' | ';' | '"')) {
+        let word = word.trim_end_matches(['.', ':']);
+        let Some((file, sym)) = word.split_once('#') else { continue };
+        // a file with an extension and a symbol name: not a heading or a colour
+        let named = !sym.is_empty() && sym.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'));
+        if !file.contains('.') || file.starts_with("http") || !named {
+            continue;
+        }
+        let pair = (file.to_string(), sym.to_string());
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+    out
+}
+
+/// The project's skills that name code no longer there, with why.
+fn outdated_skills(cx: &Context, project: &Project) -> Result<Vec<(String, String)>> {
+    let skills = crate::project::skills::list(project);
+    if skills.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(code) = crate::code::notes::open(&cx.home, project)? else { return Ok(Vec::new()) };
     let mut out = Vec::new();
+    for s in skills {
+        let text = crate::project::files::read_text(&project.dir.join(format!("{}.md", s.path))).unwrap_or_default();
+        let mut gone = Vec::new();
+        for (file, sym) in code_named(&text) {
+            let there = match code.file(&file)? {
+                Some((folder, path)) => {
+                    code.symbols_of(&folder, &path)?.iter().any(|x| x.qualified == sym || x.name == sym)
+                }
+                None => false,
+            };
+            if !there {
+                gone.push(format!("{file}#{sym}"));
+            }
+        }
+        if !gone.is_empty() {
+            out.push((s.path.clone(), format!("{}{}", crate::kernel::code::SKILL_GONE, gone.join(", "))));
+        }
+    }
+    Ok(out)
+}
+
+/// Every note that names its code and may be outdated, with why; and the
+/// skills naming code that is gone.
+fn outdated(cx: &Context, project: &Project, index: &Index) -> Result<Vec<(String, String)>> {
+    let mut out = outdated_skills(cx, project)?;
     let mut stale = crate::code::stale::Staleness::new(&cx.home, project);
     for row in index.notes()? {
         let props = index.props_at(&row.path);

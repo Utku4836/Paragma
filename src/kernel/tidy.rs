@@ -129,8 +129,12 @@ pub fn tidy(notes: &[NoteFacts]) -> Vec<Tidy> {
     // a folder that holds folders is not alone
     let parents: Vec<&str> = folders.keys().filter_map(|f| f.rsplit_once('/').map(|(p, _)| p)).collect();
     for (folder, list) in &folders {
+        // a project's skills folder is a place of its own: its categories
+        // may hold one skill each
+        let skills = folder.split('/').next().is_some_and(|top| top.ends_with("-skills"));
         if let [n] = list.as_slice()
             && !parents.contains(folder)
+            && !skills
         {
             out.push(Tidy::Alone { folder: folder.to_string(), id: n.id.clone(), path: n.path.clone() });
         }

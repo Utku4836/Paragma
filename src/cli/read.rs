@@ -33,6 +33,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let looks_like_code = a.target.contains('#') || lines_of(&a.target).is_some() || Lang::of(&a.target).is_some();
     if looks_like_code && let Some(done) = read_code(cx, &a.target)? {
         print!("{done}");
+        tail(cx.project.as_ref());
         return Ok(());
     }
     let (project, row) = match locate(cx, &a.target) {
@@ -73,6 +74,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         } else {
             print!("{}", b.out);
         }
+        tail(Some(&project));
         return Ok(());
     }
     b.add(&format!(
@@ -121,10 +123,27 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         }
     }
     print!("{}", b.out);
-    if !row.id.is_empty() {
+    if row.id.is_empty() {
+        read_by_path(&project, &row.path);
+    } else {
         shown_in_full(&project, &index, &row.id);
     }
+    tail(Some(&project));
     Ok(())
+}
+
+/// A note without an id (a skill, a free note) read: kept by its path, so
+/// pg doctor --usage can say which were never read.
+pub fn read_by_path(project: &Project, rel: &str) {
+    let Ok(state) = State::open(project) else { return };
+    let _ = state.shown_in_full(&[(format!("path:{}", rel.trim_end_matches(".md")), 0)]);
+}
+
+/// What the experts add after the answer (cli/perceive.rs).
+fn tail(project: Option<&crate::project::Project>) {
+    for l in project.map(super::perceive::tail).unwrap_or_default() {
+        println!("{l}");
+    }
 }
 
 /// A workbook, a document or a deck (xlsx, docx, pptx), by its path in the
@@ -261,7 +280,14 @@ fn read_code(cx: &Context, target: &str) -> Result<Option<String>> {
         (None, Some((f, a, b))) => (f, None, Some((a, b))),
         (None, None) => (target, None, None),
     };
-    let Some((folder, path)) = code.file(file)? else { return Ok(None) };
+    let Some((folder, path)) = code.file(file)? else {
+        // a function, method or type by its name: where it is, what calls it
+        // and tests it
+        if symbol.is_none() && range.is_none() && !target.contains(['/', '\\']) {
+            return read_named(cx, &code, target);
+        }
+        return Ok(None);
+    };
     let shown = code.display(&folder, &path);
     let mut b = Budget::new(cx.budget);
     let mut after: Vec<String> = Vec::new();
@@ -303,6 +329,30 @@ fn read_code(cx: &Context, target: &str) -> Result<Option<String>> {
         b.add(l);
     }
     Ok(Some(b.out))
+}
+
+/// The code's symbols with this name (a few, each as file#Symbol), or None.
+fn read_named(cx: &Context, code: &CodeIndex, name: &str) -> Result<Option<String>> {
+    let found: Vec<crate::code::Sym> = code.named(name)?.into_iter().filter(|s| s.kind != "section").collect();
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let mut out = String::new();
+    if found.len() > 1 {
+        out.push_str(&format!("{} named {name}:
+", crate::output::count(found.len() as i64, "symbol")));
+    }
+    for s in found.iter().take(3) {
+        let at = format!("{}#{}", code.display(&s.folder, &s.path), s.qualified);
+        if let Some(done) = read_code(cx, &at)? {
+            out.push_str(&done);
+        }
+    }
+    if found.len() > 3 {
+        out.push_str(&format!("+{} more: pg ls --code
+", found.len() - 3));
+    }
+    Ok(Some(out))
 }
 
 fn print_lines(

@@ -15,6 +15,7 @@ pub mod items;
 pub mod names;
 pub mod plan;
 pub mod scan;
+pub mod skills;
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -63,6 +64,7 @@ impl Home {
         let dir = p.meta_dir();
         std::fs::create_dir_all(&dir).with_context(|| format!("make the folder {}", dir.display()))?;
         env::create(&p)?;
+        skills::ensure(&p);
         Ok(p)
     }
 

@@ -1116,7 +1116,7 @@ impl App {
             ("Sync now", "", "sync"),
             ("Update the agents' instructions and hooks", "Setup", "update"),
             ("Check this project", "pg doctor", "doctor"),
-            ("Tell the other conversations here", "pg tell", "tell"),
+            ("Tell the other conversations here", "pg write --tell", "tell"),
             ("New project", "", "new-project"),
             ("Keys", "?", "help"),
             ("Quit", "q", "quit"),

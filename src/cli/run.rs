@@ -268,6 +268,13 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 None if unexplained.is_none() => unexplained = Some((line.clone(), files_hit)),
                 None => {}
             }
+            // a lesson the project kept about it (its skills folder)
+            if let Some(s) = skill_for(&index, project, line)
+                && !said.contains(&format!("skill:{s}"))
+            {
+                b.add(&format!("  skill: pg read {s}"));
+                state.say(&[format!("skill:{s}")])?;
+            }
         }
     }
     if exit != 0 {
@@ -276,7 +283,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             b.add(&format!("library: {h}"));
         }
     }
-    // a change that left callers as they were, passing or not (pg ripple)
+    // a change that left callers as they were, passing or not
     if let Some(c) = &code {
         for w in super::ripple::warnings(project, c, None, false) {
             b.add(&format!("ripple: {w}"));
@@ -321,7 +328,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         let failed = history.first();
         let narrowed = failed.and_then(|f| {
             let kept = !f.symbols.is_empty() || f.changed.is_empty();
-            crate::kernel::experts::fix_changes(kept.then_some(f.symbols.as_slice()), &run.symbols)
+            crate::kernel::errors::fix_changes(kept.then_some(f.symbols.as_slice()), &run.symbols)
         });
         let changes: Vec<(String, String)> = match (&code, narrowed) {
             (Some(_), Some(names)) => names
@@ -373,7 +380,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     state.record(Did::Run { command: command.clone(), passed: exit == 0, failing: run.failing.len() })?;
     // a test that failed and passed with the same code: a draft record
     let recent: Vec<Run> = std::iter::once(run.clone()).chain(history.iter().cloned()).collect();
-    if !crate::kernel::learn::flaky(&recent).is_empty() {
+    if !crate::kernel::errors::flaky(&recent).is_empty() {
         let facts = super::perceive::facts(project, &state, false)?;
         for line in super::act::flaky_records(project, &state, &facts, &command)? {
             b.add(&line);
@@ -494,6 +501,24 @@ pub(super) fn known(index: &Index, project: &crate::project::Project, line: &str
 }
 
 /// The record id a `known` line is about, when it is in this project.
+/// The project's skill an error line is about: the first of its skills
+/// among the best matches of a search for the line (its path), if any.
+pub(super) fn skill_for(index: &Index, project: &crate::project::Project, line: &str) -> Option<String> {
+    let hits = crate::search::find(index, line).ok()?;
+    let said = crate::search::query::words(line);
+    hits.iter()
+        .take(SKILL_AMONG)
+        .filter(|h| crate::project::skills::is_skill(project, &h.path))
+        // close in meaning is not enough: it names the error's own words
+        .find(|h| crate::search::query::words(&h.text).iter().filter(|w| said.contains(w)).count() >= SKILL_WORDS)
+        .map(|h| h.path.trim_end_matches(".md").to_string())
+}
+
+/// A skill counts as about an error when it is among this many best matches
+/// and shares this many of the error line's words.
+const SKILL_AMONG: usize = 3;
+const SKILL_WORDS: usize = 2;
+
 pub(super) fn known_id(known: &str) -> Option<&str> {
     if known.starts_with("in project ") {
         return None;

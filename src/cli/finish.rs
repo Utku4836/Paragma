@@ -222,7 +222,7 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
     // a handoff without what is next (kernel/watch.rs)
     if crate::kernel::gate::may_say("thin-handoff")
-        && let Some(h) = crate::kernel::watch::thin_handoff(&summary, open.len())
+        && let Some(h) = crate::kernel::conversations::thin_handoff(&summary, open.len())
     {
         println!("{}", h.text);
     }

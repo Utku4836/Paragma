@@ -4,7 +4,9 @@
 //! or a folder of notes: its folders and notes, each note with its id,
 //! type and first line. With a folder or a file of the code (or --code):
 //! the map of the code, its files and their functions, the notes about
-//! them marked. --todo: the to-dos of every note; --due: the due dates.
+//! them marked. --changed: what changed in the code since the last commit
+//! and what it reaches. --todo: the to-dos of every note; --due: the due
+//! dates.
 
 use super::{Context, NOT_FOUND, fail};
 use crate::index::Index;
@@ -30,9 +32,15 @@ pub struct Args {
     /// The notes with a due date, the past ones first
     #[arg(long, conflicts_with = "code")]
     due: bool,
+    /// What changed in the code since the last commit and what it reaches: callers not updated, the tests to run
+    #[arg(long, conflicts_with_all = ["code", "todo", "due"])]
+    changed: bool,
 }
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
+    if a.changed {
+        return super::ripple::changes(cx);
+    }
     if a.todo {
         return todos(cx, a.all);
     }

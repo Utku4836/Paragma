@@ -85,6 +85,17 @@ pub fn open_or_renew<T>(path: &Path, mut prepare: impl FnMut(Connection) -> Resu
 pub fn set_aside(path: &Path) -> Result<()> {
     let start = Instant::now();
     let stamp = crate::output::now();
+    // one pg at a time looks and moves: two that both found it damaged
+    // must not have the second move the new file the first one's made
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".aside-lock");
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
+    while lock.try_lock().is_err() {
+        if start.elapsed() > WAIT {
+            anyhow::bail!("{} is damaged and another pg is setting it aside", path.display());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     loop {
         if !path.exists() || !still_broken(path) {
             return Ok(());

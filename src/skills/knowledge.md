@@ -13,12 +13,13 @@ description: Use to look up or record project knowledge with Paragma - rules, de
 
 ## Record it
 - A rule from the user: `pg write --rule "<one sentence>" --group <Group>`. Tie it to code: end it with `(applies: payments/, pricing/vat.go)`.
-- `(draft)` rules in rules.md are pg's, from a fix that kept coming back: not binding until `pg write --confirm <id>`.
+- `(draft)` rules in rules.md were pg's (before 0.6), from a fix that kept coming back: not binding until `pg write --confirm <id>`.
 - A decision: `pg write --decision "<what>" --why "<why>" --alternatives "<what else>"`. One that replaces another: `--supersedes d7`.
 - A fixed error: `pg write --error "<error line as printed>" --cause "..." --fix "..."` (`--files a.go,b.go` when the line names none).
-- The same rule, decision or error written again updates the one memory has. A record that seems to contradict another is pointed out: replace it with `--supersedes` (decisions) or `pg rm r3` (rules).
-- An error seen often in many files is proposed as a rule: write it with `pg write --rule`.
-- Anything else worth keeping: a note per topic, `pg write <category>/<topic> "..."` (a category folder holds many notes). A note that grew several topics: split it.
+- The same rule, decision or error written again updates the one memory has. One nearly the same is said at once (`nearly the same as d7`): if it is that one, update it (`--supersedes d7` for a decision, `pg rm r3` for a rule) instead of keeping two. A record that seems to contradict another is pointed out the same way.
+- Write what is worth remembering: the user's decisions and plan always; beyond those, what the next conversation could not find in the code, git or the docs.
+- An error seen again and again (it and the errors linked to it, three times) is said as a lesson worth a skill: write it in the project's skills folder, `pg write <project>-skills/<category>/<name> "..."` (`pg skill coding`, Lessons).
+- Anything else worth keeping: a note per topic, `pg write <category>/<topic> "..."` (a category folder holds many notes). A note that grew several topics: split it. A note that is wrong or old: change it or take it out.
 - A file the work will need again (a workbook, a contract, a deck, a PDF, an export): `pg write <category>/<topic> --file <path>` keeps it beside that note, with a card in its Attachments section (where it came from, when). The same file again is a new version, the old one kept. Not code, and not a file that holds a key (it is refused). Its parts: `pg read <category>/<file>.xlsx#Sheet1!A1:D20`, `...docx#<heading>`, `...pptx#3`; `pg find` searches inside it.
 - In a note: a due date, `pg write <note> --due 2026-12-01` (or `+7d`; `none` takes it off; `pg ls --due` lists them); a table, `pg write <note> --table add "Jan | 1200"`, `--table sort <column>` (`-<column>`: highest first), `--table sum <column>` (a total row); to-dos as `- [ ] ...` lines, listed by `pg ls --todo`, done: `pg write --check n4.2`.
 - Notes about code can say so in their properties: `files: [payments/refund.go]`, `symbols: [Refund]`.

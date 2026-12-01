@@ -11,6 +11,7 @@ mod git;
 mod git_screen;
 pub mod hook;
 mod link;
+mod look;
 mod ls;
 mod mcp;
 mod mv;
@@ -46,36 +47,30 @@ const HELP: &str = "{about}
 {usage-heading} {usage}
 
 Work:
-  open    Start or continue a project's work here and get its brief: goal, steps, last handoff, matching rules
+  open    Start or continue a project's work here and get its brief: goal, steps, last handoff, skills, matching rules
   finish  End this conversation's work: tick off its steps, save its handoff for the next one
-  steps   The project's steps with their numbers; --take, --defer, --drop, --edit one
-  ask     A question that waits on the user; pg ask 2 \"...\" answers it; alone: the open questions
+  steps   The project's steps with their numbers, and the questions waiting on the user; --take, --defer, --drop, --edit one
+  run     Run the tests or a build: what fails, what is new, flaky or fixed, and the known fix
 
 Look (they change nothing):
-  find    Search memory: a topic, a question, an error line, a file or a code name
-  read    Print a note, a rule, a record, code (file#Function, file:10-20) or part of a document (book.xlsx#Sheet1!A1:D9)
-  ls      Projects, a project's notes, its code (a code folder or file), to-dos (--todo), due dates (--due)
+  find    Search memory: a topic, a question, an error line, a file or a code name (notes, skills, records, code)
+  read    A note, a skill, a rule, a record, code (a function by name: what calls it and tests it; file:10-20) or part of a document
+  ls      Projects, a project's notes, its code (--code), what changed in it (--changed), to-dos (--todo), due dates (--due)
 
 Change memory:
-  write   A note, a rule, decision or error, a secret, a file kept with a note (--file), a due date, a table row
+  write   A note or skill, a rule, decision or error, a secret, a file (--file), a due date, a table row;
+          for the others: --tell; for the user: --ask, --answer
   mv      Rename or move a note, a folder or a project
   rm      Take a note, a rule, a folder or a project out of memory (kept in .archive/ unless --hard)
   undo    What pg did by itself, listed, or one taken back
 
-Code:
-  run     Run the tests or a build: what fails, what is new, flaky or fixed, and the known fix
-  ripple  What a change reaches: callers it left as they were, the tests to run
-
-Together:
-  tell    A short note for the other conversations on this project
-  batch   Several pg commands in one call, as JSON
-
-For people:
+Set up and keep:
   setup   Connect Paragma to your coding agents
   sync    Keep the memory on GitHub, a git host, a cloud folder or WebDAV; backups
   link    The folders a project's code is in
-  doctor  Check the project's notes, code and indexes (--experts: what pg said and did)
-  skill   Paragma's instructions for agents
+  doctor  Check the project's notes, code and indexes (--experts: what the three experts said and did; --usage)
+  skill   Paragma's instructions for agents, and the project's own skills
+  batch   Several pg commands in one call, as JSON
   mcp     Paragma as an MCP server over stdio
 
 {options-heading}
@@ -111,11 +106,12 @@ enum Command {
     Finish(finish::Args),
     /// The project's steps with their numbers (as pg finish --done takes them); --drop or --edit one
     Steps(steps::Args),
-    /// Keep a question that waits on the user (the brief lists the open ones); alone: the open questions
-    Ask(ask::AskArgs),
-    /// The user's answer to a question kept with pg ask (now: pg ask <number> "..."): by its number or words only it has
+    /// Gone: pg write --ask "..." keeps a question; pg write --answer <number> "..." answers it; pg steps lists them
     #[command(hide = true)]
-    Answer(ask::AnswerArgs),
+    Ask(Gone),
+    /// Gone: pg write --answer <number> "..."
+    #[command(hide = true)]
+    Answer(Gone),
     /// Search memory: a topic, a question, an error line, a file or a code name
     Find(find::Args),
     /// Print a note (id, path), one rule, or code: file#Function, file:10-20
@@ -127,10 +123,12 @@ enum Command {
     /// The map of the project's code (now: pg ls --code, pg ls <code folder or file>)
     #[command(hide = true)]
     Tree(tree::Args),
-    /// What a change reaches: callers it left as they were, the tests to run (or what reaches one function)
-    Ripple(ripple::Args),
-    /// A short note for the other conversations on this project (each sees it once, for a day)
-    Tell(tell::Args),
+    /// Gone: pg read <function> (what calls it and tests it); pg ls --changed (what changed and what it reaches)
+    #[command(hide = true)]
+    Ripple(Gone),
+    /// Gone: pg write --tell "..."
+    #[command(hide = true)]
+    Tell(Gone),
     /// Several pg commands in one call, as JSON: those that only look run side by side, each answers on its own
     Batch(batch::Args),
     /// What pg did by itself (a handoff, a draft record, steps closed): listed, or one taken back
@@ -164,6 +162,27 @@ enum Command {
     /// The work done after pg finish, in the background (what may be outdated, what could be tidier)
     #[command(hide = true)]
     Sleep(sleep::Args),
+    /// After a command, in the background: what the code's changes left behind, said at the next command
+    #[command(hide = true)]
+    Look(look::Args),
+}
+
+/// The arguments of a command that is gone: whatever they were.
+#[derive(clap::Args)]
+struct Gone {
+    #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+    _rest: Vec<String>,
+}
+
+/// What took the place of a command that is gone (0.6).
+fn gone(name: &str) -> anyhow::Error {
+    let now = match name {
+        "ask" => "pg write --ask \"...\" keeps a question for the user; pg write --answer <number> \"...\" answers it; pg steps lists them",
+        "answer" => "pg write --answer <number> \"...\" (pg steps lists the questions)",
+        "tell" => "pg write --tell \"...\" (the other conversations here see it once)",
+        _ => "pg read <function> says what calls it and tests it; pg ls --changed what changed and what it reaches; pg run and pg finish say the callers a change left behind by themselves",
+    };
+    fail(USAGE, format!("pg {name} is gone: {now}"))
 }
 
 /// The command line with its command.
@@ -292,25 +311,72 @@ fn dispatch(cli: Cli) -> Result<()> {
     }
     let cx = context(cli.project.as_deref(), cli.budget)?;
     crate::output::mark("context");
+    if let Some(what) = usage_of(&cli.command, cx.project.as_ref()) {
+        crate::state::usage::add(&cx.home, &what);
+    }
     // what may change memory, or starts work that should see what other
     // computers sent: synced in the background afterwards
     let syncs = matches!(
         cli.command,
         Command::Open(_) | Command::Finish(_) | Command::Write(_) | Command::Mv(_) | Command::Rm(_)
     ) || matches!(&cli.command, Command::Steps(a) if a.changes())
-        || matches!(&cli.command, Command::Answer(_) | Command::Tell(_))
-        || matches!(&cli.command, Command::Ask(a) if a.asks())
         || matches!(&cli.command, Command::Undo(a) if a.changes());
     // started before too: a command that stops early (its output closed)
     // still syncs; the sync waits for a quiet moment anyway
     if syncs {
         crate::sync::trigger(&cx.home);
     }
+    // the commands agents call as they work: the code expert looks in the
+    // background at what their changes left behind (said at the next one)
+    let looks = matches!(
+        cli.command,
+        Command::Open(_)
+            | Command::Write(_)
+            | Command::Find(_)
+            | Command::Read(_)
+            | Command::Steps(_)
+            | Command::Run(_)
+            | Command::Ls(_)
+    );
     let result = run_command(&cx, cli.command);
+    if looks && let Some(p) = &cx.project {
+        look::start(&cx, p);
+    }
     if syncs {
         crate::sync::trigger(&cx.home);
     }
     result
+}
+
+/// The command as the usage count has it ("write decision", "find"); none
+/// for pg's own background work.
+fn usage_of(c: &Command, project: Option<&Project>) -> Option<String> {
+    let name = match c {
+        Command::Open(_) => "open",
+        Command::Finish(_) => "finish",
+        Command::Steps(_) => "steps",
+        Command::Ask(_) => "ask (gone)",
+        Command::Answer(_) => "answer (gone)",
+        Command::Find(_) => "find",
+        Command::Read(_) => "read",
+        Command::Write(a) => return Some(format!("write {}", a.kind(project))),
+        Command::Run(_) => "run",
+        Command::Tree(_) => "tree",
+        Command::Ripple(_) => "ripple (gone)",
+        Command::Tell(_) => "tell (gone)",
+        Command::Batch(_) => "batch",
+        Command::Undo(_) => "undo",
+        Command::Ls(_) => "ls",
+        Command::Link(_) => "link",
+        Command::Mv(_) => "mv",
+        Command::Rm(_) => "rm",
+        Command::Doctor(_) => "doctor",
+        Command::Setup(_) => "setup",
+        Command::Skill(_) => "skill",
+        Command::Sync(_) | Command::Git(_) => "sync",
+        Command::Mcp(_) | Command::Hook(_) | Command::Sleep(_) | Command::Look(_) => return None,
+    };
+    Some(name.to_string())
 }
 
 fn run_command(cx: &Context, command: Command) -> Result<()> {
@@ -318,20 +384,21 @@ fn run_command(cx: &Context, command: Command) -> Result<()> {
         Command::Open(a) => open::run(cx, a),
         Command::Finish(a) => finish::run(cx, a),
         Command::Steps(a) => steps::run(cx, a),
-        Command::Ask(a) => ask::ask(cx, a),
-        Command::Answer(a) => ask::answer(cx, a),
+        Command::Ask(_) => Err(gone("ask")),
+        Command::Answer(_) => Err(gone("answer")),
         Command::Find(a) => find::run(cx, a),
         Command::Read(a) => read::run(cx, a),
         Command::Write(a) => write::run(cx, *a),
         Command::Run(a) => run::run(cx, a),
         Command::Tree(a) => tree::run(cx, a),
-        Command::Ripple(a) => ripple::run(cx, a),
+        Command::Ripple(_) => Err(gone("ripple")),
         Command::Ls(a) => ls::run(cx, a),
         Command::Link(a) => link::run(cx, a),
         Command::Mv(a) => mv::run(cx, a),
         Command::Rm(a) => rm::run(cx, a),
         Command::Sleep(a) => sleep::run(cx, a),
-        Command::Tell(a) => tell::run(cx, a),
+        Command::Look(a) => look::run(cx, a),
+        Command::Tell(_) => Err(gone("tell")),
         Command::Batch(a) => batch::run(cx, a),
         Command::Undo(a) => undo::run(cx, a),
         Command::Mcp(a) => mcp::run(cx, a),

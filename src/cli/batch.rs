@@ -5,7 +5,7 @@
 //! one wrote. Each answers on its own, in the order given.
 //!
 //! ```text
-//! pg batch '[["find", "refund window"], ["read", "e12"], ["ripple", "Refund"]]'
+//! pg batch '[["find", "refund window"], ["read", "e12"], ["read", "Refund"]]'
 //! pg batch < commands.json
 //! ```
 
@@ -119,9 +119,9 @@ fn with_globals(mut c: Vec<String>, globals: &[String]) -> Vec<String> {
 pub fn only_looks(args: &[String]) -> bool {
     let rest = &args[1.min(args.len())..];
     match args.first().map(String::as_str) {
-        Some("find" | "read" | "tree" | "ripple" | "ls" | "skill") => true,
+        Some("find" | "read" | "tree" | "ls" | "skill") => true,
         // the plan and the questions as they are
-        Some("steps" | "ask") => only(rest, &["--all"]),
+        Some("steps") => only(rest, &["--all"]),
         _ => false,
     }
 }

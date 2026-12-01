@@ -14,6 +14,89 @@ pub struct Args {
     /// What each expert said, how often it was acted on and how it weighs now; what pg did by itself
     #[arg(long, conflicts_with = "rebuild")]
     experts: bool,
+
+    /// Which commands were used on this computer, how often (the last 30 days; never sent anywhere)
+    #[arg(long, conflicts_with_all = ["rebuild", "experts"])]
+    usage: bool,
+}
+
+/// The commands used on this computer in the last 30 days, the most used
+/// first; what `pg write` wrote, apart.
+fn usage(cx: &Context) -> Result<()> {
+    let counts = crate::state::usage::counts(&cx.home, 30);
+    if counts.is_empty() {
+        println!("no uses counted on this computer yet");
+        return Ok(());
+    }
+    let mut by: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut writes: Vec<(String, usize)> = Vec::new();
+    for (what, n) in &counts {
+        let (cmd, kind) = what.split_once(' ').unwrap_or((what, ""));
+        *by.entry(cmd.to_string()).or_insert(0) += n;
+        if cmd == "write" && !kind.is_empty() {
+            writes.push((kind.to_string(), *n));
+        }
+    }
+    let mut list: Vec<(String, usize)> = by.into_iter().collect();
+    list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let all: usize = list.iter().map(|x| x.1).sum();
+    println!("commands used on this computer, the last 30 days ({all} in all):");
+    for (cmd, n) in &list {
+        println!("  {cmd:<14} {n}");
+    }
+    if !writes.is_empty() {
+        writes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let shown: Vec<String> = writes.iter().map(|(k, n)| format!("{k} {n}")).collect();
+        println!("what pg write wrote: {}", shown.join(", "));
+    }
+    let used: Vec<&str> = list.iter().map(|x| x.0.as_str()).collect();
+    let unused: Vec<&str> = ["open", "find", "read", "write", "run", "finish", "steps", "ls", "undo"]
+        .into_iter()
+        .filter(|c| !used.contains(c))
+        .collect();
+    if !unused.is_empty() {
+        println!("not used: {}", unused.join(", "));
+    }
+    if let Some(project) = &cx.project {
+        unread(project)?;
+    }
+    Ok(())
+}
+
+/// The project's skills and notes no conversation read in full in the last
+/// 30 days (pg read, pg skill): worth a look, kept or not.
+fn unread(project: &crate::project::Project) -> Result<()> {
+    let state = crate::state::State::open(project)?;
+    let read: std::collections::HashSet<String> =
+        state.reads(crate::output::now() - 30 * 86_400)?.into_iter().map(|(r, _, _)| r).collect();
+    let index = Index::open(project)?;
+    // a note is read by its id, or by its path when it has none
+    let read_it = |rel: &str| {
+        let id = index.note_by_path(&format!("{rel}.md")).ok().flatten().map(|r| r.id).unwrap_or_default();
+        read.contains(&format!("path:{rel}")) || (!id.is_empty() && read.contains(&id))
+    };
+    let skills: Vec<String> =
+        crate::project::skills::list(project).into_iter().map(|s| s.path).filter(|p| !read_it(p)).collect();
+    if !skills.is_empty() {
+        let more = skills.len().saturating_sub(8);
+        println!(
+            "skills not read in 30 days ({}): {}{}",
+            skills.len(),
+            skills.iter().take(8).cloned().collect::<Vec<_>>().join(", "),
+            if more > 0 { format!(" +{more}") } else { String::new() }
+        );
+    }
+    let notes: Vec<String> = index
+        .notes()?
+        .into_iter()
+        .filter(|n| n.kind == crate::note::Kind::Note && !crate::project::skills::is_skill(project, &n.path))
+        .map(|n| if n.id.is_empty() { format!("path:{}", n.path.trim_end_matches(".md")) } else { n.id })
+        .filter(|r| !read.contains(r))
+        .collect();
+    if !notes.is_empty() {
+        println!("notes not read in 30 days: {} (pg ls lists them)", notes.len());
+    }
+    Ok(())
 }
 
 /// What each expert said, how often the conversations acted on it and how
@@ -26,35 +109,49 @@ fn experts(project: &crate::project::Project) -> Result<()> {
     for s in &facts.said_log {
         *said.entry(crate::kernel::adapt::kind(&s.key).to_string()).or_default() += 1;
     }
-    println!("experts of {} (what they said, the last 8 weeks):", project.name);
-    if said.is_empty() {
-        println!("  nothing said yet");
-    }
+    println!("the three experts of {} (what they said, the last 8 weeks):", project.name);
     let about = |k: &str| match k {
+        "ripple" => "callers a change left as they were",
+        "outdated" => "notes whose code is gone or changed",
+        "recipes" => "how the project runs (its test and build commands)",
+        "known" => "a known fix for a failing run",
+        "repeat" => "an error that keeps coming back",
         "cut" => "a conversation that stopped without a handoff",
         "so-far" => "this conversation's own work, after compaction",
         "work" => "who else is at work here",
-        "recipes" => "how the project runs (its test and build commands)",
-        "outdated" => "notes that may be outdated",
-        "tidy" => "notes to tidy",
-        "told" => "notes from other conversations (pg tell)",
-        "known" => "a known fix for a failing run",
+        "told" => "notes from other conversations",
+        "question" => "questions waiting on the user",
         "stuck" => "steps left open through several handoffs",
+        "thin-handoff" => "a handoff without what is next",
+        "unplanned" => "work without a recorded plan",
+        "long" => "an hour of work without a handoff",
+        "due" => "a due date near or past",
+        "keep" => "a document read again and again",
+        "tidy" => "notes to tidy",
         "drafts" => "drafts waiting for a cause",
         "revive" => "an archived note read again",
-        "thin-handoff" => "a handoff without what is next",
         _ => "",
     };
-    for (kind, n) in &said {
-        let learned = match usage.get(kind) {
-            Some(&(s, acted)) if s >= crate::kernel::adapt::LEARN_AFTER => {
-                let rate = (acted as f64 + 1.0) / (s as f64 + 2.0);
-                format!("acted on {acted} of {s}; weighs ×{:.2} now", 0.5 + rate)
-            }
-            Some(&(s, acted)) => format!("acted on {acted} of {s}; learns after {}", crate::kernel::adapt::LEARN_AFTER),
-            None => "said only (nothing to act on)".to_string(),
-        };
-        println!("  {kind:<9} {:<4} {learned}  {}", n, crate::output::one_line(about(kind), 50));
+    use crate::kernel::gate::{EXPERTS, Level, expert_of, undone_often};
+    for expert in ["code", "errors", "conversations"] {
+        let kinds: Vec<(&String, &usize)> = said.iter().filter(|(k, _)| expert_of(k) == expert).collect();
+        println!("  {expert}:");
+        if kinds.is_empty() {
+            println!("    nothing said yet");
+        }
+        for (kind, n) in kinds {
+            let learned = match usage.get(kind) {
+                Some(&(s, acted)) if s >= crate::kernel::adapt::LEARN_AFTER => {
+                    let rate = (acted as f64 + 1.0) / (s as f64 + 2.0);
+                    format!("acted on {acted} of {s}; weighs ×{:.2} now", 0.5 + rate)
+                }
+                Some(&(s, acted)) => {
+                    format!("acted on {acted} of {s}; learns after {}", crate::kernel::adapt::LEARN_AFTER)
+                }
+                None => "said only (nothing to act on)".to_string(),
+            };
+            println!("    {kind:<12} {:<4} {learned}  {}", n, crate::output::one_line(about(kind), 50));
+        }
     }
     let auto = super::undo::undoable(&state)?;
     let all_auto = state.journal_of("auto", crate::output::now() - 30 * 86_400)?;
@@ -66,17 +163,15 @@ fn experts(project: &crate::project::Project) -> Result<()> {
             .count()
     };
     println!(
-        "what pg did by itself (30 days): {} for conversations that stopped, {}, {}, {}, {}, recipes kept {}; {} undone (pg undo lists them)",
+        "what pg did by itself (30 days): {} for conversations that stopped, {}, {}, {}, recipes kept {}; {} undone (pg undo lists them)",
         count(count_of("handoff") as i64, "handoff"),
         count(count_of("draft") as i64, "draft record"),
         count(count_of("flaky") as i64, "flaky test record"),
-        count(count_of("rule-draft") as i64, "draft rule"),
         count(count_of("outcome") as i64, "fix outcome line"),
         count(count_of("recipe") as i64, "time"),
         undone
     );
     // the gate: what each expert may do now (kernel/gate.rs)
-    use crate::kernel::gate::{EXPERTS, Level, undone_often};
     let writing: Vec<&str> =
         EXPERTS.iter().filter(|(_, l)| *l == Level::Do).map(|(n, _)| *n).filter(|n| !undone_often(&facts, n)).collect();
     let held: Vec<&str> =
@@ -93,6 +188,9 @@ fn experts(project: &crate::project::Project) -> Result<()> {
 }
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
+    if a.usage {
+        return usage(cx);
+    }
     let project = cx.need_project()?;
     if a.experts {
         return experts(project);

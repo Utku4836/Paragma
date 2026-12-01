@@ -14,15 +14,30 @@ const LOOK_BACK: i64 = 14 * 86_400;
 /// Runs read for what works here.
 const RUNS: usize = 300;
 
-/// Notes from the other conversations not said to this one yet, and what
-/// this conversation's own work calls for (a plan, a handoff), as lines;
-/// remembered as said. Cheap: the log of the last day and the project note.
+/// What the three experts add to a command's own answer, as lines: the
+/// callers a code change left as they were (looked at in the background
+/// after an earlier command, cli/look.rs), notes from the other
+/// conversations not said to this one yet, and what this conversation's
+/// own work calls for (a plan, a handoff); remembered as said. Cheap: the
+/// log of the last day and the project note.
 pub fn news(project: &Project, state: &State) -> Result<Vec<String>> {
+    let mut lines: Vec<String> = super::look::pending(state);
+    lines.extend(others(project, state)?);
+    Ok(lines)
+}
+
+/// What any command adds after its own lines (none when the project's
+/// state cannot be read: the command's answer stands).
+pub fn tail(project: &Project) -> Vec<String> {
+    State::open(project).and_then(|s| news(project, &s)).unwrap_or_default()
+}
+
+fn others(project: &Project, state: &State) -> Result<Vec<String>> {
     let now = now();
     let f = Facts {
         now,
         me: conversation::key().to_string(),
-        journal: state.journal(now - crate::kernel::experts::NEWS)?,
+        journal: state.journal(now - crate::kernel::conversations::NEWS)?,
         folders: state.folders(now - LOOK_BACK)?,
         said: state.said()?,
         steps: open_steps(project),
@@ -45,7 +60,7 @@ fn kept_sources(project: &Project) -> Vec<String> {
         .into_iter()
         .filter(|(rel, _)| rel.split('/').next() == Some(project.name.as_str()))
         .flat_map(|(_, text)| crate::project::attach::cards(&crate::note::Note::parse(&text)))
-        .map(|c| crate::kernel::watch::same_path(&c.source))
+        .map(|c| crate::kernel::conversations::same_path(&c.source))
         .collect()
 }
 

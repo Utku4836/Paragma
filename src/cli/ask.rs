@@ -1,16 +1,12 @@
-//! pg ask: the questions that wait on the user, kept in the project note so
-//! that no conversation asks one twice or forgets it. The brief lists the
-//! open ones. Asking and answering are one command: a number first is the
-//! question answered.
+//! The questions that wait on the user, kept in the project note so that no
+//! conversation asks one twice or forgets it. The brief and `pg steps` list
+//! the open ones.
 //!
 //! ```text
-//! pg ask "Which address goes on the invoices?"   a question for the user
-//! pg ask                                         the open questions, numbered
-//! pg ask 2 "The registered office"               question 2 answered
-//! pg ask --json '[{"question": "2", "answer": "..."}]'   many answered at once
+//! pg write --ask "Which address goes on the invoices?"   a question for the user
+//! pg write --answer 2 "The registered office"            question 2 answered
+//! pg write --answers '[{"question": "2", "answer": "..."}]'   many answered at once
 //! ```
-//!
-//! `pg answer` (its words, or a number) stays as a hidden name of the same.
 
 use super::{Context, NOT_FOUND, USAGE, fail};
 use crate::index::update_note;
@@ -18,40 +14,10 @@ use crate::note::{Kind, Note};
 use crate::project::{Project, files, plan};
 use anyhow::Result;
 
-#[derive(clap::Args)]
-#[command(after_help = "Examples:
-  pg ask \"Which address goes on the invoices?\"   a question for the user
-  pg ask                                         the open questions, numbered
-  pg ask 2 \"The registered office\"               question 2 answered
-  pg ask --json '[{\"question\": \"2\", \"answer\": \"...\"}]'")]
-pub struct AskArgs {
-    /// A question for the user; a number and the user's answer answers that question; nothing: the open questions
-    #[arg(allow_hyphen_values = true)]
-    question: Vec<String>,
-    /// With the answered ones (and their answers)
-    #[arg(long)]
-    all: bool,
-    /// Many answers at once, as JSON (or a file of it, - for stdin): [{"question": "2", "answer": "..."}] or {"2": "..."}
-    #[arg(long, value_name = "JSON", conflicts_with = "question")]
-    json: Option<String>,
-}
-
-#[derive(clap::Args)]
-pub struct AnswerArgs {
-    /// The question: its number (pg ask lists them) or words only it has
-    #[arg(required_unless_present = "json")]
-    question: Option<String>,
-    /// The user's answer
-    #[arg(allow_hyphen_values = true, required_unless_present = "json")]
-    answer: Vec<String>,
-    /// Many answers at once, as JSON (or a file of it, - for stdin): [{"question": "2", "answer": "..."}] or {"2": "..."}
-    #[arg(long, value_name = "JSON", conflicts_with_all = ["question", "answer"])]
-    json: Option<String>,
-}
-
 /// The answers a `--json` gives: (question, answer) pairs, in order.
 pub fn answers_of(text: &str) -> Result<Vec<(String, String)>, String> {
-    let v: serde_json::Value = serde_json::from_str(text.trim())
+    // a file saved by Windows tools may start with a byte order mark
+    let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}').trim())
         .map_err(|e| format!("give the answers as JSON: [{{\"question\": \"2\", \"answer\": \"...\"}}] ({e})"))?;
     let as_text = |x: &serde_json::Value| match x {
         serde_json::Value::String(s) => Some(s.clone()),
@@ -71,61 +37,52 @@ pub fn answers_of(text: &str) -> Result<Vec<(String, String)>, String> {
     Ok(pairs)
 }
 
-pub fn ask(cx: &Context, a: AskArgs) -> Result<()> {
+/// Keeps a question for the user.
+pub fn keep(cx: &Context, question: &str) -> Result<()> {
     let project = cx.need_project()?;
-    if let Some(json) = &a.json {
-        return answer_many(project, json);
+    let mut question = question.trim().to_string();
+    if question.is_empty() {
+        return Err(fail(USAGE, "say the question: pg write --ask \"...\""));
     }
-    // "2 The registered office": question 2 answered
-    if a.question.len() >= 2 && a.question[0].trim_end_matches('.').parse::<usize>().is_ok() {
-        let answer = AnswerArgs { question: Some(a.question[0].clone()), answer: a.question[1..].to_vec(), json: None };
-        return self::answer(cx, answer);
+    let warning = super::mask_all(std::iter::once(&mut question));
+    let (_, added) = update_note(project, plan::FILE, |n, exists, _| {
+        new_note(n, exists, project);
+        Ok(plan::add_question(n, &question))
+    })?;
+    let number = plan::questions(&read(project)).iter().position(|q| q.answer.is_none() && q.text == question);
+    match (added, number) {
+        (true, Some(i)) => println!(
+            "ok question {} (it shows in the brief until pg write --answer {} \"<the answer>\")",
+            i + 1,
+            i + 1
+        ),
+        _ => println!("ok already asked: question {}", number.map(|i| i + 1).unwrap_or(0)),
     }
-    let mut question = a.question.join(" ").trim().to_string();
-    if !question.is_empty() {
-        let warning = super::mask_all(std::iter::once(&mut question));
-        let (_, added) = update_note(project, plan::FILE, |n, exists, _| {
-            new_note(n, exists, project);
-            Ok(plan::add_question(n, &question))
-        })?;
-        let number = plan::questions(&read(project)).iter().position(|q| q.answer.is_none() && q.text == question);
-        match (added, number) {
-            (true, Some(i)) => {
-                println!("ok question {} (it shows in the brief until pg ask {} \"<the answer>\")", i + 1, i + 1)
-            }
-            _ => println!("ok already asked: question {}", number.map(|i| i + 1).unwrap_or(0)),
-        }
-        if let Some(w) = warning {
-            println!("{w}");
-        }
-        return Ok(());
+    if let Some(w) = warning {
+        println!("{w}");
     }
-    list(project, a.all);
     Ok(())
 }
 
-pub fn answer(cx: &Context, a: AnswerArgs) -> Result<()> {
+/// The user's answer to one question (its number or words only it has).
+pub fn answer(cx: &Context, question: &str, answer: &str) -> Result<()> {
     let project = cx.need_project()?;
-    if let Some(json) = &a.json {
-        return answer_many(project, json);
-    }
-    let question = a.question.clone().unwrap_or_default();
-    let mut text = a.answer.join(" ").trim().to_string();
+    let mut text = answer.trim().to_string();
     if text.is_empty() {
-        return Err(fail(USAGE, "say the answer: pg ask <number> \"...\""));
+        return Err(fail(USAGE, "say the answer: pg write --answer <number> \"...\""));
     }
     let warning = super::mask_all(std::iter::once(&mut text));
     let (_, result) = update_note(project, plan::FILE, |n, exists, _| {
         new_note(n, exists, project);
-        Ok(plan::answer(n, &question, &text))
+        Ok(plan::answer(n, question, &text))
     })?;
     match result {
         Ok(q) => println!("ok answered: {q}"),
         Err(0) => {
-            return Err(fail(NOT_FOUND, format!("no open question {question:?} (pg ask lists them)")));
+            return Err(fail(NOT_FOUND, format!("no open question {question:?} (pg steps lists them)")));
         }
         Err(k) => {
-            return Err(fail(USAGE, format!("{k} open questions have {question:?}: give its number (pg ask)")));
+            return Err(fail(USAGE, format!("{k} open questions have {question:?}: give its number (pg steps)")));
         }
     }
     if let Some(w) = warning {
@@ -133,14 +90,14 @@ pub fn answer(cx: &Context, a: AnswerArgs) -> Result<()> {
     }
     let left = plan::questions(&read(project)).iter().filter(|q| q.answer.is_none()).count();
     if left > 0 {
-        println!("still waiting on the user: {left} (pg ask)");
+        println!("still waiting on the user: {left} (pg steps)");
     }
     Ok(())
 }
 
 /// Many answers in one write: each answered or said why not, by number
 /// as the questions were before (an answer does not renumber them).
-fn answer_many(project: &Project, json: &str) -> Result<()> {
+pub fn answer_many(project: &Project, json: &str) -> Result<()> {
     let text = match json.trim() {
         "-" => {
             let mut t = String::new();
@@ -164,7 +121,7 @@ fn answer_many(project: &Project, json: &str) -> Result<()> {
             Ok(text) => println!("ok answered: {text}"),
             Err(0) => {
                 failed += 1;
-                println!("not answered: no open question {q:?} (pg ask lists them)");
+                println!("not answered: no open question {q:?} (pg steps lists them)");
             }
             Err(k) => {
                 failed += 1;
@@ -177,7 +134,7 @@ fn answer_many(project: &Project, json: &str) -> Result<()> {
     }
     let left = plan::questions(&read(project)).iter().filter(|q| q.answer.is_none()).count();
     if left > 0 {
-        println!("still waiting on the user: {left} (pg ask)");
+        println!("still waiting on the user: {left} (pg steps)");
     }
     if failed == pairs.len() {
         return Err(fail(NOT_FOUND, "none of them answered (above)"));
@@ -185,21 +142,26 @@ fn answer_many(project: &Project, json: &str) -> Result<()> {
     Ok(())
 }
 
-fn list(project: &Project, all: bool) {
+/// The questions as lines: the open ones (and the answered ones too with
+/// `all`), numbered; empty when there are none to show.
+pub fn lines(project: &Project, all: bool) -> Vec<String> {
     let qs = plan::questions(&read(project));
     let open = qs.iter().filter(|q| q.answer.is_none()).count();
     if qs.is_empty() || (open == 0 && !all) {
-        println!("no open questions{}", if qs.is_empty() { ": pg ask \"...\" keeps one for the user" } else { "" });
-        return;
+        return Vec::new();
     }
-    println!("questions of {}: {open} waiting on the user, {} answered", project.name, qs.len() - open);
+    let mut out = vec![format!(
+        "waiting on the user: {open}{} (answered: pg write --answer <number> \"...\")",
+        if all { format!(", {} answered", qs.len() - open) } else { String::new() }
+    )];
     for (i, q) in qs.iter().enumerate() {
         match &q.answer {
-            None => println!("? {}. {}", i + 1, q.text),
-            Some(ans) if all => println!("✓ {}. {} → {ans}", i + 1, q.text),
+            None => out.push(format!("? {}. {}", i + 1, q.text)),
+            Some(ans) if all => out.push(format!("✓ {}. {} → {ans}", i + 1, q.text)),
             Some(_) => {}
         }
     }
+    out
 }
 
 fn read(project: &Project) -> Note {
@@ -210,13 +172,6 @@ fn new_note(n: &mut Note, exists: bool, project: &Project) {
     if !exists {
         n.props.set_text("type", Kind::Project.as_str());
         n.props.set_text("title", project.name.clone());
-    }
-}
-
-impl AskArgs {
-    /// Whether it keeps a question (memory then syncs).
-    pub fn asks(&self) -> bool {
-        !self.question.is_empty() || self.json.is_some()
     }
 }
 

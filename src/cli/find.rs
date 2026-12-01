@@ -71,6 +71,12 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         crate::output::mark("find: libraries");
     }
     if hits.is_empty() && code.is_empty() {
+        // nothing found: what the experts have still goes with the answer
+        if !several && let Some(state) = &states[0] {
+            for line in super::perceive::news(&projects[0], state).unwrap_or_default() {
+                println!("{line}");
+            }
+        }
         return Err(fail(NOTHING_FOUND, format!("no results for {query:?}")));
     }
     let top = hits.first().map(|h| h.1.score).unwrap_or(0.0);

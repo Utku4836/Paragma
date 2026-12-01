@@ -132,14 +132,21 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let note =
         files::read_text(&project.note_file(plan::FILE)).map(|t| crate::note::Note::parse(&t)).unwrap_or_default();
     let steps = plan::steps(&note);
+    let questions = super::ask::lines(project, a.all);
     if steps.is_empty() {
         println!("no steps yet: pg open --step \"...\"");
+        for q in &questions {
+            println!("{q}");
+        }
+        for line in super::perceive::news(project, &state)? {
+            println!("{line}");
+        }
         return Ok(());
     }
     let open = steps.iter().filter(|s| s.open()).count();
     let deferred = steps.iter().filter(|s| s.deferred).count();
     let facts = super::perceive::facts(project, &state, false)?;
-    let claims = crate::kernel::experts::claims(&facts);
+    let claims = crate::kernel::conversations::claims(&facts);
     println!(
         "steps of {}: {open} open, {} done{}",
         project.name,
@@ -154,7 +161,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         } else {
             " "
         };
-        let taken = if s.open() { crate::kernel::experts::claim_mark(&facts, &claims, i + 1) } else { String::new() };
+        let taken = if s.open() { crate::kernel::conversations::claim_mark(&facts, &claims, i + 1) } else { String::new() };
         println!("- [{mark}] {}. {}{}{taken}", i + 1, s.text, if s.deferred { " (deferred)" } else { "" });
     }
     if deferred > 0 && !a.all {
@@ -162,6 +169,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     }
     if open > 0 {
         println!("(done: pg finish \"...\" --done <numbers>)");
+    }
+    for q in &questions {
+        println!("{q}");
     }
     for line in super::perceive::news(project, &state)? {
         println!("{line}");
@@ -185,10 +195,10 @@ fn take(
         return Err(fail(NOT_FOUND, format!("no open step {number} (pg steps lists them)")));
     };
     let facts = super::perceive::facts(project, state, false)?;
-    let claims = crate::kernel::experts::claims(&facts);
+    let claims = crate::kernel::conversations::claims(&facts);
     if claims.get(&number).is_some_and(|c| c.conversation != facts.me) && !force {
         // " (taken by shop, 5 min ago)" -> "taken by shop, 5 min ago"
-        let mark = crate::kernel::experts::claim_mark(&facts, &claims, number);
+        let mark = crate::kernel::conversations::claim_mark(&facts, &claims, number);
         let mark = mark.trim().trim_start_matches('(').trim_end_matches(')');
         return Err(fail(
             USAGE,
