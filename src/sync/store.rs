@@ -48,6 +48,16 @@ pub trait Store {
     fn remove(&self, rel: &str) -> Result<()>;
     /// Where it is, for people.
     fn place(&self) -> String;
+    /// Many files read: each, or None when it is not there. A place that
+    /// can ask for several at once (WebDAV) does; others one by one.
+    fn read_many(&self, rels: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        rels.iter().map(|r| self.read_opt(r)).collect()
+    }
+    /// Many files written, each as `write` does (whole, read back): their
+    /// stamps, in order.
+    fn write_many(&self, files: &[(String, Vec<u8>)]) -> Result<Vec<String>> {
+        files.iter().map(|(r, b)| self.write(r, b)).collect()
+    }
 }
 
 /// A folder on this computer.
@@ -161,6 +171,12 @@ pub struct Mirror<'a> {
     /// pg's copy of each file as it was at the last sync, for joining.
     base_dir: PathBuf,
     env: std::cell::Cell<bool>,
+    /// Files read from the place ahead, all at once (a sync that will take
+    /// them): taken from here before asking the place.
+    fetched: std::cell::RefCell<BTreeMap<String, Vec<u8>>>,
+    /// Files changed only here, written to the place together at the end
+    /// of the sync.
+    sending: std::cell::RefCell<Vec<(String, Vec<u8>)>>,
 }
 
 impl<'a> Mirror<'a> {
@@ -171,6 +187,8 @@ impl<'a> Mirror<'a> {
             store,
             base_dir: super::dir(home).join("base"),
             env: std::cell::Cell::new(config.env && !config.public),
+            fetched: Default::default(),
+            sending: Default::default(),
         }
     }
 
@@ -382,6 +400,25 @@ impl<'a> Mirror<'a> {
             }
             by_project.entry(rel.split('/').next().unwrap_or("").to_string()).or_default().push(rel);
         }
+        // what this sync will take from the place: read all at once
+        let wanted: Vec<String> = by_project
+            .values()
+            .flatten()
+            .filter(|rel| {
+                let was = base.get(*rel).map(|w| w.stamp.as_str()).filter(|s| !s.is_empty());
+                there.get(*rel).is_some_and(|s| Some(s.as_str()) != was)
+            })
+            .cloned()
+            .collect();
+        if wanted.len() > 1 {
+            let got = self.store.read_many(&wanted)?;
+            let mut f = self.fetched.borrow_mut();
+            for (rel, bytes) in wanted.into_iter().zip(got) {
+                if let Some(b) = bytes {
+                    f.insert(rel, b);
+                }
+            }
+        }
         let total: usize = by_project.values().map(Vec::len).sum();
         let mut done = 0;
         for (project, files) in by_project {
@@ -397,9 +434,29 @@ impl<'a> Mirror<'a> {
                 super::progress::set(self.home, "syncing", done, total);
             }
         }
+        self.fetched.borrow_mut().clear();
+        // what changed only here, written together
+        let sending = std::mem::take(&mut *self.sending.borrow_mut());
+        if !sending.is_empty() {
+            super::progress::set(self.home, "sending", 0, sending.len());
+            let stamps = self.store.write_many(&sending)?;
+            for ((rel, bytes), s) in sending.iter().zip(stamps) {
+                there.insert(rel.clone(), s.clone());
+                base.insert(rel.clone(), Was { hash: fingerprint(bytes), stamp: s });
+                self.keep_base_text(rel, Some(bytes));
+            }
+        }
         base.extend(aside);
         self.save_base(&base)?;
         Ok(out)
+    }
+
+    /// A file of the place: read ahead with the others, else now.
+    fn fetch(&self, rel: &str) -> Result<Vec<u8>> {
+        match self.fetched.borrow_mut().remove(rel) {
+            Some(b) => Ok(b),
+            None => self.store.read(rel),
+        }
     }
 
     /// One file, as the three versions say.
@@ -440,7 +497,10 @@ impl<'a> Mirror<'a> {
             (false, false) => {}
             (true, false) => match &local {
                 Some(b) => {
-                    put(b, base, there)?;
+                    // written with the others at the end; its name taken now
+                    // (a conflict's copy must not pick it meanwhile)
+                    there.entry(rel.to_string()).or_default();
+                    self.sending.borrow_mut().push((rel.to_string(), b.clone()));
                     out.sent += 1;
                 }
                 None => {
@@ -455,7 +515,7 @@ impl<'a> Mirror<'a> {
             },
             (false, true) => match &stamp {
                 Some(s) => {
-                    let bytes = self.store.read(rel)?;
+                    let bytes = self.fetch(rel)?;
                     take(&bytes, s, base)?;
                     out.got += 1;
                 }
@@ -478,7 +538,7 @@ impl<'a> Mirror<'a> {
             },
             (true, true) => {
                 let theirs = match &stamp {
-                    Some(_) => Some(self.store.read(rel)?),
+                    Some(_) => Some(self.fetch(rel)?),
                     None => None,
                 };
                 match (&local, &theirs) {

@@ -64,7 +64,9 @@ impl Note {
     pub fn parse(text: &str) -> Note {
         let text = text.trim_start_matches('\u{feff}');
         let (props, body) = props::split(text);
-        Note { props, body: body.to_string() }
+        // a byte order mark is only ever a file's first bytes: one after
+        // the properties is not text either
+        Note { props, body: body.trim_start_matches('\u{feff}').to_string() }
     }
 
     pub fn render(&self) -> String {

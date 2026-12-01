@@ -1,12 +1,17 @@
 //! A WebDAV server (Nextcloud, ownCloud, a NAS, many hosts) as a place for
 //! the memory: its files listed with PROPFIND, read with GET, written with
 //! PUT (folders with MKCOL), removed with DELETE, through curl, as the
-//! GitHub calls are. The password is kept by git's credential helper (the
-//! system's key store) when there is one, else in pg's own folder, never
-//! in the memory.
+//! GitHub calls are. Many files go in one curl, `PARALLEL` at a time over
+//! connections it keeps open (TLS once); a server that says it is busy
+//! (429, 503) is waited for and asked again. The whole tree is listed in one
+//! PROPFIND when the server allows it (Depth: infinity), else folder by
+//! folder, each level at once. The password is kept by git's credential
+//! helper (the system's key store) when there is one, else in pg's own
+//! folder, never in the memory.
 
 use super::store::{Listed, Store};
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -23,6 +28,26 @@ pub struct WebDav {
 struct Answer {
     code: u16,
     body: Vec<u8>,
+}
+
+/// One request of many sent together.
+struct Req {
+    method: &'static str,
+    url: String,
+    headers: Vec<String>,
+    body: Option<Vec<u8>>,
+}
+
+/// Requests a server answers at once, from one curl.
+const PARALLEL: usize = 8;
+/// Requests one curl is given (their files meanwhile on disk).
+const CHUNK: usize = 200;
+
+const PROPS: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"#;
+
+/// A value as curl's config file takes it, in quotes.
+fn quoted(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 impl WebDav {
@@ -44,20 +69,18 @@ impl WebDav {
         let n = format!("{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')', ' '], "");
         let out = self.scratch.join(format!("dav-out-{n}"));
         let input = self.scratch.join(format!("dav-in-{n}"));
-        let q = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
         let mut config = format!(
-            "url = \"{}\"\nrequest = \"{method}\"\nuser = \"{}:{}\"\nsilent\nshow-error\noutput = \"{}\"\nwrite-out = \"%{{http_code}}\"\n",
-            q(url),
-            q(&self.user),
-            q(&self.password),
-            q(&out.to_string_lossy())
+            "url = {}\nrequest = \"{method}\"\nuser = {}\nsilent\nshow-error\noutput = {}\nwrite-out = \"%{{http_code}}\"\n",
+            quoted(url),
+            quoted(&format!("{}:{}", self.user, self.password)),
+            quoted(&out.to_string_lossy())
         );
         for h in headers {
-            config.push_str(&format!("header = \"{}\"\n", q(h)));
+            config.push_str(&format!("header = {}\n", quoted(h)));
         }
         if let Some(b) = body {
             crate::sync::fsx::write(&input, b)?;
-            config.push_str(&format!("data-binary = \"@{}\"\n", q(&input.to_string_lossy())));
+            config.push_str(&format!("data-binary = {}\n", quoted(&format!("@{}", input.to_string_lossy()))));
         }
         let mut child = Command::new("curl")
             .args(["--config", "-", "--max-time", "120", "--retry", "2"])
@@ -84,15 +107,108 @@ impl WebDav {
         Ok(Answer { code, body })
     }
 
-    /// The files and folders right under one folder.
-    fn propfind(&self, rel: &str, depth: &str) -> Result<Vec<(String, bool, String)>> {
-        let body = br#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"#;
-        let a = self.call(
-            "PROPFIND",
-            &self.at(rel),
-            &[&format!("Depth: {depth}"), "Content-Type: application/xml"],
-            Some(body),
-        )?;
+    /// Many requests, answered in their order: one curl for up to `CHUNK`
+    /// of them, `PARALLEL` at a time, its connections kept between them.
+    fn many(&self, reqs: Vec<Req>) -> Result<Vec<Answer>> {
+        let mut out = Vec::with_capacity(reqs.len());
+        let mut reqs = reqs.into_iter().peekable();
+        while reqs.peek().is_some() {
+            let chunk: Vec<Req> = reqs.by_ref().take(CHUNK).collect();
+            out.extend(self.many_at_once(chunk)?);
+        }
+        Ok(out)
+    }
+
+    fn many_at_once(&self, reqs: Vec<Req>) -> Result<Vec<Answer>> {
+        if reqs.len() == 1 {
+            let r = &reqs[0];
+            let headers: Vec<&str> = r.headers.iter().map(String::as_str).collect();
+            return Ok(vec![self.call(r.method, &r.url, &headers, r.body.as_deref())?]);
+        }
+        crate::sync::fsx::create_dir_all(&self.scratch)?;
+        let n = format!("{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')', ' '], "");
+        let file = |kind: &str, i: usize| self.scratch.join(format!("dav-{kind}-{n}-{i}"));
+        let mut config = format!("parallel\nparallel-max = {PARALLEL}\nsilent\nshow-error\n");
+        for (i, r) in reqs.iter().enumerate() {
+            if i > 0 {
+                config.push_str("next\n");
+            }
+            config.push_str(&format!(
+                "url = {}\nrequest = \"{}\"\nuser = {}\noutput = {}\nwrite-out = \"%{{http_code}} {i}\\n\"\nmax-time = 120\nretry = 3\n",
+                quoted(&r.url),
+                r.method,
+                quoted(&format!("{}:{}", self.user, self.password)),
+                quoted(&file("out", i).to_string_lossy())
+            ));
+            for h in &r.headers {
+                config.push_str(&format!("header = {}\n", quoted(h)));
+            }
+            if let Some(b) = &r.body {
+                crate::sync::fsx::write(&file("in", i), b)?;
+                config
+                    .push_str(&format!("data-binary = {}\n", quoted(&format!("@{}", file("in", i).to_string_lossy()))));
+            }
+        }
+        let mut child = Command::new("curl")
+            .args(["--config", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("run curl (is it installed?)")?;
+        {
+            use std::io::Write;
+            child.stdin.take().context("curl's input")?.write_all(config.as_bytes())?;
+        }
+        let done = child.wait_with_output()?;
+        let mut codes = vec![0u16; reqs.len()];
+        for line in String::from_utf8_lossy(&done.stdout).lines() {
+            if let Some((code, i)) = line.trim().split_once(' ')
+                && let (Ok(code), Ok(i)) = (code.parse::<u16>(), i.parse::<usize>())
+                && i < codes.len()
+            {
+                codes[i] = code;
+            }
+        }
+        let mut out = Vec::with_capacity(reqs.len());
+        for (i, code) in codes.into_iter().enumerate() {
+            let _ = std::fs::remove_file(file("in", i));
+            let body = std::fs::read(file("out", i)).unwrap_or_default();
+            let _ = std::fs::remove_file(file("out", i));
+            out.push(Answer { code, body });
+        }
+        // no answer at all: a curl too old for several at once (before
+        // 7.66), or the server down: one at a time says which
+        if out.iter().all(|a| a.code == 0) {
+            return reqs
+                .iter()
+                .map(|r| {
+                    let headers: Vec<&str> = r.headers.iter().map(String::as_str).collect();
+                    self.call(r.method, &r.url, &headers, r.body.as_deref())
+                })
+                .collect();
+        }
+        if out.iter().any(|a| a.code == 0) {
+            bail!("{} did not answer: {}", self.place(), String::from_utf8_lossy(&done.stderr).trim());
+        }
+        if out.iter().any(|a| a.code == 401) {
+            bail!("{} refused the user name or password", self.place());
+        }
+        Ok(out)
+    }
+
+    fn propfind_req(&self, rel: &str, depth: &str) -> Req {
+        Req {
+            method: "PROPFIND",
+            url: self.at(rel),
+            headers: vec![format!("Depth: {depth}"), "Content-Type: application/xml".into()],
+            body: Some(PROPS.to_vec()),
+        }
+    }
+
+    /// A PROPFIND's answer: each entry's path under the root, whether it is
+    /// a folder, its stamp. A folder not there: nothing.
+    fn listed(&self, rel: &str, a: &Answer) -> Result<Vec<(String, bool, String)>> {
         if a.code == 404 {
             return Ok(Vec::new());
         }
@@ -108,6 +224,17 @@ impl WebDav {
                 Some((rest, dir, stamp))
             })
             .collect())
+    }
+
+    fn one(&self, r: Req) -> Result<Answer> {
+        let headers: Vec<&str> = r.headers.iter().map(String::as_str).collect();
+        self.call(r.method, &r.url, &headers, r.body.as_deref())
+    }
+
+    /// The files and folders right under one folder.
+    fn propfind(&self, rel: &str, depth: &str) -> Result<Vec<(String, bool, String)>> {
+        let a = self.one(self.propfind_req(rel, depth))?;
+        self.listed(rel, &a)
     }
 
     /// The folders of a file's path made, from the top.
@@ -164,21 +291,135 @@ impl WebDav {
 impl Store for WebDav {
     fn list(&self) -> Result<Vec<Listed>> {
         let mut out = Vec::new();
-        let mut folders = vec![String::new()];
-        // folder by folder (many servers refuse a listing of everything at once)
-        while let Some(dir) = folders.pop() {
-            for (rel, is_dir, stamp) in self.propfind(&dir, "1")? {
-                if rel == dir || rel.is_empty() {
+        let mut level = vec![String::new()];
+        // everything at once, when the server allows it
+        let a = self.one(self.propfind_req("", "infinity"))?;
+        if a.code == 207 {
+            let all = self.listed("", &a)?;
+            // a server that took it as Depth: 1 lists nothing below the
+            // first folders: those are then asked for, as below
+            let deeper = all.iter().any(|(rel, _, _)| rel.contains('/'));
+            let mut first = Vec::new();
+            for (rel, dir, stamp) in all {
+                if rel.is_empty() {
                     continue;
                 }
-                if is_dir {
-                    folders.push(rel);
-                } else {
+                if !dir {
                     out.push(Listed { rel, stamp, settled: true });
+                } else if !deeper {
+                    first.push(rel);
                 }
             }
+            if deeper || first.is_empty() {
+                return Ok(out);
+            }
+            level = first;
+        }
+        // folder by folder (many servers refuse a listing of everything),
+        // each level's folders asked at once
+        while !level.is_empty() {
+            let answers = self.many(level.iter().map(|d| self.propfind_req(d, "1")).collect())?;
+            let mut deeper = Vec::new();
+            for (dir, a) in level.iter().zip(answers) {
+                for (rel, is_dir, stamp) in self.listed(dir, &a)? {
+                    if rel == *dir || rel.is_empty() {
+                        continue;
+                    }
+                    if is_dir {
+                        deeper.push(rel);
+                    } else {
+                        out.push(Listed { rel, stamp, settled: true });
+                    }
+                }
+            }
+            level = deeper;
         }
         Ok(out)
+    }
+
+    fn read_many(&self, rels: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        let gets = rels.iter().map(|r| Req { method: "GET", url: self.at(r), headers: Vec::new(), body: None });
+        rels.iter()
+            .zip(self.many(gets.collect())?)
+            .map(|(rel, a)| match a.code {
+                200 => Ok(Some(a.body)),
+                404 => Ok(None),
+                c => bail!("{} answered {c} to reading {rel}", self.place()),
+            })
+            .collect()
+    }
+
+    fn write_many(&self, files: &[(String, Vec<u8>)]) -> Result<Vec<String>> {
+        let put = |which: &[usize]| {
+            self.many(
+                which
+                    .iter()
+                    .map(|&i| Req {
+                        method: "PUT",
+                        url: self.at(&files[i].0),
+                        headers: Vec::new(),
+                        body: Some(files[i].1.clone()),
+                    })
+                    .collect(),
+            )
+        };
+        let all: Vec<usize> = (0..files.len()).collect();
+        let mut codes: Vec<u16> = put(&all)?.into_iter().map(|a| a.code).collect();
+        // their folders not there yet: made, a level at a time, then again
+        let missing: Vec<usize> = all.iter().copied().filter(|&i| matches!(codes[i], 404 | 409)).collect();
+        if !missing.is_empty() {
+            let mut dirs: BTreeSet<String> = BTreeSet::new();
+            for &i in &missing {
+                let parts: Vec<&str> = files[i].0.split('/').collect();
+                for k in 1..parts.len() {
+                    dirs.insert(parts[..k].join("/"));
+                }
+            }
+            let deepest = dirs.iter().map(|d| d.matches('/').count()).max().unwrap_or(0);
+            for level in 0..=deepest {
+                let these: Vec<&String> = dirs.iter().filter(|d| d.matches('/').count() == level).collect();
+                let made = self.many(
+                    these
+                        .iter()
+                        .map(|d| Req { method: "MKCOL", url: self.at(d), headers: Vec::new(), body: None })
+                        .collect(),
+                )?;
+                for (d, a) in these.iter().zip(made) {
+                    if !matches!(a.code, 201 | 405 | 301 | 200) {
+                        bail!("{} answered {} to making the folder {d}", self.place(), a.code);
+                    }
+                }
+            }
+            for (&i, a) in missing.iter().zip(put(&missing)?) {
+                codes[i] = a.code;
+            }
+        }
+        for (i, c) in codes.iter().enumerate() {
+            if !matches!(c, 200 | 201 | 204) {
+                bail!("{} answered {c} to writing {}", self.place(), files[i].0);
+            }
+        }
+        // each read back, then its stamp there now
+        let back = self.read_many(&files.iter().map(|f| f.0.clone()).collect::<Vec<_>>())?;
+        for ((rel, bytes), b) in files.iter().zip(back) {
+            if b.as_deref() != Some(bytes.as_slice()) {
+                bail!("{rel} in {} reads back other than written", self.place());
+            }
+        }
+        // their stamps: from one listing of everything when there are many
+        if files.len() > 8 {
+            let stamps: std::collections::HashMap<String, String> =
+                self.list()?.into_iter().map(|l| (l.rel, l.stamp)).collect();
+            if files.iter().all(|f| stamps.contains_key(&f.0)) {
+                return Ok(files.iter().map(|f| stamps[&f.0].clone()).collect());
+            }
+        }
+        let answers = self.many(files.iter().map(|f| self.propfind_req(&f.0, "0")).collect())?;
+        files
+            .iter()
+            .zip(answers)
+            .map(|(f, a)| Ok(self.listed(&f.0, &a)?.into_iter().next().map(|(_, _, s)| s).unwrap_or_default()))
+            .collect()
     }
 
     fn read(&self, rel: &str) -> Result<Vec<u8>> {
