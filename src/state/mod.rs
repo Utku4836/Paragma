@@ -374,6 +374,12 @@ impl State {
         Ok(ids)
     }
 
+    /// The database itself, for the tables of pg's autonomous mode
+    /// (decide/store.rs), made there when first needed.
+    pub fn conn(&self) -> &Connection {
+        &self.db
+    }
+
     pub fn get(&self, key: &str) -> Option<String> {
         self.db.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).ok()
     }

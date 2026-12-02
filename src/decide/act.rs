@@ -1,0 +1,277 @@
+//! What the autonomous mode may do: a closed list of small actions, each
+//! applied by pg's own code, written to the event log (`auto`, what
+//! "model") and taken back by `pg undo`. Nothing outside this list, and
+//! nothing deleted: notes go to the archive, steps are ticked or dropped,
+//! records are marked.
+//!
+//! An action is JSON (`{"op": ...}`): kept as it is in a question pg asks,
+//! applied when the answer is yes.
+
+use crate::index::{Index, update_note};
+use crate::note::{Note, rule_line};
+use crate::output::{date, now, one_line};
+use crate::project::{Project, plan};
+use crate::record::{self, DecisionInput};
+use crate::state::State;
+use crate::state::journal::Did;
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+
+/// The archive the mode keeps tidy: a plain folder of the project, there
+/// from the start (like `<project>-skills/`), notes in the folders they
+/// had. Search leaves it out (index/sync.rs).
+pub fn archive_dir(project: &Project) -> String {
+    format!("{}-archive", project.name)
+}
+
+/// Makes the empty archive folder (with a short README) when missing.
+pub fn ensure_archive(project: &Project) {
+    let dir = project.dir.join(archive_dir(project));
+    if dir.is_dir() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = crate::project::files::write_atomic(
+        &dir.join("README.md"),
+        b"Notes that are over: replaced, about code that is gone, or about finished work. Each starts with a line saying when, by whom and why it came here, and how to bring it back. Search leaves this folder out.\n",
+    );
+}
+
+/// The line put at the top of an archived note.
+pub const ARCHIVED: &str = "> Archived";
+
+/// What an action is about, for people: "rule \"...\"", "step \"...\"".
+pub fn describe(a: &Value) -> String {
+    let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+    match s("op").as_str() {
+        "record_rule" => format!("recorded the rule \"{}\"", one_line(&s("text"), 70)),
+        "record_decision" if a["rejected"].as_bool() == Some(true) => {
+            format!("recorded an option the user ruled out: \"{}\"", one_line(&s("text"), 70))
+        }
+        "record_decision" => format!("recorded the decision \"{}\"", one_line(&s("text"), 70)),
+        "record_step" => format!("added the step \"{}\"", one_line(&s("text"), 70)),
+        "record_note" => format!("wrote {} \"{}\"", s("rel").trim_end_matches(".md"), one_line(&s("text"), 60)),
+        "retire" => format!("marked {} as replaced by {}", s("old"), s("new")),
+        "move" => format!("moved {} to {}", s("rel").trim_end_matches(".md"), s("to").trim_end_matches(".md")),
+        "archive" => format!("archived {} ({})", s("rel").trim_end_matches(".md"), s("reason")),
+        "close_step" => format!("ticked off the step \"{}\"", one_line(&s("text"), 70)),
+        "mark" => format!("marked {} {}: {}", s("rel").trim_end_matches(".md"), s("key"), s("value")),
+        other => other.to_string(),
+    }
+}
+
+/// Applies an action; what it did, for the event log. Dry mode never
+/// calls this.
+pub fn apply(project: &Project, a: &Value) -> Result<Value> {
+    let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+    let undo = match s("op").as_str() {
+        "record_rule" => {
+            let text = record::rule_from(&s("text"), Some("user"));
+            let w = record::rule(project, &text, None)?;
+            if w.what != "created" {
+                bail!("already a rule: {}", w.id);
+            }
+            json!({"op": "record_rule", "id": w.id})
+        }
+        "record_decision" => {
+            let text = s("text");
+            let alternatives = a["alternatives"].as_str();
+            let d = DecisionInput { text: &text, title: None, why: None, alternatives, supersedes: None, commit: None };
+            let w = record::decision(project, &d)?;
+            if w.what != "created" {
+                bail!("already a decision: {}", w.id);
+            }
+            if let Some(row) = Index::open(project)?.note_by_ref(&w.id)? {
+                update_note(project, &row.path, |n, _, _| {
+                    n.props.set_text("from", "the user");
+                    n.props.set_text("by", "pg");
+                    if a["rejected"].as_bool() == Some(true) {
+                        n.props.set_text("rejected", "true");
+                    }
+                    Ok(())
+                })?;
+            }
+            json!({"op": "record_decision", "id": w.id})
+        }
+        "record_step" => {
+            let text = s("text");
+            let (_, added) = update_note(project, plan::FILE, |n, _, _| Ok(plan::add_step(n, &text)))?;
+            if !added {
+                bail!("the step is in the plan already");
+            }
+            json!({"op": "record_step", "text": text})
+        }
+        "record_note" => {
+            let rel = s("rel");
+            if project.note_file(&rel).exists() {
+                bail!("{rel} exists");
+            }
+            let (id, _) = crate::cli::write::write_note(project, &rel, &s("text"), false)?;
+            update_note(project, &rel, |n, _, _| {
+                n.props.set_text("by", "pg");
+                Ok(())
+            })?;
+            json!({"op": "record_note", "rel": rel, "id": id})
+        }
+        "retire" => {
+            record::retire(project, &s("old"), &s("new"))?;
+            json!({"op": "retire", "old": s("old")})
+        }
+        "move" => {
+            crate::cli::mv::move_note(project, &s("rel"), &s("to"))?;
+            json!({"op": "move", "from": s("to"), "to": s("rel")})
+        }
+        "archive" => {
+            let rel = s("rel");
+            ensure_archive(project);
+            let mut to = format!("{}/{rel}", archive_dir(project));
+            let mut n = 2;
+            while project.dir.join(&to).exists() {
+                to = format!("{}/{}-{n}.md", archive_dir(project), rel.trim_end_matches(".md"));
+                n += 1;
+            }
+            let line = format!(
+                "{ARCHIVED} {} by pg: {}. Back: pg mv {} {}",
+                date(now()),
+                s("reason"),
+                to.trim_end_matches(".md"),
+                rel.trim_end_matches(".md")
+            );
+            update_note(project, &rel, |n, _, _| {
+                n.body = format!("{line}\n\n{}", n.body.trim_start());
+                Ok(())
+            })?;
+            crate::cli::mv::move_note(project, &rel, &to)?;
+            json!({"op": "archive", "from": to, "to": rel})
+        }
+        "close_step" => {
+            let text = s("text");
+            let (_, closed) = update_note(project, plan::FILE, |n, _, _| Ok(plan::close_step(n, &text)))?;
+            if !closed {
+                bail!("no such open step");
+            }
+            json!({"op": "close_step", "text": text})
+        }
+        "mark" => {
+            let (rel, key, value) = (s("rel"), s("key"), s("value"));
+            let mut before = None;
+            update_note(project, &rel, |n, _, _| {
+                before = n.props.text(&key).map(str::to_string);
+                n.props.set_text(&key, value.clone());
+                Ok(())
+            })?;
+            json!({"op": "mark", "rel": rel, "key": key, "before": before})
+        }
+        other => bail!("not an action pg knows: {other:?}"),
+    };
+    let mut undo = undo;
+    if let Some(q) = a["question"].as_str() {
+        undo["question"] = Value::String(q.to_string());
+    }
+    State::open(project)?.record(Did::Auto { what: "model".into(), target: describe(a), detail: undo.to_string() })?;
+    Ok(undo)
+}
+
+/// Takes an action back from what `apply` logged.
+pub fn undo(project: &Project, detail: &str) -> Result<String> {
+    let u: Value = serde_json::from_str(detail)?;
+    let s = |k: &str| u[k].as_str().unwrap_or("").to_string();
+    // what the user takes back teaches pg to be surer next time (mod.rs)
+    if let Some(q) = u["question"].as_str()
+        && let Ok(state) = State::open(project)
+    {
+        let _ = super::store::log(
+            &state,
+            &super::store::Logged {
+                job: "undo",
+                question: q,
+                model: "",
+                sure: 0.0,
+                answer: "",
+                action: u["op"].as_str().unwrap_or(""),
+                target: "",
+                status: "undone",
+            },
+        );
+    }
+    Ok(match s("op").as_str() {
+        "record_rule" => {
+            let id = s("id");
+            let (_, found) = update_note(project, record::RULES_FILE, |n, _, _| {
+                let before = n.body.lines().count();
+                n.body =
+                    n.body.lines().filter(|l| rule_line(l).is_none_or(|(r, _)| r != id)).collect::<Vec<_>>().join("\n");
+                Ok(n.body.lines().count() < before)
+            })?;
+            if found { format!("the rule {id} is out") } else { format!("{id} was already gone") }
+        }
+        "record_decision" | "record_note" => {
+            let id = s("id");
+            match Index::open(project)?.note_by_ref(&id)? {
+                Some(row) => {
+                    crate::cli::rm::take_out(project, &row.path, false)?;
+                    format!("{id} moved to .archive")
+                }
+                None => format!("{id} was already gone"),
+            }
+        }
+        "record_step" => {
+            let text = s("text");
+            let (_, n) = update_note(project, plan::FILE, |n, _, _| {
+                let i = plan::steps(n).iter().position(|st| st.pending() && st.text == text);
+                Ok(i.and_then(|i| plan::drop_number(n, i + 1)))
+            })?;
+            if n.is_some() {
+                format!("the step \"{}\" is out", one_line(&text, 60))
+            } else {
+                "that step was already gone".into()
+            }
+        }
+        "retire" => record::unretire(project, &s("old"))?,
+        "move" => {
+            crate::cli::mv::move_note(project, &s("from"), &s("to"))?;
+            format!("{} is back at {}", s("from").trim_end_matches(".md"), s("to").trim_end_matches(".md"))
+        }
+        "archive" => {
+            let (from, to) = (s("from"), s("to"));
+            crate::cli::mv::move_note(project, &from, &to)?;
+            update_note(project, &to, |n, _, _| {
+                if n.body.trim_start().starts_with(ARCHIVED) {
+                    let rest = n.body.trim_start().split_once('\n').map(|x| x.1).unwrap_or("");
+                    n.body = rest.trim_start().to_string();
+                }
+                Ok(())
+            })?;
+            format!("{} is back", to.trim_end_matches(".md"))
+        }
+        "close_step" => {
+            let text = s("text");
+            let (_, n) = update_note(project, plan::FILE, |n, _, _| {
+                let i = plan::steps(n).iter().position(|st| st.done && st.text == text);
+                Ok(i.and_then(|i| plan::reopen_number(n, i + 1)))
+            })?;
+            if n.is_some() {
+                format!("the step \"{}\" is open again", one_line(&text, 60))
+            } else {
+                "that step was not ticked".into()
+            }
+        }
+        "mark" => {
+            let (rel, key) = (s("rel"), s("key"));
+            update_note(project, &rel, |n, _, _| {
+                match u["before"].as_str() {
+                    Some(b) => n.props.set_text(&key, b.to_string()),
+                    None => n.props.remove(&key),
+                }
+                Ok(())
+            })?;
+            format!("{} is as it was", rel.trim_end_matches(".md"))
+        }
+        other => bail!("this pg does not know how to take back {other:?}"),
+    })
+}
+
+/// A note's text without its header, for the model.
+pub fn body_of(project: &Project, rel: &str) -> String {
+    crate::project::files::read_text(&project.note_file(rel)).map(|t| Note::parse(&t).body).unwrap_or_default()
+}

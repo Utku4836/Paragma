@@ -110,11 +110,15 @@ pub fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
     let text = match name {
         "SessionStart" => Some(session_start(&cx, project, event["source"].as_str().unwrap_or(""))?),
         "PreToolUse" => before_edit(&cx, project, &event)?,
-        "UserPromptSubmit" => user_said(project)?,
+        "UserPromptSubmit" => user_said(&cx, project, event["prompt"].as_str().unwrap_or(""))?,
         "PostToolUse" | "PostToolUseFailure" => after_tool(&cx, project, &event)?,
         "Stop" if event["stop_hook_active"].as_bool() != Some(true) => stop(project)?,
         _ => None,
     };
+    // the autonomous mode reads on in the conversation, in the background
+    if matches!(name, "UserPromptSubmit" | "Stop" | "SessionStart" | "PostToolUse") {
+        crate::decide::start(&cx.home, project);
+    }
     Ok(text.map(|t| reply(agent, name, &t)))
 }
 
@@ -674,9 +678,13 @@ fn fixed_here(
 /// At the user's message: what this conversation's work calls for (a
 /// plan recorded, a handoff kept) and notes from the others, once each.
 /// The message itself is not read: what is done tells it, in any language.
-fn user_said(project: &crate::project::Project) -> Result<Option<String>> {
+fn user_said(cx: &Context, project: &crate::project::Project, prompt: &str) -> Result<Option<String>> {
     let state = State::open(project)?;
-    let lines = super::perceive::news(project, &state)?;
+    let mut lines = super::perceive::news(project, &state)?;
+    // the autonomous mode: the notes this message needs
+    if let Some(c) = crate::decide::context::for_message(&cx.home, project, prompt) {
+        lines.push(c);
+    }
     Ok((!lines.is_empty()).then(|| {
         lines.iter().map(|l| format!("Paragma: {l}")).collect::<Vec<_>>().join(
             "

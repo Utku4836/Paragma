@@ -566,6 +566,34 @@ pub enum SetupRow {
         on: bool,
     },
     Doctor,
+    /// The autonomous mode: off, dry, on.
+    AutoMode {
+        mode: &'static str,
+    },
+    /// Its key: set or not (never shown).
+    AutoKey {
+        set: bool,
+        provider: String,
+    },
+    /// What may be sent to the model.
+    AutoSource {
+        name: &'static str,
+        about: &'static str,
+        on: bool,
+    },
+    /// A kind of its work.
+    AutoJob {
+        name: &'static str,
+        about: &'static str,
+        on: bool,
+    },
+    /// A question it asks in this project.
+    AutoAsk {
+        id: i64,
+        text: String,
+    },
+    /// What it did lately (pg setup --autonomy status).
+    AutoStatus,
 }
 
 impl SetupRow {
@@ -576,7 +604,7 @@ impl SetupRow {
 }
 
 /// What is set up for each agent, read from the agents' own files.
-pub fn setup_rows() -> Vec<SetupRow> {
+pub fn setup_rows(home: &Home, project: Option<&Project>) -> Vec<SetupRow> {
     let mut out = vec![SetupRow::UpdateAll, SetupRow::Head("Agents: instructions in every conversation, hooks")];
     for a in crate::agents::known() {
         let hooks = crate::agents::hooks::AGENTS
@@ -602,6 +630,34 @@ pub fn setup_rows() -> Vec<SetupRow> {
     }
     out.push(SetupRow::Head("This project"));
     out.push(SetupRow::Doctor);
+    // the autonomous mode: its switch, key, what it may see, its kinds of work
+    use crate::decide::settings::{self, JOBS, Mode, SOURCES, Settings};
+    let s = Settings::load(home);
+    out.push(SetupRow::Head(
+        "Autonomous mode: a decision model keeps the memory tidy (pg undo takes back what it did)",
+    ));
+    let mode = match s.mode {
+        Mode::Off => "off",
+        Mode::Dry => "dry",
+        Mode::On | Mode::Now => "on",
+    };
+    out.push(SetupRow::AutoMode { mode });
+    out.push(SetupRow::AutoKey { set: settings::key(home, s.key_var()).is_some(), provider: s.provider.clone() });
+    for (name, about) in SOURCES {
+        out.push(SetupRow::AutoSource { name, about, on: s.allowed.iter().any(|a| a == name) });
+    }
+    for (name, about) in JOBS {
+        out.push(SetupRow::AutoJob { name, about, on: !s.jobs_off.iter().any(|j| j == name) });
+    }
+    if let Some(p) = project
+        && s.mode != Mode::Off
+        && let Ok(state) = crate::state::State::open(p)
+    {
+        for a in crate::decide::store::open_asks(&state).into_iter().take(8) {
+            out.push(SetupRow::AutoAsk { id: a.id, text: a.text });
+        }
+    }
+    out.push(SetupRow::AutoStatus);
     out
 }
 

@@ -65,6 +65,17 @@ pub fn keep(cx: &Context, question: &str) -> Result<()> {
 /// The user's answer to one question (its number or words only it has).
 pub fn answer(cx: &Context, question: &str, answer: &str) -> Result<()> {
     let project = cx.need_project()?;
+    // a question of pg's autonomous mode: p<n>, answered yes or no
+    if let Some(n) = question.trim().strip_prefix('p').and_then(|n| n.parse::<i64>().ok()) {
+        let yes = match answer.trim().to_lowercase().as_str() {
+            "yes" | "y" | "evet" => true,
+            "no" | "n" | "hayır" | "hayir" => false,
+            _ => return Err(fail(USAGE, format!("answer p{n} with yes or no"))),
+        };
+        let said = crate::decide::answer(&cx.home, project, n, yes).map_err(|e| fail(USAGE, e.to_string()))?;
+        println!("{said}");
+        return Ok(());
+    }
     let mut text = answer.trim().to_string();
     if text.is_empty() {
         return Err(fail(USAGE, "say the answer: pg write --answer <number> \"...\""));

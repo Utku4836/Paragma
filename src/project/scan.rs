@@ -14,7 +14,7 @@ pub struct FileState {
 }
 
 /// Every `.md` note of a project; dot folders (`.pg`, `.archive`, `.obsidian`)
-/// are left out.
+/// and the archive folder (`<project>-archive/`) are left out.
 pub fn notes(dir: &Path) -> Vec<FileState> {
     let mut out = Vec::new();
     walk(dir, "", &mut out);
@@ -34,6 +34,10 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<FileState>) {
         let Ok(meta) = e.metadata() else { continue };
         let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
         if meta.is_dir() {
+            // the autonomous mode's archive (<project>-archive/): kept, not searched
+            if prefix.is_empty() && name.ends_with("-archive") {
+                continue;
+            }
             walk(&e.path(), &rel, out);
         } else if name.ends_with(".md") {
             let mtime = meta

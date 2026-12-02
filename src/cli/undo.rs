@@ -85,6 +85,7 @@ pub fn describe(e: &Entry) -> String {
         "rule-draft" => format!("wrote {target}, a draft rule from {detail}, a fix that kept coming back"),
         "outcome" => format!("noted on {target} that its fix did not help"),
         "recipe" => "kept the commands that pass here in the project note".to_string(),
+        "model" => format!("{target} (autonomous mode)"),
         other => format!("{other} {target}"),
     }
 }
@@ -182,6 +183,10 @@ fn take_back(project: &Project, state: &State, e: &Entry) -> Result<String> {
             }
             state.set("recipe:written", &before)?;
             Ok("the project note's commands are as they were".into())
+        }
+        "model" => {
+            let _ = target;
+            crate::decide::act::undo(project, detail).map_err(|e| fail(USAGE, e.to_string()))
         }
         other => Err(fail(USAGE, format!("this pg does not know how to take back {other:?}"))),
     }

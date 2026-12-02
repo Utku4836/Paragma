@@ -107,7 +107,7 @@ fn place(text: &str) -> Option<(usize, usize)> {
 }
 
 /// A line pg writes in its section, this version or an earlier one.
-fn ours(line: &str) -> bool {
+pub fn ours(line: &str) -> bool {
     let t = line.trim();
     [START, END, HEADING].contains(&t) || CORE.lines().chain(EARLIER.lines()).any(|l| l.trim() == t)
 }

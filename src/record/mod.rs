@@ -66,8 +66,12 @@ pub fn source(from: &str) -> Option<&'static str> {
 /// Whether a source is outside the conversation (a page, a tool): its text
 /// is not put before the next one as if it were the project's own.
 pub fn outside(said: &str) -> bool {
-    matches!(said, "a web page" | "a tool's output")
+    matches!(said, "a web page" | "a tool's output" | STEERS)
 }
+
+/// The source pg's autonomous mode gives text that reads like instructions
+/// aimed at an agent: named, never quoted, like a page's.
+pub const STEERS: &str = "text aimed at an agent";
 
 /// A rule's text with where it came from, when that is outside.
 pub fn rule_from(text: &str, from: Option<&str>) -> String {
@@ -552,6 +556,160 @@ fn promotion(index: &Index, n: &Note, project: &str) -> Result<Option<String>> {
     Ok(Some(format!(
         "{id} and the errors linked to it were seen {seen} times: a lesson worth a skill? pg write {project}-skills/<topic>/<name> \"when it happens, the fix, the trap\""
     )))
+}
+
+/// The `n` pieces of a kind closest in meaning to `text`, closest first,
+/// with their similarity (the autonomous mode's candidates).
+pub fn near(index: &Index, kind: Kind, text: &str, n: usize) -> Result<Vec<(Piece, f32)>> {
+    let enc = embed::encoder();
+    let v = enc.encode(text);
+    let mine = words(text);
+    let mut all: Vec<(Piece, f32)> = index
+        .pieces_of(kind)?
+        .into_iter()
+        .map(|p| {
+            let plain = what_it_says(kind, &p.text);
+            let s = embed::similarity(&v, &enc.encode(&plain)).max(overlap(&mine, &words(&plain)));
+            (p, s)
+        })
+        .collect();
+    all.sort_by(|a, b| b.1.total_cmp(&a.1));
+    all.truncate(n);
+    Ok(all)
+}
+
+/// The plain text of a record: a decision's Decision section, a rule's line.
+pub fn plain(kind: Kind, text: &str) -> String {
+    what_it_says(kind, text)
+}
+
+/// A record replaced by another one written after it (the autonomous
+/// mode found it): a decision gets status superseded, its end and its
+/// successor; a rule's line moves to rules-replaced.md. Undone by
+/// `unretire`. Returns what to say.
+pub fn retire(project: &Project, old: &str, new: &str) -> Result<String> {
+    let index = Index::open(project)?;
+    let Some(row) = index.note_by_ref(old)? else { bail!("no record {old:?}") };
+    if row.kind == Kind::Decision {
+        update_note(project, &row.path, |n, _, _| {
+            n.props.set_text("status", "superseded");
+            n.props.set_text("superseded_by", new.to_string());
+            n.props.set_text("until", date(now()));
+            Ok(())
+        })?;
+        if let Some(r) = index.note_by_ref(new)? {
+            update_note(project, &r.path, |n, _, _| {
+                n.props.set_text("supersedes", old.to_string());
+                Ok(())
+            })?;
+        }
+        return Ok(format!("{old} is now superseded by {new}"));
+    }
+    if row.path != RULES_FILE {
+        bail!("{old} is neither a decision nor a rule");
+    }
+    let mut gone = String::new();
+    update_note(project, RULES_FILE, |n, _, _| {
+        let lines: Vec<String> = n
+            .body
+            .lines()
+            .filter(|l| match rule_line(l) {
+                Some((rid, t)) if rid == old => {
+                    gone = t.to_string();
+                    false
+                }
+                _ => true,
+            })
+            .map(str::to_string)
+            .collect();
+        n.body = lines.join(
+            "
+",
+        );
+        Ok(())
+    })?;
+    if gone.is_empty() {
+        bail!("no rule {old:?} in force");
+    }
+    update_note(project, RULES_REPLACED_FILE, |n, exists, _| {
+        if !exists {
+            n.props.set_text("type", Kind::Rule.as_str());
+            n.props.set_text("title", "Rules replaced");
+            n.props.set_text("status", "superseded");
+        }
+        let section = n.section(DEFAULT_GROUP).unwrap_or_default();
+        let line = format!("- {old}: {gone} (until {}, replaced by {new})", date(now()));
+        n.set_section(
+            DEFAULT_GROUP,
+            &if section.is_empty() {
+                line
+            } else {
+                format!(
+                    "{section}
+{line}"
+                )
+            },
+        );
+        Ok(())
+    })?;
+    Ok(format!("{old} is now replaced by {new}"))
+}
+
+/// `retire` taken back: the decision in force again, or the rule's line
+/// back in rules.md (in General).
+pub fn unretire(project: &Project, old: &str) -> Result<String> {
+    let index = Index::open(project)?;
+    if let Some(row) = index.note_by_ref(old)?
+        && row.kind == Kind::Decision
+    {
+        update_note(project, &row.path, |n, _, _| {
+            n.props.set_text("status", "active");
+            n.props.remove("superseded_by");
+            n.props.remove("until");
+            Ok(())
+        })?;
+        return Ok(format!("{old} is in force again"));
+    }
+    let mut text = String::new();
+    update_note(project, RULES_REPLACED_FILE, |n, _, _| {
+        let lines: Vec<String> = n
+            .body
+            .lines()
+            .filter(|l| match rule_line(l) {
+                Some((rid, t)) if rid == old => {
+                    text = t.rsplit_once(" (until ").map_or(t, |(x, _)| x).to_string();
+                    false
+                }
+                _ => true,
+            })
+            .map(str::to_string)
+            .collect();
+        n.body = lines.join(
+            "
+",
+        );
+        Ok(())
+    })?;
+    if text.is_empty() {
+        bail!("{old} is not among the replaced rules");
+    }
+    update_note(project, RULES_FILE, |n, _, _| {
+        let section = n.section(DEFAULT_GROUP).unwrap_or_default();
+        let line = format!("- {old}: {text}");
+        n.set_section(
+            DEFAULT_GROUP,
+            &if section.is_empty() {
+                line
+            } else {
+                format!(
+                    "{section}
+{line}"
+                )
+            },
+        );
+        Ok(())
+    })?;
+    Ok(format!("{old} is in force again"))
 }
 
 /// The piece of a kind closest in meaning to `text`, with its similarity.

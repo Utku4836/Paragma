@@ -951,6 +951,41 @@ fn draw_setup(f: &mut Frame, app: &mut App, area: Rect) {
                 Span::styled(format!("  {:<28}", "Check this project"), bold),
                 Span::styled("pg doctor: notes, code and indexes", theme::faint()),
             ]),
+            SetupRow::AutoMode { mode } => Line::from(vec![
+                Span::styled(format!("  {:<28}", "Autonomous mode"), bold),
+                Span::styled(
+                    match *mode {
+                        "on" => "on",
+                        "dry" => "dry: decides and logs, changes nothing",
+                        _ => "off: pg works as before",
+                    },
+                    if *mode == "on" { theme::accent() } else { theme::dim() },
+                ),
+                Span::styled("   Enter: off, dry, on", theme::faint()),
+            ]),
+            SetupRow::AutoKey { set, provider } => Line::from(vec![
+                Span::styled(format!("  {:<28}", format!("Key ({provider})")), bold),
+                Span::styled(if *set { "set (never shown)" } else { "none: Enter to give it" }, theme::dim()),
+            ]),
+            SetupRow::AutoSource { name, about, on } => Line::from(vec![
+                Span::styled(format!("  may see {:<20}", name), bold),
+                on_off(*on),
+                Span::styled(format!("   {about}"), theme::faint()),
+            ]),
+            SetupRow::AutoJob { name, about, on } => Line::from(vec![
+                Span::styled(format!("  work: {:<21}", name), bold),
+                on_off(*on),
+                Span::styled(format!("   {about}"), theme::faint()),
+            ]),
+            SetupRow::AutoAsk { id, text } => Line::from(vec![
+                Span::styled(format!("  asks p{id}  "), theme::accent()),
+                Span::styled(fit(text, 90), theme::text()),
+                Span::styled("   y / n", theme::faint()),
+            ]),
+            SetupRow::AutoStatus => Line::from(vec![
+                Span::styled(format!("  {:<28}", "Status"), bold),
+                Span::styled("what it did lately, its key tested", theme::faint()),
+            ]),
         })
         .collect();
     let list = Rect { height: inner.height.saturating_sub(2), ..inner };
@@ -1244,7 +1279,11 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(m) = app.modal.clone() else { return };
     match m {
         Modal::Input { title, text, ask } => {
-            let text = if ask == super::app::Ask::DavPassword { "•".repeat(text.chars().count()) } else { text };
+            let text = if matches!(ask, super::app::Ask::DavPassword | super::app::Ask::AutoKey) {
+                "•".repeat(text.chars().count())
+            } else {
+                text
+            };
             let r = centered(area, 76, 5);
             f.render_widget(Clear, r);
             let b = block(&title, true);

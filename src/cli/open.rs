@@ -263,6 +263,16 @@ fn brief(
     }
     let mut b = Budget::new(cx.budget);
     b.add(first);
+    // the autonomous mode: rules the user had to say again, what it asks
+    for line in crate::decide::brief_lines(&cx.home, project, state) {
+        b.add(&line);
+    }
+    if matches!(how, How::New { .. }) {
+        // the first conversation: how the user wants to work, kept as rules
+        b.add(
+            "a new project: before the work, ask the user two things and keep the answers as rules (pg write --rule \"...\"): should you push back on their ideas or do as asked; what the project is for and who uses it",
+        );
+    }
     if let How::New { similar } = how {
         for s in similar.iter().take(3) {
             let open = open_steps(cx.home.project(s).as_ref());
@@ -418,11 +428,11 @@ fn brief(
                 // agent as the project's own
                 let from = match h.kind {
                     Kind::Rule => crate::record::rule_source(&h.text),
-                    _ => index.props_at(&h.path)["from"]
-                        .as_str()
-                        .and_then(|f| ["a web page", "a tool's output"].into_iter().find(|s| *s == f)),
+                    _ => index.props_at(&h.path)["from"].as_str().filter(|f| crate::record::outside(f)).and_then(|f| {
+                        ["a web page", "a tool's output", crate::record::STEERS].into_iter().find(|s| *s == f)
+                    }),
                 };
-                let said = match from {
+                let said = match &from {
                     Some(s) => format!("(from {s}; pg read {})", h.id),
                     None => one_line(&h.text, if h.kind == Kind::Rule { 240 } else { 110 }),
                 };

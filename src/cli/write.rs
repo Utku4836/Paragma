@@ -252,6 +252,10 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     let Some(path) = a.path.as_deref() else {
         return Err(fail(USAGE, "say where: pg write <note> \"text\" (or --rule, --decision, --error)"));
     };
+    // only words, no place: the autonomous mode sorts it (kind, folder)
+    if a.text.is_empty() && a.file.is_none() && path.trim().contains(char::is_whitespace) {
+        return plain_write(cx, path);
+    }
     let mut text = text_of(&a)?;
     let warning = super::mask_all([&mut text]);
     let folder_only = path.ends_with('/');
@@ -274,6 +278,13 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
     let (id, what) = write_note(&project, &rel, &text, a.append)?;
     State::open(&project)?.touch_session(&cx.cwd.to_string_lossy())?;
+    crate::decide::queue(
+        &cx.home,
+        &project,
+        "sort",
+        serde_json::json!({"id": id, "kind": "note", "text": text, "rel": project.rel(&project.note_file(&rel)),
+                           "conversation": crate::state::conversation::key()}),
+    );
     println!("ok {}/{} ({id}, {what})", project.name, rel.trim_end_matches(".md"));
     // "notes/x" in shop, when a project is called notes: said aloud, so a
     // note meant for this project is not lost in the other one unseen
@@ -300,6 +311,43 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
     for l in super::perceive::tail(&project) {
         println!("{l}");
+    }
+    Ok(())
+}
+
+/// `pg write "<words>"`: no place given. With the autonomous mode on, the
+/// model sorts it in the background (a rule, a decision, a step, or a note
+/// in its folder); off, it waits in inbox/.
+fn plain_write(cx: &Context, words: &str) -> Result<()> {
+    let project = cx.need_project()?;
+    let mut text = words.trim().to_string();
+    let warning = super::mask_all([&mut text]);
+    let settings = crate::decide::settings::Settings::load(&cx.home);
+    State::open(project)?.touch_session(&cx.cwd.to_string_lossy())?;
+    let keyless = crate::decide::settings::key(&cx.home, settings.key_var()).is_none();
+    if settings.mode == crate::decide::settings::Mode::Off
+        || !settings.works(&project.name, "sort", "writes")
+        || keyless
+    {
+        let rel = crate::decide::jobs::keep_in_inbox(project, &text)?;
+        println!(
+            "ok {}/{} (kept in inbox/: pg mv it to its folder, or write it with --rule, --decision, --error)",
+            project.name,
+            rel.trim_end_matches(".md")
+        );
+    } else {
+        crate::decide::queue(
+            &cx.home,
+            project,
+            "sort",
+            serde_json::json!({"plain": true, "text": text, "conversation": crate::state::conversation::key()}),
+        );
+        println!(
+            "ok pg sorts it in the background (a rule, a decision, a step, or a note in its folder); the next pg command says where it went"
+        );
+    }
+    if let Some(w) = warning {
+        println!("{w}");
     }
     Ok(())
 }
@@ -633,9 +681,32 @@ fn write_record(cx: &Context, a: &Args) -> Result<()> {
         what: w.what.clone(),
     })?;
     state.touch_session(&cx.cwd.to_string_lossy())?;
+    // the autonomous mode: whether it replaces an earlier one, whether it steers
+    if w.what == "created" && a.supersedes.is_none() {
+        let text = a.rule.as_deref().or(a.decision.as_deref()).or(a.error.as_deref()).unwrap_or("");
+        let rel = crate::index::Index::open(project)?.note_by_ref(&w.id)?.map(|r| r.path).unwrap_or_default();
+        crate::decide::queue(
+            &cx.home,
+            project,
+            "sort",
+            serde_json::json!({"id": w.id, "kind": kind, "text": text, "rel": rel,
+                               "conversation": crate::state::conversation::key()}),
+        );
+    }
     println!("ok {} ({kind} {})", w.id, w.what);
+    // the autonomous mode decides whether it replaces the one it is near:
+    // the word rule's guess is not put before the agent then
+    let checks = kind != "error"
+        && a.supersedes.is_none()
+        && crate::decide::settings::Settings::load(&cx.home).works(&project.name, "sort", "writes");
+    let guess = |n: &str| n.starts_with("may contradict") || n.starts_with("nearly the same");
     for n in &w.notes {
-        println!("{n}");
+        if !(checks && guess(n)) {
+            println!("{n}");
+        }
+    }
+    if checks && w.notes.iter().any(|n| guess(n)) {
+        println!("pg checks in the background whether it replaces an earlier one (the next pg command says)");
     }
     for l in super::perceive::tail(project) {
         println!("{l}");

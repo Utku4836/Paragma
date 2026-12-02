@@ -248,6 +248,10 @@ fn unquote(v: &str) -> String {
 }
 
 /// Only its owner may read it (where the system has such permissions).
+pub fn private_file(p: &std::path::Path) {
+    private(p)
+}
+
 fn private(p: &std::path::Path) {
     #[cfg(unix)]
     {

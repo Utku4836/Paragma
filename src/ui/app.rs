@@ -76,6 +76,8 @@ pub enum Ask {
     /// WebDAV: the user name, then the password (shown as dots).
     DavUser,
     DavPassword,
+    /// The autonomous mode's key (shown as dots).
+    AutoKey,
     /// A new folder in the folder picker.
     PickerFolder,
     /// Where a backup goes; where the daily ones go; a backup's zip.
@@ -608,7 +610,7 @@ impl App {
         self.home_list = self.home_rows();
         self.links_for = None;
         if self.section == Section::Setup || self.setup.is_empty() {
-            self.setup = data::setup_rows();
+            self.setup = data::setup_rows(&self.home, self.project.as_ref());
         }
         for (i, (s, _, _)) in SECTIONS.iter().enumerate() {
             let n = self.rows(*s).max(1);
@@ -1644,6 +1646,15 @@ impl App {
             Ask::DavUser => {
                 self.pending.user = text;
                 self.ask(Ask::DavPassword, "Its password (an app password from its settings is best)", "");
+            }
+            Ask::AutoKey => {
+                let s = crate::decide::settings::Settings::load(&self.home);
+                match crate::decide::settings::set_key(&self.home, s.key_var(), text.trim()) {
+                    Ok(()) if text.trim().is_empty() => self.say("The key is out".to_string(), false),
+                    Ok(()) => self.say("The key is kept on this computer only; Status tests it".to_string(), false),
+                    Err(e) => self.say(format!("The key could not be kept: {e}"), true),
+                }
+                self.setup = data::setup_rows(&self.home, self.project.as_ref());
             }
             Ask::DavPassword => {
                 self.pending.password = text;

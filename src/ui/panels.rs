@@ -711,6 +711,41 @@ impl App {
                 project: true,
                 then: Then::Message("pg doctor".into()),
             }),
+            (SetupRow::AutoMode { mode }, '\n') => {
+                let next = match mode {
+                    "off" => "dry",
+                    "dry" => "on",
+                    _ => "off",
+                };
+                self.act(pg(&["setup", "--autonomy", next], Then::Setup))
+            }
+            (SetupRow::AutoKey { provider, .. }, '\n') => self.ask(
+                super::app::Ask::AutoKey,
+                &format!("The {provider} key (kept on this computer only; empty takes it out)"),
+                "",
+            ),
+            (SetupRow::AutoSource { name, on, .. }, '\n') => {
+                let arg = if on { format!("-{name}") } else { name.to_string() };
+                self.act(pg(&["setup", "--allow", &arg], Then::Setup))
+            }
+            (SetupRow::AutoJob { name, on, .. }, '\n') => {
+                self.act(pg(&["setup", if on { "--job-off" } else { "--job-on" }, name], Then::Setup))
+            }
+            (SetupRow::AutoAsk { id, .. }, 'y' | '\n') => self.act(Act::Pg {
+                args: vec!["write".into(), "--answer".into(), format!("p{id}"), "yes".into()],
+                project: true,
+                then: Then::Setup,
+            }),
+            (SetupRow::AutoAsk { id, .. }, 'n') => self.act(Act::Pg {
+                args: vec!["write".into(), "--answer".into(), format!("p{id}"), "no".into()],
+                project: true,
+                then: Then::Setup,
+            }),
+            (SetupRow::AutoStatus, '\n') => self.act(Act::Pg {
+                args: vec!["setup".into(), "--autonomy".into(), "status".into()],
+                project: true,
+                then: Then::Message("Autonomous mode".into()),
+            }),
             _ => {}
         }
     }
@@ -1074,7 +1109,7 @@ impl App {
                         }
                     }
                     if self.section == Section::Setup {
-                        self.setup = data::setup_rows();
+                        self.setup = data::setup_rows(&self.home, self.project.as_ref());
                     }
                     self.reload();
                 }

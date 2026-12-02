@@ -38,3 +38,15 @@ Memory lives in `pg` (Paragma): this project's plan, decisions, rules, errors wi
 - pg adds lines to its answers (a known fix, callers left behind, a skill, a repeat, others at work): act on them.
 - Before your final answer: `pg finish "<done; next>" --done <steps>`.
 Commands: open · find · read (a function by name: its callers, tests) · write (--tell the others, --ask the user) · run · finish · steps · ls (--changed) · mv · rm · undo. Exit 1: nothing in memory. More: `pg skill coding | projects | knowledge`.
+- Real work (a feature, a fix, a refactor) starts with `pg open <project> --goal "..." --step "..." --decision "..."` in the code's folder; on earlier work, `pg open` alone. Work from the brief it prints: goal, open steps, last handoff, skills.
+- An error or a problem that may have been seen before: `pg find "<error line, question or code name>"` first (fixes, skills, notes, records, code), then test your theory. Independent lookups go together: parallel calls, or one `pg batch`.
+- Tests, builds, commands that need a key: `pg run -- <command>`. It tells new and old failures, flaky tests and known fixes.
+- pg adds lines to its answers (a known fix, callers a change left behind, a skill, an error that keeps coming back, others at work, an outdated note). They are facts: weigh them and act.
+- Other conversations may share the project: take your step (`pg steps --take <n>`), tell them what they must know (`pg write --tell "..."`). A question only the user can answer: `pg write --ask "..."`.
+- Records: `pg write --decision "..." --why "..."`, `--rule "..."`, `--error "<error line>" --cause "..." --fix "..."`. Keys never go into notes: `pg write --secret "<title>" <value>`, then `$NAME` in `pg run`.
+Commands: open · find · read · write · run · finish · steps · ls · mv · rm · undo · batch. Exit code 1: memory has nothing on it. More: `pg skill coding | projects | knowledge`.
+Memory lives in `pg` (Paragma): this project's plan, decisions, rules, errors with their fixes, its own skills and notes, and a map of its code. All of the user's agents and computers share it. The next conversation knows only what is in it: what is not written there is lost.
+- Skills: learn from your mistakes, regularly. An error that comes back, a problem met again, the way this project must be done: `pg write <project>-skills/<category>/<name> "..."`, one topic a file, saying when it applies, its evidence, the steps and the traps.
+- Remove what is wrong or no longer used, never what is old but still true: notes no longer true (`pg rm`, kept in .archive/), steps that will not be done (`pg steps --drop <n>`), options the user ruled out. A changed decision is replaced, not deleted: `--decision "..." --supersedes <id>`. The user's words and the reasons for a choice stay. Unsure: keep it, or ask the user.
+- Notes: many small ones in plainly named category folders, `pg write <category>/<topic> "..."`, not one big file.
+- Go back to notes and skills: fix, extend, merge, move (`pg mv`); replace what turned out wrong with what is right now.

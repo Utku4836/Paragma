@@ -3,6 +3,7 @@
 
 mod act;
 mod ask;
+mod autonomy;
 mod batch;
 mod doctor;
 mod find;
@@ -10,16 +11,17 @@ mod finish;
 mod git;
 mod git_screen;
 pub mod hook;
+mod import;
 mod link;
-mod look;
+pub(crate) mod look;
 mod ls;
 mod mcp;
-mod mv;
+pub(crate) mod mv;
 mod open;
 mod perceive;
 mod read;
 mod ripple;
-mod rm;
+pub(crate) mod rm;
 mod run;
 mod screen;
 mod setup;
@@ -31,7 +33,7 @@ mod target;
 mod tell;
 mod tree;
 mod undo;
-mod write;
+pub(crate) mod write;
 
 use crate::project::{Home, Project};
 use crate::state::links::Links;
@@ -165,6 +167,16 @@ enum Command {
     /// After a command, in the background: what the code's changes left behind, said at the next command
     #[command(hide = true)]
     Look(look::Args),
+    /// The autonomous mode's work, in the background (or every project: --all, from the system's scheduler)
+    #[command(hide = true)]
+    Tend(TendArgs),
+}
+
+#[derive(clap::Args)]
+struct TendArgs {
+    /// Every project the mode works in
+    #[arg(long)]
+    all: bool,
 }
 
 /// The arguments of a command that is gone: whatever they were.
@@ -342,9 +354,14 @@ fn dispatch(cli: Cli) -> Result<()> {
             | Command::Run(_)
             | Command::Ls(_)
     );
+    let tends = looks || matches!(cli.command, Command::Finish(_));
     let result = run_command(&cx, cli.command);
     if looks && let Some(p) = &cx.project {
         look::start(&cx, p);
+    }
+    // the autonomous mode: what waits, in the background
+    if tends && let Some(p) = &cx.project {
+        crate::decide::start(&cx.home, p);
     }
     if syncs {
         crate::sync::trigger(&cx.home);
@@ -378,7 +395,7 @@ fn usage_of(c: &Command, project: Option<&Project>) -> Option<String> {
         Command::Setup(_) => "setup",
         Command::Skill(_) => "skill",
         Command::Sync(_) | Command::Git(_) => "sync",
-        Command::Mcp(_) | Command::Hook(_) | Command::Sleep(_) | Command::Look(_) => return None,
+        Command::Mcp(_) | Command::Hook(_) | Command::Sleep(_) | Command::Look(_) | Command::Tend(_) => return None,
     };
     Some(name.to_string())
 }
@@ -402,6 +419,7 @@ fn run_command(cx: &Context, command: Command) -> Result<()> {
         Command::Rm(a) => rm::run(cx, a),
         Command::Sleep(a) => sleep::run(cx, a),
         Command::Look(a) => look::run(cx, a),
+        Command::Tend(a) => tend(cx, a),
         Command::Tell(_) => Err(gone("tell")),
         Command::Batch(a) => batch::run(cx, a),
         Command::Undo(a) => undo::run(cx, a),
@@ -413,6 +431,17 @@ fn run_command(cx: &Context, command: Command) -> Result<()> {
         Command::Sync(a) => git::run(cx, a, false),
         Command::Hook(_) => unreachable!("answered above"),
     }
+}
+
+/// The autonomous mode's background work: this project, or every one.
+fn tend(cx: &Context, a: TendArgs) -> Result<()> {
+    if a.all {
+        for p in cx.home.projects() {
+            let _ = crate::decide::tend(&cx.home, &p);
+        }
+        return Ok(());
+    }
+    crate::decide::tend(&cx.home, cx.need_project()?)
 }
 
 /// The project: --project, else $PARAGMA_PROJECT, else the one linked to

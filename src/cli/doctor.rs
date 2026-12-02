@@ -264,6 +264,26 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     for line in crate::record::secrets::in_notes_lines(project) {
         println!("{line}");
     }
+    // the autonomous mode: how it is, what it did this week
+    let settings = crate::decide::settings::Settings::load(&cx.home);
+    if settings.mode != crate::decide::settings::Mode::Off {
+        let state = crate::state::State::open(project)?;
+        let week = crate::output::now() - 7 * 86_400;
+        let tally: Vec<String> =
+            crate::decide::store::tally(&state, week).iter().map(|(s, n)| format!("{s} {n}")).collect();
+        let tokens: u64 = (0..7)
+            .filter_map(|d| {
+                state.get(&format!("decide:tokens:{}", crate::output::date(crate::output::now() - d * 86_400)))
+            })
+            .filter_map(|v| v.parse::<u64>().ok())
+            .sum();
+        println!(
+            "autonomous mode: {} this week{}{} (pg setup --autonomy status)",
+            if tally.is_empty() { "nothing".to_string() } else { tally.join(", ") },
+            if tokens > 0 { format!(", {tokens} tokens sent") } else { String::new() },
+            state.get("decide:trouble").filter(|t| !t.is_empty()).map(|t| format!("; {t}")).unwrap_or_default()
+        );
+    }
     // a link to a folder that is gone: the code map shows nothing of it
     let links = crate::state::links::Links::load(&cx.home);
     let gone: Vec<String> =

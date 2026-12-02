@@ -66,9 +66,69 @@ pub struct Args {
     /// itself before its first command. Only Paragma's own lines change, never yours
     #[arg(long, conflicts_with_all = ["list", "hooks", "no_hooks", "mcp", "no_mcp", "global", "dir"])]
     update: bool,
+
+    /// The autonomous mode: on, off, dry (decides and logs, changes nothing) or status
+    #[arg(long, value_name = "MODE")]
+    autonomy: Option<String>,
+
+    /// The decision model's key ("-" reads it from stdin; "" takes it out): kept on this computer only
+    #[arg(long, value_name = "KEY", allow_hyphen_values = true)]
+    autonomy_key: Option<String>,
+
+    /// The decision model's provider: gemini or openrouter
+    #[arg(long, value_name = "NAME")]
+    provider: Option<String>,
+
+    /// What may be sent to the decision model: writes, conversations, code, all or none (comma separated)
+    #[arg(long, value_name = "SOURCES")]
+    allow: Vec<String>,
+
+    /// Turn a kind of work of the autonomous mode off (sort, scan, listen, context, code, tidy)
+    #[arg(long, value_name = "KIND")]
+    job_off: Vec<String>,
+
+    /// Turn a kind of work of the autonomous mode back on
+    #[arg(long, value_name = "KIND")]
+    job_on: Vec<String>,
+
+    /// With --autonomy on|off: for this project only
+    #[arg(long, requires = "autonomy")]
+    this_project: bool,
+
+    /// Bring in what an agent's instructions or memory file already says (CLAUDE.md, AGENTS.md, a memory
+    /// folder, or "-" for text pasted on stdin): the model sorts each line, you confirm
+    #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "")]
+    import: Option<String>,
+
+    /// With --import: take what the model is sure of without asking
+    #[arg(long, requires = "import")]
+    yes: bool,
 }
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
+    if a.autonomy.is_some()
+        || a.autonomy_key.is_some()
+        || a.provider.is_some()
+        || !a.allow.is_empty()
+        || !a.job_off.is_empty()
+        || !a.job_on.is_empty()
+    {
+        return super::autonomy::run(
+            cx,
+            super::autonomy::Change {
+                mode: a.autonomy.as_deref(),
+                key: a.autonomy_key.as_deref(),
+                provider: a.provider.as_deref(),
+                allow: &a.allow,
+                job_off: &a.job_off,
+                job_on: &a.job_on,
+                this_project: a.this_project,
+            },
+        );
+    }
+    if let Some(from) = &a.import {
+        return super::import::run(cx, from, a.yes);
+    }
     skills::write_copies(&cx.home)?;
     let style = Style::new();
     if a.list {

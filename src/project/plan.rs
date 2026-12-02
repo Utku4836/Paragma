@@ -42,7 +42,7 @@ impl Step {
     }
 
     /// Not done and not taken out: open or deferred.
-    fn pending(&self) -> bool {
+    pub fn pending(&self) -> bool {
         !self.done && !self.dropped
     }
 }

@@ -277,6 +277,18 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             }
         }
     }
+    // the autonomous mode: which skill is about the first error; a third
+    // time with none, a skill asked for
+    if exit != 0
+        && let Some(line) = run.errors.first()
+    {
+        crate::decide::queue(
+            &cx.home,
+            project,
+            "error",
+            serde_json::json!({"line": line, "conversation": crate::state::conversation::key()}),
+        );
+    }
     if exit != 0 {
         // a name the build looked for in a library: what the library has
         for h in crate::libs::hints(&cx.home, &cx.code_dirs(project), &output).unwrap_or_default() {

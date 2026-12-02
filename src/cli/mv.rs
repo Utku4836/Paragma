@@ -100,6 +100,24 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     Ok(())
 }
 
+/// Moves a note inside its project (pg's autonomous mode, and its undo):
+/// links to it follow, the index catches up. `to` must be free.
+pub(crate) fn move_note(project: &Project, rel: &str, to: &str) -> Result<()> {
+    if project.dir.join(to).exists() {
+        anyhow::bail!("{to} already exists");
+    }
+    {
+        let _lock = files::WriteLock::take(&project.meta_dir())?;
+        let before: Vec<String> = scan::notes(&project.dir).into_iter().map(|f| f.rel).collect();
+        std::fs::create_dir_all(project.dir.join(to).parent().unwrap_or(&project.dir))?;
+        rename(&project.dir.join(rel), &project.dir.join(to))?;
+        follow_links(project, &before, &[(rel.to_string(), to.to_string())])?;
+    }
+    Index::open(project)?;
+    State::open(project)?.record(crate::state::journal::Did::Mv { from: rel.to_string(), to: to.to_string() })?;
+    Ok(())
+}
+
 /// The project and path a destination names: "billing/notes/x" is in the
 /// billing project when there is one (and it is not a folder here).
 fn destination(cx: &Context, from: &Project, to: &str) -> (Project, String) {
