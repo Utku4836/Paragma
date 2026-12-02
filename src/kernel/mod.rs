@@ -118,6 +118,7 @@ pub fn news_hints(f: &Facts, tokens: usize) -> Vec<Hint> {
     hints.extend(conversations::unplanned_work(f));
     hints.extend(conversations::long_work(f));
     hints.extend(conversations::keep_file(f));
+    hints.extend(conversations::same_files(f));
     decide(f, hints, Phase::Middle, tokens)
 }
 

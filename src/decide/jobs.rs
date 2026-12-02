@@ -217,27 +217,47 @@ fn sort_plain(
         keep_in_inbox(t.project, text)?;
         return Ok(());
     };
+    let act_at = t.act_for("kind");
+    // a note, or not even a likely record: a note is the safe default, so
+    // only its folder must be sure (else inbox/)
+    if kind == "note" || sure < t.settings.ask {
+        let folder = answers
+            .get("folder")
+            .and_then(|a| a.choice().map(|(b, s)| (b.to_string(), s)))
+            .filter(|(f, s)| *s >= t.act_for("folder") && folders.iter().any(|(n, _)| n == f));
+        match folder {
+            Some((f, fs)) => {
+                let action = json!({"op": "record_note", "rel": free_in(t.project, &f, text), "text": text});
+                if t.decide("sort", "folder", fs, &f, &action, conv) == Outcome::Done {
+                    let _ = crate::cli::look::say_later(
+                        &t.state,
+                        conv,
+                        &format!("pg {} (pg undo takes it back)", act::describe(&action)),
+                    );
+                } else {
+                    keep_in_inbox(t.project, text)?;
+                }
+            }
+            None => {
+                t.note("sort", "kind", sure, &kind, "inbox", "left");
+                keep_in_inbox(t.project, text)?;
+            }
+        }
+        return Ok(());
+    }
     let action = match kind.as_str() {
         "rule" => json!({"op": "record_rule", "text": text}),
         "decision" => json!({"op": "record_decision", "text": text}),
-        "step" => json!({"op": "record_step", "text": text}),
-        _ => {
-            let folder = answers
-                .get("folder")
-                .and_then(|a| a.choice().map(|(b, s)| (b.to_string(), s)))
-                .filter(|(f, s)| *s >= t.settings.act && folders.iter().any(|(n, _)| n == f));
-            let folder = folder.map(|(f, _)| f).unwrap_or_else(|| INBOX.to_string());
-            json!({"op": "record_note", "rel": free_in(t.project, &folder, text), "text": text})
-        }
+        _ => json!({"op": "record_step", "text": text}),
     };
-    // not sure: it waits in inbox/ (the day's tidying may give it a folder)
-    if sure < t.act_for("kind") {
-        t.note("sort", "kind", sure, &kind, "inbox", "left");
-        keep_in_inbox(t.project, text)?;
+    // likely a record, not sure enough: it waits in inbox/ and pg asks
+    if sure < act_at {
+        let rel = keep_in_inbox(t.project, text)?;
+        let file = json!({"op": "file", "kind": kind, "text": text, "inbox": rel});
+        t.decide("sort", "kind", sure, &kind, &file, conv);
         return Ok(());
     }
-    let outcome = t.decide("sort", "kind", sure, &kind, &action, conv);
-    match outcome {
+    match t.decide("sort", "kind", sure, &kind, &action, conv) {
         Outcome::Done => {
             let _ = crate::cli::look::say_later(
                 &t.state,
@@ -437,17 +457,34 @@ fn steps_left_open(t: &Tend) -> Result<bool> {
     if open.is_empty() || handoffs.is_empty() {
         return Ok(true);
     }
-    let input = format!("Handoffs of the project's conversations, newest first:\n{}", handoffs.join("\n\n"));
+    let goal = plan::goal(&note);
+    let input = format!(
+        "The project's goal: {goal}\n\nHandoffs of the project's conversations, newest first:\n{}",
+        handoffs.join("\n\n")
+    );
+    let mut next: Option<(String, f64)> = None;
     for chunk in open.chunks(40) {
-        let qs: Vec<_> = chunk.iter().enumerate().map(|(i, s)| q::step_done(&format!("s{i}"), s)).collect();
+        let mut qs: Vec<_> = chunk.iter().enumerate().map(|(i, s)| q::step_done(&format!("s{i}"), s)).collect();
+        qs.extend(chunk.iter().enumerate().map(|(i, s)| q::next_step(&format!("n{i}"), s)));
         let Ok(a) = t.ask(&input, &qs) else { return Ok(false) };
         for (i, s) in chunk.iter().enumerate() {
-            if let Some(x) = a.get(&format!("s{i}"))
-                && x.yes() >= t.settings.ask
+            let done = a.get(&format!("s{i}")).map(|x| x.yes()).unwrap_or(0.0);
+            if done >= t.settings.ask {
+                t.decide("tidy", "step_done", done, "yes", &json!({"op": "close_step", "text": s}), "");
+            } else if let Some(x) = a.get(&format!("n{i}"))
+                && next.as_ref().is_none_or(|(_, p)| x.yes() > *p)
             {
-                t.decide("tidy", "step_done", x.yes(), "yes", &json!({"op": "close_step", "text": s}), "");
+                next = Some((s.clone(), x.yes()));
             }
         }
+    }
+    // the step to do next, for the brief: only when the model is sure of it
+    match next.filter(|(_, p)| *p >= t.settings.act) {
+        Some((s, p)) => {
+            t.note("tidy", "next_step", p, "yes", &s, "said");
+            t.state.set("decide:next", &s)?;
+        }
+        None => t.state.set("decide:next", "")?,
     }
     Ok(true)
 }

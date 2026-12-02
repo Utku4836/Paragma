@@ -267,17 +267,17 @@ fn brief(
     for line in crate::decide::brief_lines(&cx.home, project, state) {
         b.add(&line);
     }
-    if matches!(how, How::New { .. }) {
-        // the first conversation: how the user wants to work, kept as rules
-        b.add(
-            "a new project: before the work, ask the user two things and keep the answers as rules (pg write --rule \"...\"): should you push back on their ideas or do as asked; what the project is for and who uses it",
-        );
-    }
     if let How::New { similar } = how {
         for s in similar.iter().take(3) {
             let open = open_steps(cx.home.project(s).as_ref());
             b.add(&format!("similar project: {s} ({}); if it is the same work: pg open {s}", count(open, "open step")));
         }
+    }
+    if matches!(how, How::New { .. }) {
+        // the first conversation: how the user wants to work, kept as rules
+        b.add(
+            "a new project: before the work, ask the user two things and keep the answers as rules (pg write --rule \"...\"): should you push back on their ideas or do as asked; what the project is for and who uses it",
+        );
     }
     if !others.is_empty() {
         b.add(&format!("this folder is also linked to: {}", others.join(", ")));

@@ -50,6 +50,11 @@ pub fn describe(a: &Value) -> String {
         }
         "record_decision" => format!("recorded the decision \"{}\"", one_line(&s("text"), 70)),
         "record_step" => format!("added the step \"{}\"", one_line(&s("text"), 70)),
+        "file" => match s("kind").as_str() {
+            "rule" => format!("recorded the rule \"{}\" (from inbox/)", one_line(&s("text"), 70)),
+            "decision" => format!("recorded the decision \"{}\" (from inbox/)", one_line(&s("text"), 70)),
+            _ => format!("added the step \"{}\" (from inbox/)", one_line(&s("text"), 70)),
+        },
         "record_note" => format!("wrote {} \"{}\"", s("rel").trim_end_matches(".md"), one_line(&s("text"), 60)),
         "retire" => format!("marked {} as replaced by {}", s("old"), s("new")),
         "move" => format!("moved {} to {}", s("rel").trim_end_matches(".md"), s("to").trim_end_matches(".md")),
@@ -63,8 +68,28 @@ pub fn describe(a: &Value) -> String {
 /// Applies an action; what it did, for the event log. Dry mode never
 /// calls this.
 pub fn apply(project: &Project, a: &Value) -> Result<Value> {
+    let mut undo = apply_inner(project, a)?;
+    if let Some(q) = a["question"].as_str() {
+        undo["question"] = Value::String(q.to_string());
+    }
+    State::open(project)?.record(Did::Auto { what: "model".into(), target: describe(a), detail: undo.to_string() })?;
+    Ok(undo)
+}
+
+fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
     let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
     let undo = match s("op").as_str() {
+        // a text that waited in inbox/, recorded as what it is: the inbox
+        // note goes to .archive (the record holds its words)
+        "file" => {
+            let record = json!({"op": format!("record_{}", s("kind")), "text": s("text")});
+            let inner = apply_inner(project, &record)?;
+            let inbox = s("inbox");
+            if project.dir.join(&inbox).exists() {
+                crate::cli::rm::take_out(project, &inbox, false)?;
+            }
+            json!({"op": "file", "inner": inner, "inbox": inbox})
+        }
         "record_rule" => {
             let text = record::rule_from(&s("text"), Some("user"));
             let w = record::rule(project, &text, None)?;
@@ -164,18 +189,12 @@ pub fn apply(project: &Project, a: &Value) -> Result<Value> {
         }
         other => bail!("not an action pg knows: {other:?}"),
     };
-    let mut undo = undo;
-    if let Some(q) = a["question"].as_str() {
-        undo["question"] = Value::String(q.to_string());
-    }
-    State::open(project)?.record(Did::Auto { what: "model".into(), target: describe(a), detail: undo.to_string() })?;
     Ok(undo)
 }
 
 /// Takes an action back from what `apply` logged.
 pub fn undo(project: &Project, detail: &str) -> Result<String> {
     let u: Value = serde_json::from_str(detail)?;
-    let s = |k: &str| u[k].as_str().unwrap_or("").to_string();
     // what the user takes back teaches pg to be surer next time (mod.rs)
     if let Some(q) = u["question"].as_str()
         && let Ok(state) = State::open(project)
@@ -194,7 +213,21 @@ pub fn undo(project: &Project, detail: &str) -> Result<String> {
             },
         );
     }
+    undo_inner(project, &u)
+}
+
+fn undo_inner(project: &Project, u: &Value) -> Result<String> {
+    let s = |k: &str| u[k].as_str().unwrap_or("").to_string();
     Ok(match s("op").as_str() {
+        "file" => {
+            let said = undo_inner(project, &u["inner"])?;
+            let inbox = s("inbox");
+            let kept = format!("{}/{inbox}", crate::cli::rm::ARCHIVE);
+            if project.dir.join(&kept).exists() && !project.dir.join(&inbox).exists() {
+                crate::cli::mv::move_note(project, &kept, &inbox)?;
+            }
+            format!("{said}; {} is back in inbox/", inbox.trim_end_matches(".md"))
+        }
         "record_rule" => {
             let id = s("id");
             let (_, found) = update_note(project, record::RULES_FILE, |n, _, _| {

@@ -166,6 +166,56 @@ pub fn at_work(f: &Facts) -> Vec<Hint> {
     }]
 }
 
+/// Another conversation at work changes a file this one changed too, in
+/// the last hour: the two may undo each other's work.
+pub fn same_files(f: &Facts) -> Vec<Hint> {
+    let since = f.now - HOLD;
+    let mine: Vec<&str> = f
+        .journal
+        .iter()
+        .filter(|e| e.conversation == f.me && e.at >= since)
+        .filter_map(|e| if let Did::Edit { file } = &e.did { Some(file.as_str()) } else { None })
+        .collect();
+    if mine.is_empty() {
+        return Vec::new();
+    }
+    let finished: Vec<&str> =
+        f.journal.iter().filter(|e| matches!(e.did, Did::Finish { .. })).map(|e| e.conversation.as_str()).collect();
+    let mut out: Vec<Hint> = Vec::new();
+    for e in f.journal.iter().rev() {
+        let Did::Edit { file } = &e.did else { continue };
+        if e.conversation == f.me
+            || e.conversation == INTERFACE
+            || f.now - e.at >= QUIET
+            || !mine.contains(&file.as_str())
+            || finished.contains(&e.conversation.as_str())
+        {
+            continue;
+        }
+        let key = format!("samefile:{}:{file}", e.conversation);
+        if out.iter().any(|h| h.key == key) {
+            continue;
+        }
+        let who = f
+            .folders
+            .get(&e.conversation)
+            .filter(|x| !x.is_empty())
+            .map(String::as_str)
+            .unwrap_or("another conversation");
+        out.push(Hint {
+            key,
+            weight: 92,
+            text: format!(
+                "{who} is changing {file} too ({}): agree on who does what before going on (pg write --tell \"...\")",
+                ago(e.at, f.now)
+            ),
+            why: "two conversations at work changed the same file".into(),
+        });
+    }
+    out.truncate(3);
+    out
+}
+
 /// A step taken lasts while its conversation works: until its handoff, or
 /// this long quiet.
 pub const HOLD: i64 = 60 * 60;

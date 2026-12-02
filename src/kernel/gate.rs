@@ -43,6 +43,7 @@ pub const EXPERTS: &[(&str, Level)] = &[
     ("told", Level::Say),
     ("work", Level::Say),
     ("conflict", Level::Say),
+    ("samefile", Level::Say),
     ("taken-open", Level::Say),
     ("stuck", Level::Say),
     ("question", Level::Say),

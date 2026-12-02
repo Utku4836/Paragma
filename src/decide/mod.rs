@@ -55,7 +55,7 @@ pub enum Outcome {
 impl<'a> Tend<'a> {
     pub fn new(home: &'a Home, project: &'a Project) -> Result<Option<Tend<'a>>> {
         let settings = Settings::load(home);
-        if settings.mode == Mode::Off || settings.projects_off.iter().any(|p| *p == project.name) {
+        if settings.mode == Mode::Off || settings.projects_off.contains(&project.name) {
             return Ok(None);
         }
         let state = State::open(project)?;
@@ -271,6 +271,18 @@ pub fn brief_lines(home: &Home, project: &Project, state: &State) -> Vec<String>
         out.push(format!("autonomous mode: {t}"));
     }
     out.extend(talk::flagged_rules(project, state));
+    if let Some(next) = state.get("decide:next").filter(|n| !n.is_empty()) {
+        let plan_note =
+            crate::project::files::read_text(&project.note_file(crate::project::plan::FILE)).unwrap_or_default();
+        let note = crate::note::Note::parse(&plan_note);
+        if let Some(n) = crate::project::plan::steps(&note).iter().position(|s| s.open() && s.text == next) {
+            out.push(format!(
+                "next, going by the last handoffs: step {}. {}",
+                n + 1,
+                crate::output::one_line(&next, 100)
+            ));
+        }
+    }
     let asks = store::open_asks(state);
     if !asks.is_empty() {
         let shown: Vec<String> = asks.iter().take(4).map(|a| format!("p{}. {}", a.id, a.text)).collect();

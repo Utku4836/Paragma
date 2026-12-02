@@ -132,6 +132,16 @@ pub fn step_done(key: &str, step: &str) -> Question {
     )
 }
 
+/// Whether a step is the one to do next, after what the handoffs say.
+pub fn next_step(key: &str, step: &str) -> Question {
+    noul(
+        key,
+        format!(
+            "Going by the latest handoff and the project's goal, is this the step to work on next (the handoff names it as next, or the others wait on it): \"{step}\"?"
+        ),
+    )
+}
+
 /// Whether an item helps with the user's message.
 pub fn helps(key: &str, n: usize) -> Question {
     noul(
