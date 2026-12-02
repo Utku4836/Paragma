@@ -113,14 +113,6 @@ pub fn run(cx: &Context, c: Change) -> Result<()> {
     }
     if changed {
         s.save(&cx.home)?;
-        // the system's scheduler wakes pg while no conversation does
-        let scheduled = match s.mode {
-            Mode::Off => schedule(false),
-            _ => schedule(true),
-        };
-        if let Err(e) = scheduled {
-            println!("the system's scheduler could not be set ({e}): pg still works after its commands and hooks");
-        }
     }
     status(cx, &Settings::load(&cx.home));
     Ok(())
@@ -129,11 +121,17 @@ pub fn run(cx: &Context, c: Change) -> Result<()> {
 /// One small request with the key: works, or why not.
 fn test_key(s: &Settings, key: &str) -> String {
     let q = crate::decide::questions::only_ack("t");
+    // "--autonomy-key -AQ...": the dash went into the key
+    let dash = if key.starts_with('-') && key.len() > 1 {
+        " (it starts with \"-\", taken as part of the key: give the key without it, or \"-\" alone and paste it)"
+    } else {
+        ""
+    };
     match crate::decide::provider::ask_within(s, key, "ok", &[q], 20) {
         Ok(_) => format!("the key works ({} answered)", s.model),
-        Err(crate::decide::provider::Trouble::Key(e)) => format!("the key does not work: {e}"),
+        Err(crate::decide::provider::Trouble::Key(e)) => format!("the key does not work{dash}: {e}"),
         Err(crate::decide::provider::Trouble::Later(e)) => format!("could not test the key now: {e}"),
-        Err(crate::decide::provider::Trouble::Bad(e)) => format!("the provider refused the test: {e}"),
+        Err(crate::decide::provider::Trouble::Bad(e)) => format!("the provider refused the test{dash}: {e}"),
     }
 }
 
@@ -197,54 +195,4 @@ pub fn status(cx: &Context, s: &Settings) {
             println!("trouble: {t}");
         }
     }
-}
-
-/// The system's scheduler runs `pg tend --all` every 15 minutes (on), or
-/// no longer (off).
-pub fn schedule(on: bool) -> Result<()> {
-    let exe = std::env::current_exe()?;
-    // a memory somewhere else (tests, a second memory) is not scheduled
-    // unless asked: the scheduled pg works on the usual memory
-    let elsewhere = std::env::var_os("PARAGMA_HOME").is_some_and(|h| !h.is_empty());
-    if std::env::var_os("PARAGMA_NO_SCHEDULE").is_some()
-        || (elsewhere && std::env::var_os("PARAGMA_SCHEDULE").is_none())
-    {
-        return Ok(());
-    }
-    if cfg!(windows) {
-        let name = "Paragma tend";
-        if !on {
-            let _ = std::process::Command::new("schtasks").args(["/Delete", "/F", "/TN", name]).output();
-            return Ok(());
-        }
-        // conhost --headless: no window comes up every 15 minutes
-        let run = format!("conhost.exe --headless \"{}\" tend --all", exe.display());
-        let o = std::process::Command::new("schtasks")
-            .args(["/Create", "/F", "/SC", "MINUTE", "/MO", "15", "/TN", name, "/TR", &run])
-            .output()?;
-        if !o.status.success() {
-            anyhow::bail!("{}", String::from_utf8_lossy(&o.stderr).trim());
-        }
-        return Ok(());
-    }
-    let mark = "# paragma-tend";
-    let old = std::process::Command::new("crontab")
-        .arg("-l")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
-    let mut lines: Vec<String> = old.lines().filter(|l| !l.contains(mark)).map(str::to_string).collect();
-    if on {
-        lines.push(format!("*/15 * * * * \"{}\" tend --all >/dev/null 2>&1 {mark}", exe.display()));
-    }
-    let mut child = std::process::Command::new("crontab").arg("-").stdin(std::process::Stdio::piped()).spawn()?;
-    {
-        use std::io::Write;
-        let mut input = child.stdin.take().ok_or_else(|| anyhow::anyhow!("crontab's input"))?;
-        input.write_all(format!("{}\n", lines.join("\n")).as_bytes())?;
-    }
-    if !child.wait()?.success() {
-        anyhow::bail!("crontab refused the change");
-    }
-    Ok(())
 }

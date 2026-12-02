@@ -2,9 +2,9 @@
 //! probabilities) does the upkeep agents forget, through pg's own small
 //! actions (act.rs).
 //!
-//! It runs in short background jobs, never as a server: `pg tend` starts
-//! after the commands agents call and after hooks, does what waits, and
-//! ends. What it reads (conversation files, the queue) stays on disk, so
+//! It runs in short background jobs, never as a server nor on a timer:
+//! `pg tend` starts after the commands agents call and after hooks, does
+//! what waits, and ends. What it reads (conversation files, the queue) stays on disk, so
 //! nothing is lost while it does not run; it goes on from where it was.
 //!
 //! How sure the model is decides what happens (settings.rs): at or above
@@ -306,4 +306,48 @@ pub fn answer(home: &Home, project: &Project, id: i64, yes: bool) -> Result<Stri
     }
     act::apply(project, &ask.action)?;
     Ok(format!("ok p{id}: {}", act::describe(&ask.action)))
+}
+
+/// 0.7.0 put `pg tend --all` in the system's scheduler (every 15 minutes)
+/// when the mode was turned on; the user did not want a timer: taken out
+/// once, when a newer pg first runs (upgrade/). Nothing when it is not there.
+pub fn remove_timer() {
+    // a memory somewhere else (tests, a second memory): the system is left alone
+    if std::env::var_os("PARAGMA_HOME").is_some_and(|h| !h.is_empty()) {
+        return;
+    }
+    if cfg!(windows) {
+        let _ = std::process::Command::new("schtasks")
+            .args(["/Delete", "/F", "/TN", "Paragma tend"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        return;
+    }
+    let mark = "# paragma-tend";
+    let Ok(o) = std::process::Command::new("crontab").arg("-l").stderr(std::process::Stdio::null()).output() else {
+        return;
+    };
+    let old = String::from_utf8_lossy(&o.stdout).to_string();
+    if !old.contains(mark) {
+        return;
+    }
+    let kept: Vec<&str> = old.lines().filter(|l| !l.contains(mark)).collect();
+    if let Ok(mut child) = std::process::Command::new("crontab").arg("-").stdin(std::process::Stdio::piped()).spawn() {
+        if let Some(mut input) = child.stdin.take() {
+            use std::io::Write;
+            let _ = input.write_all(
+                format!(
+                    "{}
+",
+                    kept.join(
+                        "
+"
+                    )
+                )
+                .as_bytes(),
+            );
+        }
+        let _ = child.wait();
+    }
 }

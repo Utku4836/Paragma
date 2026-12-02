@@ -44,6 +44,8 @@ pub fn run(home: &Home) {
     if !home.root.is_dir() {
         return; // nothing set up yet: the first command that needs a home makes it
     }
+    // 0.7.0's timer (the system's scheduler) is gone
+    crate::decide::remove_timer();
     for done in update(home) {
         match &done.outcome {
             Outcome::Failed(e) => eprintln!("pg: could not update Paragma's {} in {}: {e}", done.what, done.place),

@@ -198,10 +198,15 @@ pub fn messages(text: &str) -> Vec<Message> {
 fn push(out: &mut Vec<Message>, user: bool, raw: &str) {
     let text = strip_tags(raw);
     let t = text.trim();
-    // what an app puts in the user's turn: commands, reminders, summaries
+    // what an app puts in the user's turn: commands, reminders, summaries,
+    // and its one-line marks in brackets ("[Request interrupted by user]")
+    let mark = !t.contains('\n') && t.starts_with('[') && t.ends_with(']');
     if t.is_empty()
         || (user
-            && (t.starts_with('<') || t.starts_with("This session is being continued") || t.starts_with("Caveat:")))
+            && (mark
+                || t.starts_with('<')
+                || t.starts_with("This session is being continued")
+                || t.starts_with("Caveat:")))
     {
         return;
     }

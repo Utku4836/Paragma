@@ -136,6 +136,8 @@ pub fn ask_within(
     match code {
         200 => {}
         401 | 403 => return Err(Trouble::Key(short(&text))),
+        // Gemini says a wrong key with 400
+        400 if text.contains("API_KEY_INVALID") => return Err(Trouble::Key(short(&text))),
         408 | 429 | 500..=599 | 0 => return Err(Trouble::Later(format!("{code}: {}", short(&text)))),
         _ => return Err(Trouble::Bad(format!("{code}: {}", short(&text)))),
     }
