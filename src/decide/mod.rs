@@ -287,7 +287,8 @@ pub fn brief_lines(home: &Home, project: &Project, state: &State) -> Vec<String>
     if !asks.is_empty() {
         let shown: Vec<String> = asks.iter().take(4).map(|a| format!("p{}. {}", a.id, a.text)).collect();
         out.push(format!(
-            "pg is not sure and asks (answer: pg write --answer p<n> yes|no):\n{}",
+            "pg is not sure and asks: answer it yourself when the work shows it (a step done, which record holds), \
+             the user only when it is their choice (pg write --answer p<n> yes|no):\n{}",
             shown.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n")
         ));
     }

@@ -34,7 +34,7 @@ description: Use to look up or record project knowledge with Paragma - rules, de
 The user may turn on a decision model that keeps memory tidy by itself (`pg setup --autonomy status` says whether it is on). It never writes text and never deletes: it chooses among pg's own small actions, and only when sure.
 - `pg write "<one sentence>"` with no place: pg sorts it in the background (a rule, a decision, a step, or a note in its folder); not sure, it waits in `inbox/`. The next pg command says where it went.
 - From the conversation it records the user's decisions, steps, rules and the options they ruled out, in their words; it ticks off steps that were finished, keeps approaches that did not work (`tried/`), and says when a rule the user had to repeat is not being followed. You still record what you decide and learn: it is a second pair of eyes, not a replacement.
-- What it was not sure of, it asks in the brief: `pg write --answer p<n> yes|no` (ask the user when it is theirs to say).
+- What it was not sure of, it asks in the brief: check it and answer yourself when the work shows it (a step finished, which record holds now), with `pg write --answer p<n> yes|no`; only a choice that is the user's goes to the user.
 - Lines it adds to pg's answers (a skill for this error, a change that may go against a rule, a note a change made wrong, the tests said to pass while the last run failed) are facts: act on them.
 - Notes that are over go to `<project>-archive/` with a line saying why; `pg undo` lists and takes back anything it did.
 
