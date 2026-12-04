@@ -719,6 +719,9 @@ impl App {
                 };
                 self.act(pg(&["setup", "--autonomy", next], Then::Setup))
             }
+            (SetupRow::AutoLayered { on }, '\n') => {
+                self.act(pg(&["setup", "--orchestration", if on { "off" } else { "on" }], Then::Setup))
+            }
             (SetupRow::AutoKey { provider, .. }, '\n') => self.ask(
                 super::app::Ask::AutoKey,
                 &format!("The {provider} key (kept on this computer only; empty takes it out)"),
@@ -732,12 +735,23 @@ impl App {
                 self.act(pg(&["setup", if on { "--job-off" } else { "--job-on" }, name], Then::Setup))
             }
             (SetupRow::AutoAsk { id, .. }, 'y' | '\n') => self.act(Act::Pg {
-                args: vec!["write".into(), "--answer".into(), format!("p{id}"), "yes".into()],
+                // the user's own answer, in the interface: a reason pg learns from
+                args: vec![
+                    "write".into(),
+                    "--answer".into(),
+                    format!("p{id}"),
+                    "yes: the user, in pg's interface".into(),
+                ],
                 project: true,
                 then: Then::Setup,
             }),
             (SetupRow::AutoAsk { id, .. }, 'n') => self.act(Act::Pg {
-                args: vec!["write".into(), "--answer".into(), format!("p{id}"), "no".into()],
+                args: vec![
+                    "write".into(),
+                    "--answer".into(),
+                    format!("p{id}"),
+                    "no: the user, in pg's interface".into(),
+                ],
                 project: true,
                 then: Then::Setup,
             }),

@@ -199,17 +199,14 @@ fn pair(t: &Tend, old: &str, new: &str, input: &str, conv: &str, again: bool) ->
                 .conversation(conv)
                 .on(input, &qs[0])
                 .evidence(true) // close in meaning, found by search, and written after
-                .check(input, q::both_hold("both"), true);
+                .because("close in meaning, found by search, and written after")
+                .check(input, q::both_hold("both"), true)
+                .say(&format!("{new} replaces {old}: {old} is marked as replaced (pg undo takes it back)"));
             if again {
-                p = p.again();
+                // the day's sweep of older decisions: it can wait for a second look
+                p = p.again().patient();
             }
-            if t.propose(p) == Outcome::Done {
-                let _ = crate::cli::look::say_later(
-                    &t.state,
-                    conv,
-                    &format!("{new} replaces {old}: {old} is marked as replaced (pg undo takes it back)"),
-                );
-            }
+            t.propose(p);
             Ok(Some(true))
         }
         "same" if sure >= t.settings.act => {
@@ -252,14 +249,9 @@ fn sort_plain(
                 let p = Proposal::new("sort", "folder", fs, &f, action.clone())
                     .conversation(conv)
                     .on(input, &q::folder("folder", folders))
-                    .quiet();
-                if t.propose(p) == Outcome::Done {
-                    let _ = crate::cli::look::say_later(
-                        &t.state,
-                        conv,
-                        &format!("pg {} (pg undo takes it back)", act::describe(&action)),
-                    );
-                }
+                    .quiet()
+                    .say(&format!("pg {} (pg undo takes it back)", act::describe(&action)));
+                t.propose(p);
             }
             None => t.note("sort", "kind", sure, &kind, "inbox", "left"),
         }
@@ -269,15 +261,9 @@ fn sort_plain(
     let action = json!({"op": "file", "kind": kind, "text": text, "inbox": inbox});
     let p = Proposal::new("sort", "kind", sure, &kind, action.clone())
         .conversation(conv)
-        .on(input, &q::kind_of_write("kind"));
+        .on(input, &q::kind_of_write("kind"))
+        .say(&format!("pg {} (pg undo takes it back)", act::describe(&action)));
     match t.propose(p) {
-        Outcome::Done => {
-            let _ = crate::cli::look::say_later(
-                &t.state,
-                conv,
-                &format!("pg {} (pg undo takes it back)", act::describe(&action)),
-            );
-        }
         // written before and recorded then: this copy is not needed
         Outcome::Known(s) if s == "applied" => {
             crate::cli::rm::take_out(t.project, inbox, false)?;
@@ -486,17 +472,13 @@ fn change(t: &Tend, p: &Value) -> Result<bool> {
                 .conversation(conv)
                 .on(&input, &holds)
                 .evidence(named)
-                .check(&input, q::made_wrong("wrong"), false);
-            if t.propose(p) == Outcome::Done {
-                let _ = crate::cli::look::say_later(
-                    &t.state,
-                    conv,
-                    &format!(
-                        "{} may be wrong after the last change: fix it (pg write) or confirm it (pg write --confirm {})",
-                        n.id, n.id
-                    ),
-                );
-            }
+                .because("the note names a file the change touches")
+                .check(&input, q::made_wrong("wrong"), false)
+                .say(&format!(
+                    "{} may be wrong after the last change: fix it (pg write) or confirm it (pg write --confirm {})",
+                    n.id, n.id
+                ));
+            t.propose(p);
         }
     }
     Ok(true)
@@ -526,7 +508,9 @@ pub fn tidy(t: &Tend) -> Result<()> {
     act::ensure_archive(t.project);
     // what needs no model first
     settled(t)?;
-    let ok = steps_left_open(t)?
+    let ok = audit(t)?
+        && self_test(t)?
+        && steps_left_open(t)?
         && over(t)?
         && inbox(t)?
         && old_decisions(t)?
@@ -539,20 +523,41 @@ pub fn tidy(t: &Tend) -> Result<()> {
     Ok(())
 }
 
-/// Open steps that the handoffs and the commits since show as done.
-fn steps_left_open(t: &Tend) -> Result<bool> {
-    let note = Note::parse(&crate::project::files::read_text(&t.project.note_file(plan::FILE)).unwrap_or_default());
-    let open: Vec<String> = plan::steps(&note).into_iter().filter(|s| s.open()).map(|s| s.text).collect();
-    let handoffs: Vec<String> =
-        plan::handoffs(&note).into_iter().rev().take(8).map(|h| format!("{}: {}", h.heading, h.text)).collect();
-    if open.is_empty() || handoffs.is_empty() {
-        return Ok(true);
-    }
+/// The project's handoffs, newest first, those of agents only: one pg
+/// wrote by itself ("Stopped without a handoff; from what it did") is its
+/// own words, not evidence. (heading: text)
+pub fn agents_handoffs(note: &Note, n: usize) -> Vec<String> {
+    plan::handoffs(note)
+        .into_iter()
+        .rev()
+        .filter(|h| !h.heading.ends_with("(written by pg)"))
+        .take(n)
+        .map(|h| format!("{}: {}", h.heading, h.text))
+        .collect()
+}
+
+/// The subjects of the linked code's commits since a time, newest first.
+fn commit_subjects(t: &Tend, since: i64) -> Vec<String> {
     let mut commits: Vec<String> = Vec::new();
     for dir in crate::state::links::Links::load(t.home).folders_of(&t.project.name) {
-        let (subjects, _) = crate::code::git::since(std::path::Path::new(&dir), now() - 14 * 86_400);
+        let (subjects, _) = crate::code::git::since(std::path::Path::new(&dir), since);
         commits.extend(subjects.into_iter().take(30));
     }
+    commits
+}
+
+/// Open steps that the handoffs and the commits since show as done. Only
+/// the steps they name are asked about (nothing names it: nothing new to
+/// judge it on); each is asked whether it was finished and whether it was
+/// put off or taken back after, code joins the two; and it is ticked only
+/// when two looks on different days agree.
+fn steps_left_open(t: &Tend) -> Result<bool> {
+    let note = Note::parse(&crate::project::files::read_text(&t.project.note_file(plan::FILE)).unwrap_or_default());
+    let handoffs = agents_handoffs(&note, 8);
+    if handoffs.is_empty() {
+        return Ok(true);
+    }
+    let commits = commit_subjects(t, now() - 14 * 86_400);
     // what can name a step as done: the handoffs and the commits, not the goal
     let evidence = format!(
         "{}
@@ -566,27 +571,54 @@ fn steps_left_open(t: &Tend) -> Result<bool> {
 "
         )
     );
+    let named: Vec<String> =
+        plan::steps(&note).into_iter().filter(|s| s.open() && names(&s.text, &evidence)).map(|s| s.text).collect();
+    if named.is_empty() {
+        t.state.set("decide:next", "")?;
+        return Ok(true);
+    }
     let goal = plan::goal(&note);
     let mut input = format!(
-        "The project's goal: {goal}\n\nHandoffs of the project's conversations, newest first:\n{}",
-        handoffs.join("\n\n")
+        "The project's goal: {goal}
+
+Handoffs of the project's conversations, newest first:
+{}",
+        handoffs.join(
+            "
+
+"
+        )
     );
     if !commits.is_empty() {
-        input.push_str(&format!("\n\nCommits of the last two weeks, newest first:\n{}", commits.join("\n")));
+        input.push_str(&format!(
+            "
+
+Commits of the last two weeks, newest first:
+{}",
+            commits.join(
+                "
+"
+            )
+        ));
     }
     let mut next: Option<(String, f64)> = None;
-    for chunk in open.chunks(40) {
+    for chunk in named.chunks(25) {
         let mut qs: Vec<_> = chunk.iter().enumerate().map(|(i, s)| q::step_done(&format!("s{i}"), s)).collect();
+        qs.extend(chunk.iter().enumerate().map(|(i, s)| q::step_reversed(&format!("r{i}"), s)));
         qs.extend(chunk.iter().enumerate().map(|(i, s)| q::next_step(&format!("n{i}"), s)));
         let Ok(a) = t.ask(&input, &qs) else { return Ok(false) };
         for (i, s) in chunk.iter().enumerate() {
-            let done = a.get(&format!("s{i}")).map(|x| x.yes()).unwrap_or(0.0);
+            let said = a.get(&format!("s{i}")).map(|x| x.yes()).unwrap_or(0.0);
+            let reversed = a.get(&format!("r{i}")).map(|x| x.yes()).unwrap_or(0.0);
+            let done = said.min(1.0 - reversed);
             if done >= t.settings.ask {
                 let p = Proposal::new("tidy", "step_done", done, "yes", json!({"op": "close_step", "text": s}))
                     .on(&input, &qs[i])
-                    .evidence(names(s, &evidence))
+                    .evidence(true)
+                    .because("named in the handoffs or commits since")
                     .check(&input, q::step_left("left", s), true)
-                    .again();
+                    .again()
+                    .patient();
                 if t.propose(p) == Outcome::Later && t.trouble.get().is_some() {
                     return Ok(false);
                 }
@@ -618,8 +650,10 @@ fn archive(t: &Tend, rel: &str, body: &str, why: &str) -> Result<bool> {
         let p = Proposal::new("tidy", "still_of_use", 1.0 - x.yes(), "no", action)
             .on(&input, &use_q)
             .evidence(true) // marked outdated, or unread for months: found by code
+            .because(why)
             .check(&input, q::is_over("over"), false)
-            .again();
+            .again()
+            .patient();
         if t.propose(p) == Outcome::Later && t.trouble.get().is_some() {
             return Ok(false);
         }
@@ -653,7 +687,8 @@ fn over(t: &Tend) -> Result<bool> {
 fn unread(t: &Tend) -> Result<bool> {
     const DAYS: i64 = 90;
     let since = now() - DAYS * 86_400;
-    let watched: Option<i64> = t.state.conn().query_row("SELECT MIN(at) FROM shown", [], |r| r.get(0)).ok().flatten();
+    let watched: Option<i64> =
+        t.state.conn().query_row("SELECT MIN(full_at) FROM shown", [], |r| r.get(0)).ok().flatten();
     if watched.is_none_or(|w| w > since) {
         return Ok(true);
     }
@@ -672,8 +707,12 @@ fn unread(t: &Tend) -> Result<bool> {
         {
             continue;
         }
-        let last: Option<i64> =
-            t.state.conn().query_row("SELECT MAX(at) FROM shown WHERE ref = ?1", [&n.id], |r| r.get(0)).ok().flatten();
+        let last: Option<i64> = t
+            .state
+            .conn()
+            .query_row("SELECT MAX(full_at) FROM shown WHERE ref = ?1", [&n.id], |r| r.get(0))
+            .ok()
+            .flatten();
         if last.is_some_and(|l| l >= since) {
             continue;
         }
@@ -681,7 +720,10 @@ fn unread(t: &Tend) -> Result<bool> {
         if !archive(t, &n.path, &body, &format!("not read in {DAYS} days, nor changed"))? {
             return Ok(false);
         }
-        t.state.set(&format!("decide:unread:{}", n.id), &now().to_string())?;
+        // waiting for its second look: looked at again tomorrow
+        if !waiting(t, &format!("archive|{}", n.path)) {
+            t.state.set(&format!("decide:unread:{}", n.id), &now().to_string())?;
+        }
         done += 1;
     }
     Ok(true)
@@ -776,7 +818,10 @@ fn old_decisions(t: &Tend) -> Result<bool> {
                 break;
             }
         }
-        t.state.set(&key, &now().to_string())?;
+        // a replacement waiting for its second look: compared again tomorrow
+        if !waiting(t, &format!("retire|{id}|")) {
+            t.state.set(&key, &now().to_string())?;
+        }
         done += 1;
     }
     Ok(true)
@@ -912,4 +957,240 @@ pub fn skill_lines(state: &crate::state::State) -> Vec<String> {
         .into_iter()
         .take(2)
         .collect()
+}
+
+/// The next day: what the mode ticked off by itself is looked at again
+/// with the handoffs since; a step that now looks not done is asked about
+/// (open it again?). pg does not take back its own action by itself (d107).
+fn audit(t: &Tend) -> Result<bool> {
+    let now = now();
+    let done: Vec<(String, String)> = store::with_status(&t.state, "applied", now - 3 * 86_400)
+        .into_iter()
+        .filter(|(fp, _, at)| fp.starts_with("close_step|") && now - at >= super::gate::again_after())
+        .filter(|(fp, _, _)| t.state.get(&format!("decide:audited:{fp}")).is_none())
+        .map(|(fp, action, _)| {
+            let a: Value = serde_json::from_str(&action).unwrap_or_default();
+            (fp, a["text"].as_str().unwrap_or("").to_string())
+        })
+        .filter(|(_, s)| !s.is_empty())
+        .take(10)
+        .collect();
+    if done.is_empty() {
+        return Ok(true);
+    }
+    let note = Note::parse(&crate::project::files::read_text(&t.project.note_file(plan::FILE)).unwrap_or_default());
+    let handoffs = agents_handoffs(&note, 8);
+    let commits = commit_subjects(t, now - 14 * 86_400);
+    let input = format!(
+        "Handoffs of the project's conversations, newest first:\n{}\n\nCommits of the last two weeks:\n{}",
+        handoffs.join("\n\n"),
+        commits.join("\n")
+    );
+    let mut qs = Vec::new();
+    for (i, (_, s)) in done.iter().enumerate() {
+        qs.push(q::step_done(&format!("s{i}"), s));
+        qs.push(q::step_reversed(&format!("r{i}"), s));
+    }
+    let Ok(a) = t.ask(&input, &qs) else { return Ok(false) };
+    for (i, (fp, s)) in done.iter().enumerate() {
+        let said = a.get(&format!("s{i}")).map(|x| x.yes()).unwrap_or(1.0);
+        let reversed = a.get(&format!("r{i}")).map(|x| x.yes()).unwrap_or(0.0);
+        let not_done = (1.0 - said).max(reversed);
+        if not_done >= t.settings.act {
+            let action = json!({"op": "reopen_step", "text": s, "reason": "pg ticked it off; the work since says it is not done"});
+            // asked, never done by itself: no evidence counts for undoing its own action
+            let p = Proposal::new("tidy", "audit", not_done, "not done", action)
+                .on(&input, &qs[2 * i])
+                .evidence(false)
+                .because("the handoffs since say otherwise")
+                .again();
+            t.propose(p);
+        }
+        t.state.set(&format!("decide:audited:{fp}"), &now.to_string())?;
+    }
+    Ok(true)
+}
+
+/// Once a week: the newest labelled answers (what the user kept, took back,
+/// said yes or no to) asked of the model again. Agreeing with fewer than
+/// seven in ten: the mode only asks until the next test passes, and the
+/// brief says why (a model changed or broken behind the same name).
+fn self_test(t: &Tend) -> Result<bool> {
+    let now = now();
+    let last = t.state.get("decide:tested").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    if now - last < 7 * 86_400 && std::env::var_os("PARAGMA_TEST_NOW").is_none() {
+        return Ok(true);
+    }
+    let labels = store::recent_labels(&t.state, 20);
+    if labels.len() < 10 {
+        t.state.set("decide:tested", &now.to_string())?;
+        return Ok(true);
+    }
+    let mut agree = 0;
+    for (q, input, answer, right) in &labels {
+        let question = super::provider::Question {
+            key: "q".into(),
+            kind: if q["type"] == "choice" { "choice" } else { "noul" },
+            instructions: q["instructions"].as_str().unwrap_or("").to_string(),
+            criteria: q["criteria"]
+                .as_object()
+                .map(|c| c.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect())
+                .unwrap_or_default(),
+        };
+        let Ok(a) = t.ask(input, &[question]) else { return Ok(false) };
+        let p = match a.get("q") {
+            Some(super::provider::Answer::Yes(y)) => {
+                if answer == "no" {
+                    1.0 - y
+                } else {
+                    *y
+                }
+            }
+            Some(super::provider::Answer::Choice { all, .. }) => {
+                all.iter().find(|(k, _)| k == answer).map_or(0.0, |(_, p)| *p)
+            }
+            None => 0.0,
+        };
+        if (p >= t.settings.act) == *right {
+            agree += 1;
+        }
+    }
+    let rate = agree as f64 / labels.len() as f64;
+    let said = format!("{:.0}% of {}", rate * 100.0, labels.len());
+    t.state.set(super::gate::TEST, &if rate < 0.7 { format!("fail {said}") } else { format!("ok {said}") })?;
+    t.note("tidy", "self_test", rate, "agreed", &said, if rate < 0.7 { "failed" } else { "passed" });
+    t.state.set("decide:tested", &now.to_string())?;
+    Ok(true)
+}
+
+/// New commits of the linked code since the last look: kept, and tied to
+/// the notes, decisions and steps they touch (text copied, never written):
+/// code finds the candidates (a step the subject names, what search finds
+/// for the subject and the files), the model says which the commit is
+/// about. Optionally a line each in the project's changes.log.
+pub fn commits(t: &Tend) -> Result<bool> {
+    let now = now();
+    let since = t.state.get("decide:commits").and_then(|v| v.parse::<i64>().ok()).unwrap_or(now - 7 * 86_400);
+    let mut found: Vec<(String, i64, String, Vec<String>, String)> = Vec::new();
+    for dir in crate::state::links::Links::load(t.home).folders_of(&t.project.name) {
+        let out = std::process::Command::new("git")
+            .args([
+                "-C",
+                &dir,
+                "log",
+                &format!("--since=@{since}"),
+                "--format=%x00%H%x1f%ct%x1f%s",
+                "--name-only",
+                "-n",
+                "40",
+            ])
+            .output();
+        let Ok(o) = out else { continue };
+        for c in String::from_utf8_lossy(&o.stdout).split('\0').filter(|c| !c.trim().is_empty()) {
+            let mut lines = c.lines();
+            let head = lines.next().unwrap_or("");
+            let parts: Vec<&str> = head.split('\u{1f}').collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            let files: Vec<String> = lines.map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+            found.push((
+                parts[0].to_string(),
+                parts[1].parse().unwrap_or(now),
+                parts[2].to_string(),
+                files,
+                dir.clone(),
+            ));
+        }
+    }
+    let index = Index::open(t.project)?;
+    let note = Note::parse(&crate::project::files::read_text(&t.project.note_file(plan::FILE)).unwrap_or_default());
+    let steps = plan::steps(&note);
+    let mut asked = 0;
+    for (hash, at, subject, files, dir) in found.iter().rev() {
+        if !store::add_commit(&t.state, hash, *at, subject, dir)? {
+            continue; // seen before
+        }
+        // the candidates: (reference, what it says)
+        let mut items: Vec<(String, String)> = steps
+            .iter()
+            .filter(|s| !s.dropped && names(&s.text, subject))
+            .take(3)
+            .map(|s| (format!("step:{}", s.text), s.text.clone()))
+            .collect();
+        let stems: Vec<String> = files
+            .iter()
+            .filter_map(|f| f.rsplit('/').next().and_then(|n| n.split('.').next()).map(str::to_string))
+            .filter(|s| s.chars().count() >= 3)
+            .take(6)
+            .collect();
+        for query in [subject.clone(), stems.join(" ")] {
+            if query.trim().is_empty() {
+                continue;
+            }
+            for h in crate::search::find(&index, &query)?.into_iter().take(4) {
+                if matches!(h.kind, Kind::Note | Kind::Decision | Kind::Rule)
+                    && !crate::project::skills::is_skill(t.project, &h.path)
+                    && !items.iter().any(|(r, _)| *r == h.id)
+                    && items.len() < 6
+                {
+                    items.push((h.id.clone(), one_line(&h.text, 600)));
+                }
+            }
+        }
+        let mut linked: Vec<String> = Vec::new();
+        if !items.is_empty() && asked < 20 {
+            let input = format!(
+                "Commit {}: {subject}\nFiles: {}\n\n{}",
+                &hash[..hash.len().min(8)],
+                files.iter().take(20).cloned().collect::<Vec<_>>().join(", "),
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, x))| format!("Item {}: {x}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            let qs: Vec<_> = (1..=items.len()).map(|i| q::commit_about(&format!("c{i}"), i)).collect();
+            let Ok(a) = t.ask(&input, &qs) else { return Ok(false) };
+            asked += 1;
+            for (i, (reference, _)) in items.iter().enumerate() {
+                if a.get(&format!("c{}", i + 1)).is_some_and(|x| x.yes() >= t.settings.act) {
+                    store::link(&t.state, hash, reference)?;
+                    linked.push(reference.strip_prefix("step:").map_or(reference.clone(), |s| one_line(s, 40)));
+                }
+            }
+        }
+        if t.settings.commits_file {
+            let line = format!(
+                "{} {} {}{}\n",
+                crate::output::date(*at),
+                &hash[..hash.len().min(8)],
+                subject,
+                if linked.is_empty() { String::new() } else { format!(" -> {}", linked.join(", ")) }
+            );
+            use std::io::Write;
+            if let Ok(mut f) =
+                std::fs::OpenOptions::new().create(true).append(true).open(t.project.dir.join("changes.log"))
+            {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+    }
+    t.state.set("decide:commits", &now.to_string())?;
+    Ok(true)
+}
+
+/// Whether an action (by its fingerprint, or the start of one) waits for
+/// its second look on another day.
+fn waiting(t: &Tend, fp: &str) -> bool {
+    t.state
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM decide_ledger WHERE status = 'pending' AND substr(fp, 1, length(?1)) = ?1",
+            [fp],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0
 }

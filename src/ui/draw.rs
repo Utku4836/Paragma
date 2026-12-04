@@ -963,6 +963,18 @@ fn draw_setup(f: &mut Frame, app: &mut App, area: Rect) {
                 ),
                 Span::styled("   Enter: off, dry, on", theme::faint()),
             ]),
+            SetupRow::AutoLayered { on } => Line::from(vec![
+                Span::styled(format!("  {:<28}", "  Layered orchestration"), bold),
+                Span::styled(
+                    if *on {
+                        "on: the jobs propose, an action reviewer approves before anything changes"
+                    } else {
+                        "off: one decision model decides and acts"
+                    },
+                    if *on { theme::accent() } else { theme::dim() },
+                ),
+                Span::styled("   Enter: on, off", theme::faint()),
+            ]),
             SetupRow::AutoKey { set, provider } => Line::from(vec![
                 Span::styled(format!("  {:<28}", format!("Key ({provider})")), bold),
                 Span::styled(if *set { "set (never shown)" } else { "none: Enter to give it" }, theme::dim()),

@@ -16,7 +16,7 @@
 //! is kept, in the user's words; a request done at once is not a step.
 
 use super::gate::{Proposal, names};
-use super::{Outcome, Tend, questions as q};
+use super::{Tend, questions as q};
 use crate::index::Index;
 use crate::note::Kind;
 use crate::output::{now, one_line};
@@ -291,7 +291,52 @@ pub fn sentences(text: &str) -> Vec<String> {
             out.push(s);
         }
     }
-    out.truncate(SENTENCES);
+    // long ones with few full stops (how many write): cut at their joints too
+    let mut parts: Vec<String> = out.iter().flat_map(|s| clauses(s)).collect();
+    parts.truncate(SENTENCES);
+    parts
+}
+
+/// Words that join two thoughts: a long sentence is cut before them.
+const JOINERS: &[&str] =
+    &["birde", "ayrıca", "sonrasında", "ama", "fakat", "ancak", "also", "but", "however", "besides", "plus"];
+
+/// A long sentence cut at its joints: after a comma, before a joining word
+/// ("birde", "also", "but"), never inside quotes or code, each part at least
+/// three words. A short one stays whole.
+pub fn clauses(sentence: &str) -> Vec<String> {
+    let words: Vec<&str> = sentence.split_whitespace().collect();
+    if words.len() <= 12 {
+        return vec![sentence.to_string()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+    let mut quoted = false;
+    for (i, w) in words.iter().enumerate() {
+        let bare = w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        let rest = words.len() - i;
+        let joiner =
+            JOINERS.contains(&bare.as_str()) || (bare == "bir" && words.get(i + 1).is_some_and(|n| *n == "de"));
+        if !quoted && joiner && cur.len() >= 3 && rest >= 3 {
+            out.push(cur.join(" "));
+            cur.clear();
+        }
+        cur.push(w);
+        quoted ^= (w.matches('"').count() + w.matches('`').count()) % 2 == 1;
+        if !quoted && w.ends_with(',') && cur.len() >= 4 && rest > 3 {
+            out.push(cur.join(" ").trim_end_matches(',').to_string());
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        if cur.len() < 3 && !out.is_empty() {
+            let last = out.last_mut().expect("not empty");
+            last.push(' ');
+            last.push_str(&cur.join(" "));
+        } else {
+            out.push(cur.join(" "));
+        }
+    }
     out
 }
 
@@ -347,7 +392,19 @@ fn listen_to(t: &Tend, conv: &str, path: &Path, visiting: bool) -> Result<()> {
         return Ok(());
     }
     let text = String::from_utf8_lossy(&buf[start..end]).to_string();
-    let new = messages_at(&text);
+    let all = messages_at(&text);
+    // the user's last words wait for the agent's turn, so what the agent
+    // records in it is seen first; not once the conversation is quiet
+    // (more was written after this read: they are not the last words)
+    let quiet = full || modified(path) < now() - 3600;
+    let (new, held) = match all.iter().rposition(|(m, _)| !m.user) {
+        _ if quiet => (all, false),
+        Some(k) => {
+            let held = k + 1 < all.len();
+            (all[..=k].to_vec(), held)
+        }
+        None => (Vec::new(), !all.is_empty()),
+    };
     let ctx_key = format!("decide:talkctx:{}", path.to_string_lossy());
     let mut context: Vec<Message> = t
         .state
@@ -389,8 +446,70 @@ fn listen_to(t: &Tend, conv: &str, path: &Path, visiting: bool) -> Result<()> {
         t.state.set(&cursor_key, &(from + (start + new[j - 1].1) as u64).to_string())?;
         i = j;
     }
-    t.state.set(&cursor_key, &(from + end as u64).to_string())?;
+    let read_to = match new.last() {
+        _ if !held => end,
+        Some((_, at)) => start + at,
+        None => start,
+    };
+    t.state.set(&cursor_key, &(from + read_to as u64).to_string())?;
     Ok(())
+}
+
+/// What a record says: a decision's Decision section, a rule's line.
+fn record_text(project: &Project, index: &Index, id: &str) -> Option<String> {
+    let row = index.note_by_ref(id).ok()??;
+    let text = crate::project::files::read_text(&project.note_file(&row.path)).ok()?;
+    if row.path == crate::record::RULES_FILE {
+        return crate::note::Note::parse(&text)
+            .body
+            .lines()
+            .filter_map(crate::note::rule_line)
+            .find(|(r, _)| *r == id)
+            .map(|(_, t)| t.to_string());
+    }
+    Some(crate::record::plain(Kind::Decision, &crate::note::Note::parse(&text).body))
+}
+
+/// Whether the agent already recorded the user's words in this
+/// conversation (in any language, in other words): its records of the
+/// last hours, asked of the model against the words.
+fn agent_recorded(t: &Tend, conv: &str, index: &Index, kind: Kind, words: &str) -> Result<bool> {
+    let since = now() - 12 * 3600;
+    let mut ids: Vec<String> = Vec::new();
+    for e in t.state.journal(since).unwrap_or_default() {
+        if e.conversation != conv {
+            continue;
+        }
+        if let crate::state::journal::Did::Write { kind: k, id, .. } = e.did
+            && k == kind.as_str()
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    let records: Vec<(String, String)> =
+        ids.into_iter().rev().take(6).filter_map(|id| record_text(t.project, index, &id).map(|x| (id, x))).collect();
+    if records.is_empty() {
+        return Ok(false);
+    }
+    let input = format!(
+        "The user's words:
+{words}
+
+{}",
+        records
+            .iter()
+            .enumerate()
+            .map(|(i, (id, x))| format!("Record {} ({id}): {x}", i + 1))
+            .collect::<Vec<_>>()
+            .join(
+                "
+"
+            )
+    );
+    let qs: Vec<_> = (1..=records.len()).map(|i| q::same_as(&format!("r{i}"), i)).collect();
+    let Ok(a) = t.ask(&input, &qs) else { return Ok(false) };
+    Ok((1..=records.len()).any(|i| a.get(&format!("r{i}")).is_some_and(|x| x.yes() >= t.settings.act)))
 }
 
 /// One user message's parts judged: the whole message, or its sentences.
@@ -463,7 +582,13 @@ fn hear(t: &Tend, conv: &str, context: &[Message], new: &[Message], about: Optio
         let note = crate::note::Note::parse(
             &crate::project::files::read_text(&t.project.note_file(plan::FILE)).unwrap_or_default(),
         );
-        plan::steps(&note).into_iter().filter(|s| s.open()).rev().take(15).map(|s| s.text).collect()
+        // only the steps this stretch names: nothing new is said of the others
+        plan::steps(&note)
+            .into_iter()
+            .filter(|s| s.open() && names(&s.text, &worked))
+            .take(15)
+            .map(|s| s.text)
+            .collect()
     };
     let step_qs: Vec<_> = steps.iter().enumerate().map(|(j, s)| q::step_done(&format!("s{j}"), s)).collect();
     qs.extend(step_qs.iter().cloned());
@@ -564,6 +689,11 @@ fn record(
         // a request done now, a question, small talk: nothing to keep
         _ => return Ok(()),
     };
+    // the agent recorded it in this conversation already (maybe in English)
+    if k != Kind::Note && agent_recorded(t, conv, index, k, text)? {
+        t.note("listen", "message_kind", sure, kind, "the agent's record", "known");
+        return Ok(());
+    }
     // already in memory in other words
     if k != Kind::Note
         && let Some((piece, sim)) = crate::record::near(index, k, text, 1)?.into_iter().next()
@@ -572,14 +702,11 @@ fn record(
         t.note("listen", "message_kind", sure, kind, &piece.id, "known");
         return Ok(());
     }
-    let p = Proposal::new("listen", "message_kind", sure, kind, action.clone()).conversation(conv).on(input, question);
-    if t.propose(p) == Outcome::Done {
-        let _ = crate::cli::look::say_later(
-            &t.state,
-            conv,
-            &format!("pg {} from the user's words (pg undo takes it back)", super::act::describe(&action)),
-        );
-    }
+    let p = Proposal::new("listen", "message_kind", sure, kind, action.clone())
+        .conversation(conv)
+        .on(input, question)
+        .say(&format!("pg {} from the user's words (pg undo takes it back)", super::act::describe(&action)));
+    t.propose(p);
     Ok(())
 }
 

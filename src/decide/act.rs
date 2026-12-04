@@ -60,6 +60,7 @@ pub fn describe(a: &Value) -> String {
         "move" => format!("moved {} to {}", s("rel").trim_end_matches(".md"), s("to").trim_end_matches(".md")),
         "archive" => format!("archived {} ({})", s("rel").trim_end_matches(".md"), s("reason")),
         "close_step" => format!("ticked off the step \"{}\"", one_line(&s("text"), 70)),
+        "reopen_step" => format!("opened the step \"{}\" again ({})", one_line(&s("text"), 70), s("reason")),
         "mark" => format!("marked {} {}: {}", s("rel").trim_end_matches(".md"), s("key"), s("value")),
         "over" => format!("marked {} as over ({})", s("id"), s("reason")),
         other => other.to_string(),
@@ -84,6 +85,7 @@ pub fn fingerprint(a: &Value) -> String {
         "move" => format!("move|{}|{}", s("rel"), folder(&s("to"))),
         "archive" => format!("archive|{}", s("rel")),
         "close_step" => format!("close_step|{}", norm(&s("text"))),
+        "reopen_step" => format!("reopen_step|{}", norm(&s("text"))),
         "mark" => format!("mark|{}|{}", s("rel"), s("key")),
         "over" => format!("over|{}", s("id")),
         other => format!("{other}|{a}"),
@@ -95,7 +97,7 @@ pub fn fingerprint(a: &Value) -> String {
 pub fn target(a: &Value) -> String {
     let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
     match s("op").as_str() {
-        "close_step" | "record_step" => format!("step|{}", norm(&s("text"))),
+        "close_step" | "record_step" | "reopen_step" => format!("step|{}", norm(&s("text"))),
         "retire" => format!("record|{}", s("old")),
         "over" => format!("record|{}", s("id")),
         "archive" | "move" | "mark" | "record_note" => format!("note|{}", s("rel")),
@@ -122,6 +124,9 @@ pub fn applicable(project: &Project, a: &Value) -> std::result::Result<(), Strin
     let step_pending = |text: &str| plan::steps(&plan()).iter().any(|st| st.pending() && st.text == text.trim());
     match op.as_str() {
         "close_step" if !step_pending(&s("text")) => Err("the step is no longer open".into()),
+        "reopen_step" if !plan::steps(&plan()).iter().any(|st| st.done && st.text == s("text").trim()) => {
+            Err("the step is not ticked".into())
+        }
         "record_step" if step_pending(&s("text")) => Err("the step is in the plan already".into()),
         "retire" if !in_force(&s("old")) => Err(format!("{} is no longer in force", s("old"))),
         "retire" if !in_force(&s("new")) => Err(format!("{} is not in force", s("new"))),
@@ -239,6 +244,17 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
             crate::cli::mv::move_note(project, &rel, &to)?;
             in_archive(project, &to, |n| n.body = format!("{line}\n\n{}", n.body.trim_start()))?;
             json!({"op": "archive", "from": to, "to": rel})
+        }
+        "reopen_step" => {
+            let text = s("text");
+            let (_, n) = update_note(project, plan::FILE, |n, _, _| {
+                let i = plan::steps(n).iter().position(|st| st.done && st.text == text);
+                Ok(i.and_then(|i| plan::reopen_number(n, i + 1)))
+            })?;
+            if n.is_none() {
+                bail!("no such ticked step");
+            }
+            json!({"op": "reopen_step", "text": text})
         }
         "close_step" => {
             let text = s("text");
@@ -376,6 +392,15 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
                 Ok(())
             })?;
             format!("{id} is in force again")
+        }
+        "reopen_step" => {
+            let text = s("text");
+            let (_, closed) = update_note(project, plan::FILE, |n, _, _| Ok(plan::close_step(n, &text)))?;
+            if closed {
+                format!("the step \"{}\" is ticked again", one_line(&text, 60))
+            } else {
+                "that step was not open".into()
+            }
         }
         "close_step" => {
             let text = s("text");

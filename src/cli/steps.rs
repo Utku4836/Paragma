@@ -66,6 +66,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         let reopen = numbers(&a.reopen, "--reopen")?;
         let done = numbers(&a.done, "--done")?;
         let mut drop = numbers(&a.drop, "--drop")?;
+        // what the steps were: an agent's ticks teach the autonomous mode
+        let before = plan::steps(
+            &files::read_text(&project.note_file(plan::FILE)).map(|t| crate::note::Note::parse(&t)).unwrap_or_default(),
+        );
         let (_, said) = update_note(project, plan::FILE, |n, exists, _| {
             if !exists {
                 n.props.set_text("type", Kind::Project.as_str());
@@ -125,6 +129,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             }
             Ok(said)
         })?;
+        crate::decide::observe_plan(project, &before);
         for l in said {
             println!("{l}");
         }

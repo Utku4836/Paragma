@@ -283,6 +283,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             if tokens > 0 { format!(", {tokens} tokens sent") } else { String::new() },
             state.get("decide:trouble").filter(|t| !t.is_empty()).map(|t| format!("; {t}")).unwrap_or_default()
         );
+        for line in crate::decide::repair(project, &state) {
+            println!("autonomous mode: {line}");
+        }
     }
     // a link to a folder that is gone: the code map shows nothing of it
     let links = crate::state::links::Links::load(&cx.home);

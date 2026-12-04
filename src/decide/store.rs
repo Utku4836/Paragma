@@ -32,8 +32,20 @@ pub fn ensure(state: &State) -> Result<()> {
              status TEXT NOT NULL, by TEXT NOT NULL DEFAULT 'model', sure REAL NOT NULL DEFAULT 0,
              seen TEXT NOT NULL DEFAULT '', ask INTEGER, target TEXT NOT NULL DEFAULT '',
              action TEXT NOT NULL DEFAULT '', input TEXT NOT NULL DEFAULT '',
-             instructions TEXT NOT NULL DEFAULT '');",
+             instructions TEXT NOT NULL DEFAULT '');
+         CREATE TABLE IF NOT EXISTS decide_work(
+             fp TEXT NOT NULL, at INTEGER NOT NULL, question TEXT NOT NULL, sure REAL NOT NULL,
+             right INTEGER NOT NULL, PRIMARY KEY(fp, at));
+         CREATE TABLE IF NOT EXISTS decide_commits(
+             hash TEXT PRIMARY KEY, at INTEGER NOT NULL, subject TEXT NOT NULL, folder TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS decide_links(
+             hash TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY(hash, ref));",
     )?;
+    // 0.7.3: why an action was staged, and the reviewer's (or the second
+    // check's) answer; added to a 0.7.2 table where missing
+    for col in ["reason TEXT NOT NULL DEFAULT ''", "second REAL NOT NULL DEFAULT -1"] {
+        let _ = state.conn().execute(&format!("ALTER TABLE decide_ledger ADD COLUMN {col}"), []);
+    }
     Ok(())
 }
 
@@ -175,6 +187,13 @@ pub fn ask(state: &State, conversation: &str, text: &str, action: &serde_json::V
     let there: Option<i64> =
         state.conn().query_row("SELECT id FROM decide_asks WHERE text = ?1", [text], |r| r.get(0)).optional()?;
     if let Some(id) = there {
+        // asked again after it expired or went moot: open again, with the
+        // action as it is now (else it would stay closed, and unseen)
+        state.conn().execute(
+            "UPDATE decide_asks SET status = 'open', at = ?2, action = ?3, conversation = ?4
+             WHERE id = ?1 AND status IN ('expired', 'moot')",
+            params![id, now(), action.to_string(), conversation],
+        )?;
         return Ok(id);
     }
     state.conn().execute(
@@ -258,6 +277,11 @@ pub struct Verdict {
     /// The input and the question, kept for the labels (tests of the model).
     pub input: String,
     pub instructions: String,
+    /// Why, as code put it together (the evidence, the answers, the line).
+    pub reason: String,
+    /// The reviewer's or the second check's answer (-1: none).
+    pub second: f64,
+    pub at: i64,
 }
 
 pub fn verdict(state: &State, fp: &str) -> Option<Verdict> {
@@ -265,7 +289,7 @@ pub fn verdict(state: &State, fp: &str) -> Option<Verdict> {
     state
         .conn()
         .query_row(
-            "SELECT fp, job, question, status, by, sure, seen, ask, target, action FROM decide_ledger WHERE fp = ?1",
+            "SELECT fp, job, question, status, by, sure, seen, ask, target, action, at, reason, second FROM decide_ledger WHERE fp = ?1",
             [fp],
             |r| {
                 Ok(Verdict {
@@ -279,6 +303,9 @@ pub fn verdict(state: &State, fp: &str) -> Option<Verdict> {
                     ask: r.get(7)?,
                     target: r.get(8)?,
                     action: r.get(9)?,
+                    at: r.get(10)?,
+                    reason: r.get(11)?,
+                    second: r.get(12)?,
                     ..Default::default()
                 })
             },
@@ -295,12 +322,13 @@ pub fn set_verdict(state: &State, v: &Verdict) -> Result<()> {
     let keep = matches!(v.status.as_str(), "applying" | "applied" | "asked");
     let cut = |s: &str, n: usize| s.chars().take(n).collect::<String>();
     state.conn().execute(
-        "INSERT INTO decide_ledger(fp, at, job, question, status, by, sure, seen, ask, target, action, input, instructions)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+        "INSERT INTO decide_ledger(fp, at, job, question, status, by, sure, seen, ask, target, action, input, instructions, reason, second)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(fp) DO UPDATE SET at = ?2, job = ?3, question = ?4, status = ?5, by = ?6, sure = ?7, seen = ?8,
            ask = ?9, target = ?10, action = ?11,
            input = CASE WHEN ?12 = '' THEN input ELSE ?12 END,
-           instructions = CASE WHEN ?13 = '' THEN instructions ELSE ?13 END",
+           instructions = CASE WHEN ?13 = '' THEN instructions ELSE ?13 END,
+           reason = ?14, second = ?15",
         params![
             v.fp,
             now(),
@@ -315,6 +343,8 @@ pub fn set_verdict(state: &State, v: &Verdict) -> Result<()> {
             v.action,
             if keep { cut(&v.input, 12_000) } else { String::new() },
             if keep { v.instructions.clone() } else { String::new() },
+            v.reason,
+            v.second,
         ],
     )?;
     Ok(())
@@ -372,7 +402,7 @@ pub fn labels(state: &State, question: &str, since: i64) -> Labels {
         applied: q("by = 'model' AND status IN ('applied', 'undone')"),
         undone: q("by = 'model' AND status = 'undone'"),
         yes: q("by = 'answer' AND status IN ('applied', 'undone') AND sure >= 0.8"),
-        no: q("status = 'refused' AND sure >= 0.8"),
+        no: q("status = 'refused' AND by = 'answer' AND sure >= 0.8"),
     }
 }
 
@@ -444,6 +474,35 @@ pub fn accuracy(state: &State, since: i64) -> Vec<(String, i64, i64, i64, i64, i
         .unwrap_or_default()
 }
 
+/// The newest labels with what they were judged on (the weekly test):
+/// (question as sent, input, the answer pg acted on, whether it was right).
+pub fn recent_labels(state: &State, n: usize) -> Vec<(serde_json::Value, String, String, bool)> {
+    if ensure(state).is_err() {
+        return Vec::new();
+    }
+    let Ok(mut st) = state.conn().prepare(
+        "SELECT instructions, input, action, status FROM decide_ledger
+         WHERE input != '' AND instructions != '' AND by IN ('model', 'answer') AND status IN ('applied', 'undone', 'refused')
+         ORDER BY at DESC LIMIT ?1",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map([n as i64], |r| {
+        let q: String = r.get(0)?;
+        let action: String = r.get(2)?;
+        let status: String = r.get(3)?;
+        let action: serde_json::Value = serde_json::from_str(&action).unwrap_or_default();
+        Ok((
+            serde_json::from_str(&q).unwrap_or_default(),
+            r.get::<_, String>(1)?,
+            action["answer"].as_str().unwrap_or("yes").to_string(),
+            status == "applied",
+        ))
+    })
+    .map(|r| r.flatten().collect())
+    .unwrap_or_default()
+}
+
 /// The labelled answers, for measuring a model or a question again
 /// (bench/decide): the question, the input, and what was right.
 pub fn label_rows(state: &State) -> Vec<serde_json::Value> {
@@ -471,4 +530,73 @@ pub fn label_rows(state: &State) -> Vec<serde_json::Value> {
     })
     .map(|r| r.flatten().collect())
     .unwrap_or_default()
+}
+
+/// A label from an agent's own work (a step ticked, a decision superseded
+/// by hand): what pg's verdict on the same action was, and whether it was
+/// right. No one was asked.
+pub fn work_label(state: &State, fp: &str, question: &str, sure: f64, right: bool) -> Result<()> {
+    ensure(state)?;
+    state.conn().execute(
+        "INSERT OR REPLACE INTO decide_work(fp, at, question, sure, right) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![fp, now(), question, sure, right as i64],
+    )?;
+    Ok(())
+}
+
+/// Every label of a kind of question since a time: (how sure the model
+/// was, whether acting would have been right). From what it did and what
+/// was taken back, the answers given with a reason, and the agents' work.
+pub fn samples(state: &State, question: &str, since: i64) -> Vec<(f64, bool)> {
+    if ensure(state).is_err() {
+        return Vec::new();
+    }
+    let mut out: Vec<(f64, bool)> = Vec::new();
+    let mut take = |sql: &str| {
+        if let Ok(mut st) = state.conn().prepare(sql) {
+            out.extend(
+                st.query_map(params![question, since], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, i64>(1)? != 0)))
+                    .map(|r| r.flatten().collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            );
+        }
+    };
+    take(
+        "SELECT sure, status = 'applied' FROM decide_ledger
+         WHERE question = ?1 AND at >= ?2 AND by IN ('model', 'answer') AND status IN ('applied', 'undone', 'refused')",
+    );
+    take("SELECT sure, right FROM decide_work WHERE question = ?1 AND at >= ?2");
+    out
+}
+
+/// A commit of the linked code, seen once.
+pub fn add_commit(state: &State, hash: &str, at: i64, subject: &str, folder: &str) -> Result<bool> {
+    ensure(state)?;
+    let n = state.conn().execute(
+        "INSERT OR IGNORE INTO decide_commits(hash, at, subject, folder) VALUES (?1, ?2, ?3, ?4)",
+        params![hash, at, subject, folder],
+    )?;
+    Ok(n > 0)
+}
+
+pub fn link(state: &State, hash: &str, reference: &str) -> Result<()> {
+    ensure(state)?;
+    state.conn().execute("INSERT OR IGNORE INTO decide_links(hash, ref) VALUES (?1, ?2)", params![hash, reference])?;
+    Ok(())
+}
+
+/// The commits tied to a record or note, newest first: (at, hash, subject).
+pub fn commits_of(state: &State, reference: &str, limit: usize) -> Vec<(i64, String, String)> {
+    if ensure(state).is_err() {
+        return Vec::new();
+    }
+    let Ok(mut st) = state.conn().prepare(
+        "SELECT c.at, c.hash, c.subject FROM decide_links l JOIN decide_commits c ON c.hash = l.hash
+         WHERE l.ref = ?1 ORDER BY c.at DESC LIMIT ?2",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![reference, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map(|r| r.flatten().collect())
+        .unwrap_or_default()
 }

@@ -46,6 +46,12 @@ pub struct Tend<'a> {
     /// The last request's trouble: Later and Key make the queue wait
     /// instead of using up a job's tries.
     pub trouble: std::cell::Cell<Option<TroubleKind>>,
+    /// Actions waiting for the action reviewer (layered orchestration).
+    staged: std::cell::RefCell<Vec<gate::Staged>>,
+    /// Actions of each kind in this run (the burst guard).
+    bursts: std::cell::RefCell<std::collections::HashMap<String, usize>>,
+    /// The steps other conversations took: (step, conversation).
+    taken: std::cell::RefCell<Option<Vec<(String, String)>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,6 +76,10 @@ pub enum Outcome {
     Moot,
     /// Not now: the second check got no answer, or the day is full.
     Later,
+    /// Waiting for a second look on another day.
+    Pending,
+    /// Waiting for the action reviewer at the end of the run.
+    Staged,
 }
 
 impl<'a> Tend<'a> {
@@ -95,6 +105,9 @@ impl<'a> Tend<'a> {
             secrets,
             touched: Default::default(),
             trouble: Default::default(),
+            staged: Default::default(),
+            bursts: Default::default(),
+            taken: Default::default(),
         }))
     }
 
@@ -148,10 +161,17 @@ impl<'a> Tend<'a> {
         }
     }
 
-    /// How sure the model must be to act on a kind of question: learnt
-    /// from the user's undos and answers of the last 60 days (gate::learnt).
-    pub fn act_for(&self, question: &str) -> f64 {
-        gate::learnt(self.settings.act, &store::labels(&self.state, question, crate::output::now() - 60 * 86_400))
+    /// How sure the model must be to act on a kind of question and action:
+    /// from what the action costs when wrong, then from the labels (how
+    /// often it was right when it said that much: gate::calibrated), else
+    /// from the undos and answers (gate::learnt).
+    pub fn act_for(&self, question: &str, op: &str) -> f64 {
+        let base = self.settings.base_line(op);
+        let now = crate::output::now();
+        let samples = store::samples(&self.state, question, now - 90 * 86_400);
+        gate::calibrated(&samples)
+            .map(|c| c.max(base - 0.05))
+            .unwrap_or_else(|| gate::learnt(base, &store::labels(&self.state, question, now - 60 * 86_400)))
     }
 
     pub fn may(&self, job: &str, source: &str) -> bool {
@@ -185,6 +205,7 @@ pub(crate) fn ask_text(a: &Value) -> String {
         "moved" => "move",
         "archived" => "archive",
         "ticked" => "tick",
+        "opened" => "open",
         other => other,
     };
     let mut t = format!("{base} {rest}");
@@ -212,9 +233,14 @@ pub fn tend(home: &Home, project: &Project) -> Result<()> {
         talk::listen(&t)?;
     }
     jobs::run_queue(&t)?;
+    if t.may("code", "code") {
+        jobs::commits(&t)?;
+    }
     if jobs::tidy_due(&t) {
         jobs::tidy(&t)?;
     }
+    // layered orchestration: what the jobs staged, approved or not
+    t.review()?;
     Ok(())
 }
 
@@ -227,10 +253,12 @@ fn paused(state: &State) -> bool {
 /// is let go (decided again only on new evidence).
 pub fn keep_asks(project: &Project, state: &State) {
     let now = crate::output::now();
+    let old: Vec<i64> =
+        store::asks_before(state, now - gate::ASK_DAYS * 86_400).into_iter().map(|(id, _)| id).collect();
     for a in store::open_asks(state) {
         let status = if act::applicable(project, &a.action).is_err() {
             "moot"
-        } else if store::asks_before(state, now - gate::ASK_DAYS * 86_400).iter().any(|(id, _)| *id == a.id) {
+        } else if old.contains(&a.id) {
             "expired"
         } else {
             continue;
@@ -322,6 +350,12 @@ pub fn brief_lines(home: &Home, project: &Project, state: &State) -> Vec<String>
             ));
         }
     }
+    if let Some(v) = state.get(gate::TEST).filter(|v| v.starts_with("fail")) {
+        out.push(format!(
+            "autonomous mode: only asks for now: the model disagreed with the user's own answers too often in its weekly test ({})",
+            v.trim_start_matches("fail").trim()
+        ));
+    }
     for (_, action, _) in store::with_status(state, "interrupted", crate::output::now() - 7 * 86_400) {
         let a: Value = serde_json::from_str(&action).unwrap_or_default();
         out.push(format!(
@@ -350,33 +384,37 @@ pub fn brief_lines(home: &Home, project: &Project, state: &State) -> Vec<String>
         }
         out.push(format!(
             "pg is not sure and asks: answer it yourself when the work shows it (a step done, which record holds), \
-             the user only when it is their choice (pg write --answer p<n> yes|no):\n{}",
+             the user only when it is their choice (pg write --answer p<n> \"yes|no: why\"):\n{}",
             shown.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n")
         ));
     }
     out
 }
 
-/// The user's (or the agent's) answer to a question pg asked.
-pub fn answer(home: &Home, project: &Project, id: i64, yes: bool) -> Result<String> {
+/// The user's (or the agent's) answer to a question pg asked. `why`: the
+/// reason given with it; only an answer with a reason teaches pg (an agent
+/// saying yes to everything must not move its lines).
+pub fn answer(home: &Home, project: &Project, id: i64, yes: bool, why: Option<&str>) -> Result<String> {
     let state = State::open(project)?;
     let _ = home;
     let Some(ask) = store::open_asks(&state).into_iter().find(|a| a.id == id) else {
         anyhow::bail!("no open question p{id} (the brief lists them)");
     };
     let fp = store::verdict_of_ask(&state, id);
-    let mark = |status: &str, by: Option<&str>| {
+    let by = if why.is_some_and(|w| !w.trim().is_empty()) { "answer" } else { "answered" };
+    let mark = |status: &str| {
         if let Some(fp) = &fp {
-            let _ = store::mark_verdict(&state, fp, status, by);
+            let _ = store::mark_verdict(&state, fp, status, Some(by));
         }
     };
     // asked a while ago: the step may have been closed meanwhile
     if let Err(why) = act::applicable(project, &ask.action) {
         store::close_ask(&state, id, "moot")?;
-        mark("moot", None);
+        if let Some(fp) = &fp {
+            let _ = store::mark_verdict(&state, fp, "moot", None);
+        }
         return Ok(format!("ok p{id}: nothing left to do ({why})"));
     }
-    store::answer(&state, id, yes)?;
     let logged = |status: &str| {
         let _ = store::log(
             &state,
@@ -393,14 +431,191 @@ pub fn answer(home: &Home, project: &Project, id: i64, yes: bool) -> Result<Stri
         );
     };
     if !yes {
-        mark("refused", Some("answer"));
+        store::answer(&state, id, false)?;
+        mark("refused");
         logged("refused");
         return Ok(format!("ok p{id}: left as it is, and not asked again"));
     }
+    // done first, the question closed after: a failure leaves it open
     act::apply(project, &ask.action)?;
-    mark("applied", Some("answer"));
+    store::answer(&state, id, true)?;
+    mark("applied");
     logged("applied");
     Ok(format!("ok p{id}: {}", act::describe(&ask.action)))
+}
+
+/// What an agent did by hand that pg had a verdict on (a step ticked or
+/// opened again): a label, no one asked.
+fn observe(state: &State, fp: &str, right: bool) {
+    if let Some(v) = store::verdict(state, fp)
+        && v.by == "model"
+        && !matches!(v.status.as_str(), "applied" | "undone" | "applying" | "interrupted")
+    {
+        let _ = store::work_label(state, fp, &v.question, v.sure, right);
+    }
+}
+
+/// The plan's steps as they were, against the plan now: a step an agent
+/// ticked by hand labels pg's own verdict on ticking it (right); one an
+/// agent opened again labels it wrong. Nothing when the mode never judged it.
+pub fn observe_plan(project: &Project, before: &[crate::project::plan::Step]) {
+    if Settings::load(&Home::locate()).mode == Mode::Off {
+        return;
+    }
+    let Ok(state) = State::open(project) else { return };
+    let note = crate::note::Note::parse(
+        &crate::project::files::read_text(&project.note_file(crate::project::plan::FILE)).unwrap_or_default(),
+    );
+    for now in crate::project::plan::steps(&note) {
+        let Some(was) = before.iter().find(|s| s.text == now.text) else { continue };
+        if was.done != now.done {
+            let fp = act::fingerprint(&serde_json::json!({"op": "close_step", "text": now.text}));
+            observe(&state, &fp, now.done);
+        }
+    }
+}
+
+/// A decision an agent superseded by hand: pg's verdicts on replacing it
+/// were right.
+pub fn observe_superseded(project: &Project, old: &str) {
+    let Ok(state) = State::open(project) else { return };
+    if store::ensure(&state).is_err() {
+        return;
+    }
+    let prefix = format!("retire|{old}|");
+    let fps: Vec<String> = state
+        .conn()
+        .prepare("SELECT fp FROM decide_ledger WHERE substr(fp, 1, length(?1)) = ?1")
+        .and_then(|mut st| st.query_map([&prefix], |r| r.get(0)).map(|r| r.flatten().collect()))
+        .unwrap_or_default();
+    for fp in fps {
+        observe(&state, &fp, true);
+    }
+}
+
+/// pg doctor's look at the autonomous mode, putting right what it can:
+/// what it did that is no longer so (taken back by hand: counted as taken
+/// back, which it learns from), actions stopped halfway, questions with
+/// nothing left to do, jobs waiting for days. What it found, a line each.
+pub fn repair(project: &Project, state: &State) -> Vec<String> {
+    let mut out = Vec::new();
+    let now = crate::output::now();
+    keep_asks(project, state);
+    interrupted(state);
+    let note = crate::note::Note::parse(
+        &crate::project::files::read_text(&project.note_file(crate::project::plan::FILE)).unwrap_or_default(),
+    );
+    let steps = crate::project::plan::steps(&note);
+    let index = crate::index::Index::open(project).ok();
+    let mut undone = Vec::new();
+    for (fp, action, _) in store::with_status(state, "applied", now - 90 * 86_400) {
+        let a: Value = serde_json::from_str(&action).unwrap_or_default();
+        let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+        let gone = match s("op").as_str() {
+            "close_step" => steps.iter().any(|st| st.text == s("text") && !st.done && !st.dropped),
+            "archive" => project.dir.join(s("rel")).is_file(),
+            "retire" => index
+                .as_ref()
+                .and_then(|i| i.note_by_ref(&s("old")).ok().flatten().map(|r| i.props_at(&r.path)))
+                .is_some_and(|p| p["status"].as_str() == Some("active")),
+            _ => false,
+        };
+        if gone {
+            let _ = store::mark_verdict(state, &fp, "undone", None);
+            undone.push(act::describe(&a));
+        }
+    }
+    if !undone.is_empty() {
+        out.push(format!(
+            "{} taken back by hand since (counted as taken back, it learns from them): {}",
+            undone.len(),
+            undone.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+        ));
+    }
+    let stopped = store::with_status(state, "interrupted", now - 30 * 86_400).len();
+    if stopped > 0 {
+        out.push(format!(
+            "{stopped} action(s) stopped halfway in the last 30 days: the brief names them; check they are whole"
+        ));
+    }
+    let old_jobs = store::waiting(state).unwrap_or_default().iter().filter(|j| j.tries > 0).count();
+    if old_jobs > 0 {
+        out.push(format!("{old_jobs} job(s) tried and waiting: {}", state.get("decide:trouble").unwrap_or_default()));
+    }
+    out
+}
+
+/// The newest pg on npm, looked up at most once a day in the background
+/// (`pg tend --latest`), kept in `<home>/latest`: "0.7.3 <when looked>".
+const LATEST: &str = "latest";
+
+/// A line for the brief when npm has a newer pg than this one.
+pub fn newer_line(home: &Home) -> Option<String> {
+    let text = std::fs::read_to_string(home.root.join(LATEST)).ok()?;
+    let latest = text.split_whitespace().next()?;
+    let num = |v: &str| v.split('.').map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    (num(latest) > num(env!("CARGO_PKG_VERSION"))).then(|| {
+        format!(
+            "pg {latest} is out (this is {}): npm install -g paragma@latest (what changed: github.com/Utku4836/Paragma/releases)",
+            env!("CARGO_PKG_VERSION")
+        )
+    })
+}
+
+/// Once a day, in the background: npm's newest pg looked up. Not with a
+/// memory kept offline (PARAGMA_NO_SYNC) or somewhere else (tests).
+pub fn check_latest_later(home: &Home) {
+    if std::env::var_os("PARAGMA_NO_SYNC").is_some() || std::env::var_os("PARAGMA_HOME").is_some_and(|h| !h.is_empty())
+    {
+        return;
+    }
+    let path = home.root.join(LATEST);
+    let looked = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| t.split_whitespace().nth(1).and_then(|w| w.parse::<i64>().ok()))
+        .unwrap_or(0);
+    if crate::output::now() - looked < 86_400 {
+        return;
+    }
+    // looked now, so a second command does not start a second look
+    let old = std::fs::read_to_string(&path).ok().and_then(|t| t.split_whitespace().next().map(str::to_string));
+    let _ = std::fs::write(
+        &path,
+        format!(
+            "{} {}
+",
+            old.as_deref().unwrap_or("0"),
+            crate::output::now()
+        ),
+    );
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut c = std::process::Command::new(exe);
+    c.args(["tend", "--latest"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = crate::sync::detach(&mut c);
+}
+
+/// npm's newest pg, written to `<home>/latest`.
+pub fn look_up_latest(home: &Home) {
+    let Ok(o) = std::process::Command::new("curl")
+        .args(["-s", "--max-time", "10", "https://registry.npmjs.org/paragma/latest"])
+        .output()
+    else {
+        return;
+    };
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
+    if let Some(version) = v["version"].as_str() {
+        let _ = std::fs::write(
+            home.root.join(LATEST),
+            format!(
+                "{version} {}
+",
+                crate::output::now()
+            ),
+        );
+    }
 }
 
 /// 0.7.0 put `pg tend --all` in the system's scheduler (every 15 minutes)

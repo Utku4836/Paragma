@@ -52,6 +52,12 @@ pub struct Settings {
     /// At or above: pg does it. Below `ask`: nothing.
     pub act: f64,
     pub ask: f64,
+    /// Layered orchestration: the jobs only stage actions, an action
+    /// reviewer approves them before they are applied (gate.rs).
+    pub layered: bool,
+    /// Commits of the linked code also kept as lines in the project's
+    /// `changes.log` (the links are kept either way).
+    pub commits_file: bool,
 }
 
 /// Defaults from the tests (2026-12-02): no wrong answer at or above 0.9.
@@ -107,6 +113,8 @@ impl Settings {
             projects_off: list("projects_off"),
             act: v["act"].as_f64().filter(|x| (0.5..=1.0).contains(x)).unwrap_or(ACT),
             ask: v["ask"].as_f64().filter(|x| (0.0..=1.0).contains(x)).unwrap_or(ASK),
+            layered: v["layered"].as_bool().unwrap_or(false),
+            commits_file: v["commits_file"].as_bool().unwrap_or(false),
         }
     }
 
@@ -123,6 +131,8 @@ impl Settings {
             "allowed": self.allowed,
             "jobs_off": self.jobs_off,
             "projects_off": self.projects_off,
+            "layered": self.layered,
+            "commits_file": self.commits_file,
         });
         if self.act != ACT {
             v["act"] = json!(self.act);
@@ -144,6 +154,27 @@ impl Settings {
 
     pub fn key_var(&self) -> &'static str {
         PROVIDERS.iter().find(|(n, _, _)| *n == self.provider).map(|(_, _, k)| *k).unwrap_or("GEMINI_API_KEY")
+    }
+
+    /// The other provider, when its key is there too: the action reviewer
+    /// is then the model that did not do the work. (provider, model, key)
+    pub fn second(&self, home: &Home) -> Option<Settings> {
+        let (name, model, var) = PROVIDERS.iter().find(|(n, _, _)| *n != self.provider)?;
+        key(home, var)?;
+        Some(Settings { provider: name.to_string(), model: model.to_string(), ..self.clone() })
+    }
+
+    /// The line to act at for a kind of action, before anything is learnt:
+    /// by what it costs when wrong (a note in the wrong folder is cheap, a
+    /// note archived by mistake is not seen again).
+    pub fn base_line(&self, op: &str) -> f64 {
+        let offset = match op {
+            "move" | "record_note" => -0.05,
+            "retire" | "over" => 0.03,
+            "archive" => 0.05,
+            _ => 0.0,
+        };
+        (self.act + offset).clamp(0.5, 0.99)
     }
 }
 

@@ -570,6 +570,10 @@ pub enum SetupRow {
     AutoMode {
         mode: &'static str,
     },
+    /// Layered orchestration: the jobs stage, an action reviewer approves.
+    AutoLayered {
+        on: bool,
+    },
     /// Its key: set or not (never shown).
     AutoKey {
         set: bool,
@@ -642,6 +646,7 @@ pub fn setup_rows(home: &Home, project: Option<&Project>) -> Vec<SetupRow> {
         Mode::On | Mode::Now => "on",
     };
     out.push(SetupRow::AutoMode { mode });
+    out.push(SetupRow::AutoLayered { on: s.layered });
     out.push(SetupRow::AutoKey { set: settings::key(home, s.key_var()).is_some(), provider: s.provider.clone() });
     for (name, about) in SOURCES {
         out.push(SetupRow::AutoSource { name, about, on: s.allowed.iter().any(|a| a == name) });

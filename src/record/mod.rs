@@ -313,6 +313,7 @@ pub fn decision(project: &Project, d: &DecisionInput) -> Result<Written> {
     })?;
     if let Some((old, path, archived)) = old {
         supersede(project, &path, archived, &id)?;
+        crate::decide::observe_superseded(project, &old);
         notes.push(if archived {
             format!("{old} (in {path}) is now superseded by {id}")
         } else {

@@ -101,6 +101,12 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
             written.push(id);
         }
     }
+    // what the steps were: an agent's ticks teach the autonomous mode
+    let steps_before = plan::steps(
+        &crate::project::files::read_text(&project.note_file(plan::FILE))
+            .map(|t| crate::note::Note::parse(&t))
+            .unwrap_or_default(),
+    );
     let (_, (closed, left, open, missed, named, worked)) = update_note(project, plan::FILE, |n, exists, _| {
         if !exists {
             n.props.set_text("type", Kind::Project.as_str());
@@ -179,6 +185,7 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
             .collect();
         Ok((closed, left, open, missed, named, worked))
     })?;
+    crate::decide::observe_plan(project, &steps_before);
     state.set(&mine, &heading)?;
     // fixes shown whose tests still fail did not help (state/outcome.rs):
     // a line on each record (cli/act.rs)

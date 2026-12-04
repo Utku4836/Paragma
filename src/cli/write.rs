@@ -212,7 +212,7 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     if let Some(q) = a.answer.clone() {
         // the answer is everything after the question's number
         let words: Vec<String> = a.path.iter().cloned().chain(a.text.iter().cloned()).collect();
-        return super::ask::answer(cx, &q, &words.join(" "));
+        return super::ask::answer(cx, &q, &words.join(" "), a.why.as_deref());
     }
     if let Some(id) = a.confirm.clone() {
         return confirm(cx, &id);

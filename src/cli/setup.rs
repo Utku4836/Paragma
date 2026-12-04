@@ -95,6 +95,15 @@ pub struct Args {
     #[arg(long, requires = "autonomy")]
     this_project: bool,
 
+    /// Layered orchestration of the autonomous mode: on (the jobs stage what they would do, an action reviewer
+    /// approves it before it is applied; the other model when two keys are set) or off (one model decides)
+    #[arg(long, value_name = "ON|OFF")]
+    orchestration: Option<String>,
+
+    /// The commits of the linked code also as lines in the project's changes.log: on or off
+    #[arg(long, value_name = "ON|OFF")]
+    commits_file: Option<String>,
+
     /// Bring in what an agent's instructions or memory file already says (CLAUDE.md, AGENTS.md, a memory
     /// folder, or "-" for text pasted on stdin): the model sorts each line, you confirm
     #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "")]
@@ -112,6 +121,8 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         || !a.allow.is_empty()
         || !a.job_off.is_empty()
         || !a.job_on.is_empty()
+        || a.orchestration.is_some()
+        || a.commits_file.is_some()
     {
         return super::autonomy::run(
             cx,
@@ -123,6 +134,8 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 job_off: &a.job_off,
                 job_on: &a.job_on,
                 this_project: a.this_project,
+                orchestration: a.orchestration.as_deref(),
+                commits_file: a.commits_file.as_deref(),
             },
         );
     }

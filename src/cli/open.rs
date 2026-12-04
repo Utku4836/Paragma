@@ -263,6 +263,11 @@ fn brief(
     }
     let mut b = Budget::new(cx.budget);
     b.add(first);
+    // a newer pg on npm
+    if let Some(line) = crate::decide::newer_line(&cx.home) {
+        b.add(&line);
+    }
+    crate::decide::check_latest_later(&cx.home);
     // the autonomous mode: rules the user had to say again, what it asks
     for line in crate::decide::brief_lines(&cx.home, project, state) {
         b.add(&line);

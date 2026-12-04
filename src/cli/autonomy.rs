@@ -25,6 +25,8 @@ pub struct Change<'a> {
     pub job_off: &'a [String],
     pub job_on: &'a [String],
     pub this_project: bool,
+    pub orchestration: Option<&'a str>,
+    pub commits_file: Option<&'a str>,
 }
 
 pub fn run(cx: &Context, c: Change) -> Result<()> {
@@ -84,6 +86,18 @@ pub fn run(cx: &Context, c: Change) -> Result<()> {
             if off {
                 s.jobs_off.push(j.to_string());
             }
+            changed = true;
+        }
+    }
+    for (value, flag, field) in
+        [(c.orchestration, "--orchestration", &mut s.layered), (c.commits_file, "--commits-file", &mut s.commits_file)]
+    {
+        if let Some(v) = value {
+            *field = match v {
+                "on" => true,
+                "off" => false,
+                other => return Err(fail(USAGE, format!("{flag} on or off, not {other:?}"))),
+            };
             changed = true;
         }
     }
@@ -174,7 +188,25 @@ pub fn status(cx: &Context, s: &Settings) {
     if !s.projects_off.is_empty() {
         println!("off in: {}", s.projects_off.join(", "));
     }
-    println!("sure enough to act: {:.0}%; to ask: {:.0}% (below: nothing)", s.act * 100.0, s.ask * 100.0);
+    println!(
+        "orchestration: {} (--orchestration on|off)",
+        if !s.layered {
+            "one model decides and acts".to_string()
+        } else if let Some(o) = s.second(&cx.home) {
+            format!("layered: the jobs stage, an action reviewer ({}) approves", o.model)
+        } else {
+            "layered: the jobs stage, an action reviewer approves (the same model; a second key makes it another)"
+                .to_string()
+        }
+    );
+    println!(
+        "sure enough to act: {:.0}% (a note to its folder {:.0}%, a record replaced {:.0}%, a note archived {:.0}%, then learnt from the answers); to ask: {:.0}% (below: nothing)",
+        s.act * 100.0,
+        s.base_line("move") * 100.0,
+        s.base_line("retire") * 100.0,
+        s.base_line("archive") * 100.0,
+        s.ask * 100.0
+    );
     if let Some(p) = &cx.project
         && let Ok(state) = crate::state::State::open(p)
     {

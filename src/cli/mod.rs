@@ -18,7 +18,7 @@ mod ls;
 mod mcp;
 pub(crate) mod mv;
 mod open;
-mod perceive;
+pub(crate) mod perceive;
 mod read;
 mod ripple;
 pub(crate) mod rm;
@@ -181,6 +181,9 @@ struct TendArgs {
     /// to) as JSON lines, to measure a model or a question on (bench/decide)
     #[arg(long)]
     labels: bool,
+    /// Look up npm's newest pg (once a day, in the background, for the brief)
+    #[arg(long)]
+    latest: bool,
 }
 
 /// The arguments of a command that is gone: whatever they were.
@@ -439,6 +442,10 @@ fn run_command(cx: &Context, command: Command) -> Result<()> {
 
 /// The autonomous mode's background work: this project, or every one.
 fn tend(cx: &Context, a: TendArgs) -> Result<()> {
+    if a.latest {
+        crate::decide::look_up_latest(&cx.home);
+        return Ok(());
+    }
     if a.labels {
         let state = crate::state::State::open(cx.need_project()?)?;
         for row in crate::decide::store::label_rows(&state) {

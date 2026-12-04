@@ -63,16 +63,28 @@ pub fn keep(cx: &Context, question: &str) -> Result<()> {
 }
 
 /// The user's answer to one question (its number or words only it has).
-pub fn answer(cx: &Context, question: &str, answer: &str) -> Result<()> {
+pub fn answer(cx: &Context, question: &str, answer: &str, cx_why: Option<&str>) -> Result<()> {
     let project = cx.need_project()?;
     // a question of pg's autonomous mode: p<n>, answered yes or no
     if let Some(n) = question.trim().strip_prefix('p').and_then(|n| n.parse::<i64>().ok()) {
-        let yes = match answer.trim().to_lowercase().as_str() {
+        // "no: the attachments part is not done": yes or no, then the reason
+        let text = answer.trim();
+        let (word, why) = match text.split_once(|c: char| c == ':' || c == ',' || c.is_whitespace()) {
+            Some((w, rest)) => (w, Some(rest.trim().trim_start_matches([':', ',']).trim())),
+            None => (text, None),
+        };
+        let yes = match word.to_lowercase().as_str() {
             "yes" | "y" | "evet" => true,
             "no" | "n" | "hayır" | "hayir" => false,
-            _ => return Err(fail(USAGE, format!("answer p{n} with yes or no"))),
+            _ => {
+                return Err(fail(
+                    USAGE,
+                    format!("answer p{n} with yes or no, and why: pg write --answer p{n} \"no: ...\""),
+                ));
+            }
         };
-        let said = crate::decide::answer(&cx.home, project, n, yes).map_err(|e| fail(USAGE, e.to_string()))?;
+        let why = why.filter(|w| !w.is_empty()).or(cx_why);
+        let said = crate::decide::answer(&cx.home, project, n, yes, why).map_err(|e| fail(USAGE, e.to_string()))?;
         println!("{said}");
         return Ok(());
     }

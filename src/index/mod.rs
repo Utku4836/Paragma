@@ -247,7 +247,19 @@ impl Index {
             .filter_map(|id| id[1..].parse::<u64>().ok())
             .max()
             .unwrap_or(0);
-        Ok(format!("{prefix}{}", max + 1))
+        // the highest id ever given: one taken out (pg rm) is not given again,
+        // so a handoff naming it stays clear
+        let key = format!("maxid:{prefix}");
+        let given: u64 = self
+            .db
+            .query_row("SELECT value FROM meta WHERE key = ?1", [&key], |r| r.get::<_, String>(0))
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let next = max.max(given) + 1;
+        let _ =
+            self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)", params![key, next.to_string()]);
+        Ok(format!("{prefix}{next}"))
     }
 
     pub fn count(&self, sql: &str) -> i64 {
