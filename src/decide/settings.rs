@@ -26,6 +26,10 @@ pub const JOBS: &[(&str, &str)] = &[
     ("context", "the notes a message of the user needs, given with it (hooks)"),
     ("code", "skills for an error, notes a code change made wrong, changes against a rule"),
     ("tidy", "once a day: steps left open, notes no longer of use to the archive, notes in the wrong folder"),
+    (
+        "upkeep",
+        "folders and notes in order: big folders split, one-note folders gathered, notes said twice merged, mixed notes split, bad names, broken links",
+    ),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,7 +182,9 @@ impl Settings {
             "archive" => 0.05,
             _ => 0.0,
         };
-        (self.act + offset).clamp(0.5, 0.99)
+        // to the hundredth: 0.9 + 0.05 is 0.9500000000000001 otherwise, and
+        // an answer of exactly 0.95 would fall short of it
+        (((self.act + offset) * 100.0).round() / 100.0).clamp(0.5, 0.99)
     }
 }
 

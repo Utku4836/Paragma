@@ -761,6 +761,10 @@ fn stop(project: &crate::project::Project) -> Result<Option<String>> {
     for l in crate::decide::asks_for(project, &state, conversation::key()) {
         text.push_str(&format!("\nParagma: {l}"));
     }
+    // one upkeep task that needs writing, for an agent that has room
+    if let Some(l) = crate::decide::upkeep_task(project, &state) {
+        text.push_str(&format!("\nParagma: {l}"));
+    }
     Ok(Some(text))
 }
 

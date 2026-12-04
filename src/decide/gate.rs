@@ -277,7 +277,7 @@ impl Tend<'_> {
         let mut line = self.act_for(p.question, &op);
         // two independent witnesses agreeing: a little under the line
         if p.sources >= 2 {
-            line = (line - 0.05).max(0.85);
+            line = (((line - 0.05) * 100.0).round() / 100.0).max(0.85);
         }
         let ask = self.settings.ask;
         let level_of = |s: f64| {
@@ -493,7 +493,8 @@ impl Tend<'_> {
         let mut b = self.bursts.borrow_mut();
         let n = b.entry(format!("{job}/{question}")).or_insert(0);
         *n += 1;
-        *n > BURST
+        // a folder split moves its notes together: that many is meant
+        *n > if question == "split_folder" { 40 } else { BURST }
     }
 
     /// What the questions still waiting are about.
@@ -621,7 +622,7 @@ pub fn learnt(act: f64, l: &store::Labels) -> f64 {
     let answered = l.yes + l.no;
     if answered >= 8 {
         if l.yes * 10 >= answered * 9 {
-            return (act - 0.05).max(0.85);
+            return (((act - 0.05) * 100.0).round() / 100.0).max(0.85);
         }
         if l.no * 2 >= answered {
             return act.max(0.95);

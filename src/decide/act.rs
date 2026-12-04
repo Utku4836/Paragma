@@ -63,6 +63,8 @@ pub fn describe(a: &Value) -> String {
         "reopen_step" => format!("opened the step \"{}\" again ({})", one_line(&s("text"), 70), s("reason")),
         "mark" => format!("marked {} {}: {}", s("rel").trim_end_matches(".md"), s("key"), s("value")),
         "over" => format!("marked {} as over ({})", s("id"), s("reason")),
+        "split" => format!("split {} at its headings", s("rel").trim_end_matches(".md")),
+        "relink" => format!("pointed [[{}]] in {} to [[{}]]", s("from"), s("rel").trim_end_matches(".md"), s("to")),
         other => other.to_string(),
     }
 }
@@ -88,6 +90,8 @@ pub fn fingerprint(a: &Value) -> String {
         "reopen_step" => format!("reopen_step|{}", norm(&s("text"))),
         "mark" => format!("mark|{}|{}", s("rel"), s("key")),
         "over" => format!("over|{}", s("id")),
+        "split" => format!("split|{}", s("rel")),
+        "relink" => format!("relink|{}|{}", s("rel"), s("from")),
         other => format!("{other}|{a}"),
     }
 }
@@ -100,7 +104,7 @@ pub fn target(a: &Value) -> String {
         "close_step" | "record_step" | "reopen_step" => format!("step|{}", norm(&s("text"))),
         "retire" => format!("record|{}", s("old")),
         "over" => format!("record|{}", s("id")),
-        "archive" | "move" | "mark" | "record_note" => format!("note|{}", s("rel")),
+        "archive" | "move" | "mark" | "record_note" | "split" | "relink" => format!("note|{}", s("rel")),
         "file" => format!("note|{}", s("inbox")),
         _ => format!("text|{}", norm(&s("text"))),
     }
@@ -131,7 +135,7 @@ pub fn applicable(project: &Project, a: &Value) -> std::result::Result<(), Strin
         "retire" if !in_force(&s("old")) => Err(format!("{} is no longer in force", s("old"))),
         "retire" if !in_force(&s("new")) => Err(format!("{} is not in force", s("new"))),
         "over" if !in_force(&s("id")) => Err(format!("{} is no longer in force", s("id"))),
-        "archive" | "mark" | "move" if !exists(&s("rel")) => Err(format!("{} is gone", s("rel"))),
+        "archive" | "mark" | "move" | "split" | "relink" if !exists(&s("rel")) => Err(format!("{} is gone", s("rel"))),
         "move" if exists(&s("to")) => Err(format!("{} exists", s("to"))),
         "file" if !exists(&s("inbox")) => Err(format!("{} is no longer in inbox/", s("inbox"))),
         "record_note" if exists(&s("rel")) => Err(format!("{} exists", s("rel"))),
@@ -274,6 +278,49 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
             })?;
             json!({"op": "mark", "rel": rel, "key": key, "before": before})
         }
+        // a note with separate subjects under its headings: a note for each,
+        // in its words; the whole to the archive
+        "split" => {
+            let rel = s("rel");
+            let body = body_of(project, &rel);
+            let (head, sections) = match body.split_once("\n## ") {
+                Some((h, rest)) => (h.trim().to_string(), rest.split("\n## ").map(str::to_string).collect::<Vec<_>>()),
+                None => bail!("{rel} has no headings to split at"),
+            };
+            if sections.len() < 2 {
+                bail!("{rel} has one heading");
+            }
+            let folder = rel.rsplit_once('/').map_or(String::new(), |(f, _)| f.to_string());
+            let mut parts = Vec::new();
+            for (i, sec) in sections.iter().enumerate() {
+                let heading = sec.lines().next().unwrap_or("").trim().to_string();
+                let rest = sec.split_once('\n').map_or("", |(_, r)| r).trim();
+                let mut text = format!("## {heading}\n\n{rest}");
+                if i == 0 && !head.is_empty() {
+                    text = format!("{head}\n\n{text}");
+                }
+                let part = super::jobs::free_in(project, &folder, &heading);
+                crate::cli::write::write_note(project, &part, &text, false)?;
+                parts.push(part);
+            }
+            let into = parts.iter().map(|p| p.trim_end_matches(".md")).collect::<Vec<_>>().join(", ");
+            let archived =
+                apply_inner(project, &json!({"op": "archive", "rel": rel, "reason": format!("split into {into}")}))?;
+            json!({"op": "split", "parts": parts, "archived": archived})
+        }
+        // a [[link]] to a note that was moved, pointed to its new place
+        "relink" => {
+            let (rel, from, to) = (s("rel"), s("from"), s("to"));
+            let (_, changed) = update_note(project, &rel, |n, _, _| {
+                let before = n.body.clone();
+                n.body = relinked(&n.body, &from, &to);
+                Ok(n.body != before)
+            })?;
+            if !changed {
+                bail!("no [[{from}]] in {rel}");
+            }
+            json!({"op": "relink", "rel": rel, "from": from, "to": to})
+        }
         // a plan or order decision whose steps are all done: in force no more
         "over" => {
             let id = s("id");
@@ -380,6 +427,23 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
             crate::cli::mv::move_note(project, &from, &to)?;
             format!("{} is back", to.trim_end_matches(".md"))
         }
+        "split" => {
+            for part in u["parts"].as_array().into_iter().flatten().filter_map(|p| p.as_str()) {
+                if project.dir.join(part).exists() {
+                    crate::cli::rm::take_out(project, part, false)?;
+                }
+            }
+            let back = undo_inner(project, &u["archived"])?;
+            format!("the parts are in .archive/; {back}")
+        }
+        "relink" => {
+            let (rel, from, to) = (s("rel"), s("from"), s("to"));
+            update_note(project, &rel, |n, _, _| {
+                n.body = relinked(&n.body, &to, &from);
+                Ok(())
+            })?;
+            format!("[[{from}]] is back in {}", rel.trim_end_matches(".md"))
+        }
         "over" => {
             let id = s("id");
             let Some(row) = Index::open(project)?.note_by_ref(&id)? else {
@@ -427,6 +491,16 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
         }
         other => bail!("this pg does not know how to take back {other:?}"),
     })
+}
+
+/// A text with its [[links]] to `from` pointed to `to` (with a | label, a
+/// # section or a ^ block kept).
+fn relinked(text: &str, from: &str, to: &str) -> String {
+    let mut out = text.to_string();
+    for end in ["]]", "|", "#", "^"] {
+        out = out.replace(&format!("[[{from}{end}"), &format!("[[{to}{end}"));
+    }
+    out
 }
 
 /// Changes a note in the archive (not indexed: search leaves it out).

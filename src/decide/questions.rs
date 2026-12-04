@@ -233,6 +233,40 @@ pub fn action_mistake(key: &str, n: usize) -> Question {
     )
 }
 
+/// Whether a group of notes shares one subject, named by their titles.
+pub fn same_subject(key: &str, name: &str) -> Question {
+    noul(
+        key,
+        format!(
+            "Do these notes share one subject that the name \"{name}\" fits, so that they belong in a folder of that name?"
+        ),
+    )
+}
+
+/// Whether one note already says everything another says.
+pub fn contains(key: &str, a: &str, b: &str) -> Question {
+    noul(
+        key,
+        format!(
+            "Does note {a} already say everything note {b} says, so that {b} adds nothing {a} lacks (no fact, step, reason or warning only {b} has)?"
+        ),
+    )
+}
+
+/// Whether a note's headings hold separate subjects.
+pub fn separate_sections(key: &str) -> Question {
+    noul(
+        key,
+        "Are the sections under this note's headings about separate subjects, each useful on its own without the others?"
+            .into(),
+    )
+}
+
+/// Whether a name fits a note.
+pub fn fair_name(key: &str, name: &str) -> Question {
+    noul(key, format!("Is \"{name}\" a fair short name for what this note is about?"))
+}
+
 /// Whether a commit is about a note, a decision or a step of the project.
 pub fn commit_about(key: &str, n: usize) -> Question {
     noul(key, format!("Is the commit about item {n}: does it do, change or finish what item {n} says?"))

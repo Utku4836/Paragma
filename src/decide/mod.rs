@@ -21,6 +21,7 @@ pub mod questions;
 pub mod settings;
 pub mod store;
 pub mod talk;
+pub mod upkeep;
 
 use crate::project::{Home, Project};
 use crate::state::State;
@@ -212,7 +213,7 @@ impl<'a> Tend<'a> {
         let now = crate::output::now();
         let samples = store::samples(&self.state, question, now - 90 * 86_400);
         gate::calibrated(&samples)
-            .map(|c| c.max(base - 0.05))
+            .map(|c| c.max(((base - 0.05) * 100.0).round() / 100.0))
             .unwrap_or_else(|| gate::learnt(base, &store::labels(&self.state, question, now - 60 * 86_400)))
     }
 
@@ -449,6 +450,13 @@ pub fn brief_lines(home: &Home, project: &Project, state: &State) -> Vec<String>
         ));
     }
     out.extend(jobs::skill_lines(state).into_iter().take(1));
+    // a merge by an agent that lost something, said for a week
+    if let Some(v) = state.get(upkeep::LOST).and_then(|v| serde_json::from_str::<Value>(&v).ok())
+        && now - v["at"].as_i64().unwrap_or(0) < 7 * 86_400
+        && let Some(text) = v["text"].as_str()
+    {
+        out.push(format!("upkeep: {text}"));
+    }
     let did = store::applied_since(state, now - 86_400);
     if did > 0 {
         out.push(format!("pg did {did} thing(s) by itself in the last day (pg undo lists them, and takes any back)"));
@@ -629,6 +637,15 @@ pub fn hook_seen(project: &Project, agent: &str, event: &str, ms: u64) {
     if ms > old_ms || now - old_at > 7 * 86_400 {
         let _ = state.set(&slow_key, &format!("{ms} {now} {event}"));
     }
+}
+
+/// The upkeep task for an agent at the end of its turn, once.
+pub fn upkeep_task(project: &Project, state: &State) -> Option<String> {
+    let s = Settings::load(&Home::locate());
+    if !s.works(&project.name, "upkeep", "writes") {
+        return None;
+    }
+    upkeep::task_line(state)
 }
 
 /// How the hooks fare, a line for each agent (Claude Code, Codex).

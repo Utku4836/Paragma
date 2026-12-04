@@ -516,7 +516,8 @@ pub fn tidy(t: &Tend) -> Result<()> {
         && old_decisions(t)?
         && plan_decisions(t)?
         && unread(t)?
-        && lessons(t)?;
+        && lessons(t)?
+        && super::upkeep::run(t)?;
     if ok {
         t.state.set("decide:tidied", &now().to_string())?;
     }
@@ -1140,7 +1141,7 @@ pub fn commits(t: &Tend) -> Result<bool> {
                 continue;
             }
             for h in crate::search::find(&index, &query)?.into_iter().take(4) {
-                if matches!(h.kind, Kind::Note | Kind::Decision | Kind::Rule)
+                if matches!(h.kind, Kind::Note | Kind::Decision | Kind::Rule | Kind::Error)
                     && !crate::project::skills::is_skill(t.project, &h.path)
                     && !items.iter().any(|(r, _)| *r == h.id)
                     && items.len() < 6
@@ -1169,6 +1170,19 @@ pub fn commits(t: &Tend) -> Result<bool> {
                 if a.get(&format!("c{}", i + 1)).is_some_and(|x| x.yes() >= t.settings.act) {
                     store::link(&t.state, hash, reference)?;
                     linked.push(reference.strip_prefix("step:").map_or(reference.clone(), |s| one_line(s, 40)));
+                    // an error record a commit is about: where it was fixed, copied
+                    if reference.starts_with('e')
+                        && let Some(row) = index.note_by_ref(reference)?
+                        && row.kind == Kind::Error
+                    {
+                        let value = format!("{} {}", &hash[..hash.len().min(8)], one_line(subject, 80));
+                        let action = json!({"op": "mark", "rel": row.path, "key": "fixed_in", "value": value});
+                        let p = Proposal::new("code", "fixed_in", 1.0, "yes", action)
+                            .evidence(true)
+                            .because("the model tied the commit to this error")
+                            .quiet();
+                        t.propose(p);
+                    }
                 }
             }
         }
@@ -1194,7 +1208,7 @@ pub fn commits(t: &Tend) -> Result<bool> {
 
 /// Whether an action (by its fingerprint, or the start of one) waits for
 /// its second look on another day.
-fn waiting(t: &Tend, fp: &str) -> bool {
+pub(crate) fn waiting(t: &Tend, fp: &str) -> bool {
     t.state
         .conn()
         .query_row(
