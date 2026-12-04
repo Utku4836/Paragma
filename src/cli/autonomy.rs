@@ -187,9 +187,30 @@ pub fn status(cx: &Context, s: &Settings) {
         for (at, action, target, sure, st) in crate::decide::store::recent(&state, week, 5) {
             println!("  {} {action} {target} ({:.0}% sure, {st})", ago(at, now()), sure * 100.0);
         }
-        let asks = crate::decide::store::open_asks(&state).len();
-        if asks > 0 {
-            println!("{asks} question(s) wait (pg open shows them; pg write --answer p<n> yes|no)");
+        let acc = crate::decide::store::accuracy(&state, week);
+        if !acc.is_empty() {
+            println!(
+                "by kind of work, the last 7 days (done by itself / taken back / asked and waiting / answered yes / no):"
+            );
+            for (job, applied, undone, waiting, yes, no) in acc {
+                let fused = if crate::decide::gate::fused(&state, &job) {
+                    "  (only asks for now: too much taken back)"
+                } else {
+                    ""
+                };
+                println!("  {job}: {applied} / {undone} / {waiting} / {yes} / {no}{fused}");
+            }
+        }
+        let asks = crate::decide::store::open_asks(&state);
+        if !asks.is_empty() {
+            println!("{} question(s) wait (pg write --answer p<n> yes|no):", asks.len());
+            for a in asks {
+                println!("  p{}. {}", a.id, a.text);
+            }
+        }
+        let waiting = crate::decide::store::count_waiting(&state);
+        if waiting > 0 {
+            println!("{waiting} job(s) wait for the model");
         }
         if let Some(t) = state.get("decide:trouble").filter(|t| !t.is_empty()) {
             println!("trouble: {t}");

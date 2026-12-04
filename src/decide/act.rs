@@ -61,7 +61,76 @@ pub fn describe(a: &Value) -> String {
         "archive" => format!("archived {} ({})", s("rel").trim_end_matches(".md"), s("reason")),
         "close_step" => format!("ticked off the step \"{}\"", one_line(&s("text"), 70)),
         "mark" => format!("marked {} {}: {}", s("rel").trim_end_matches(".md"), s("key"), s("value")),
+        "over" => format!("marked {} as over ({})", s("id"), s("reason")),
         other => other.to_string(),
+    }
+}
+
+fn norm(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// What makes an action the same action, whenever it is proposed: its
+/// verdict is kept under it (gate.rs).
+pub fn fingerprint(a: &Value) -> String {
+    let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+    let folder = |p: &str| p.rsplit_once('/').map_or(String::new(), |(f, _)| f.to_string());
+    match s("op").as_str() {
+        op @ ("record_rule" | "record_decision" | "record_step" | "record_note") => {
+            format!("{op}|{}", norm(&s("text")))
+        }
+        "file" => format!("file|{}|{}", s("kind"), norm(&s("text"))),
+        "retire" => format!("retire|{}|{}", s("old"), s("new")),
+        "move" => format!("move|{}|{}", s("rel"), folder(&s("to"))),
+        "archive" => format!("archive|{}", s("rel")),
+        "close_step" => format!("close_step|{}", norm(&s("text"))),
+        "mark" => format!("mark|{}|{}", s("rel"), s("key")),
+        "over" => format!("over|{}", s("id")),
+        other => format!("{other}|{a}"),
+    }
+}
+
+/// What an action changes: two actions on the same thing are not both
+/// decided at once.
+pub fn target(a: &Value) -> String {
+    let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+    match s("op").as_str() {
+        "close_step" | "record_step" => format!("step|{}", norm(&s("text"))),
+        "retire" => format!("record|{}", s("old")),
+        "over" => format!("record|{}", s("id")),
+        "archive" | "move" | "mark" | "record_note" => format!("note|{}", s("rel")),
+        "file" => format!("note|{}", s("inbox")),
+        _ => format!("text|{}", norm(&s("text"))),
+    }
+}
+
+/// Whether an action can still be done now: the step still open, the note
+/// still there, the record still in force. Why not, when not.
+pub fn applicable(project: &Project, a: &Value) -> std::result::Result<(), String> {
+    let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+    let exists = |rel: &str| project.dir.join(rel).is_file() || project.note_file(rel).is_file();
+    let plan = || Note::parse(&crate::project::files::read_text(&project.note_file(plan::FILE)).unwrap_or_default());
+    let in_force = |id: &str| -> bool {
+        let Ok(index) = Index::open(project) else { return false };
+        match index.note_by_ref(id) {
+            Ok(Some(row)) if row.path == record::RULES_FILE => true,
+            Ok(Some(row)) => index.props_at(&row.path)["status"].as_str() != Some("superseded"),
+            _ => false,
+        }
+    };
+    let op = s("op");
+    let step_pending = |text: &str| plan::steps(&plan()).iter().any(|st| st.pending() && st.text == text.trim());
+    match op.as_str() {
+        "close_step" if !step_pending(&s("text")) => Err("the step is no longer open".into()),
+        "record_step" if step_pending(&s("text")) => Err("the step is in the plan already".into()),
+        "retire" if !in_force(&s("old")) => Err(format!("{} is no longer in force", s("old"))),
+        "retire" if !in_force(&s("new")) => Err(format!("{} is not in force", s("new"))),
+        "over" if !in_force(&s("id")) => Err(format!("{} is no longer in force", s("id"))),
+        "archive" | "mark" | "move" if !exists(&s("rel")) => Err(format!("{} is gone", s("rel"))),
+        "move" if exists(&s("to")) => Err(format!("{} exists", s("to"))),
+        "file" if !exists(&s("inbox")) => Err(format!("{} is no longer in inbox/", s("inbox"))),
+        "record_note" if exists(&s("rel")) => Err(format!("{} exists", s("rel"))),
+        _ => Ok(()),
     }
 }
 
@@ -69,8 +138,11 @@ pub fn describe(a: &Value) -> String {
 /// calls this.
 pub fn apply(project: &Project, a: &Value) -> Result<Value> {
     let mut undo = apply_inner(project, a)?;
-    if let Some(q) = a["question"].as_str() {
-        undo["question"] = Value::String(q.to_string());
+    // the verdict to mark when it is taken back (what pg learns from)
+    for k in ["question", "fp"] {
+        if let Some(v) = a[k].as_str() {
+            undo[k] = Value::String(v.to_string());
+        }
     }
     State::open(project)?.record(Did::Auto { what: "model".into(), target: describe(a), detail: undo.to_string() })?;
     Ok(undo)
@@ -162,11 +234,10 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
                 to.trim_end_matches(".md"),
                 rel.trim_end_matches(".md")
             );
-            update_note(project, &rel, |n, _, _| {
-                n.body = format!("{line}\n\n{}", n.body.trim_start());
-                Ok(())
-            })?;
+            // moved first, then the line: stopped in between, the note is in
+            // the archive without its line, never in place with it
             crate::cli::mv::move_note(project, &rel, &to)?;
+            in_archive(project, &to, |n| n.body = format!("{line}\n\n{}", n.body.trim_start()))?;
             json!({"op": "archive", "from": to, "to": rel})
         }
         "close_step" => {
@@ -186,6 +257,18 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
                 Ok(())
             })?;
             json!({"op": "mark", "rel": rel, "key": key, "before": before})
+        }
+        // a plan or order decision whose steps are all done: in force no more
+        "over" => {
+            let id = s("id");
+            let Some(row) = Index::open(project)?.note_by_ref(&id)? else { bail!("no record {id:?}") };
+            update_note(project, &row.path, |n, _, _| {
+                n.props.set_text("status", "superseded");
+                n.props.set_text("over", s("reason"));
+                n.props.set_text("until", date(now()));
+                Ok(())
+            })?;
+            json!({"op": "over", "id": id})
         }
         other => bail!("not an action pg knows: {other:?}"),
     };
@@ -212,6 +295,9 @@ pub fn undo(project: &Project, detail: &str) -> Result<String> {
                 status: "undone",
             },
         );
+        if let Some(fp) = u["fp"].as_str() {
+            let _ = super::store::mark_verdict(&state, fp, "undone", None);
+        }
     }
     undo_inner(project, &u)
 }
@@ -267,15 +353,29 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
         }
         "archive" => {
             let (from, to) = (s("from"), s("to"));
-            crate::cli::mv::move_note(project, &from, &to)?;
-            update_note(project, &to, |n, _, _| {
+            // the line out first, then back: stopped in between, the note
+            // waits in the archive without its line
+            in_archive(project, &from, |n| {
                 if n.body.trim_start().starts_with(ARCHIVED) {
                     let rest = n.body.trim_start().split_once('\n').map(|x| x.1).unwrap_or("");
                     n.body = rest.trim_start().to_string();
                 }
+            })?;
+            crate::cli::mv::move_note(project, &from, &to)?;
+            format!("{} is back", to.trim_end_matches(".md"))
+        }
+        "over" => {
+            let id = s("id");
+            let Some(row) = Index::open(project)?.note_by_ref(&id)? else {
+                return Ok(format!("{id} was already gone"));
+            };
+            update_note(project, &row.path, |n, _, _| {
+                n.props.set_text("status", "active");
+                n.props.remove("over");
+                n.props.remove("until");
                 Ok(())
             })?;
-            format!("{} is back", to.trim_end_matches(".md"))
+            format!("{id} is in force again")
         }
         "close_step" => {
             let text = s("text");
@@ -302,6 +402,15 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
         }
         other => bail!("this pg does not know how to take back {other:?}"),
     })
+}
+
+/// Changes a note in the archive (not indexed: search leaves it out).
+fn in_archive(project: &Project, rel: &str, change: impl FnOnce(&mut Note)) -> Result<()> {
+    let _lock = crate::project::files::WriteLock::take(&project.meta_dir())?;
+    let file = project.dir.join(rel);
+    let mut n = Note::parse(&crate::project::files::read_text(&file)?);
+    change(&mut n);
+    crate::project::files::write_atomic(&file, n.render().as_bytes())
 }
 
 /// A note's text without its header, for the model.

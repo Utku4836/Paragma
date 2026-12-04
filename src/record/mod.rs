@@ -224,10 +224,14 @@ pub fn rule(project: &Project, text: &str, group: Option<&str>) -> Result<Writte
 
 pub fn decision(project: &Project, d: &DecisionInput) -> Result<Written> {
     let index = Index::open(project)?;
+    // (id, path, whether it is in an archive: edited there, not indexed)
     let old = match d.supersedes {
         Some(old) => match index.note_by_ref(old)? {
-            Some(row) if row.kind == Kind::Decision => Some((old.to_string(), row.path)),
-            _ => bail!("no decision {old:?} to supersede (pg find lists decisions)"),
+            Some(row) if row.kind == Kind::Decision => Some((old.to_string(), row.path, false)),
+            _ => match archived_decision(project, old) {
+                Some(path) => Some((old.to_string(), path, true)),
+                None => bail!("no decision {old:?} to supersede (pg find lists decisions)"),
+            },
         },
         None => None,
     };
@@ -256,25 +260,20 @@ pub fn decision(project: &Project, d: &DecisionInput) -> Result<Written> {
     if let Some((piece, _)) = near.as_ref().filter(|p| {
         // the same title and this close: the same decision rewritten (the
         // newer text replaces the older, even where they differ)
-        old.as_ref().is_none_or(|(o, _)| *o != p.0.id)
+        old.as_ref().is_none_or(|(o, _, _)| *o != p.0.id)
             && ((p.1 >= SAME_DECISION && !contradicts(&p.0.text, d.text))
                 || (p.1 >= SAME_TITLED_DECISION && same_title(&p.0.path)))
     }) {
         update_note(project, &piece.path, |n, _, _| {
             fill(n);
-            if let Some((o, _)) = &old {
+            if let Some((o, _, _)) = &old {
                 n.props.set_text("supersedes", o.clone());
             }
             Ok(())
         })?;
         let mut notes = Vec::new();
-        if let Some((o, path)) = &old {
-            update_note(project, path, |n, _, _| {
-                n.props.set_text("status", "superseded");
-                n.props.set_text("superseded_by", piece.id.clone());
-                n.props.set_text("until", date(now()));
-                Ok(())
-            })?;
+        if let Some((o, path, archived)) = &old {
+            supersede(project, path, *archived, &piece.id)?;
             notes.push(format!("{o} is now superseded by {}", piece.id));
         }
         return Ok(Written { id: piece.id.clone(), what: "updated: the same decision as before".into(), notes });
@@ -306,22 +305,69 @@ pub fn decision(project: &Project, d: &DecisionInput) -> Result<Written> {
         n.props.set_text("title", title.clone());
         n.props.set_text("status", "active");
         n.props.set_text("date", date(now()));
-        if let Some((old, _)) = &old {
+        if let Some((old, _, _)) = &old {
             n.props.set_text("supersedes", old.clone());
         }
         fill(n);
         Ok(())
     })?;
-    if let Some((old, path)) = old {
-        update_note(project, &path, |n, _, _| {
-            n.props.set_text("status", "superseded");
-            n.props.set_text("superseded_by", id.clone());
-            n.props.set_text("until", date(now()));
-            Ok(())
-        })?;
-        notes.push(format!("{old} is now superseded by {id}"));
+    if let Some((old, path, archived)) = old {
+        supersede(project, &path, archived, &id)?;
+        notes.push(if archived {
+            format!("{old} (in {path}) is now superseded by {id}")
+        } else {
+            format!("{old} is now superseded by {id}")
+        });
     }
     Ok(Written { id, what: "created".into(), notes })
+}
+
+/// A decision marked superseded by another; one in an archive is changed
+/// where it is, not indexed (search leaves the archives out).
+fn supersede(project: &Project, path: &str, archived: bool, by: &str) -> Result<()> {
+    let mark = |n: &mut Note| {
+        n.props.set_text("status", "superseded");
+        n.props.set_text("superseded_by", by.to_string());
+        n.props.set_text("until", date(now()));
+    };
+    if archived {
+        let _lock = crate::project::files::WriteLock::take(&project.meta_dir())?;
+        let file = project.dir.join(path);
+        let mut n = Note::parse(&crate::project::files::read_text(&file)?);
+        mark(&mut n);
+        return crate::project::files::write_atomic(&file, n.render().as_bytes());
+    }
+    update_note(project, path, |n, _, _| {
+        mark(n);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// A decision taken out of memory (`.archive/`, or the autonomous mode's
+/// `<project>-archive/`), found by its id: its path.
+fn archived_decision(project: &Project, id: &str) -> Option<String> {
+    let mut stack: Vec<std::path::PathBuf> = [crate::cli::rm::ARCHIVE.to_string(), format!("{}-archive", project.name)]
+        .iter()
+        .map(|d| project.dir.join(d))
+        .filter(|d| d.is_dir())
+        .collect();
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).ok()?.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|x| x == "md")
+                && let Ok(text) = crate::project::files::read_text(&path)
+            {
+                let n = Note::parse(&text);
+                if n.id() == Some(id) && n.kind() == Kind::Decision {
+                    return Some(project.rel(&path));
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn error(project: &Project, e: &ErrorInput) -> Result<Written> {

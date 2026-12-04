@@ -94,15 +94,20 @@ fn endpoint(provider: &str, key: &str) -> (String, Vec<String>) {
     }
 }
 
+/// A question as the API takes it.
+pub fn question_json(q: &Question) -> Value {
+    let mut v = json!({"type": q.kind, "instructions": q.instructions});
+    if !q.criteria.is_empty() {
+        let c: Map<String, Value> = q.criteria.iter().map(|(k, d)| (k.clone(), Value::String(d.clone()))).collect();
+        v["criteria"] = Value::Object(c);
+    }
+    v
+}
+
 pub fn body(model: &str, input: &str, questions: &[Question]) -> Value {
     let mut qs = Map::new();
     for q in questions {
-        let mut v = json!({"type": q.kind, "instructions": q.instructions});
-        if !q.criteria.is_empty() {
-            let c: Map<String, Value> = q.criteria.iter().map(|(k, d)| (k.clone(), Value::String(d.clone()))).collect();
-            v["criteria"] = Value::Object(c);
-        }
-        qs.insert(q.key.clone(), v);
+        qs.insert(q.key.clone(), question_json(q));
     }
     json!({"model": model, "input": input, "questions": qs})
 }

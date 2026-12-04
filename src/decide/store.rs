@@ -5,7 +5,10 @@
 //! - `decide_log`: every answer and what pg did with it (applied, would
 //!   have done in dry mode, asked, left) — the weekly report and the
 //!   calibration are read from it;
-//! - `decide_asks`: what pg was not sure of and asks, until answered.
+//! - `decide_asks`: what pg was not sure of and asks, until answered;
+//! - `decide_ledger`: one verdict per possible action (gate.rs): applied,
+//!   asked, refused, taken back, left; what has one is not decided again.
+//!   The answers and the undos in it are the labels pg learns from.
 
 use crate::output::now;
 use crate::state::State;
@@ -23,7 +26,13 @@ pub fn ensure(state: &State) -> Result<()> {
              action TEXT NOT NULL, target TEXT NOT NULL, status TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS decide_asks(
              id INTEGER PRIMARY KEY, at INTEGER NOT NULL, conversation TEXT NOT NULL,
-             text TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open');",
+             text TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open');
+         CREATE TABLE IF NOT EXISTS decide_ledger(
+             fp TEXT PRIMARY KEY, at INTEGER NOT NULL, job TEXT NOT NULL, question TEXT NOT NULL,
+             status TEXT NOT NULL, by TEXT NOT NULL DEFAULT 'model', sure REAL NOT NULL DEFAULT 0,
+             seen TEXT NOT NULL DEFAULT '', ask INTEGER, target TEXT NOT NULL DEFAULT '',
+             action TEXT NOT NULL DEFAULT '', input TEXT NOT NULL DEFAULT '',
+             instructions TEXT NOT NULL DEFAULT '');",
     )?;
     Ok(())
 }
@@ -160,18 +169,45 @@ pub struct Ask {
     pub action: serde_json::Value,
 }
 
-/// Keeps a question pg was not sure of; the same text once.
-pub fn ask(state: &State, conversation: &str, text: &str, action: &serde_json::Value) -> Result<()> {
+/// Keeps a question pg was not sure of; the same text once. Its number.
+pub fn ask(state: &State, conversation: &str, text: &str, action: &serde_json::Value) -> Result<i64> {
     ensure(state)?;
     let there: Option<i64> =
         state.conn().query_row("SELECT id FROM decide_asks WHERE text = ?1", [text], |r| r.get(0)).optional()?;
-    if there.is_none() {
-        state.conn().execute(
-            "INSERT INTO decide_asks(at, conversation, text, action) VALUES (?1, ?2, ?3, ?4)",
-            params![now(), conversation, text, action.to_string()],
-        )?;
+    if let Some(id) = there {
+        return Ok(id);
     }
+    state.conn().execute(
+        "INSERT INTO decide_asks(at, conversation, text, action) VALUES (?1, ?2, ?3, ?4)",
+        params![now(), conversation, text, action.to_string()],
+    )?;
+    Ok(state.conn().last_insert_rowid())
+}
+
+/// An open question closed without an answer: `moot` (nothing left to do)
+/// or `expired` (waited too long).
+pub fn close_ask(state: &State, id: i64, status: &str) -> Result<()> {
+    state
+        .conn()
+        .execute("UPDATE decide_asks SET status = ?2 WHERE id = ?1 AND status = 'open'", params![id, status])?;
     Ok(())
+}
+
+/// Open questions older than a time: (id, action).
+pub fn asks_before(state: &State, before: i64) -> Vec<(i64, serde_json::Value)> {
+    if ensure(state).is_err() {
+        return Vec::new();
+    }
+    let Ok(mut st) = state.conn().prepare("SELECT id, action FROM decide_asks WHERE status = 'open' AND at < ?1")
+    else {
+        return Vec::new();
+    };
+    st.query_map([before], |r| {
+        let a: String = r.get(1)?;
+        Ok((r.get(0)?, serde_json::from_str(&a).unwrap_or_default()))
+    })
+    .map(|r| r.flatten().collect())
+    .unwrap_or_default()
 }
 
 pub fn open_asks(state: &State) -> Vec<Ask> {
@@ -201,22 +237,238 @@ pub fn answer(state: &State, id: i64, yes: bool) -> Result<Option<Ask>> {
     Ok(ask)
 }
 
-/// How often what was done for a question was taken back lately:
-/// (applied, undone) in the last 30 days.
-pub fn undone(state: &State, question: &str) -> (i64, i64) {
-    if ensure(state).is_err() {
-        return (0, 0);
-    }
-    let since = now() - 30 * 86_400;
-    let count = |status: &str| -> i64 {
-        state
+/// A verdict on a possible action.
+#[derive(Clone, Debug, Default)]
+pub struct Verdict {
+    pub fp: String,
+    pub job: String,
+    pub question: String,
+    /// applying, applied, failed, interrupted, asked, refused, undone,
+    /// left, dry, moot, expired
+    pub status: String,
+    /// model, or answer (a yes or no to a question pg asked)
+    pub by: String,
+    pub sure: f64,
+    /// What the answer was given on (a hash of the input): a left action
+    /// is decided again only when it changed.
+    pub seen: String,
+    pub ask: Option<i64>,
+    pub target: String,
+    pub action: String,
+    /// The input and the question, kept for the labels (tests of the model).
+    pub input: String,
+    pub instructions: String,
+}
+
+pub fn verdict(state: &State, fp: &str) -> Option<Verdict> {
+    ensure(state).ok()?;
+    state
+        .conn()
+        .query_row(
+            "SELECT fp, job, question, status, by, sure, seen, ask, target, action FROM decide_ledger WHERE fp = ?1",
+            [fp],
+            |r| {
+                Ok(Verdict {
+                    fp: r.get(0)?,
+                    job: r.get(1)?,
+                    question: r.get(2)?,
+                    status: r.get(3)?,
+                    by: r.get(4)?,
+                    sure: r.get(5)?,
+                    seen: r.get(6)?,
+                    ask: r.get(7)?,
+                    target: r.get(8)?,
+                    action: r.get(9)?,
+                    ..Default::default()
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+}
+
+/// Writes a verdict (replacing the one there). The input is kept only for
+/// what can teach pg something (applied, asked).
+pub fn set_verdict(state: &State, v: &Verdict) -> Result<()> {
+    ensure(state)?;
+    let keep = matches!(v.status.as_str(), "applying" | "applied" | "asked");
+    let cut = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    state.conn().execute(
+        "INSERT INTO decide_ledger(fp, at, job, question, status, by, sure, seen, ask, target, action, input, instructions)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(fp) DO UPDATE SET at = ?2, job = ?3, question = ?4, status = ?5, by = ?6, sure = ?7, seen = ?8,
+           ask = ?9, target = ?10, action = ?11,
+           input = CASE WHEN ?12 = '' THEN input ELSE ?12 END,
+           instructions = CASE WHEN ?13 = '' THEN instructions ELSE ?13 END",
+        params![
+            v.fp,
+            now(),
+            v.job,
+            v.question,
+            v.status,
+            if v.by.is_empty() { "model" } else { v.by.as_str() },
+            v.sure,
+            v.seen,
+            v.ask,
+            v.target,
+            v.action,
+            if keep { cut(&v.input, 12_000) } else { String::new() },
+            if keep { v.instructions.clone() } else { String::new() },
+        ],
+    )?;
+    Ok(())
+}
+
+/// A verdict's status changed (an answer, an undo); `by` when given.
+pub fn mark_verdict(state: &State, fp: &str, status: &str, by: Option<&str>) -> Result<()> {
+    ensure(state)?;
+    match by {
+        Some(b) => state.conn().execute(
+            "UPDATE decide_ledger SET status = ?2, by = ?3, at = ?4 WHERE fp = ?1",
+            params![fp, status, b, now()],
+        )?,
+        None => state
             .conn()
-            .query_row(
-                "SELECT COUNT(*) FROM decide_log WHERE question = ?1 AND status = ?2 AND at >= ?3",
-                params![question, status, since],
-                |r| r.get(0),
-            )
-            .unwrap_or(0)
+            .execute("UPDATE decide_ledger SET status = ?2, at = ?3 WHERE fp = ?1", params![fp, status, now()])?,
     };
-    (count("applied"), count("undone"))
+    Ok(())
+}
+
+/// The verdict of a question pg asked.
+pub fn verdict_of_ask(state: &State, ask: i64) -> Option<String> {
+    ensure(state).ok()?;
+    state.conn().query_row("SELECT fp FROM decide_ledger WHERE ask = ?1", [ask], |r| r.get(0)).optional().ok().flatten()
+}
+
+/// What can be learnt about a question since a time: what the model did by
+/// itself and what of it was taken back; the questions pg asked at 0.8 or
+/// more and answered yes or no.
+#[derive(Debug, Default, PartialEq)]
+pub struct Labels {
+    pub applied: i64,
+    pub undone: i64,
+    pub yes: i64,
+    pub no: i64,
+}
+
+fn count(state: &State, sql: &str, a: &str, since: i64) -> i64 {
+    state.conn().query_row(sql, params![a, since], |r| r.get(0)).unwrap_or(0)
+}
+
+pub fn labels(state: &State, question: &str, since: i64) -> Labels {
+    if ensure(state).is_err() {
+        return Labels::default();
+    }
+    let q = |cond: &str| {
+        count(
+            state,
+            &format!("SELECT COUNT(*) FROM decide_ledger WHERE question = ?1 AND at >= ?2 AND {cond}"),
+            question,
+            since,
+        )
+    };
+    Labels {
+        applied: q("by = 'model' AND status IN ('applied', 'undone')"),
+        undone: q("by = 'model' AND status = 'undone'"),
+        yes: q("by = 'answer' AND status IN ('applied', 'undone') AND sure >= 0.8"),
+        no: q("status = 'refused' AND sure >= 0.8"),
+    }
+}
+
+/// The same for a kind of work (the fuse).
+pub fn job_labels(state: &State, job: &str, since: i64) -> Labels {
+    if ensure(state).is_err() {
+        return Labels::default();
+    }
+    let q = |cond: &str| {
+        count(state, &format!("SELECT COUNT(*) FROM decide_ledger WHERE job = ?1 AND at >= ?2 AND {cond}"), job, since)
+    };
+    Labels {
+        applied: q("by = 'model' AND status IN ('applied', 'undone')"),
+        undone: q("by = 'model' AND status = 'undone'"),
+        yes: q("by = 'answer' AND status IN ('applied', 'undone')"),
+        no: q("status = 'refused'"),
+    }
+}
+
+/// What the model did by itself since a time (the day's limit).
+pub fn applied_since(state: &State, since: i64) -> i64 {
+    if ensure(state).is_err() {
+        return 0;
+    }
+    state
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM decide_ledger WHERE by = 'model' AND status IN ('applying', 'applied', 'undone', 'interrupted') AND at >= ?1",
+            [since],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+}
+
+/// Verdicts with a status since a time: (fp, action, at).
+pub fn with_status(state: &State, status: &str, since: i64) -> Vec<(String, String, i64)> {
+    if ensure(state).is_err() {
+        return Vec::new();
+    }
+    let Ok(mut st) =
+        state.conn().prepare("SELECT fp, action, at FROM decide_ledger WHERE status = ?1 AND at >= ?2 ORDER BY at")
+    else {
+        return Vec::new();
+    };
+    st.query_map(params![status, since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map(|r| r.flatten().collect())
+        .unwrap_or_default()
+}
+
+/// What each kind of work did since a time: (job, applied by itself, taken
+/// back, asked and waiting, answered yes, answered no).
+pub fn accuracy(state: &State, since: i64) -> Vec<(String, i64, i64, i64, i64, i64)> {
+    if ensure(state).is_err() {
+        return Vec::new();
+    }
+    let Ok(mut st) = state.conn().prepare(
+        "SELECT job,
+           SUM(by = 'model' AND status IN ('applied', 'undone')),
+           SUM(by = 'model' AND status = 'undone'),
+           SUM(status = 'asked'),
+           SUM(by = 'answer' AND status IN ('applied', 'undone')),
+           SUM(status = 'refused')
+         FROM decide_ledger WHERE at >= ?1 GROUP BY job ORDER BY job",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+        .map(|r| r.flatten().collect())
+        .unwrap_or_default()
+}
+
+/// The labelled answers, for measuring a model or a question again
+/// (bench/decide): the question, the input, and what was right.
+pub fn label_rows(state: &State) -> Vec<serde_json::Value> {
+    if ensure(state).is_err() {
+        return Vec::new();
+    }
+    let Ok(mut st) = state.conn().prepare(
+        "SELECT job, question, instructions, input, status, by, sure, action FROM decide_ledger
+         WHERE input != '' AND status IN ('applied', 'undone', 'refused')",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map([], |r| {
+        let status: String = r.get(4)?;
+        let by: String = r.get(5)?;
+        // applied by the model and kept, or a yes: right; taken back or a no: wrong
+        let right = status == "applied";
+        let asked: serde_json::Value = serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default();
+        let action: serde_json::Value = serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default();
+        Ok(serde_json::json!({
+            "job": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?,
+            "question": asked, "input": r.get::<_, String>(3)?, "answer": action["answer"],
+            "right": right, "by": by, "sure": r.get::<_, f64>(6)?,
+        }))
+    })
+    .map(|r| r.flatten().collect())
+    .unwrap_or_default()
 }

@@ -17,8 +17,40 @@ use std::path::Path;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// The commands, as JSON: a list of argument lists (["find", "refund"]); without it, read from stdin
+    /// The commands: one a line ("find refund" / "read e12"), or JSON, a list of argument lists ([["find", "refund"]]); without it, read from stdin
     commands: Option<String>,
+}
+
+/// A command line's words, as a shell splits them: "..." and '...' keep
+/// spaces, a backslash and a quote inside double quotes is a quote.
+fn words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut any = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') if chars.peek() == Some(&'"') => cur.push(chars.next().unwrap_or('"')),
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                any = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                any = false;
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// Commands in one batch at most.
@@ -51,14 +83,26 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     Ok(())
 }
 
-/// The batch's commands from its JSON: a list of argument lists, or of
+/// The batch's commands: one a line, as in a shell (`find "refund window"`,
+/// a leading `pg` left out), or JSON: a list of argument lists, or of
 /// objects with "args".
 pub fn parse(text: &str) -> Result<Vec<Vec<String>>, String> {
-    let v: Value = serde_json::from_str(text.trim()).map_err(|e| {
-        format!(
-            "give the commands as JSON, a list of argument lists: [[\"find\", \"refund\"], [\"read\", \"e12\"]] ({e})"
+    let v: Value = if text.trim_start().starts_with('[') {
+        serde_json::from_str(text.trim()).map_err(|e| {
+            format!(
+                "give the commands one a line (find refund), or as JSON, a list of argument lists: [[\"find\", \"refund\"], [\"read\", \"e12\"]] ({e})"
+            )
+        })?
+    } else {
+        // one a line, as in a shell: the same checks as JSON after
+        Value::Array(
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(|l| Value::Array(words(l).into_iter().map(Value::String).collect()))
+                .collect(),
         )
-    })?;
+    };
     let Some(items) = v.as_array() else { return Err("the commands go in a list: [[\"find\", \"refund\"]]".into()) };
     if items.is_empty() {
         return Err("no commands in the list".into());

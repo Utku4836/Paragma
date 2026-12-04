@@ -83,6 +83,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             };
             follow_links(&project, &before, &moved)?;
         }
+        super::rm::prune_empty(&project.dir, &rel);
     }
     let mut notes = Vec::new();
     if dest.name != project.name {
@@ -112,6 +113,7 @@ pub(crate) fn move_note(project: &Project, rel: &str, to: &str) -> Result<()> {
         std::fs::create_dir_all(project.dir.join(to).parent().unwrap_or(&project.dir))?;
         rename(&project.dir.join(rel), &project.dir.join(to))?;
         follow_links(project, &before, &[(rel.to_string(), to.to_string())])?;
+        super::rm::prune_empty(&project.dir, rel);
     }
     Index::open(project)?;
     State::open(project)?.record(crate::state::journal::Did::Mv { from: rel.to_string(), to: to.to_string() })?;

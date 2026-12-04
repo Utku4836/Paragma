@@ -336,14 +336,17 @@ fn plain_write(cx: &Context, words: &str) -> Result<()> {
             rel.trim_end_matches(".md")
         );
     } else {
+        // on disk at once: nothing is lost if the model is down or pg stops
+        let rel = crate::decide::jobs::keep_in_inbox(project, &text)?;
         crate::decide::queue(
             &cx.home,
             project,
             "sort",
-            serde_json::json!({"plain": true, "text": text, "conversation": crate::state::conversation::key()}),
+            serde_json::json!({"plain": true, "text": text, "inbox": rel, "conversation": crate::state::conversation::key()}),
         );
         println!(
-            "ok pg sorts it in the background (a rule, a decision, a step, or a note in its folder); the next pg command says where it went"
+            "ok pg sorts it in the background (a rule, a decision, a step, or a note in its folder); it waits in {} meanwhile, and the next pg command says where it went",
+            rel.trim_end_matches(".md")
         );
     }
     if let Some(w) = warning {
@@ -573,7 +576,9 @@ pub fn topic_hint(project: &crate::project::Project, rel: &str) -> Option<String
         .filter(|e| e.file_name().to_string_lossy().ends_with(".md"))
         .count();
     (notes == 1).then(|| {
-        format!("{folder}/ is a category: each other topic of it goes in its own note there (pg write {folder}/<topic> \"...\")")
+        // said as a note for the next write: an agent reading only the last
+        // line took it for "not written" and wrote the note twice
+        format!("written; {folder}/ is a category: the next topic of it goes in its own note there (pg write {folder}/<topic> \"...\")")
     })
 }
 

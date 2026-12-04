@@ -9,9 +9,13 @@
 //! claim that the tests pass when the last run failed. Open steps the
 //! conversation finished are ticked off.
 //!
-//! Only conversations on this project are read: those that called pg for
-//! it, and those in its linked code folders.
+//! Only conversations on this project are read: those in its linked code
+//! folders, and those that called pg for it (elsewhere: each message of the
+//! user is first asked to be about this project). A long message is judged
+//! sentence by sentence, and only the sentence that is a decision or a rule
+//! is kept, in the user's words; a request done at once is not a step.
 
+use super::gate::{Proposal, names};
 use super::{Outcome, Tend, questions as q};
 use crate::index::Index;
 use crate::note::Kind;
@@ -43,15 +47,16 @@ const LONG: usize = 1500;
 pub const AGAIN: usize = 3;
 
 pub fn listen(t: &Tend) -> Result<()> {
-    for (conv, path) in files(t.home, t.project, &t.state) {
-        listen_to(t, &conv, &path)?;
+    for (conv, path, visiting) in files(t.home, t.project, &t.state) {
+        listen_to(t, &conv, &path, visiting)?;
     }
     Ok(())
 }
 
-/// The conversation files on this project: (conversation key, file).
-fn files(home: &crate::project::Home, project: &Project, state: &State) -> Vec<(String, PathBuf)> {
-    let mut out: Vec<(String, PathBuf)> = Vec::new();
+/// The conversation files on this project: (conversation key, file, whether
+/// it only called pg for it from elsewhere).
+fn files(home: &crate::project::Home, project: &Project, state: &State) -> Vec<(String, PathBuf, bool)> {
+    let mut out: Vec<(String, PathBuf, bool)> = Vec::new();
     let since = now() - 3 * 86_400;
     let mut ids: Vec<String> = state.journal(since).unwrap_or_default().into_iter().map(|e| e.conversation).collect();
     ids.sort();
@@ -62,9 +67,9 @@ fn files(home: &crate::project::Home, project: &Project, state: &State) -> Vec<(
         .map(|f| key(Path::new(&f)))
         .collect();
     for (conv, path, cwd) in claude_files(since).into_iter().chain(codex_files(since)) {
-        let mine = ids.contains(&conv) || folders.iter().any(|f| key(&cwd).starts_with(f.as_str()));
-        if mine && !out.iter().any(|(_, p)| *p == path) {
-            out.push((conv, path));
+        let here = folders.iter().any(|f| key(&cwd).starts_with(f.as_str()));
+        if (here || ids.contains(&conv)) && !out.iter().any(|(_, p, _)| *p == path) {
+            out.push((conv, path, !here));
         }
     }
     out
@@ -152,47 +157,57 @@ fn codex_files(since: i64) -> Vec<(String, PathBuf, PathBuf)> {
 /// The messages in a stretch of a conversation file (Claude Code's or
 /// Codex's lines): what the user typed, what the agent said. Tool calls,
 /// their results and pg's own notes are left out.
-pub fn messages(text: &str) -> Vec<Message> {
-    let mut out = Vec::new();
-    for l in text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
-        // Claude Code
-        if let Some(kind @ ("user" | "assistant")) = v["type"].as_str() {
-            if v["isMeta"] == true || v["isSidechain"] == true {
-                continue;
-            }
-            let c = &v["message"]["content"];
-            let text = match c.as_str() {
-                Some(s) => s.to_string(),
-                None => c
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter(|p| p["type"] == "text")
-                            .filter_map(|p| p["text"].as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default(),
-            };
-            push(&mut out, kind == "user", &text);
-            continue;
-        }
-        // Codex
-        let p = &v["payload"];
-        if v["type"] == "response_item" && p["type"] == "message" {
-            let user = p["role"] == "user";
-            if !user && p["role"] != "assistant" {
-                continue;
-            }
-            let text = p["content"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join("\n"))
-                .unwrap_or_default();
-            push(&mut out, user, &text);
-        }
+/// The messages with where each one's line ends in the text (bytes): the
+/// cursor moves on after each part read.
+fn messages_at(text: &str) -> Vec<(Message, usize)> {
+    let mut out: Vec<(Message, usize)> = Vec::new();
+    let mut at = 0;
+    for raw in text.split_inclusive('\n') {
+        at += raw.len();
+        let mut found = Vec::new();
+        line_messages(raw.trim_end(), &mut found);
+        out.extend(found.into_iter().map(|m| (m, at)));
     }
     out
+}
+
+fn line_messages(l: &str, out: &mut Vec<Message>) {
+    let Ok(v) = serde_json::from_str::<Value>(l) else { return };
+    // Claude Code
+    if let Some(kind @ ("user" | "assistant")) = v["type"].as_str() {
+        if v["isMeta"] == true || v["isSidechain"] == true {
+            return;
+        }
+        let c = &v["message"]["content"];
+        let text = match c.as_str() {
+            Some(s) => s.to_string(),
+            None => c
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|p| p["type"] == "text")
+                        .filter_map(|p| p["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default(),
+        };
+        push(out, kind == "user", &text);
+        return;
+    }
+    // Codex
+    let p = &v["payload"];
+    if v["type"] == "response_item" && p["type"] == "message" {
+        let user = p["role"] == "user";
+        if !user && p["role"] != "assistant" {
+            return;
+        }
+        let text = p["content"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default();
+        push(out, user, &text);
+    }
 }
 
 fn push(out: &mut Vec<Message>, user: bool, raw: &str) {
@@ -227,11 +242,71 @@ fn strip_tags(s: &str) -> String {
     out
 }
 
-/// What is new in one file since the cursor.
-fn listen_to(t: &Tend, conv: &str, path: &Path) -> Result<()> {
+/// Where the next line starts after a byte (past a line too long to read).
+fn next_line(path: &Path, from: u64) -> Option<u64> {
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut at = from;
+    let mut block = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut block).ok()?;
+        if n == 0 {
+            return None;
+        }
+        if let Some(i) = block[..n].iter().position(|b| *b == b'\n') {
+            return Some(at + i as u64 + 1);
+        }
+        at += n as u64;
+    }
+}
+
+/// A long message of the user, cut into its sentences (at . ! ? and line
+/// breaks); short pieces stay with the one before.
+pub fn sentences(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        cur.push(*c);
+        let end = matches!(c, '.' | '!' | '?') && chars.get(i + 1).is_none_or(|n| n.is_whitespace());
+        if end || *c == '\n' {
+            let s = cur.trim().to_string();
+            if s.split_whitespace().count() < 3 && !out.is_empty() {
+                let last = out.last_mut().expect("not empty");
+                last.push(' ');
+                last.push_str(&s);
+            } else if !s.is_empty() {
+                out.push(s);
+            }
+            cur.clear();
+        }
+    }
+    let s = cur.trim().to_string();
+    if !s.is_empty() {
+        if s.split_whitespace().count() < 3 && !out.is_empty() {
+            let last = out.last_mut().expect("not empty");
+            last.push(' ');
+            last.push_str(&s);
+        } else {
+            out.push(s);
+        }
+    }
+    out.truncate(SENTENCES);
+    out
+}
+
+/// Most sentences of one message judged on their own.
+const SENTENCES: usize = 12;
+/// Most questions in one request about a conversation.
+const QUESTIONS: usize = 60;
+
+/// What is new in one file since the cursor; the cursor moves on after
+/// each part the model answered.
+fn listen_to(t: &Tend, conv: &str, path: &Path, visiting: bool) -> Result<()> {
     let cursor_key = format!("decide:talk:{}", path.to_string_lossy());
     let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let from = match t.state.get(&cursor_key).and_then(|v| v.parse::<u64>().ok()) {
+    let cursor = t.state.get(&cursor_key).and_then(|v| v.parse::<u64>().ok());
+    let from = match cursor {
         Some(c) if c <= len => c,
         Some(_) => 0, // the file was replaced
         None => len.saturating_sub(FIRST),
@@ -243,19 +318,36 @@ fn listen_to(t: &Tend, conv: &str, path: &Path) -> Result<()> {
     f.seek(SeekFrom::Start(from))?;
     let mut buf = Vec::new();
     f.take(READ).read_to_end(&mut buf)?;
-    // only whole lines; a first read from inside the file starts after its
-    // first line break
-    let start = if t.state.get(&cursor_key).is_none() && from > 0 {
-        buf.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1)
+    let full = buf.len() as u64 >= READ;
+    // a first read from inside the file starts after its first line break
+    let start = if cursor.is_none() && from > 0 {
+        match buf.iter().position(|b| *b == b'\n') {
+            Some(i) => i + 1,
+            None if full => {
+                // inside one long line: on after it
+                if let Some(n) = next_line(path, from + buf.len() as u64) {
+                    t.state.set(&cursor_key, &n.to_string())?;
+                }
+                return Ok(());
+            }
+            None => return Ok(()),
+        }
     } else {
         0
     };
-    let Some(end) = buf.iter().rposition(|b| *b == b'\n').map(|i| i + 1) else { return Ok(()) };
+    let end = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
     if end <= start {
+        // no whole line: a line longer than a read (a picture, a large tool
+        // output) is passed over; a line still being written waits
+        if full && let Some(n) = next_line(path, from + buf.len() as u64) {
+            t.state.set(&cursor_key, &n.to_string())?;
+        } else if cursor.is_none() {
+            t.state.set(&cursor_key, &(from + start as u64).to_string())?;
+        }
         return Ok(());
     }
     let text = String::from_utf8_lossy(&buf[start..end]).to_string();
-    let new = messages(&text);
+    let new = messages_at(&text);
     let ctx_key = format!("decide:talkctx:{}", path.to_string_lossy());
     let mut context: Vec<Message> = t
         .state
@@ -265,40 +357,90 @@ fn listen_to(t: &Tend, conv: &str, path: &Path) -> Result<()> {
         .into_iter()
         .map(|(user, text)| Message { user, text })
         .collect();
-    for chunk in new.chunks(CHUNK) {
-        if !hear(t, conv, &context, chunk)? {
-            return Ok(()); // the model did not answer: the cursor stays, read again later
+    let about = visiting.then(|| {
+        let note = crate::note::Note::parse(
+            &crate::project::files::read_text(&t.project.note_file(plan::FILE)).unwrap_or_default(),
+        );
+        (t.project.name.clone(), one_line(&plan::goal(&note), 200))
+    });
+    // parts of the conversation, each within the questions' room
+    let mut i = 0;
+    while i < new.len() {
+        let mut j = i;
+        let mut room = 0;
+        while j < new.len() && j - i < CHUNK {
+            let m = &new[j].0;
+            let n = if m.user { sentences(&m.text).len().max(1) + 3 } else { 2 };
+            if j > i && room + n > QUESTIONS {
+                break;
+            }
+            room += n;
+            j += 1;
         }
-        context.extend(chunk.iter().cloned());
+        let chunk: Vec<Message> = new[i..j].iter().map(|(m, _)| m.clone()).collect();
+        if !hear(t, conv, &context, &chunk, about.as_ref())? {
+            return Ok(()); // the model did not answer: read again from here later
+        }
+        context.extend(chunk);
         let keep = context.len().saturating_sub(CONTEXT);
         context.drain(..keep);
+        let saved: Vec<(bool, String)> = context.iter().map(|m| (m.user, m.text.clone())).collect();
+        t.state.set(&ctx_key, &serde_json::to_string(&saved)?)?;
+        t.state.set(&cursor_key, &(from + (start + new[j - 1].1) as u64).to_string())?;
+        i = j;
     }
-    let saved: Vec<(bool, String)> = context.iter().map(|m| (m.user, m.text.clone())).collect();
-    t.state.set(&ctx_key, &serde_json::to_string(&saved)?)?;
     t.state.set(&cursor_key, &(from + end as u64).to_string())?;
     Ok(())
 }
 
+/// One user message's parts judged: the whole message, or its sentences.
+struct Said {
+    /// The question's key.
+    key: String,
+    /// Which message (1-based, with the context).
+    n: usize,
+    text: String,
+    question: super::provider::Question,
+}
+
 /// The questions about one chunk of new messages, and what comes of them.
-fn hear(t: &Tend, conv: &str, context: &[Message], new: &[Message]) -> Result<bool> {
+fn hear(t: &Tend, conv: &str, context: &[Message], new: &[Message], about: Option<&(String, String)>) -> Result<bool> {
     if new.is_empty() {
         return Ok(true);
     }
     let index = Index::open(t.project)?;
     let first = context.len() + 1;
     let mut input = String::from("A conversation between a user and a coding agent about a software project.\n\n");
+    let mut said: Vec<Said> = Vec::new();
     for (i, m) in context.iter().chain(new).enumerate() {
+        let n = i + 1;
         let who = if m.user { "user" } else { "agent" };
-        let earlier = if i + 1 < first { " (earlier)" } else { "" };
-        input.push_str(&format!("[m{} {who}{earlier}] {}\n\n", i + 1, m.text));
+        let earlier = if n < first { " (earlier)" } else { "" };
+        let parts = if m.user && n >= first { sentences(&m.text) } else { Vec::new() };
+        if parts.len() > 1 {
+            let marked: Vec<String> = parts.iter().enumerate().map(|(j, s)| format!("[m{n}.{}] {s}", j + 1)).collect();
+            input.push_str(&format!("[m{n} {who}{earlier}] {}\n\n", marked.join(" ")));
+            for (j, s) in parts.iter().enumerate() {
+                let key = format!("k{n}_{}", j + 1);
+                said.push(Said { question: q::sentence_kind(&key, n, j + 1), key, n, text: s.clone() });
+            }
+        } else {
+            input.push_str(&format!("[m{n} {who}{earlier}] {}\n\n", m.text));
+            if m.user && n >= first {
+                let key = format!("k{n}");
+                said.push(Said { question: q::message_kind(&key, n), key, n, text: m.text.clone() });
+            }
+        }
     }
-    let mut qs = Vec::new();
+    let mut qs: Vec<super::provider::Question> = said.iter().map(|s| s.question.clone()).collect();
     let mut rules_asked: Vec<(String, usize, String)> = Vec::new(); // (key, message, rule id)
     let failing = last_run_failed(&t.state, conv);
     for (i, m) in new.iter().enumerate() {
         let n = first + i;
         if m.user {
-            qs.push(q::message_kind(&format!("k{n}"), n));
+            if let Some((name, goal)) = about {
+                qs.push(q::about_project(&format!("a{n}"), n, name, goal));
+            }
             for (piece, sim) in crate::record::near(&index, Kind::Rule, &m.text, 2)? {
                 if sim >= 0.3 {
                     let k = format!("r{n}_{}", piece.id);
@@ -314,59 +456,70 @@ fn hear(t: &Tend, conv: &str, context: &[Message], new: &[Message]) -> Result<bo
         }
     }
     // the open steps, when the agent worked in this stretch
-    let steps: Vec<String> = if new.iter().any(|m| !m.user) {
+    let worked: String = new.iter().filter(|m| !m.user).map(|m| m.text.as_str()).collect::<Vec<_>>().join("\n");
+    let steps: Vec<String> = if worked.is_empty() {
+        Vec::new()
+    } else {
         let note = crate::note::Note::parse(
             &crate::project::files::read_text(&t.project.note_file(plan::FILE)).unwrap_or_default(),
         );
         plan::steps(&note).into_iter().filter(|s| s.open()).rev().take(15).map(|s| s.text).collect()
-    } else {
-        Vec::new()
     };
-    for (j, s) in steps.iter().enumerate() {
-        qs.push(q::step_done(&format!("s{j}"), s));
-    }
+    let step_qs: Vec<_> = steps.iter().enumerate().map(|(j, s)| q::step_done(&format!("s{j}"), s)).collect();
+    qs.extend(step_qs.iter().cloned());
     if qs.is_empty() {
         return Ok(true);
     }
     let Ok(a) = t.ask(&input, &qs) else { return Ok(false) };
     let all: Vec<&Message> = context.iter().chain(new).collect();
-    for (i, m) in new.iter().enumerate() {
-        let n = first + i;
-        if m.user && t.may("listen", "conversations") {
-            if let Some((kind, sure)) =
-                a.get(&format!("k{n}")).and_then(|x| x.choice().map(|(b, s)| (b.to_string(), s)))
-            {
-                record(t, conv, &index, &kind, sure, m, all.get(n.wrapping_sub(2)).copied())?;
+    // a message about another project: none of it is kept here
+    let elsewhere = |n: usize| about.is_some() && a.get(&format!("a{n}")).is_none_or(|x| x.yes() < 0.5);
+    if t.may("listen", "conversations") {
+        for s in &said {
+            if elsewhere(s.n) {
+                continue;
             }
-        } else if !m.user {
-            if let Some(x) = a.get(&format!("t{n}"))
-                && x.yes() >= t.settings.act
-            {
-                let rel = super::jobs::free_in(t.project, "tried", &m.text);
-                let text = format!(
-                    "{}\n\n(an approach that did not work, said by the agent in a conversation on {})",
-                    m.text,
-                    crate::output::date(now())
-                );
-                let action = json!({"op": "record_note", "rel": rel, "text": text});
-                t.decide("listen", "tried_failed", x.yes(), "yes", &action, conv);
-            }
-            if let (Some(x), Some(run)) = (a.get(&format!("c{n}")), failing.as_ref())
-                && x.yes() >= t.settings.act
-            {
-                t.note("listen", "claims_pass", x.yes(), "yes", conv, "said");
-                let _ = crate::cli::look::say_later(
-                    &t.state,
-                    conv,
-                    &format!(
-                        "you said the tests pass, but the last pg run failed ({run}): run it again (pg run -- ...) before saying so"
-                    ),
-                );
+            if let Some((kind, sure)) = a.get(&s.key).and_then(|x| x.choice().map(|(b, p)| (b.to_string(), p))) {
+                let before = all.get(s.n.wrapping_sub(2)).copied();
+                record(t, conv, &index, &kind, sure, &s.text, before, &input, &s.question)?;
             }
         }
     }
+    for (i, m) in new.iter().enumerate() {
+        let n = first + i;
+        if m.user {
+            continue;
+        }
+        if let Some(x) = a.get(&format!("t{n}"))
+            && x.yes() >= t.settings.act
+        {
+            let rel = super::jobs::free_in(t.project, "tried", &m.text);
+            let text = format!(
+                "{}\n\n(an approach that did not work, said by the agent in a conversation on {})",
+                m.text,
+                crate::output::date(now())
+            );
+            let action = json!({"op": "record_note", "rel": rel, "text": text});
+            let tq = q::tried_failed(&format!("t{n}"), n);
+            t.propose(
+                Proposal::new("listen", "tried_failed", x.yes(), "yes", action).conversation(conv).on(&input, &tq),
+            );
+        }
+        if let (Some(x), Some(run)) = (a.get(&format!("c{n}")), failing.as_ref())
+            && x.yes() >= t.settings.act
+        {
+            t.note("listen", "claims_pass", x.yes(), "yes", conv, "said");
+            let _ = crate::cli::look::say_later(
+                &t.state,
+                conv,
+                &format!(
+                    "you said the tests pass, but the last pg run failed ({run}): run it again (pg run -- ...) before saying so"
+                ),
+            );
+        }
+    }
     for (k, n, id) in rules_asked {
-        if a.get(&k).is_some_and(|x| x.yes() >= t.settings.act) {
+        if !elsewhere(n) && a.get(&k).is_some_and(|x| x.yes() >= t.settings.act) {
             said_again(t, &id, &format!("{conv}#{n}#{}", one_line(&all[n - 1].text, 40)))?;
         }
     }
@@ -374,47 +527,53 @@ fn hear(t: &Tend, conv: &str, context: &[Message], new: &[Message]) -> Result<bo
         if let Some(x) = a.get(&format!("s{j}"))
             && x.yes() >= t.settings.ask
         {
-            t.decide("listen", "step_done", x.yes(), "yes", &json!({"op": "close_step", "text": s}), conv);
+            let p = Proposal::new("listen", "step_done", x.yes(), "yes", json!({"op": "close_step", "text": s}))
+                .conversation(conv)
+                .on(&input, &step_qs[j])
+                .evidence(names(s, &worked))
+                .check(&input, q::step_left("left", s), true);
+            t.propose(p);
         }
     }
     Ok(true)
 }
 
-/// A user's message of a kind worth keeping: recorded in their words, when
-/// memory does not hold it yet.
+/// A user's message (or sentence) of a kind worth keeping: recorded in
+/// their words, when memory does not hold it yet.
+#[allow(clippy::too_many_arguments)]
 fn record(
     t: &Tend,
     conv: &str,
     index: &Index,
     kind: &str,
     sure: f64,
-    m: &Message,
+    text: &str,
     before: Option<&Message>,
+    input: &str,
+    question: &super::provider::Question,
 ) -> Result<()> {
     let (k, action) = match kind {
-        "decision" => (Kind::Decision, json!({"op": "record_decision", "text": m.text})),
+        "decision" => (Kind::Decision, json!({"op": "record_decision", "text": text})),
         "rejected" => {
             let proposed =
                 before.filter(|b| !b.user).map(|b| format!("Proposed by the agent before: {}", one_line(&b.text, 300)));
-            (
-                Kind::Decision,
-                json!({"op": "record_decision", "text": m.text, "rejected": true, "alternatives": proposed}),
-            )
+            (Kind::Decision, json!({"op": "record_decision", "text": text, "rejected": true, "alternatives": proposed}))
         }
-        "rule" => (Kind::Rule, json!({"op": "record_rule", "text": m.text})),
-        "step" => (Kind::Note, json!({"op": "record_step", "text": one_line(&m.text, 300)})),
+        "rule" => (Kind::Rule, json!({"op": "record_rule", "text": text})),
+        "step" => (Kind::Note, json!({"op": "record_step", "text": one_line(text, 300)})),
+        // a request done now, a question, small talk: nothing to keep
         _ => return Ok(()),
     };
     // already in memory in other words
     if k != Kind::Note
-        && let Some((piece, sim)) = crate::record::near(index, k, &m.text, 1)?.into_iter().next()
+        && let Some((piece, sim)) = crate::record::near(index, k, text, 1)?.into_iter().next()
         && sim >= 0.8
     {
         t.note("listen", "message_kind", sure, kind, &piece.id, "known");
         return Ok(());
     }
-    let outcome = t.decide("listen", "message_kind", sure, kind, &action, conv);
-    if outcome == Outcome::Done {
+    let p = Proposal::new("listen", "message_kind", sure, kind, action.clone()).conversation(conv).on(input, question);
+    if t.propose(p) == Outcome::Done {
         let _ = crate::cli::look::say_later(
             &t.state,
             conv,

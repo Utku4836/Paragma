@@ -107,9 +107,26 @@ pub(crate) fn take_out(project: &Project, rel: &str, hard: bool) -> Result<()> {
         std::fs::create_dir_all(to.parent().unwrap_or(&project.dir))?;
         rename(&from, &to)?;
     }
+    prune_empty(&project.dir, rel);
     drop(_lock);
     Index::open(project)?; // brings the index up to date
     Ok(())
+}
+
+/// The folders a note or folder leaves empty behind it, taken out (up to
+/// the project's own folder; a folder with anything left in it stays).
+pub(crate) fn prune_empty(project_dir: &std::path::Path, rel: &str) {
+    let mut dir = project_dir.join(rel.trim_end_matches('/'));
+    while let Some(parent) = dir.parent() {
+        if parent == project_dir || !parent.starts_with(project_dir) {
+            break;
+        }
+        // remove_dir fails on a folder that is not empty: what we want
+        if std::fs::remove_dir(parent).is_err() {
+            break;
+        }
+        dir = parent.to_path_buf();
+    }
 }
 
 fn kept_note(project: &Project, rel: &str, hard: bool) -> String {

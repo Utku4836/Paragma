@@ -177,6 +177,10 @@ struct TendArgs {
     /// Every project the mode works in
     #[arg(long)]
     all: bool,
+    /// The labelled answers (what the user kept, took back, said yes or no
+    /// to) as JSON lines, to measure a model or a question on (bench/decide)
+    #[arg(long)]
+    labels: bool,
 }
 
 /// The arguments of a command that is gone: whatever they were.
@@ -435,6 +439,13 @@ fn run_command(cx: &Context, command: Command) -> Result<()> {
 
 /// The autonomous mode's background work: this project, or every one.
 fn tend(cx: &Context, a: TendArgs) -> Result<()> {
+    if a.labels {
+        let state = crate::state::State::open(cx.need_project()?)?;
+        for row in crate::decide::store::label_rows(&state) {
+            println!("{row}");
+        }
+        return Ok(());
+    }
     if a.all {
         for p in cx.home.projects() {
             let _ = crate::decide::tend(&cx.home, &p);

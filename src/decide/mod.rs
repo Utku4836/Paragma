@@ -14,6 +14,7 @@
 
 pub mod act;
 pub mod context;
+pub mod gate;
 pub mod jobs;
 pub mod provider;
 pub mod questions;
@@ -40,9 +41,21 @@ pub struct Tend<'a> {
     pub state: State,
     /// The values that must never be sent.
     secrets: Vec<String>,
+    /// What this run's actions are about (the gate: one thing at a time).
+    touched: std::cell::RefCell<std::collections::HashSet<String>>,
+    /// The last request's trouble: Later and Key make the queue wait
+    /// instead of using up a job's tries.
+    pub trouble: std::cell::Cell<Option<TroubleKind>>,
 }
 
-/// What came of one answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TroubleKind {
+    Key,
+    Later,
+    Bad,
+}
+
+/// What came of a proposal (gate.rs).
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Done,
@@ -50,6 +63,13 @@ pub enum Outcome {
     Asked,
     Left,
     Failed(String),
+    /// Decided before: its verdict.
+    Known(String),
+    /// Nothing to do (no longer applicable), or something else is being
+    /// decided about the same thing.
+    Moot,
+    /// Not now: the second check got no answer, or the day is full.
+    Later,
 }
 
 impl<'a> Tend<'a> {
@@ -66,7 +86,16 @@ impl<'a> Tend<'a> {
         };
         store::ensure(&state)?;
         let secrets = settings::secret_values(home, Some(project));
-        Ok(Some(Tend { home, project, settings, key, state, secrets }))
+        Ok(Some(Tend {
+            home,
+            project,
+            settings,
+            key,
+            state,
+            secrets,
+            touched: Default::default(),
+            trouble: Default::default(),
+        }))
     }
 
     /// Text the model may see: secrets masked.
@@ -92,9 +121,22 @@ impl<'a> Tend<'a> {
                 let _ = self.state.set(&day, &(had + r.tokens).to_string());
                 let _ = self.state.set("decide:trouble", "");
                 let _ = self.state.set("decide:last", &crate::output::now().to_string());
+                let _ = self.state.set(PAUSE, "");
+                self.trouble.set(None);
                 Ok(r.answers)
             }
             Err(t) => {
+                // the model down or the key refused: no tend for a while
+                // (tries are not used up meanwhile, jobs.rs)
+                let (kind, wait) = match &t {
+                    Trouble::Key(_) => (TroubleKind::Key, 15 * 60),
+                    Trouble::Later(_) => (TroubleKind::Later, 5 * 60),
+                    Trouble::Bad(_) => (TroubleKind::Bad, 0),
+                };
+                self.trouble.set(Some(kind));
+                if wait > 0 {
+                    let _ = self.state.set(PAUSE, &(crate::output::now() + wait).to_string());
+                }
                 let said = match &t {
                     Trouble::Key(e) => format!("the key was refused ({e}): pg setup --autonomy-key <key>"),
                     Trouble::Later(e) => format!("the model did not answer, tried again later ({e})"),
@@ -106,62 +148,14 @@ impl<'a> Tend<'a> {
         }
     }
 
-    /// How sure the model must be to act on a question: higher when the
-    /// user took back one in five of what it did lately.
+    /// How sure the model must be to act on a kind of question: learnt
+    /// from the user's undos and answers of the last 60 days (gate::learnt).
     pub fn act_for(&self, question: &str) -> f64 {
-        let (applied, undone) = store::undone(&self.state, question);
-        if applied >= 5 && undone * 5 >= applied { self.settings.act.max(0.97) } else { self.settings.act }
+        gate::learnt(self.settings.act, &store::labels(&self.state, question, crate::output::now() - 60 * 86_400))
     }
 
     pub fn may(&self, job: &str, source: &str) -> bool {
         self.settings.works(&self.project.name, job, source)
-    }
-
-    /// What pg does with an answer about an action: does it, asks, or
-    /// leaves it, as sure as the model is; logged either way.
-    pub fn decide(
-        &self,
-        job: &str,
-        question: &str,
-        sure: f64,
-        answer: &str,
-        action: &Value,
-        conversation: &str,
-    ) -> Outcome {
-        let target = act::describe(action);
-        let mut action = action.clone();
-        action["question"] = Value::String(question.to_string());
-        let action = &action;
-        let (outcome, status) = if sure >= self.act_for(question) {
-            if self.settings.mode == Mode::Dry {
-                (Outcome::Dry, "dry")
-            } else {
-                match act::apply(self.project, action) {
-                    Ok(_) => (Outcome::Done, "applied"),
-                    Err(e) => (Outcome::Failed(e.to_string()), "failed"),
-                }
-            }
-        } else if sure >= self.settings.ask {
-            let text = format!("{}?", ask_text(action));
-            let _ = store::ask(&self.state, conversation, &text, action);
-            (Outcome::Asked, "asked")
-        } else {
-            (Outcome::Left, "left")
-        };
-        let _ = store::log(
-            &self.state,
-            &store::Logged {
-                job,
-                question,
-                model: &self.settings.model,
-                sure,
-                answer,
-                action: action["op"].as_str().unwrap_or(""),
-                target: &target,
-                status,
-            },
-        );
-        outcome
     }
 
     /// An answer that only informs (a line said, nothing changed): logged.
@@ -173,8 +167,11 @@ impl<'a> Tend<'a> {
     }
 }
 
+/// While this is in the future, no tend starts (the model was down).
+pub const PAUSE: &str = "decide:pause";
+
 /// A question to the user about an action: "Record the decision \"...\"".
-fn ask_text(a: &Value) -> String {
+pub(crate) fn ask_text(a: &Value) -> String {
     let d = act::describe(a);
     // "recorded the rule ..." -> "record the rule ..."
     let mut words = d.splitn(2, ' ');
@@ -206,6 +203,11 @@ pub fn tend(home: &Home, project: &Project) -> Result<()> {
         return Ok(()); // another tend is at it
     }
     let Some(t) = Tend::new(home, project)? else { return Ok(()) };
+    if paused(&t.state) {
+        return Ok(());
+    }
+    keep_asks(project, &t.state);
+    interrupted(&t.state);
     if t.may("listen", "conversations") {
         talk::listen(&t)?;
     }
@@ -214,6 +216,41 @@ pub fn tend(home: &Home, project: &Project) -> Result<()> {
         jobs::tidy(&t)?;
     }
     Ok(())
+}
+
+fn paused(state: &State) -> bool {
+    state.get(PAUSE).and_then(|v| v.parse::<i64>().ok()).is_some_and(|until| until > crate::output::now())
+}
+
+/// The questions kept right: one whose action can no longer be done goes
+/// (the step was closed meanwhile), one unanswered for `gate::ASK_DAYS`
+/// is let go (decided again only on new evidence).
+pub fn keep_asks(project: &Project, state: &State) {
+    let now = crate::output::now();
+    for a in store::open_asks(state) {
+        let status = if act::applicable(project, &a.action).is_err() {
+            "moot"
+        } else if store::asks_before(state, now - gate::ASK_DAYS * 86_400).iter().any(|(id, _)| *id == a.id) {
+            "expired"
+        } else {
+            continue;
+        };
+        let _ = store::close_ask(state, a.id, status);
+        if let Some(fp) = store::verdict_of_ask(state, a.id) {
+            let _ = store::mark_verdict(state, &fp, status, None);
+        }
+    }
+}
+
+/// An action pg was stopped in the middle of (its intent written, never
+/// finished): said in the brief, not tried again.
+fn interrupted(state: &State) {
+    let before = crate::output::now() - 120;
+    for (fp, _, at) in store::with_status(state, "applying", 0) {
+        if at < before {
+            let _ = store::mark_verdict(state, &fp, "interrupted", None);
+        }
+    }
 }
 
 /// After a command: a tend in the background, when the mode is on and the
@@ -229,6 +266,9 @@ pub fn start(home: &Home, project: &Project) {
         return;
     }
     let Ok(state) = State::open(project) else { return };
+    if paused(&state) {
+        return;
+    }
     let now = crate::output::now();
     let last = state.get("decide:started").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
     let waiting = store::count_waiting(&state) > 0;
@@ -267,10 +307,29 @@ pub fn brief_lines(home: &Home, project: &Project, state: &State) -> Vec<String>
         return Vec::new();
     }
     let mut out = Vec::new();
+    // a question whose action was done meanwhile is not shown
+    keep_asks(project, state);
     if let Some(t) = state.get("decide:trouble").filter(|t| !t.is_empty()) {
         out.push(format!("autonomous mode: {t}"));
     }
     out.extend(talk::flagged_rules(project, state));
+    for (job, _) in settings::JOBS {
+        if gate::fused(state, job) {
+            let l = store::job_labels(state, job, crate::output::now() - 14 * 86_400);
+            out.push(format!(
+                "autonomous mode: its {job} work only asks for now: {} of the {} things it did in 14 days were taken back",
+                l.undone, l.applied
+            ));
+        }
+    }
+    for (_, action, _) in store::with_status(state, "interrupted", crate::output::now() - 7 * 86_400) {
+        let a: Value = serde_json::from_str(&action).unwrap_or_default();
+        out.push(format!(
+            "autonomous mode: pg was stopped while it {}: check that it is whole (pg undo cannot take it back)",
+            act::describe(&a)
+        ));
+    }
+    out.extend(jobs::skill_lines(state));
     if let Some(next) = state.get("decide:next").filter(|n| !n.is_empty()) {
         let plan_note =
             crate::project::files::read_text(&project.note_file(crate::project::plan::FILE)).unwrap_or_default();
@@ -285,7 +344,10 @@ pub fn brief_lines(home: &Home, project: &Project, state: &State) -> Vec<String>
     }
     let asks = store::open_asks(state);
     if !asks.is_empty() {
-        let shown: Vec<String> = asks.iter().take(4).map(|a| format!("p{}. {}", a.id, a.text)).collect();
+        let mut shown: Vec<String> = asks.iter().take(4).map(|a| format!("p{}. {}", a.id, a.text)).collect();
+        if asks.len() > 4 {
+            shown.push(format!("and {} more: pg setup --autonomy status lists them", asks.len() - 4));
+        }
         out.push(format!(
             "pg is not sure and asks: answer it yourself when the work shows it (a step done, which record holds), \
              the user only when it is their choice (pg write --answer p<n> yes|no):\n{}",
@@ -298,14 +360,46 @@ pub fn brief_lines(home: &Home, project: &Project, state: &State) -> Vec<String>
 /// The user's (or the agent's) answer to a question pg asked.
 pub fn answer(home: &Home, project: &Project, id: i64, yes: bool) -> Result<String> {
     let state = State::open(project)?;
-    let Some(ask) = store::answer(&state, id, yes)? else {
+    let _ = home;
+    let Some(ask) = store::open_asks(&state).into_iter().find(|a| a.id == id) else {
         anyhow::bail!("no open question p{id} (the brief lists them)");
     };
-    let _ = home;
+    let fp = store::verdict_of_ask(&state, id);
+    let mark = |status: &str, by: Option<&str>| {
+        if let Some(fp) = &fp {
+            let _ = store::mark_verdict(&state, fp, status, by);
+        }
+    };
+    // asked a while ago: the step may have been closed meanwhile
+    if let Err(why) = act::applicable(project, &ask.action) {
+        store::close_ask(&state, id, "moot")?;
+        mark("moot", None);
+        return Ok(format!("ok p{id}: nothing left to do ({why})"));
+    }
+    store::answer(&state, id, yes)?;
+    let logged = |status: &str| {
+        let _ = store::log(
+            &state,
+            &store::Logged {
+                job: "answer",
+                question: ask.action["question"].as_str().unwrap_or(""),
+                model: "",
+                sure: 0.0,
+                answer: if yes { "yes" } else { "no" },
+                action: ask.action["op"].as_str().unwrap_or(""),
+                target: &act::describe(&ask.action),
+                status,
+            },
+        );
+    };
     if !yes {
-        return Ok(format!("ok p{id}: left as it is",));
+        mark("refused", Some("answer"));
+        logged("refused");
+        return Ok(format!("ok p{id}: left as it is, and not asked again"));
     }
     act::apply(project, &ask.action)?;
+    mark("applied", Some("answer"));
+    logged("applied");
     Ok(format!("ok p{id}: {}", act::describe(&ask.action)))
 }
 
