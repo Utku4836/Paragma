@@ -246,6 +246,12 @@ pub fn status(cx: &Context, s: &Settings) {
             println!("{} question(s) wait (pg write --answer p<n> yes|no):", asks.len());
             for a in asks {
                 println!("  p{}. {}", a.id, a.text);
+                // why pg asks
+                if let Some(v) = crate::decide::store::verdict_of_ask(&state, a.id)
+                    .and_then(|fp| crate::decide::store::verdict(&state, &fp))
+                {
+                    println!("     why: {}", crate::decide::reason_line(&v));
+                }
             }
         }
         for line in crate::decide::hook_lines(&state) {

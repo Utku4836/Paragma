@@ -45,6 +45,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         println!("what pg did by itself ({}), newest first:", open.len());
         for e in open.iter().rev().take(20) {
             println!("{}. {} ({})", e.seq, describe(e), ago(e.at, now()));
+            // the autonomous mode's: why, as the gate put it together
+            if let Some(why) = crate::decide::why(&state, e) {
+                println!("   why: {why}");
+            }
         }
         println!("take one back: pg undo <number>");
         return Ok(());

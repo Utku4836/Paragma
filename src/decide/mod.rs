@@ -457,6 +457,7 @@ pub fn brief_lines(home: &Home, project: &Project, state: &State) -> Vec<String>
     {
         out.push(format!("upkeep: {text}"));
     }
+    out.extend(weekly_line(state));
     let did = store::applied_since(state, now - 86_400);
     if did > 0 {
         out.push(format!("pg did {did} thing(s) by itself in the last day (pg undo lists them, and takes any back)"));
@@ -593,6 +594,58 @@ pub fn measured(state: &State, what: &str, days_ago: i64) -> Option<(u64, u64)> 
         }
     }
     (n > 0).then(|| (sum / n, n))
+}
+
+/// Why the autonomous mode did one of its actions (a `pg undo` entry): the
+/// reason the gate put together, the reviewer's answer, the line.
+pub fn why(state: &State, e: &crate::state::journal::Entry) -> Option<String> {
+    let crate::state::journal::Did::Auto { what, detail, .. } = &e.did else { return None };
+    if what != "model" {
+        return None;
+    }
+    let u: Value = serde_json::from_str(detail).ok()?;
+    let v = store::verdict(state, u["fp"].as_str()?)?;
+    Some(reason_line(&v))
+}
+
+/// A verdict's reason for people: what the model said and why, the
+/// reviewer's or the second check's answer when there was one.
+pub fn reason_line(v: &store::Verdict) -> String {
+    let mut s = v.reason.clone();
+    if v.second >= 0.0 {
+        s.push_str(&format!("; checked again: {:.2}", v.second));
+    }
+    if s.is_empty() { format!("the model was {:.2} sure", v.sure) } else { s }
+}
+
+/// Once a week, in the first brief after it: what the autonomous mode did
+/// that week.
+fn weekly_line(state: &State) -> Option<String> {
+    let now = crate::output::now();
+    let last = state.get("decide:weekly").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    if now - last < 7 * 86_400 {
+        return None;
+    }
+    let _ = state.set("decide:weekly", &now.to_string());
+    if last == 0 {
+        return None; // the first week starts now
+    }
+    let acc = store::accuracy(state, now - 7 * 86_400);
+    let (mut did, mut back, mut waiting, mut yes, mut no) = (0, 0, 0, 0, 0);
+    for (_, a, u, w, y, n) in acc {
+        did += a;
+        back += u;
+        waiting += w;
+        yes += y;
+        no += n;
+    }
+    if did + waiting + yes + no == 0 {
+        return None;
+    }
+    Some(format!(
+        "this week the autonomous mode did {did} thing(s) by itself ({back} taken back), {} of its questions were answered, {waiting} wait (pg setup --autonomy status)",
+        yes + no
+    ))
 }
 
 /// What pg asks about a conversation's own work, for that conversation's
