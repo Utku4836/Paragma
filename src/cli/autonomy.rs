@@ -27,6 +27,7 @@ pub struct Change<'a> {
     pub this_project: bool,
     pub orchestration: Option<&'a str>,
     pub commits_file: Option<&'a str>,
+    pub token_cap: Option<&'a str>,
 }
 
 pub fn run(cx: &Context, c: Change) -> Result<()> {
@@ -100,6 +101,13 @@ pub fn run(cx: &Context, c: Change) -> Result<()> {
             };
             changed = true;
         }
+    }
+    if let Some(cap) = c.token_cap {
+        s.token_cap = match cap {
+            "off" | "0" => None,
+            n => Some(n.parse::<u64>().map_err(|_| fail(USAGE, format!("--token-cap a number or off, not {n:?}")))?),
+        };
+        changed = true;
     }
     match c.mode {
         None | Some("status") => {}
@@ -240,6 +248,25 @@ pub fn status(cx: &Context, s: &Settings) {
                 println!("  p{}. {}", a.id, a.text);
             }
         }
+        for line in crate::decide::hook_lines(&state) {
+            println!("{line}");
+        }
+        for (what, name) in [("brief", "a brief"), ("find", "a pg find answer")] {
+            if let Some((now_avg, n)) = crate::decide::measured(&state, what, 0) {
+                let before = crate::decide::measured(&state, what, 7)
+                    .map(|(b, _)| format!(", the week before {b}"))
+                    .unwrap_or_default();
+                println!("{name}: {now_avg} tokens on average this week ({n} times){before}");
+            }
+        }
+        let today: u64 = state
+            .get(&format!("decide:tokens:{}", crate::output::date(crate::output::now())))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        println!(
+            "sent to the model today: {today} tokens{}",
+            s.token_cap.map(|c| format!(" (cap {c}: --token-cap)")).unwrap_or_default()
+        );
         let waiting = crate::decide::store::count_waiting(&state);
         if waiting > 0 {
             println!("{waiting} job(s) wait for the model");

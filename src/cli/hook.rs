@@ -14,9 +14,18 @@
 //!                         file), and remembers the files changed
 //! UserPromptSubmit        what this conversation's work calls for: a plan
 //!                         recorded, a handoff kept (from what it did, never
-//!                         from the words of the message)
-//! Stop                    work done but no handoff: asks once for pg finish
+//!                         from the words of the message); with the autonomous
+//!                         mode, the notes the message needs and what pg asks
+//!                         about this conversation's work
+//! Stop                    work done but no handoff: asks once for pg finish;
+//!                         pg's questions about this work, once; the turn is
+//!                         heard by the autonomous mode at once
+//! PreCompact (Claude)     a handoff from what the conversation did so far
 //! ```
+//!
+//! The same hooks serve with the autonomous mode off and on: off, its parts
+//! say nothing. Each hook's time is kept (pg doctor, pg setup --autonomy
+//! status), and a slow model call is skipped rather than holding the agent.
 
 use super::Context;
 use crate::code::notes::{CodeNotes, Linked, about_lines_by};
@@ -105,21 +114,49 @@ pub fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
     if std::env::set_current_dir(cwd).is_err() {
         return Ok(None);
     }
+    let started = std::time::Instant::now();
     let cx = super::context(None, 1200)?;
     let Some(project) = &cx.project else { return Ok(None) };
+    // the autonomous mode hears this conversation from its hooks: the file it
+    // writes, the user's own words (what the app adds to them is not theirs)
+    if matches!(name, "UserPromptSubmit" | "Stop") {
+        crate::decide::talk::hooked(
+            project,
+            conversation::key(),
+            event["transcript_path"].as_str().unwrap_or(""),
+            event["prompt"].as_str(),
+        );
+    }
     let text = match name {
         "SessionStart" => Some(session_start(&cx, project, event["source"].as_str().unwrap_or(""))?),
         "PreToolUse" => before_edit(&cx, project, &event)?,
-        "UserPromptSubmit" => user_said(&cx, project, event["prompt"].as_str().unwrap_or(""))?,
+        "UserPromptSubmit" => user_said(&cx, project, event["prompt"].as_str().unwrap_or(""), started)?,
         "PostToolUse" | "PostToolUseFailure" => after_tool(&cx, project, &event)?,
         "Stop" if event["stop_hook_active"].as_bool() != Some(true) => stop(project)?,
+        "PreCompact" => before_compact(project)?,
         _ => None,
     };
+    // the turn is over: what it said is heard now, not after the next command
+    if name == "Stop" {
+        crate::decide::queue(&cx.home, project, "turn", json!({"conversation": conversation::key()}));
+    }
     // the autonomous mode reads on in the conversation, in the background
     if matches!(name, "UserPromptSubmit" | "Stop" | "SessionStart" | "PostToolUse") {
         crate::decide::start(&cx.home, project);
     }
+    // how the hooks of this agent fare: pg doctor and the status say it
+    crate::decide::hook_seen(project, agent.id(), name, started.elapsed().as_millis() as u64);
     Ok(text.map(|t| reply(agent, name, &t)))
+}
+
+/// Before Claude Code compacts the conversation: a handoff from what it did
+/// so far (never from its words), so its place is kept whatever comes
+/// after; the brief comes back after it (SessionStart, compact).
+fn before_compact(project: &crate::project::Project) -> Result<Option<String>> {
+    let state = State::open(project)?;
+    let facts = super::perceive::facts(project, &state, false)?;
+    super::act::handoff_before_compact(project, &state, &facts)?;
+    Ok(None)
 }
 
 /// The JSON that puts `text` in front of the agent.
@@ -678,11 +715,21 @@ fn fixed_here(
 /// At the user's message: what this conversation's work calls for (a
 /// plan recorded, a handoff kept) and notes from the others, once each.
 /// The message itself is not read: what is done tells it, in any language.
-fn user_said(cx: &Context, project: &crate::project::Project, prompt: &str) -> Result<Option<String>> {
+fn user_said(
+    cx: &Context,
+    project: &crate::project::Project,
+    prompt: &str,
+    started: std::time::Instant,
+) -> Result<Option<String>> {
     let state = State::open(project)?;
     let mut lines = super::perceive::news(project, &state)?;
-    // the autonomous mode: the notes this message needs
-    if let Some(c) = crate::decide::context::for_message(&cx.home, project, prompt) {
+    // the autonomous mode: what it asks about this conversation's own work,
+    // here, where the agent that knows the answer is
+    lines.extend(crate::decide::asks_for(project, &state, conversation::key()));
+    // the notes this message needs, within the hook's time
+    if started.elapsed() < std::time::Duration::from_secs(3)
+        && let Some(c) = crate::decide::context::for_message(&cx.home, project, prompt)
+    {
         lines.push(c);
     }
     Ok((!lines.is_empty()).then(|| {
@@ -705,12 +752,16 @@ fn stop(project: &crate::project::Project) -> Result<Option<String>> {
         return Ok(None);
     }
     state.record(Did::AskedFinish)?;
-    Ok(Some(
+    let mut text =
         "Paragma: this conversation changed the project and has not handed off. If its work is done or stops \
          here, run: pg finish --done <numbers of the steps it finished> \"what changed, what is next\". If you \
          are only waiting for the user, go on without it."
-            .to_string(),
-    ))
+            .to_string();
+    // pg's questions about this conversation's work, while the agent is here
+    for l in crate::decide::asks_for(project, &state, conversation::key()) {
+        text.push_str(&format!("\nParagma: {l}"));
+    }
+    Ok(Some(text))
 }
 
 /// The files an edit tool changed: Claude Code's Edit, Write, MultiEdit and

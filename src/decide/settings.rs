@@ -58,6 +58,8 @@ pub struct Settings {
     /// Commits of the linked code also kept as lines in the project's
     /// `changes.log` (the links are kept either way).
     pub commits_file: bool,
+    /// Most tokens sent to the model in a day, in a project (none: no cap).
+    pub token_cap: Option<u64>,
 }
 
 /// Defaults from the tests (2026-12-02): no wrong answer at or above 0.9.
@@ -115,6 +117,7 @@ impl Settings {
             ask: v["ask"].as_f64().filter(|x| (0.0..=1.0).contains(x)).unwrap_or(ASK),
             layered: v["layered"].as_bool().unwrap_or(false),
             commits_file: v["commits_file"].as_bool().unwrap_or(false),
+            token_cap: v["token_cap"].as_u64().filter(|c| *c > 0),
         }
     }
 
@@ -133,6 +136,7 @@ impl Settings {
             "projects_off": self.projects_off,
             "layered": self.layered,
             "commits_file": self.commits_file,
+            "token_cap": self.token_cap,
         });
         if self.act != ACT {
             v["act"] = json!(self.act);

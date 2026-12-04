@@ -205,6 +205,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         }
     }
     print!("{}", b.out);
+    if let Some(state) = &states[0] {
+        crate::decide::measure(state, "find", crate::output::tokens(&b.out) as u64);
+    }
     // what was shown, per project: what is still in the agent's context,
     // and what upkeep keeps as used (record/upkeep.rs)
     for (p, state) in projects.iter().zip(&states) {

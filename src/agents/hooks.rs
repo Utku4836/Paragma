@@ -23,6 +23,7 @@ fn events(agent: &str) -> &'static [(&'static str, Option<&'static str>)] {
             ("PostToolUseFailure", Some("Bash")),
             ("UserPromptSubmit", None),
             ("Stop", None),
+            ("PreCompact", None),
         ],
         _ => &[
             ("SessionStart", Some("startup|resume|clear|compact")),

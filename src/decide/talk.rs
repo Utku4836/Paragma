@@ -66,6 +66,13 @@ fn files(home: &crate::project::Home, project: &Project, state: &State) -> Vec<(
         .into_iter()
         .map(|f| key(Path::new(&f)))
         .collect();
+    // conversations whose hooks told pg their file: tied to this project for sure
+    for (conv, path, at) in hooked_list(state) {
+        let path = PathBuf::from(path);
+        if at >= since && path.is_file() && !out.iter().any(|(_, p, _)| *p == path) {
+            out.push((conv, path, false));
+        }
+    }
     for (conv, path, cwd) in claude_files(since).into_iter().chain(codex_files(since)) {
         let here = folders.iter().any(|f| key(&cwd).starts_with(f.as_str()));
         if (here || ids.contains(&conv)) && !out.iter().any(|(_, p, _)| *p == path) {
@@ -73,6 +80,54 @@ fn files(home: &crate::project::Home, project: &Project, state: &State) -> Vec<(
         }
     }
     out
+}
+
+const HOOKED: &str = "decide:hooked";
+
+/// The conversations the hooks told of: (conversation, file, when).
+fn hooked_list(state: &State) -> Vec<(String, String, i64)> {
+    state.get(HOOKED).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
+}
+
+/// A hook of this conversation fired (UserPromptSubmit, Stop): its file is
+/// kept, so the listener reads it as this project's; the user's own words
+/// are kept too (what the app puts in the user's turn is not theirs).
+pub fn hooked(project: &Project, conversation: &str, transcript: &str, prompt: Option<&str>) {
+    if conversation.is_empty()
+        || super::settings::Settings::load(&crate::project::Home::locate()).mode == super::settings::Mode::Off
+    {
+        return;
+    }
+    let Ok(state) = State::open(project) else { return };
+    if !transcript.is_empty() {
+        let mut list = hooked_list(&state);
+        list.retain(|(c, _, _)| c != conversation);
+        list.push((conversation.to_string(), transcript.to_string(), now()));
+        let keep = list.len().saturating_sub(30);
+        list.drain(..keep);
+        let _ = state.set(HOOKED, &serde_json::to_string(&list).unwrap_or_default());
+    }
+    if let Some(p) = prompt.map(str::trim).filter(|p| !p.is_empty()) {
+        let key = format!("decide:prompts:{conversation}");
+        let mut said: Vec<String> = state.get(&key).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+        said.push(start_of(p));
+        let keep = said.len().saturating_sub(40);
+        said.drain(..keep);
+        let _ = state.set(&key, &serde_json::to_string(&said).unwrap_or_default());
+    }
+}
+
+/// The start of a text, to know it again: tags out, spaces folded, lower case.
+fn start_of(text: &str) -> String {
+    strip_tags(text).split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase().chars().take(60).collect()
+}
+
+/// The user's words the hooks saw in a conversation, when they were watching it.
+fn prompts_of(state: &State, conversation: &str) -> Option<Vec<String>> {
+    state
+        .get(&format!("decide:prompts:{conversation}"))
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+        .filter(|v| !v.is_empty())
 }
 
 fn key(p: &Path) -> String {
@@ -392,7 +447,18 @@ fn listen_to(t: &Tend, conv: &str, path: &Path, visiting: bool) -> Result<()> {
         return Ok(());
     }
     let text = String::from_utf8_lossy(&buf[start..end]).to_string();
-    let all = messages_at(&text);
+    let mut all = messages_at(&text);
+    // a conversation the hooks watch: a "user" message they did not see is
+    // the app's (a summary, a notice, a reminder), not the user's words
+    if let Some(said) = prompts_of(&t.state, conv) {
+        all.retain(|(m, _)| {
+            if !m.user {
+                return true;
+            }
+            let mine = start_of(&m.text);
+            said.iter().any(|p| !p.is_empty() && (mine.starts_with(p.as_str()) || p.starts_with(mine.as_str())))
+        });
+    }
     // the user's last words wait for the agent's turn, so what the agent
     // records in it is seen first; not once the conversation is quiet
     // (more was written after this read: they are not the last words)
@@ -677,6 +743,8 @@ fn record(
     input: &str,
     question: &super::provider::Question,
 ) -> Result<()> {
+    let cleaned = clean_words(text);
+    let text = cleaned.as_str();
     let (k, action) = match kind {
         "decision" => (Kind::Decision, json!({"op": "record_decision", "text": text})),
         "rejected" => {
@@ -708,6 +776,39 @@ fn record(
         .say(&format!("pg {} from the user's words (pg undo takes it back)", super::act::describe(&action)));
     t.propose(p);
     Ok(())
+}
+
+/// Words a message often starts with that carry nothing to keep.
+const FILLERS: &[&str] =
+    &["tamamdır", "tamam", "evet", "olur", "peki", "şey", "hmm", "ok", "okay", "yes", "so", "well", "alright", "sure"];
+
+/// The user's words as they are kept: the filler they start with taken off
+/// (tamamdır, evet, olur o zaman, ok so), by code, never by the model; the
+/// rest stays word for word. Left whole when too little would remain.
+pub fn clean_words(text: &str) -> String {
+    let t = text.trim();
+    let mut rest = t;
+    while let Some(first) = rest.split_whitespace().next() {
+        let bare = first.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        let two = rest.split_whitespace().nth(1).map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase());
+        let skip = if FILLERS.contains(&bare.as_str()) {
+            1
+        } else if bare == "o" && two.as_deref() == Some("zaman") {
+            2
+        } else {
+            0
+        };
+        if skip == 0 {
+            break;
+        }
+        let mut r = rest;
+        for _ in 0..skip {
+            r = r.trim_start();
+            r = &r[r.find(char::is_whitespace).unwrap_or(r.len())..];
+        }
+        rest = r.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | '!' | ':' | '-'));
+    }
+    if rest.split_whitespace().count() < 3 { t.to_string() } else { rest.to_string() }
 }
 
 /// One more time the user said a rule again; the third time, flagged.
@@ -766,4 +867,36 @@ fn last_run_failed(state: &State, conv: &str) -> Option<String> {
         })
         .filter(|(_, passed, _)| !passed)
         .map(|(c, _, f)| format!("{}, {f} failing", one_line(&c, 40)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filler_at_the_start_goes_the_words_stay() {
+        assert_eq!(
+            clean_words("tamamdır o zaman siparişler için postgres kullanalım"),
+            "siparişler için postgres kullanalım"
+        );
+        assert_eq!(clean_words("Evet, olur. Refunds stay at 30 days"), "Refunds stay at 30 days");
+        assert_eq!(clean_words("ok so let's keep Postgres for the orders"), "let's keep Postgres for the orders");
+        assert_eq!(clean_words("Postgres for the orders, ok"), "Postgres for the orders, ok");
+        assert_eq!(clean_words("tamam evet"), "tamam evet");
+        assert_eq!(clean_words("evet o zaman"), "evet o zaman");
+    }
+
+    #[test]
+    fn a_long_sentence_is_cut_at_its_joints() {
+        let parts = clauses(
+            "tamamdır o zaman siparişler için postgres kullanalım birde testleri her committen önce çalıştır lütfen bunu unutma",
+        );
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(parts[1].starts_with("birde testleri"));
+        assert_eq!(clauses("Keep the orders in Postgres"), vec!["Keep the orders in Postgres".to_string()]);
+        let quoted = clauses(
+            "use the \"birde ayrıca ama also but\" wording in the readme for the release notes from now on please",
+        );
+        assert_eq!(quoted.len(), 1, "{quoted:?}");
+    }
 }

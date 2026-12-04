@@ -58,6 +58,22 @@ impl Answer {
     }
 }
 
+/// Answers as JSON, to keep them (the cache) and read them back.
+pub fn answers_json(answers: &std::collections::HashMap<String, Answer>) -> Value {
+    let mut m = Map::new();
+    for (k, a) in answers {
+        let v = match a {
+            Answer::Yes(p) => json!({"noul": p}),
+            Answer::Choice { all, .. } => {
+                let probs: Map<String, Value> = all.iter().map(|(c, p)| (c.clone(), json!(p))).collect();
+                json!({"probabilities": probs})
+            }
+        };
+        m.insert(k.clone(), v);
+    }
+    json!({"answers": m})
+}
+
 /// Why a request did not get answers.
 #[derive(Debug)]
 pub enum Trouble {

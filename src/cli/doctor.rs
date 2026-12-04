@@ -286,6 +286,15 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         for line in crate::decide::repair(project, &state) {
             println!("autonomous mode: {line}");
         }
+        let hooks = crate::decide::hook_lines(&state);
+        if hooks.is_empty() {
+            println!(
+                "autonomous mode: no hook of Claude Code or Codex has fired here: it hears conversations only after pg's commands (pg setup claude --global --hooks)"
+            );
+        }
+        for line in hooks {
+            println!("{line}");
+        }
     }
     // a link to a folder that is gone: the code map shows nothing of it
     let links = crate::state::links::Links::load(&cx.home);

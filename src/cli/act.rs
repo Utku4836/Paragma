@@ -28,6 +28,41 @@ use anyhow::Result;
 /// the known fix (it stays, marked, for `pg find`).
 pub const DRAFT_DAYS: i64 = 14;
 
+/// Before this conversation is compacted: a handoff from what it did since
+/// its last one (never from its words), as pg's own; its pg finish, if it
+/// comes, replaces it.
+pub fn handoff_before_compact(project: &Project, state: &State, facts: &Facts) -> Result<()> {
+    let mine: Vec<&crate::state::journal::Entry> =
+        facts.journal.iter().filter(|e| e.conversation == facts.me).collect();
+    let after = match mine.iter().rposition(|e| matches!(e.did, Did::Finish { .. })) {
+        Some(i) => &mine[i + 1..],
+        None => &mine[..],
+    };
+    if !after.iter().any(|e| e.did.changes()) {
+        return Ok(());
+    }
+    let what = crate::kernel::conversations::summary(after);
+    if what.is_empty() {
+        return Ok(());
+    }
+    let heading = format!("{} (written by pg)", date_time(now()));
+    let text = format!("Compacted; from what it did so far: {what}");
+    let key = format!("handoff:{}", facts.me);
+    let earlier = state.get(&key).filter(|h| !h.is_empty());
+    update_note(project, plan::FILE, |n, exists, _| {
+        if !exists {
+            n.props.set_text("type", crate::note::Kind::Project.as_str());
+            n.props.set_text("title", project.name.clone());
+        }
+        let replaces = earlier.as_deref().filter(|h| h.ends_with("(written by pg)"));
+        plan::add_handoff(n, &heading, &text, replaces);
+        Ok(())
+    })?;
+    state.set(&key, &heading)?;
+    state.record(Did::Auto { what: "handoff".into(), target: facts.me.clone(), detail: heading })?;
+    Ok(())
+}
+
 /// Writes the handoff of each conversation that stopped without one; a line
 /// for each, to say in the brief.
 pub fn handoffs_for_stopped(project: &Project, state: &State, facts: &Facts) -> Result<Vec<String>> {

@@ -80,6 +80,8 @@ pub enum Outcome {
     Pending,
     /// Waiting for the action reviewer at the end of the run.
     Staged,
+    /// A step pg thinks may be done, waiting for evidence (nothing asked).
+    Maybe,
 }
 
 impl<'a> Tend<'a> {
@@ -126,7 +128,46 @@ impl<'a> Tend<'a> {
         input: &str,
         questions: &[Question],
     ) -> Result<std::collections::HashMap<String, Answer>, Trouble> {
+        self.ask_kept(input, questions, true)
+    }
+
+    /// Asks the model anew, never from the answers kept (the weekly test).
+    pub fn ask_fresh(
+        &self,
+        input: &str,
+        questions: &[Question],
+    ) -> Result<std::collections::HashMap<String, Answer>, Trouble> {
+        self.ask_kept(input, questions, false)
+    }
+
+    fn ask_kept(
+        &self,
+        input: &str,
+        questions: &[Question],
+        kept: bool,
+    ) -> Result<std::collections::HashMap<String, Answer>, Trouble> {
         let input = self.clean(input);
+        // the same questions on the same input lately: the answers kept, no request
+        let key = gate::hash(&provider::body(&self.settings.model, &input, questions).to_string());
+        if kept
+            && let Some(kept) = store::cached(&self.state, &key, crate::output::now() - 3 * 86_400)
+            && let Ok(v) = serde_json::from_str::<Value>(&kept)
+        {
+            let r = provider::parse(&v, questions);
+            if r.answers.len() == questions.len() {
+                return Ok(r.answers);
+            }
+        }
+        // the day's cap on tokens sent
+        let day = format!("decide:tokens:{}", crate::output::date(crate::output::now()));
+        if let Some(cap) = self.settings.token_cap
+            && self.state.get(&day).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) >= cap
+        {
+            let _ =
+                self.state.set("decide:trouble", &format!("the day's cap of {cap} tokens is reached (--token-cap)"));
+            self.trouble.set(Some(TroubleKind::Later));
+            return Err(Trouble::Later("the day's token cap is reached".into()));
+        }
         match provider::ask(&self.settings, &self.key, &input, questions) {
             Ok(r) => {
                 let day = format!("decide:tokens:{}", crate::output::date(crate::output::now()));
@@ -136,6 +177,7 @@ impl<'a> Tend<'a> {
                 let _ = self.state.set("decide:last", &crate::output::now().to_string());
                 let _ = self.state.set(PAUSE, "");
                 self.trouble.set(None);
+                let _ = store::cache(&self.state, &key, &provider::answers_json(&r.answers).to_string());
                 Ok(r.answers)
             }
             Err(t) => {
@@ -334,59 +376,82 @@ pub fn brief_lines(home: &Home, project: &Project, state: &State) -> Vec<String>
     if settings.mode == Mode::Off {
         return Vec::new();
     }
+    let now = crate::output::now();
     let mut out = Vec::new();
     // a question whose action was done meanwhile is not shown
     keep_asks(project, state);
+    // what is wrong with the mode itself, on one line
+    let mut wrong: Vec<String> = Vec::new();
     if let Some(t) = state.get("decide:trouble").filter(|t| !t.is_empty()) {
-        out.push(format!("autonomous mode: {t}"));
+        wrong.push(t);
     }
-    out.extend(talk::flagged_rules(project, state));
+    if let Some(v) = state.get(gate::TEST).filter(|v| v.starts_with("fail")) {
+        wrong.push(format!(
+            "it only asks for now: the model disagreed with the user's own answers too often in its weekly test ({})",
+            v.trim_start_matches("fail").trim()
+        ));
+    }
     for (job, _) in settings::JOBS {
         if gate::fused(state, job) {
-            let l = store::job_labels(state, job, crate::output::now() - 14 * 86_400);
-            out.push(format!(
-                "autonomous mode: its {job} work only asks for now: {} of the {} things it did in 14 days were taken back",
+            let l = store::job_labels(state, job, now - 14 * 86_400);
+            wrong.push(format!(
+                "its {job} work only asks for now ({} of {} taken back in 14 days)",
                 l.undone, l.applied
             ));
         }
     }
-    if let Some(v) = state.get(gate::TEST).filter(|v| v.starts_with("fail")) {
-        out.push(format!(
-            "autonomous mode: only asks for now: the model disagreed with the user's own answers too often in its weekly test ({})",
-            v.trim_start_matches("fail").trim()
-        ));
-    }
-    for (_, action, _) in store::with_status(state, "interrupted", crate::output::now() - 7 * 86_400) {
+    for (_, action, _) in store::with_status(state, "interrupted", now - 7 * 86_400) {
         let a: Value = serde_json::from_str(&action).unwrap_or_default();
-        out.push(format!(
-            "autonomous mode: pg was stopped while it {}: check that it is whole (pg undo cannot take it back)",
-            act::describe(&a)
-        ));
+        wrong.push(format!("it was stopped while it {}: check that it is whole", act::describe(&a)));
     }
-    out.extend(jobs::skill_lines(state));
-    if let Some(next) = state.get("decide:next").filter(|n| !n.is_empty()) {
-        let plan_note =
-            crate::project::files::read_text(&project.note_file(crate::project::plan::FILE)).unwrap_or_default();
-        let note = crate::note::Note::parse(&plan_note);
-        if let Some(n) = crate::project::plan::steps(&note).iter().position(|s| s.open() && s.text == next) {
-            out.push(format!(
-                "next, going by the last handoffs: step {}. {}",
-                n + 1,
-                crate::output::one_line(&next, 100)
-            ));
-        }
+    if !wrong.is_empty() {
+        out.push(format!("autonomous mode: {}", wrong.join("; ")));
+    }
+    out.extend(talk::flagged_rules(project, state).into_iter().take(2));
+    let note = crate::note::Note::parse(
+        &crate::project::files::read_text(&project.note_file(crate::project::plan::FILE)).unwrap_or_default(),
+    );
+    let steps = crate::project::plan::steps(&note);
+    if let Some(next) = state.get("decide:next").filter(|n| !n.is_empty())
+        && let Some(n) = steps.iter().position(|s| s.open() && s.text == next)
+    {
+        out.push(format!("next, going by the last handoffs: step {}. {}", n + 1, crate::output::one_line(&next, 100)));
+    }
+    // steps pg thinks may be done: said, never asked
+    let mut maybe = gate::maybe_list(state);
+    maybe.retain(|(s, at)| now - at < 14 * 86_400 && steps.iter().any(|x| x.open() && x.text == *s));
+    let _ = state.set(gate::MAYBE, &serde_json::to_string(&maybe).unwrap_or_default());
+    if !maybe.is_empty() {
+        let numbers: Vec<usize> =
+            maybe.iter().filter_map(|(s, _)| steps.iter().position(|x| x.text == *s).map(|i| i + 1)).collect();
+        let shown: Vec<String> = numbers
+            .iter()
+            .take(4)
+            .map(|n| format!("{n}. {}", crate::output::one_line(&steps[n - 1].text, 50)))
+            .collect();
+        let list: Vec<String> = numbers.iter().map(|n| n.to_string()).collect();
+        out.push(format!(
+            "pg thinks these steps may be done: {} (if so: pg steps --done {}; it ticks them off itself when the work says so)",
+            shown.join("; "),
+            list.join(",")
+        ));
     }
     let asks = store::open_asks(state);
     if !asks.is_empty() {
-        let mut shown: Vec<String> = asks.iter().take(4).map(|a| format!("p{}. {}", a.id, a.text)).collect();
-        if asks.len() > 4 {
-            shown.push(format!("and {} more: pg setup --autonomy status lists them", asks.len() - 4));
+        let mut shown: Vec<String> = asks.iter().take(2).map(|a| format!("p{}. {}", a.id, a.text)).collect();
+        if asks.len() > 2 {
+            shown.push(format!("and {} more: pg setup --autonomy status lists them", asks.len() - 2));
         }
         out.push(format!(
-            "pg is not sure and asks: answer it yourself when the work shows it (a step done, which record holds), \
+            "pg is not sure and asks: answer it yourself when the work shows it, \
              the user only when it is their choice (pg write --answer p<n> \"yes|no: why\"):\n{}",
             shown.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n")
         ));
+    }
+    out.extend(jobs::skill_lines(state).into_iter().take(1));
+    let did = store::applied_since(state, now - 86_400);
+    if did > 0 {
+        out.push(format!("pg did {did} thing(s) by itself in the last day (pg undo lists them, and takes any back)"));
     }
     out
 }
@@ -491,6 +556,99 @@ pub fn observe_superseded(project: &Project, old: &str) {
     for fp in fps {
         observe(&state, &fp, true);
     }
+}
+
+/// The size of what pg gives agents (a brief, an answer of pg find), kept
+/// a day at a time: "sum count" under `decide:size:<what>:<day>`.
+pub fn measure(state: &State, what: &str, tokens: u64) {
+    let key = format!("decide:size:{what}:{}", crate::output::date(crate::output::now()));
+    let (sum, n) = state
+        .get(&key)
+        .and_then(|v| {
+            let mut p = v.split_whitespace();
+            Some((p.next()?.parse::<u64>().ok()?, p.next()?.parse::<u64>().ok()?))
+        })
+        .unwrap_or((0, 0));
+    let _ = state.set(&key, &format!("{} {}", sum + tokens, n + 1));
+}
+
+/// The average size of what pg gave agents over the 7 days ending `days_ago`
+/// days ago, and how many times: (tokens, times).
+pub fn measured(state: &State, what: &str, days_ago: i64) -> Option<(u64, u64)> {
+    let now = crate::output::now();
+    let (mut sum, mut n) = (0u64, 0u64);
+    for d in days_ago..days_ago + 7 {
+        if let Some(v) = state.get(&format!("decide:size:{what}:{}", crate::output::date(now - d * 86_400))) {
+            let mut p = v.split_whitespace();
+            sum += p.next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+            n += p.next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+        }
+    }
+    (n > 0).then(|| (sum / n, n))
+}
+
+/// What pg asks about a conversation's own work, for that conversation's
+/// hooks: each question once a day there, two at most.
+pub fn asks_for(project: &Project, state: &State, conversation: &str) -> Vec<String> {
+    if conversation.is_empty() || Settings::load(&Home::locate()).mode == Mode::Off {
+        return Vec::new();
+    }
+    keep_asks(project, state);
+    let since = crate::output::now() - 86_400;
+    let mut out = Vec::new();
+    for a in store::open_asks(state).into_iter().filter(|a| a.conversation == conversation) {
+        let key = format!("ask:p{}", a.id);
+        if state.shown_to_me(&key, since).unwrap_or(false) {
+            continue;
+        }
+        let _ = state.shown(std::slice::from_ref(&key));
+        out.push(format!(
+            "pg asks about this conversation's work: p{}. {} (answer when the work shows it: pg write --answer p{} \"yes|no: why\")",
+            a.id, a.text, a.id
+        ));
+        if out.len() == 2 {
+            break;
+        }
+    }
+    out
+}
+
+/// A hook of an agent ran: when, which, how long (pg doctor and the status
+/// say whether the hooks fire, and how slow the slowest was this week).
+pub fn hook_seen(project: &Project, agent: &str, event: &str, ms: u64) {
+    let Ok(state) = State::open(project) else { return };
+    let now = crate::output::now();
+    let _ = state.set(&format!("hooks:{agent}"), &format!("{now} {ms} {event}"));
+    let slow_key = format!("hooks:{agent}:slow");
+    let slow = state.get(&slow_key).unwrap_or_default();
+    let mut parts = slow.split_whitespace();
+    let (old_ms, old_at) = (
+        parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0),
+        parts.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
+    );
+    if ms > old_ms || now - old_at > 7 * 86_400 {
+        let _ = state.set(&slow_key, &format!("{ms} {now} {event}"));
+    }
+}
+
+/// How the hooks fare, a line for each agent (Claude Code, Codex).
+pub fn hook_lines(state: &State) -> Vec<String> {
+    let now = crate::output::now();
+    let mut out = Vec::new();
+    for (agent, name) in [("claude", "Claude Code"), ("codex", "Codex")] {
+        let Some(last) = state.get(&format!("hooks:{agent}")) else { continue };
+        let mut p = last.split_whitespace();
+        let at = p.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        let ms = p.next().unwrap_or("0");
+        let event = p.next().unwrap_or("");
+        let slow = state.get(&format!("hooks:{agent}:slow")).unwrap_or_default();
+        let slow_ms = slow.split_whitespace().next().unwrap_or("0");
+        out.push(format!(
+            "hooks of {name}: last {} ({event}, {ms} ms); slowest this week {slow_ms} ms",
+            crate::output::ago(at, now)
+        ));
+    }
+    out
 }
 
 /// pg doctor's look at the autonomous mode, putting right what it can:

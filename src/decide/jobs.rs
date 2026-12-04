@@ -612,9 +612,19 @@ Commits of the last two weeks, newest first:
             let reversed = a.get(&format!("r{i}")).map(|x| x.yes()).unwrap_or(0.0);
             let done = said.min(1.0 - reversed);
             if done >= t.settings.ask {
+                // independent witnesses: the handoffs, the commits, a commit tied to it
+                let witnesses = [
+                    names(s, &handoffs.join("\n")),
+                    names(s, &commits.join("\n")),
+                    store::commits_of(&t.state, &format!("step:{s}"), 1).len() == 1,
+                ]
+                .iter()
+                .filter(|w| **w)
+                .count();
                 let p = Proposal::new("tidy", "step_done", done, "yes", json!({"op": "close_step", "text": s}))
                     .on(&input, &qs[i])
                     .evidence(true)
+                    .sources(witnesses)
                     .because("named in the handoffs or commits since")
                     .check(&input, q::step_left("left", s), true)
                     .again()
@@ -624,6 +634,7 @@ Commits of the last two weeks, newest first:
                 }
             } else if let Some(x) = a.get(&format!("n{i}"))
                 && next.as_ref().is_none_or(|(_, p)| x.yes() > *p)
+                && !super::gate::maybe_list(&t.state).iter().any(|(m, _)| m == s)
             {
                 next = Some((s.clone(), x.yes()));
             }
@@ -1037,7 +1048,7 @@ fn self_test(t: &Tend) -> Result<bool> {
                 .map(|c| c.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect())
                 .unwrap_or_default(),
         };
-        let Ok(a) = t.ask(input, &[question]) else { return Ok(false) };
+        let Ok(a) = t.ask_fresh(input, &[question]) else { return Ok(false) };
         let p = match a.get("q") {
             Some(super::provider::Answer::Yes(y)) => {
                 if answer == "no" {

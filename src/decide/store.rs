@@ -39,7 +39,9 @@ pub fn ensure(state: &State) -> Result<()> {
          CREATE TABLE IF NOT EXISTS decide_commits(
              hash TEXT PRIMARY KEY, at INTEGER NOT NULL, subject TEXT NOT NULL, folder TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS decide_links(
-             hash TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY(hash, ref));",
+             hash TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY(hash, ref));
+         CREATE TABLE IF NOT EXISTS decide_cache(
+             key TEXT PRIMARY KEY, at INTEGER NOT NULL, answers TEXT NOT NULL);",
     )?;
     // 0.7.3: why an action was staged, and the reviewer's (or the second
     // check's) answer; added to a 0.7.2 table where missing
@@ -179,6 +181,8 @@ pub struct Ask {
     pub id: i64,
     pub text: String,
     pub action: serde_json::Value,
+    /// The conversation whose work it is about (empty: none).
+    pub conversation: String,
 }
 
 /// Keeps a question pg was not sure of; the same text once. Its number.
@@ -233,13 +237,20 @@ pub fn open_asks(state: &State) -> Vec<Ask> {
     if ensure(state).is_err() {
         return Vec::new();
     }
-    let Ok(mut st) = state.conn().prepare("SELECT id, text, action FROM decide_asks WHERE status = 'open' ORDER BY id")
+    let Ok(mut st) = state
+        .conn()
+        .prepare("SELECT id, text, action, conversation FROM decide_asks WHERE status = 'open' ORDER BY id")
     else {
         return Vec::new();
     };
     st.query_map([], |r| {
         let action: String = r.get(2)?;
-        Ok(Ask { id: r.get(0)?, text: r.get(1)?, action: serde_json::from_str(&action).unwrap_or_default() })
+        Ok(Ask {
+            id: r.get(0)?,
+            text: r.get(1)?,
+            action: serde_json::from_str(&action).unwrap_or_default(),
+            conversation: r.get(3)?,
+        })
     })
     .map(|r| r.flatten().collect())
     .unwrap_or_default()
@@ -567,6 +578,28 @@ pub fn samples(state: &State, question: &str, since: i64) -> Vec<(f64, bool)> {
     );
     take("SELECT sure, right FROM decide_work WHERE question = ?1 AND at >= ?2");
     out
+}
+
+/// Answers given lately to the same questions on the same input.
+pub fn cached(state: &State, key: &str, since: i64) -> Option<String> {
+    ensure(state).ok()?;
+    state
+        .conn()
+        .query_row("SELECT answers FROM decide_cache WHERE key = ?1 AND at >= ?2", params![key, since], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+pub fn cache(state: &State, key: &str, answers: &str) -> Result<()> {
+    ensure(state)?;
+    state.conn().execute(
+        "INSERT OR REPLACE INTO decide_cache(key, at, answers) VALUES (?1, ?2, ?3)",
+        params![key, now(), answers],
+    )?;
+    // a week's answers kept at most
+    state.conn().execute("DELETE FROM decide_cache WHERE at < ?1", [now() - 7 * 86_400])?;
+    Ok(())
 }
 
 /// A commit of the linked code, seen once.

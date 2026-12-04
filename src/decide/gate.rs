@@ -105,6 +105,9 @@ pub struct Proposal {
     pub patient: bool,
     /// Said to the conversation once it is done.
     pub say: Option<String>,
+    /// Independent witnesses of it (a handoff, a commit, the agent's words):
+    /// two or more agreeing, it acts a little under the line.
+    pub sources: usize,
 }
 
 impl Proposal {
@@ -125,7 +128,13 @@ impl Proposal {
             quiet: false,
             patient: false,
             say: None,
+            sources: 1,
         }
+    }
+
+    pub fn sources(mut self, n: usize) -> Proposal {
+        self.sources = n;
+        self
     }
 
     pub fn conversation(mut self, c: &str) -> Proposal {
@@ -196,6 +205,18 @@ fn cut(s: &str, n: usize) -> String {
     format!("{}\n...", &s[..end])
 }
 
+/// Questions about facts of the work (was it done, is it over): never asked
+/// of anyone; not sure, pg waits for evidence and looks again when the work
+/// says more. Only what is the user's choice is asked.
+pub const FACTS: &[&str] = &["step_done", "pair", "still_of_use", "still_holds"];
+
+/// Steps pg thinks may be done but is not sure of: (step, since when).
+pub const MAYBE: &str = "decide:maybe";
+
+pub fn maybe_list(state: &crate::state::State) -> Vec<(String, i64)> {
+    state.get(MAYBE).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
+}
+
 /// A short hash of a text (what an answer was given on).
 pub fn hash(s: &str) -> String {
     use std::hash::{Hash, Hasher};
@@ -219,7 +240,7 @@ impl Tend<'_> {
         // 1. decided before
         if let Some(v) = &prior {
             let settled = match v.status.as_str() {
-                "left" | "expired" | "failed" | "moot" => v.seen == seen,
+                "left" | "expired" | "failed" | "moot" | "maybe" => v.seen == seen,
                 // what dry mode decided holds only while it is dry
                 "dry" => self.settings.mode == Mode::Dry,
                 // waiting for a second look on another day
@@ -253,7 +274,11 @@ impl Tend<'_> {
         action["answer"] = Value::String(p.answer.clone());
         let op = action["op"].as_str().unwrap_or("").to_string();
         // 3. as sure as the model is
-        let line = self.act_for(p.question, &op);
+        let mut line = self.act_for(p.question, &op);
+        // two independent witnesses agreeing: a little under the line
+        if p.sources >= 2 {
+            line = (line - 0.05).max(0.85);
+        }
         let ask = self.settings.ask;
         let level_of = |s: f64| {
             if s >= line {
@@ -321,6 +346,10 @@ impl Tend<'_> {
         if level == Level::Ask && p.quiet {
             level = Level::Leave;
         }
+        // a fact of the work: waited for, never asked
+        if level == Level::Ask && FACTS.contains(&p.question) && self.settings.mode != Mode::Dry {
+            return self.wait_for_evidence(v, &action, p.job);
+        }
         // 7. the day's limit, the room for questions
         if level == Level::Act && p.again && store::applied_since(&self.state, now() - 86_400) >= DAY {
             self.touched.borrow_mut().remove(&target);
@@ -355,6 +384,9 @@ impl Tend<'_> {
                 if p.again {
                     self.touched.borrow_mut().remove(&target);
                     return Outcome::Later;
+                }
+                if FACTS.contains(&p.question) {
+                    return self.wait_for_evidence(v, &action, p.job);
                 }
                 self.ask_now(v, &action, &p.conversation, &p)
             }
@@ -396,6 +428,25 @@ impl Tend<'_> {
         let _ = store::set_verdict(&self.state, &v);
         self.log_verdict(p.map_or(v.job.as_str(), |p| p.job), &v, action, &v.status.clone());
         outcome
+    }
+
+    /// Not sure of a fact: nothing asked. A step becomes "may be done" (the
+    /// brief says it, it is not offered as next, evidence closes it); the
+    /// rest is left, and looked at again when what it is judged on changes.
+    fn wait_for_evidence(&self, mut v: Verdict, action: &Value, job: &str) -> Outcome {
+        let step = (action["op"] == "close_step").then(|| action["text"].as_str().unwrap_or("").to_string());
+        v.status = if step.is_some() { "maybe" } else { "left" }.into();
+        let _ = store::set_verdict(&self.state, &v);
+        self.log_verdict(job, &v, action, "waits for evidence");
+        if let Some(s) = step {
+            let mut list = maybe_list(&self.state);
+            if !list.iter().any(|(x, _)| *x == s) {
+                list.push((s, now()));
+                let _ = self.state.set(MAYBE, &serde_json::to_string(&list).unwrap_or_default());
+            }
+            return Outcome::Maybe;
+        }
+        Outcome::Left
     }
 
     fn ask_now(&self, mut v: Verdict, action: &Value, conversation: &str, p: &Proposal) -> Outcome {
@@ -526,6 +577,8 @@ impl Tend<'_> {
                 let mut v = Verdict { second: y, ..s.verdict.clone() };
                 if y >= REVIEW && !self.burst(&v.job, &v.question) {
                     self.apply_now(v, &s.action, &s.conversation, s.say.as_deref(), None);
+                } else if y >= REVIEW_ASK && FACTS.contains(&v.question.as_str()) {
+                    self.wait_for_evidence(v, &s.action, &s.verdict.job.clone());
                 } else if y >= REVIEW_ASK {
                     let text = format!("{}?", super::ask_text(&s.action));
                     if let Ok(id) = store::ask(&self.state, &s.conversation, &text, &s.action) {

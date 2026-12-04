@@ -464,6 +464,8 @@ fn brief(
         count(of("error"), "error"),
         count(of("note"), "note")
     ));
+    // its size, kept a day at a time: what the upkeep saves, in numbers
+    crate::decide::measure(state, "brief", crate::output::tokens(&b.out) as u64);
     Ok(b.out)
 }
 

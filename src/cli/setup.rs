@@ -104,6 +104,10 @@ pub struct Args {
     #[arg(long, value_name = "ON|OFF")]
     commits_file: Option<String>,
 
+    /// Most tokens the autonomous mode sends to the model a day, in a project (off: no cap)
+    #[arg(long, value_name = "N|OFF")]
+    token_cap: Option<String>,
+
     /// Bring in what an agent's instructions or memory file already says (CLAUDE.md, AGENTS.md, a memory
     /// folder, or "-" for text pasted on stdin): the model sorts each line, you confirm
     #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "")]
@@ -123,6 +127,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         || !a.job_on.is_empty()
         || a.orchestration.is_some()
         || a.commits_file.is_some()
+        || a.token_cap.is_some()
     {
         return super::autonomy::run(
             cx,
@@ -136,6 +141,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 this_project: a.this_project,
                 orchestration: a.orchestration.as_deref(),
                 commits_file: a.commits_file.as_deref(),
+                token_cap: a.token_cap.as_deref(),
             },
         );
     }
