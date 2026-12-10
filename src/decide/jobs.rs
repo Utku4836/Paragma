@@ -19,7 +19,7 @@ use super::gate::{Proposal, names};
 use super::{Outcome, Tend, TroubleKind, act, questions as q, store};
 use crate::index::Index;
 use crate::note::{Kind, Note};
-use crate::output::{now, one_line};
+use crate::output::{clip, flat, now, one_line};
 use crate::project::plan;
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -342,7 +342,7 @@ fn error(t: &Tend, p: &Value, first: bool) -> Result<bool> {
             skills
                 .iter()
                 .enumerate()
-                .map(|(i, h)| format!("Skill {}: {}\n{}", i + 1, h.path, one_line(&h.text, 600)))
+                .map(|(i, h)| format!("Skill {}: {}\n{}", i + 1, h.path, clip(&h.text, 600)))
                 .collect::<Vec<_>>()
                 .join("\n\n")
         );
@@ -418,7 +418,7 @@ fn change(t: &Tend, p: &Value) -> Result<bool> {
     if !records.is_empty() {
         let input = format!(
             "Change to the code (- removed, + added):\n{}\n\n{}",
-            one_cut(diff, 8000),
+            clip(diff, 8000),
             records
                 .iter()
                 .enumerate()
@@ -457,8 +457,8 @@ fn change(t: &Tend, p: &Value) -> Result<bool> {
         let input = format!(
             "Note ({}):\n{}\n\nChange to the code (- removed, + added):\n{}",
             n.id,
-            one_line(&n.text, 1500),
-            one_cut(diff, 6000)
+            clip(&n.text, 1500),
+            clip(diff, 6000)
         );
         let holds = q::still_holds("holds");
         let Ok(a) = t.ask(&input, std::slice::from_ref(&holds)) else { return Ok(false) };
@@ -482,17 +482,6 @@ fn change(t: &Tend, p: &Value) -> Result<bool> {
         }
     }
     Ok(true)
-}
-
-fn one_cut(s: &str, n: usize) -> String {
-    if s.len() <= n {
-        return s.to_string();
-    }
-    let mut end = n;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n...", &s[..end])
 }
 
 /// Once a day.
@@ -654,7 +643,7 @@ Commits of the last two weeks, newest first:
 
 /// A note to the archive, asked about with its second check.
 fn archive(t: &Tend, rel: &str, body: &str, why: &str) -> Result<bool> {
-    let input = format!("Note {rel} ({why}):\n{}", one_line(body, 2000));
+    let input = format!("Note {rel} ({why}):\n{}", clip(body, 2000));
     let use_q = q::still_of_use("use");
     let Ok(a) = t.ask(&input, std::slice::from_ref(&use_q)) else { return Ok(false) };
     if let Some(x) = a.get("use") {
@@ -756,7 +745,7 @@ fn inbox(t: &Tend) -> Result<bool> {
         }
         let rel = format!("{INBOX}/{name}");
         let body = act::body_of(t.project, &rel);
-        let input = format!("Note:\n{}", one_line(&body, 2000));
+        let input = format!("Note:\n{}", clip(&body, 2000));
         let fq = q::folder("folder", &folders);
         let Ok(a) = t.ask(&input, std::slice::from_ref(&fq)) else { return Ok(false) };
         if let Some((f, sure)) = a.get("folder").and_then(|a| a.choice().map(|(b, s)| (b.to_string(), s)))
@@ -922,7 +911,7 @@ fn lessons(t: &Tend) -> Result<bool> {
         }
         grouped.extend(group.iter().map(|(i, _)| i.clone()));
         // a skill about them already
-        let covered = crate::search::find(&index, &one_line(body, 300))?
+        let covered = crate::search::find(&index, &flat(body, 300))?
             .into_iter()
             .take(3)
             .any(|h| crate::project::skills::is_skill(t.project, &h.path));
@@ -937,7 +926,7 @@ fn lessons(t: &Tend) -> Result<bool> {
                 let input = group
                     .iter()
                     .enumerate()
-                    .map(|(n, (i, text))| format!("Error {} ({i}):\n{}", n + 1, one_line(text, 500)))
+                    .map(|(n, (i, text))| format!("Error {} ({i}):\n{}", n + 1, clip(text, 500)))
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 let Ok(a) = t.ask(&input, &[q::one_lesson("one")]) else { return Ok(false) };
@@ -1146,7 +1135,7 @@ pub fn commits(t: &Tend) -> Result<bool> {
                     && !items.iter().any(|(r, _)| *r == h.id)
                     && items.len() < 6
                 {
-                    items.push((h.id.clone(), one_line(&h.text, 600)));
+                    items.push((h.id.clone(), clip(&h.text, 600)));
                 }
             }
         }

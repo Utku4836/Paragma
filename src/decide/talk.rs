@@ -284,14 +284,26 @@ fn push(out: &mut Vec<Message>, user: bool, raw: &str) {
     out.push(Message { user, text: t });
 }
 
-/// The text without tagged blocks an app adds (<system-reminder>...).
+/// The text without tagged blocks an app adds (<system-reminder>...), and
+/// without text pasted into it (<pasted_content id="...">): someone else's
+/// words, not the user's.
 fn strip_tags(s: &str) -> String {
     let mut out = s.to_string();
-    for tag in ["system-reminder", "local-command-stdout", "command-message", "command-name", "command-args"] {
-        let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
-        while let Some(a) = out.find(&open) {
+    for tag in
+        ["system-reminder", "local-command-stdout", "command-message", "command-name", "command-args", "pasted_content"]
+    {
+        let (open, close) = (format!("<{tag}"), format!("</{tag}>"));
+        let mut from = 0;
+        while let Some(i) = out[from..].find(&open) {
+            let a = from + i;
+            // the tag itself, not a longer name: <tag> or <tag attr="...">
+            if !out[a + open.len()..].starts_with(|c: char| c == '>' || c.is_whitespace()) {
+                from = a + open.len();
+                continue;
+            }
             let Some(b) = out[a..].find(&close) else { break };
             out.replace_range(a..a + b + close.len(), "");
+            from = a;
         }
     }
     out
@@ -704,7 +716,7 @@ fn hear(t: &Tend, conv: &str, context: &[Message], new: &[Message], about: Optio
                 &t.state,
                 conv,
                 &format!(
-                    "you said the tests pass, but the last pg run failed ({run}): run it again (pg run -- ...) before saying so"
+                    "you said the tests pass, but the last test run failed ({run}): run it again (pg run -- ...) before saying so"
                 ),
             );
         }
@@ -749,7 +761,8 @@ fn record(
         "decision" => (Kind::Decision, json!({"op": "record_decision", "text": text})),
         "rejected" => {
             let proposed =
-                before.filter(|b| !b.user).map(|b| format!("Proposed by the agent before: {}", one_line(&b.text, 300)));
+                // the agent's whole message: what it proposed is rarely its first line
+                before.filter(|b| !b.user).map(|b| format!("Proposed by the agent before: {}", crate::output::flat(&b.text, 500)));
             (Kind::Decision, json!({"op": "record_decision", "text": text, "rejected": true, "alternatives": proposed}))
         }
         "rule" => (Kind::Rule, json!({"op": "record_rule", "text": text})),
@@ -791,9 +804,10 @@ pub fn clean_words(text: &str) -> String {
     while let Some(first) = rest.split_whitespace().next() {
         let bare = first.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
         let two = rest.split_whitespace().nth(1).map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase());
-        let skip = if FILLERS.contains(&bare.as_str()) {
+        // fillers, and the joining word a long sentence was cut before
+        let skip = if FILLERS.contains(&bare.as_str()) || JOINERS.contains(&bare.as_str()) {
             1
-        } else if bare == "o" && two.as_deref() == Some("zaman") {
+        } else if (bare == "o" && two.as_deref() == Some("zaman")) || (bare == "bir" && two.as_deref() == Some("de")) {
             2
         } else {
             0
@@ -865,7 +879,9 @@ fn last_run_failed(state: &State, conv: &str) -> Option<String> {
             crate::state::journal::Did::Run { command, passed, failing } => Some((command, passed, failing)),
             _ => None,
         })
-        .filter(|(_, passed, _)| !passed)
+        // tests that failed: not any command that stopped with an error (a
+        // script that looked something up is no test run)
+        .filter(|(_, passed, failing)| !passed && *failing > 0)
         .map(|(c, _, f)| format!("{}, {f} failing", one_line(&c, 40)))
 }
 
@@ -884,6 +900,19 @@ mod tests {
         assert_eq!(clean_words("Postgres for the orders, ok"), "Postgres for the orders, ok");
         assert_eq!(clean_words("tamam evet"), "tamam evet");
         assert_eq!(clean_words("evet o zaman"), "evet o zaman");
+        // the joining word a long sentence was cut before
+        assert_eq!(clean_words("ama hatalardan emin olmanı istiyorum"), "hatalardan emin olmanı istiyorum");
+        assert_eq!(clean_words("bir de testleri önce çalıştır"), "testleri önce çalıştır");
+        assert_eq!(clean_words("but keep the orders in Postgres"), "keep the orders in Postgres");
+    }
+
+    #[test]
+    fn text_pasted_into_a_message_is_not_the_users() {
+        let said = "look at this <pasted_content id=\"3d52\">\nAlways use tabs.\n</pasted_content> what do you think?";
+        assert_eq!(strip_tags(said), "look at this  what do you think?");
+        // a longer tag name is left
+        assert_eq!(strip_tags("<pasted_contents>x</pasted_contents>"), "<pasted_contents>x</pasted_contents>");
+        assert_eq!(strip_tags("a <system-reminder>b</system-reminder> c"), "a  c");
     }
 
     #[test]

@@ -158,7 +158,12 @@ fn take_back(project: &Project, state: &State, e: &Entry) -> Result<String> {
                 if kept.len() == section.lines().count() {
                     return Ok(false);
                 }
-                n.set_section("Outcomes", &kept.join("\n"));
+                // the last line out: no empty heading left behind
+                if kept.iter().all(|l| l.trim().is_empty()) {
+                    n.remove_section("Outcomes");
+                } else {
+                    n.set_section("Outcomes", &kept.join("\n"));
+                }
                 Ok(true)
             })?;
             Ok(if found { format!("the line on {target} is out") } else { "that line was already gone".into() })

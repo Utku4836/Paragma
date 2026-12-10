@@ -21,7 +21,7 @@ use super::gate::Proposal;
 use super::{Tend, act, questions as q};
 use crate::index::Index;
 use crate::note::{Kind, Note};
-use crate::output::{now, one_line};
+use crate::output::{clip, flat, now};
 use anyhow::Result;
 use serde_json::json;
 
@@ -125,7 +125,7 @@ fn split_folders(t: &Tend) -> Result<bool> {
         let input = format!(
             "Notes of the folder {folder}/:\n{}",
             best.iter()
-                .map(|i| format!("- {}: {}", notes[*i].0, one_line(&notes[*i].2, 200)))
+                .map(|i| format!("- {}: {}", notes[*i].0, flat(&notes[*i].2, 200)))
                 .collect::<Vec<_>>()
                 .join("\n")
         );
@@ -172,10 +172,19 @@ fn gather(t: &Tend) -> Result<bool> {
         if rel.matches('/').count() != 1 {
             continue;
         }
-        let input = format!("Note {rel}:\n{}", one_line(body, 1500));
+        // a note no other folder fitted is asked about again after a week
+        let key = format!("decide:gathered:{rel}");
+        if t.state.get(&key).and_then(|v| v.parse::<i64>().ok()).is_some_and(|at| now() - at < 7 * 86_400) {
+            continue;
+        }
+        let input = format!("Note {rel}:\n{}", clip(body, 1500));
         let fq = q::folder("folder", &big);
         let Ok(a) = t.ask(&input, std::slice::from_ref(&fq)) else { return Ok(false) };
-        if let Some((f, sure)) = a.get("folder").and_then(|a| a.choice().map(|(b, s)| (b.to_string(), s)))
+        let place = a.get("folder").and_then(|a| a.choice().map(|(b, s)| (b.to_string(), s)));
+        if !place.as_ref().is_some_and(|(f, s)| f != "none" && f != folder && *s >= t.settings.ask) {
+            t.state.set(&key, &now().to_string())?;
+        }
+        if let Some((f, sure)) = place
             && f != "none"
             && f != *folder
         {
@@ -193,7 +202,8 @@ fn gather(t: &Tend) -> Result<bool> {
 
 /// Notes close in meaning: when one already says everything the other
 /// says, the other is archived (merged by containment: nothing lost).
-/// Those neither of which holds the other are kept for the agent (`task`).
+/// Those neither of which holds the other, yet saying mostly the same, are
+/// kept for the agent (`task`); two separate things of one subject are left.
 fn merge(t: &Tend) -> Result<bool> {
     let index = Index::open(t.project)?;
     let mut asked = 0;
@@ -215,10 +225,10 @@ fn merge(t: &Tend) -> Result<bool> {
                 let input = format!(
                     "Note A ({}):\n{}\n\nNote B ({id}):\n{}",
                     piece.id,
-                    one_line(&piece.text, 1500),
-                    one_line(body, 1500)
+                    clip(&piece.text, 1500),
+                    clip(body, 1500)
                 );
-                let qs = [q::contains("ab", "A", "B"), q::contains("ba", "B", "A")];
+                let qs = [q::contains("ab", "A", "B"), q::contains("ba", "B", "A"), q::mostly_same("same")];
                 let Ok(a) = t.ask(&input, &qs) else { return Ok(false) };
                 asked += 1;
                 let ab = a.get("ab").map_or(0.0, |x| x.yes());
@@ -239,7 +249,9 @@ fn merge(t: &Tend) -> Result<bool> {
                         .again()
                         .patient();
                     t.propose(p);
-                } else if ab < 0.3 && ba < 0.3 {
+                } else if ab < 0.3 && ba < 0.3 && a.get("same").is_some_and(|x| x.yes() >= t.settings.act) {
+                    // each has something of its own, yet they say mostly the
+                    // same: one note needs writing (the agent's task)
                     for_agent.push((piece.id.clone(), id.clone()));
                 }
                 seen.extend([piece.id.clone(), gone]);
@@ -274,7 +286,7 @@ fn split_notes(t: &Tend) -> Result<bool> {
             if sections.len() < 2 || body.len() < 600 {
                 continue;
             }
-            let input = format!("Note {rel}:\n{}", one_line(&body, 3000));
+            let input = format!("Note {rel}:\n{}", clip(&body, 3000));
             let qs = [q::separate_sections("sep")];
             let Ok(a) = t.ask(&input, &qs) else { return Ok(false) };
             asked += 1;
@@ -322,7 +334,7 @@ fn rename(t: &Tend) -> Result<bool> {
                 continue;
             }
             let to = format!("{folder}/{name}.md");
-            let input = format!("Note {rel}:\n{}", one_line(body, 1500));
+            let input = format!("Note {rel}:\n{}", clip(body, 1500));
             let qs = [q::fair_name("name", &name.replace('-', " "))];
             let Ok(a) = t.ask(&input, &qs) else { return Ok(false) };
             let sure = a.get("name").map_or(0.0, |x| x.yes());
@@ -358,9 +370,9 @@ fn skills(t: &Tend) -> Result<bool> {
             let input = format!(
                 "Skill A ({}):\n{}\n\nSkill B ({}):\n{}",
                 piece.id,
-                one_line(&piece.text, 1500),
+                clip(&piece.text, 1500),
                 n.id,
-                one_line(&body, 1500)
+                clip(&body, 1500)
             );
             let qs = [q::contains("ab", "A", "B")];
             let Ok(a) = t.ask(&input, &qs) else { return Ok(false) };
@@ -500,11 +512,8 @@ fn task(t: &Tend) -> Result<bool> {
     for g in gone {
         // the taken-out note, in .archive/
         let Some(old) = archived_text(t, g) else { continue };
-        let input = format!(
-            "Note A ({kept}):\n{}\n\nNote B ({g}, taken out):\n{}",
-            one_line(&kept_text, 2000),
-            one_line(&old, 2000)
-        );
+        let input =
+            format!("Note A ({kept}):\n{}\n\nNote B ({g}, taken out):\n{}", clip(&kept_text, 2000), clip(&old, 2000));
         let qs = [q::contains("ab", "A", "B")];
         let Ok(a) = t.ask(&input, &qs) else { return Ok(false) };
         if a.get("ab").map_or(0.0, |x| x.yes()) < t.settings.ask {

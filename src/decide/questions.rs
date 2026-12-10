@@ -253,6 +253,17 @@ pub fn contains(key: &str, a: &str, b: &str) -> Question {
     )
 }
 
+/// Whether two notes, neither holding the other, say mostly the same: one
+/// note written from both would be shorter and lose nothing. Not two
+/// separate things of one subject (two rounds of a measurement, two releases).
+pub fn mostly_same(key: &str) -> Question {
+    noul(
+        key,
+        "Do notes A and B say mostly the same things, so that one note written from both would be shorter and lose nothing? No when they are separate things of one subject, such as two rounds of a measurement, two releases, two steps or two errors."
+            .into(),
+    )
+}
+
 /// Whether a note's headings hold separate subjects.
 pub fn separate_sections(key: &str) -> Question {
     noul(

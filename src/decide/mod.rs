@@ -206,14 +206,15 @@ impl<'a> Tend<'a> {
 
     /// How sure the model must be to act on a kind of question and action:
     /// from what the action costs when wrong, then from the labels (how
-    /// often it was right when it said that much: gate::calibrated), else
-    /// from the undos and answers (gate::learnt).
+    /// often it was right when it said that much: gate::calibrated, at
+    /// most 0.2 under the action's own line), else from the undos and
+    /// answers (gate::learnt).
     pub fn act_for(&self, question: &str, op: &str) -> f64 {
         let base = self.settings.base_line(op);
         let now = crate::output::now();
         let samples = store::samples(&self.state, question, now - 90 * 86_400);
         gate::calibrated(&samples)
-            .map(|c| c.max(((base - 0.05) * 100.0).round() / 100.0))
+            .map(|c| c.max(((base - 0.2) * 100.0).round() / 100.0))
             .unwrap_or_else(|| gate::learnt(base, &store::labels(&self.state, question, now - 60 * 86_400)))
     }
 
@@ -531,7 +532,8 @@ fn observe(state: &State, fp: &str, right: bool) {
 
 /// The plan's steps as they were, against the plan now: a step an agent
 /// ticked by hand labels pg's own verdict on ticking it (right); one an
-/// agent opened again labels it wrong. Nothing when the mode never judged it.
+/// agent opened again, or an open one taken out (it will not be done),
+/// labels it wrong. Nothing when the mode never judged it.
 pub fn observe_plan(project: &Project, before: &[crate::project::plan::Step]) {
     if Settings::load(&Home::locate()).mode == Mode::Off {
         return;
@@ -542,8 +544,13 @@ pub fn observe_plan(project: &Project, before: &[crate::project::plan::Step]) {
     );
     for now in crate::project::plan::steps(&note) {
         let Some(was) = before.iter().find(|s| s.text == now.text) else { continue };
-        if was.done != now.done {
-            let fp = act::fingerprint(&serde_json::json!({"op": "close_step", "text": now.text}));
+        let fp = act::fingerprint(&serde_json::json!({"op": "close_step", "text": now.text}));
+        if now.dropped && !was.dropped {
+            // an open step taken out will not be done: "it is done" was wrong
+            if !was.done {
+                observe(&state, &fp, false);
+            }
+        } else if was.done != now.done {
             observe(&state, &fp, now.done);
         }
     }

@@ -75,7 +75,7 @@ Set up and keep:
   batch   Several pg commands in one call, as JSON
   mcp     Paragma as an MCP server over stdio
 
-{options-heading}
+Options:
 {options}
 ";
 

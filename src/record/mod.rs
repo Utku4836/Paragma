@@ -500,8 +500,28 @@ pub fn known_error(index: &Index, line: &str) -> Result<Option<String>> {
     if content_words(&signature::message(&signature)) < 2 {
         return Ok(None);
     }
-    let near = nearest(index, Kind::Error, &signature::message(&signature))?;
-    Ok(near.filter(|p| p.1 >= RELATED_ERROR).map(|p| p.0.path))
+    let message = signature::message(&signature);
+    let near = nearest(index, Kind::Error, &message)?;
+    // close in meaning is not enough to say "known": the two share a word
+    // of their own ("unused import `std::io::Write`" is not "failed printing
+    // to stdout", however close the model finds them; "write /dev/stdout:
+    // broken pipe" is)
+    let mine = own_words(&message);
+    Ok(near
+        .filter(|p| p.1 >= RELATED_ERROR)
+        .filter(|p| own_words(&what_it_says(Kind::Error, &p.0.text)).iter().any(|w| mine.contains(w)))
+        .map(|p| p.0.path))
+}
+
+/// The words of an error message, paths and names split into theirs, but
+/// not the words every error has, numbers or file kinds.
+fn own_words(message: &str) -> Vec<String> {
+    const KINDS: &[&str] = &["rs", "go", "py", "js", "ts", "java", "cs", "cpp", "rb", "os", "src", "lib", "library"];
+    words(message)
+        .into_iter()
+        .filter(|w| w.len() > 1 && !w.chars().all(|c| c.is_ascii_digit()))
+        .filter(|w| !FRAME.contains(&w.as_str()) && !KINDS.contains(&w.as_str()))
+        .collect()
 }
 
 /// Whether an error line says what went wrong (not only where: "thread
@@ -513,42 +533,6 @@ pub fn says_something(line: &str) -> bool {
 /// The words of an error line that say what went wrong: not the words
 /// every error of its kind has, not names in quotes, paths or numbers.
 fn content_words(message: &str) -> usize {
-    const FRAME: &[&str] = &[
-        "thread",
-        "panicked",
-        "at",
-        "error",
-        "errors",
-        "exception",
-        "traceback",
-        "most",
-        "recent",
-        "call",
-        "last",
-        "fatal",
-        "uncaught",
-        "failed",
-        "failure",
-        "fail",
-        "test",
-        "tests",
-        "in",
-        "the",
-        "of",
-        "a",
-        "an",
-        "on",
-        "main",
-        "caused",
-        "by",
-        "warning",
-        "note",
-        "stack",
-        "backtrace",
-        "line",
-        "file",
-        "mod",
-    ];
     message
         .split_whitespace()
         .filter(|w| !(w.starts_with('\'') || w.starts_with('"') || w.starts_with('`')))
@@ -557,6 +541,44 @@ fn content_words(message: &str) -> usize {
         .filter(|w| !w.contains(['/', '\\', ':']))
         .count()
 }
+
+/// The words every error of its kind has.
+const FRAME: &[&str] = &[
+    "thread",
+    "panicked",
+    "at",
+    "error",
+    "errors",
+    "exception",
+    "traceback",
+    "most",
+    "recent",
+    "call",
+    "last",
+    "fatal",
+    "uncaught",
+    "failed",
+    "failure",
+    "fail",
+    "test",
+    "tests",
+    "in",
+    "the",
+    "of",
+    "a",
+    "an",
+    "on",
+    "main",
+    "caused",
+    "by",
+    "warning",
+    "note",
+    "stack",
+    "backtrace",
+    "line",
+    "file",
+    "mod",
+];
 
 /// The error note with this signature, or with the same message (the
 /// signature without where it happened: the same error in another file or

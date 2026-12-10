@@ -72,17 +72,54 @@ pub fn denied(e: &anyhow::Error) -> bool {
 pub fn open_or_renew<T>(path: &Path, mut prepare: impl FnMut(Connection) -> Result<T>) -> Result<T> {
     match open(path).and_then(&mut prepare) {
         Err(e) if broken(&e) => {
-            set_aside(path)?;
+            // the new file is made and made ready while the lock is held:
+            // another pg that met the damaged one looks at it only when it
+            // is whole (half made, it looked damaged and was moved aside
+            // under the pg making it: "attempt to write a readonly database")
+            let _lock = aside(path)?;
+            open(path).and_then(prepare)
+        }
+        // another pg is moving a damaged file aside and making a new one: the
+        // file cannot be opened, or was moved under this one, for a moment
+        Err(e) if moving(&e) => {
+            wait_aside(path)?;
             open(path).and_then(prepare)
         }
         other => other,
     }
 }
 
+/// Errors met while another pg moves the file aside and makes it anew.
+fn moving(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<rusqlite::Error>()
+            .is_some_and(|e| matches!(e.sqlite_error_code(), Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly)))
+    })
+}
+
+/// Waits while another pg holds the lock of moving `path` aside.
+fn wait_aside(path: &Path) -> Result<()> {
+    let start = Instant::now();
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".aside-lock");
+    let Ok(lock) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path) else {
+        return Ok(());
+    };
+    while lock.try_lock().is_err() && start.elapsed() < WAIT {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
 /// Moves a damaged database and its journal aside. Another pg may have
 /// done it already and made a new one meanwhile: the file is moved only
 /// while it is still damaged.
 pub fn set_aside(path: &Path) -> Result<()> {
+    aside(path).map(drop)
+}
+
+/// `set_aside`, the lock kept: held while the new file is made.
+fn aside(path: &Path) -> Result<std::fs::File> {
     let start = Instant::now();
     let stamp = crate::output::now();
     // one pg at a time looks and moves: two that both found it damaged
@@ -98,7 +135,7 @@ pub fn set_aside(path: &Path) -> Result<()> {
     }
     loop {
         if !path.exists() || !still_broken(path) {
-            return Ok(());
+            return Ok(lock);
         }
         let aside = |suffix: &str| {
             let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -116,7 +153,7 @@ pub fn set_aside(path: &Path) -> Result<()> {
             }
         }
         if moved {
-            return Ok(());
+            return Ok(lock);
         }
         // Windows refuses while another pg still has it open: it lets go
         // as soon as it meets the same damage

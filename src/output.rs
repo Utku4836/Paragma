@@ -103,6 +103,27 @@ pub fn one_line(s: &str, max: usize) -> String {
     format!("{}...", cut.trim_end())
 }
 
+/// A whole text cut to about `n` bytes, its lines kept: what a model is
+/// given to judge (one_line gives only the first line).
+pub fn clip(s: &str, n: usize) -> String {
+    let s = s.trim();
+    if s.len() <= n {
+        return s.to_string();
+    }
+    let mut end = n;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n...", s[..end].trim_end())
+}
+
+/// A whole text on one line, at most `max` characters: a note in a list.
+pub fn flat(s: &str, max: usize) -> String {
+    let words: Vec<&str> =
+        s.lines().map(str::trim).filter(|l| !l.starts_with('#')).flat_map(str::split_whitespace).collect();
+    one_line(&words.join(" "), max)
+}
+
 /// With $PG_PROFILE set, how long pg has been running at a point of its
 /// work, on stderr: to see where the time goes.
 pub fn mark(what: &str) {

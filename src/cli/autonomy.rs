@@ -224,8 +224,14 @@ pub fn status(cx: &Context, s: &Settings) {
             let t: Vec<String> = tally.iter().map(|(st, n)| format!("{st} {n}")).collect();
             println!("in {} the last 7 days: {}", p.name, t.join(", "));
         }
-        for (at, action, target, sure, st) in crate::decide::store::recent(&state, week, 5) {
-            println!("  {} {action} {target} ({:.0}% sure, {st})", ago(at, now()), sure * 100.0);
+        for (at, _, target, sure, st) in crate::decide::store::recent(&state, week, 5) {
+            // what it did by itself, or only asked about (not done)
+            let what = match st.as_str() {
+                "applied" => "did:",
+                "dry" => "would have (dry mode):",
+                _ => "asked, not done:",
+            };
+            println!("  {} {what} {target} ({:.0}% sure)", ago(at, now()), sure * 100.0);
         }
         let acc = crate::decide::store::accuracy(&state, week);
         if !acc.is_empty() {

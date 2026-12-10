@@ -85,6 +85,13 @@ pub fn connected_by(
     let mut out: Vec<Link> = Vec::new();
     let add = |out: &mut Vec<Link>, other: &Row, why: String| {
         if other.id != id && !skip.contains(&other.id) && !out.iter().any(|l| l.id == other.id) {
+            // a replaced record is said to be so: not read as in force
+            let why = match list(&other.props, "superseded_by").first() {
+                Some(by) if other.props["status"] == "superseded" && !why.starts_with("replaced") => {
+                    format!("not in force: replaced by {by}; {why}")
+                }
+                _ => why,
+            };
             out.push(Link { id: other.id.clone(), title: other.title.clone(), why });
         }
     };

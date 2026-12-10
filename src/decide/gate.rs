@@ -193,18 +193,6 @@ pub struct Staged {
     input: String,
 }
 
-/// A text cut to about `n` bytes, its lines kept.
-fn cut(s: &str, n: usize) -> String {
-    if s.len() <= n {
-        return s.to_string();
-    }
-    let mut end = n;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n...", &s[..end])
-}
-
 /// Questions about facts of the work (was it done, is it over): never asked
 /// of anyone; not sure, pg waits for evidence and looks again when the work
 /// says more. Only what is the user's choice is asked.
@@ -559,7 +547,7 @@ impl Tend<'_> {
                     i + 1,
                     super::ask_text(&s.action).trim_end_matches('?'),
                     s.verdict.reason,
-                    cut(&s.input, 1500)
+                    crate::output::clip(&s.input, 1500)
                 ));
             }
             let mut qs: Vec<Question> =
@@ -633,9 +621,11 @@ pub fn learnt(act: f64, l: &store::Labels) -> f64 {
 
 /// The line from the labels themselves: the lowest one where, of 10 or
 /// more labels the model was at least that sure of, nine in ten were
-/// right. None when there are not enough labels yet.
+/// right. None when there are not enough labels yet. It may go down to 0.7:
+/// the model's right answers often sit there (steps done: 0.64-0.89 in a
+/// week of real use), and the labels must prove it first.
 pub fn calibrated(samples: &[(f64, bool)]) -> Option<f64> {
-    for x in [0.8, 0.85, 0.9, 0.93, 0.95, 0.97] {
+    for x in [0.7, 0.75, 0.8, 0.85, 0.9, 0.93, 0.95, 0.97] {
         let above: Vec<&(f64, bool)> = samples.iter().filter(|(s, _)| *s >= x).collect();
         if above.len() < 10 {
             return None;
@@ -694,7 +684,12 @@ mod tests {
     #[test]
     fn calibrated_lines() {
         assert_eq!(calibrated(&[(0.95, true); 5]), None);
-        assert_eq!(calibrated(&[(0.82, true); 12]), Some(0.8));
+        assert_eq!(calibrated(&[(0.82, true); 12]), Some(0.7));
+        assert_eq!(calibrated(&[(0.72, true); 12]), Some(0.7));
+        // right at 0.72 but wrong at 0.7: the line stays above the wrong ones
+        let mut low = vec![(0.7, false); 4];
+        low.extend(vec![(0.78, true); 12]);
+        assert_eq!(calibrated(&low), Some(0.75));
         let mut mixed = vec![(0.82, false); 6];
         mixed.extend(vec![(0.92, true); 12]);
         assert_eq!(calibrated(&mixed), Some(0.85));

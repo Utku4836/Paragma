@@ -217,7 +217,7 @@ fn ran_tests(r: &Run) -> bool {
 
 /// The line for a flaky test's draft record (its "error").
 pub fn flaky_line(f: &Flaky) -> String {
-    format!("flaky test: {} ({})", f.test, f.command)
+    format!("flaky test: {} ({})", f.test, crate::output::flat(&f.command, 80))
 }
 
 /// The dated line a fix that did not help gets on its record.
@@ -228,7 +228,8 @@ pub fn outcome_line(date: &str, command: &str, tests: &[String]) -> String {
         "- {date}: did not help: {}{} still failing at the handoff ({}) (written by pg)",
         shown.join(", "),
         if more > 0 { format!(" +{more}") } else { String::new() },
-        command
+        // the command named, not written out (a script can be pages long)
+        crate::output::flat(command, 80)
     )
 }
 
