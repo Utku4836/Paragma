@@ -297,6 +297,17 @@ pub enum Hit {
     /// A tab of an open note, and its ×.
     Tab(usize),
     TabClose(usize),
+    /// The line between two panes: dragged, it makes one wider.
+    Split(Split),
+}
+
+/// Two panes side by side whose share of the width the mouse sets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Split {
+    /// The notes' tree and the note shown beside it.
+    Notes,
+    /// Home's two columns of cards.
+    Home,
 }
 
 /// A row of the Home section.
@@ -509,6 +520,15 @@ pub struct App {
     /// The titles of the notes opened, by (project, path): their tabs and
     /// the header name them by title, not by file name.
     pub titles: std::collections::HashMap<(String, String), String>,
+    /// The left pane's share of the width, in percent: Notes, Home.
+    pub notes_split: u16,
+    pub home_split: u16,
+    /// A split being dragged, and the area it divides.
+    pub resizing: Option<(Split, Rect)>,
+    /// Where each split's panes were drawn last (for a drag), and the edge
+    /// between them (made a target after everything else is drawn).
+    pub split_areas: Vec<(Split, Rect)>,
+    pub split_edges: Vec<(Split, Rect)>,
 }
 
 pub fn index(s: Section) -> usize {
@@ -575,7 +595,17 @@ impl App {
             plan_done: false,
             folder_preview: None,
             titles: std::collections::HashMap::new(),
+            notes_split: 48,
+            home_split: 55,
+            resizing: None,
+            split_areas: Vec::new(),
+            split_edges: Vec::new(),
         };
+        {
+            let s = crate::decide::settings::Settings::load(&app.home);
+            app.notes_split = s.notes_split;
+            app.home_split = s.home_split;
+        }
         app.open_small_trees();
         app.load_recent();
         app.reload();
@@ -2023,6 +2053,11 @@ impl App {
                         self.park();
                         self.go(SECTIONS[i].0);
                     }
+                    Hit::Split(which) if self.modal.is_none() => {
+                        if let Some((_, area)) = self.split_areas.iter().find(|(w, _)| *w == which) {
+                            self.resizing = Some((which, *area));
+                        }
+                    }
                     Hit::Tab(i) if self.modal.is_none() => self.activate(i),
                     Hit::TabClose(i) if self.modal.is_none() => self.close_tab(i),
                     Hit::Row(i) if self.modal.is_none() && self.open.is_none() => {
@@ -2094,6 +2129,16 @@ impl App {
                     _ => {}
                 }
             }
+            // a pane's edge dragged: its share of the width follows the mouse
+            MouseEventKind::Drag(MouseButton::Left) if self.resizing.is_some() => {
+                if let Some((which, area)) = self.resizing {
+                    let pct = ((x.saturating_sub(area.x) as u32 * 100) / area.width.max(1) as u32).clamp(20, 80) as u16;
+                    match which {
+                        Split::Notes => self.notes_split = pct,
+                        Split::Home => self.home_split = pct,
+                    }
+                }
+            }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
                 let area = self.ed_area;
                 if let Some(o) = self.open.as_mut() {
@@ -2113,6 +2158,13 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 self.dragging = false;
+                // the widths kept for the next time (config.toml's [screen])
+                if self.resizing.take().is_some() {
+                    let mut s = crate::decide::settings::Settings::load(&self.home);
+                    s.notes_split = self.notes_split;
+                    s.home_split = self.home_split;
+                    let _ = s.save(&self.home);
+                }
                 if let (Some(from), Some(over)) = (self.drag_from.take(), self.drag_over.take()) {
                     self.dropped_on(from, over);
                 }

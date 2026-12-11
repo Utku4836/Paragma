@@ -21,16 +21,17 @@ const SPIN: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"]
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
     let area = f.area();
-    let [header, body, footer] = rows3(area);
-    draw_header(f, app, header);
+    app.split_areas.clear();
+    app.split_edges.clear();
     theme::set_section(super::app::index(app.section));
-    // the sections as tabs across the top; what they show below, the whole width
-    let [tabs, main] = {
+    // the sections as tabs across the top, the keys at the bottom; what a
+    // section shows between them, the whole width
+    let [tabs, main, footer] = {
         let c = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(2), Constraint::Min(1)])
-            .split(body);
-        [c[0], c[1]]
+            .constraints([Constraint::Length(2), Constraint::Min(1), Constraint::Length(1)])
+            .split(area);
+        [c[0], c[1], c[2]]
     };
     draw_section_tabs(f, app, tabs);
     // work going on: a band at the top, moving while it runs
@@ -63,27 +64,32 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
     }
     draw_footer(f, app, footer);
+    // the panes' edges: found before the rows under them
+    let edges = app.split_edges.clone();
+    app.hits.extend(edges.into_iter().map(|(w, r)| (r, Hit::Split(w))));
     if app.modal.is_some() {
         draw_modal(f, app, area);
     }
 }
 
-/// The first frame, drawn before the project's data is read.
+/// The first frame, drawn before the project's data is read: the banner.
 pub fn opening(f: &mut Frame) {
-    let [header, body, _] = rows3(f.area());
-    f.render_widget(Paragraph::new(Span::styled(" ◆ PARAGMA ", theme::button_main())), header);
-    let b = block("Paragma", true);
-    let inner = b.inner(body);
-    f.render_widget(b, body);
-    f.render_widget(Paragraph::new(Span::styled(" Opening the memory…", theme::dim())), inner);
-}
-
-fn rows3(area: Rect) -> [Rect; 3] {
-    let c = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)])
-        .split(area);
-    [c[0], c[1], c[2]]
+    let area = f.area();
+    let art = banner();
+    let w = art.first().map(|l| l.width() as u16).unwrap_or(0);
+    let h = art.len() as u16;
+    if area.width >= w && area.height >= h + 2 {
+        let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h - 2) / 2, width: w, height: h };
+        f.render_widget(Paragraph::new(art), r);
+        let t = "Opening the memory…";
+        let x = area.x + (area.width.saturating_sub(t.chars().count() as u16)) / 2;
+        f.render_widget(
+            Paragraph::new(Span::styled(t, theme::dim())),
+            Rect { x, y: r.y + h + 1, width: t.chars().count() as u16, height: 1 },
+        );
+    } else {
+        f.render_widget(Paragraph::new(Span::styled(" Opening the memory…", theme::dim())), area);
+    }
 }
 
 fn block<'a>(title: &str, focused: bool) -> Block<'a> {
@@ -102,65 +108,6 @@ fn block<'a>(title: &str, focused: bool) -> Block<'a> {
 }
 
 /// A pill: a key or a button in the header and footer.
-fn pill<'a>(k: &str) -> Span<'a> {
-    Span::styled(format!(" {k} "), theme::key())
-}
-
-fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
-    let mut spans = vec![Span::styled(" ◆ PARAGMA ", theme::button_main()), Span::raw("  ")];
-    if let Some(p) = &app.project {
-        spans.push(Span::styled(p.name.clone(), theme::text().add_modifier(Modifier::BOLD)));
-        spans.push(Span::styled("  ›  ", theme::accent()));
-    }
-    let label = SECTIONS.iter().find(|s| s.0 == app.section).map(|s| s.2).unwrap_or("");
-    if let Some(o) = &app.open {
-        // the folder, then the note by its title
-        let folder = o.rel.rsplit_once('/').map(|(f, _)| format!("{f}  ›  ")).unwrap_or_default();
-        let name = app
-            .titles
-            .get(&(o.project.clone(), o.rel.clone()))
-            .cloned()
-            .unwrap_or_else(|| o.rel.trim_end_matches(".md").rsplit('/').next().unwrap_or(&o.rel).to_string());
-        spans.push(Span::styled(folder, theme::faint()));
-        spans.push(Span::styled(name, theme::dim()));
-    } else {
-        spans.push(Span::styled(label, theme::dim()));
-    }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
-    // on the right: the sync, work going on, the buttons
-    let mut right: Vec<(Vec<Span>, Option<&str>)> = Vec::new();
-    // work going on is shown as a band over the main area (draw_working)
-    if let Some(chip) = sync_chip(app) {
-        right.push((vec![chip, Span::raw("  ")], Some("sync")));
-    }
-    right.push((vec![pill("Ctrl+K"), Span::styled(" commands ", theme::dim())], Some("palette")));
-    right.push((vec![pill("/"), Span::styled(" search ", theme::dim())], Some("search")));
-    right.push((vec![pill("?"), Span::styled(" keys ", theme::dim())], Some("help")));
-    let width = |s: &Vec<Span>| s.iter().map(|x| x.content.chars().count()).sum::<usize>() as u16;
-    let total: u16 = right.iter().map(|(s, _)| width(s)).sum();
-    let left_w: u16 = 40;
-    if area.width < total + left_w {
-        // a narrow window: the buttons only
-        right.retain(|(_, b)| matches!(b, Some("palette" | "search")));
-    }
-    let total: u16 = right.iter().map(|(s, _)| width(s)).sum();
-    if area.width <= total + 12 {
-        return;
-    }
-    let mut x = area.x + area.width - total;
-    for (spans, b) in right {
-        let w = width(&spans);
-        let r = Rect { x, y: area.y, width: w, height: 1 };
-        f.render_widget(Paragraph::new(Line::from(spans)), r);
-        if let Some(b) = b {
-            app.hits.push((r, Hit::Button(b.into())));
-        }
-        x += w;
-    }
-}
-
-/// What is going on in the background: its name, a bar that moves, and
-/// how long it has been going.
 fn draw_working(f: &mut Frame, app: &App, area: Rect) {
     let Some(j) = app.jobs.first() else { return };
     let ms = j.started.elapsed().as_millis() as usize;
@@ -246,6 +193,15 @@ fn draw_section_tabs(f: &mut Frame, app: &mut App, area: Rect) {
         app.hits.push((r, Hit::Section(i)));
         x += w + 1;
     }
+    // at the right: the sync, when the memory is kept somewhere
+    if let Some(chip) = sync_chip(app) {
+        let w = chip.content.chars().count() as u16 + 1;
+        if x + w + 2 <= end {
+            let r = Rect { x: end - w, y: area.y, width: w, height: 1 };
+            f.render_widget(Paragraph::new(chip), r);
+            app.hits.push((r, Hit::Button("sync".into())));
+        }
+    }
     if area.height > 1 {
         f.render_widget(
             Paragraph::new(Span::styled("─".repeat(area.width as usize), Style::default().fg(theme::frame()))),
@@ -299,7 +255,8 @@ fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
 /// How far a version is: a bar of `cells`, done ones lit.
 fn progress(done: usize, all: usize, cells: usize) -> [Span<'static>; 2] {
     let lit = (done * cells + all / 2).checked_div(all).unwrap_or(0).min(cells);
-    [Span::styled("▰".repeat(lit), theme::accent()), Span::styled("▱".repeat(cells - lit), theme::faint())]
+    // one line, lit as far as done: ━ is in every terminal font (▰ is not)
+    [Span::styled("━".repeat(lit), theme::accent()), Span::styled("━".repeat(cells - lit), theme::faint())]
 }
 
 /// Rows kept in sight above and below the cursor in a list.
@@ -488,9 +445,30 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
     let cur = app.cur[super::app::index(Section::Home)];
     let focused = app.focus == Focus::Main && app.modal.is_none() && app.open.is_none();
     let mut rest = area;
-    if let Some(g) = goal {
-        let r = Rect { height: 3.min(rest.height), ..rest };
-        draw_card(f, app, r, "Goal", &[g], &lines, cur, focused);
+    let art = banner();
+    let art_w = art.first().map(|l| l.width() as u16).unwrap_or(0);
+    let name = app.project.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+    if rest.height >= 28 && rest.width >= art_w + 4 {
+        // the banner on top; the project and its goal beside it when there is room
+        let h = art.len() as u16 + 1;
+        let top = Rect { height: h, ..rest };
+        let beside = rest.width >= art_w + 34;
+        let art_x = if beside { top.x + 1 } else { top.x + (top.width - art_w) / 2 };
+        f.render_widget(Paragraph::new(art), Rect { x: art_x, y: top.y, width: art_w, height: h - 1 });
+        rest = Rect { y: rest.y + h, height: rest.height - h, ..rest };
+        if let Some(g) = goal {
+            if beside {
+                let r = Rect { x: top.x + art_w + 3, y: top.y, width: top.width - art_w - 3, height: h - 1 };
+                draw_goal(f, app, r, &name, g, cur, focused);
+            } else {
+                let r = Rect { height: goal_height(app, g, rest.width).min(rest.height), ..rest };
+                draw_goal(f, app, r, &name, g, cur, focused);
+                rest = Rect { y: rest.y + r.height, height: rest.height - r.height, ..rest };
+            }
+        }
+    } else if let Some(g) = goal {
+        let r = Rect { height: goal_height(app, g, rest.width).min(rest.height), ..rest };
+        draw_goal(f, app, r, &name, g, cur, focused);
         rest = Rect { y: rest.y + r.height, height: rest.height - r.height, ..rest };
     }
     let left_titles = ["Now", "Next steps", "Due soon", "Recent notes", "Lately"];
@@ -498,14 +476,81 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
     if rest.width >= 90 && !right.is_empty() {
         let c = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .constraints([Constraint::Percentage(app.home_split), Constraint::Percentage(100 - app.home_split)])
             .split(rest);
+        split_edge(app, super::app::Split::Home, rest, c[1].x);
         draw_column(f, app, c[0], &left, &lines, cur, focused);
         draw_column(f, app, c[1], &right, &lines, cur, focused);
     } else {
         let all: Vec<(String, Vec<usize>)> = left.into_iter().chain(right).collect();
         draw_column(f, app, rest, &all, &lines, cur, focused);
     }
+}
+
+/// PARAGMA in block letters with their shadow, from the banner's pixels
+/// (.github/assets/banner.txt: # a pixel, two cells wide).
+fn banner() -> Vec<Line<'static>> {
+    const ART: &str = include_str!("../../.github/assets/banner.txt");
+    let px: Vec<Vec<bool>> =
+        ART.lines().filter(|l| !l.trim().is_empty()).map(|l| l.trim().chars().map(|c| c == '#').collect()).collect();
+    let h = px.len();
+    let w = px.iter().map(Vec::len).max().unwrap_or(0) * 2;
+    let on = |r: usize, c: usize| px.get(r).and_then(|row| row.get(c / 2)).copied().unwrap_or(false) && c < w;
+    let (main, shade) = theme::banner();
+    (0..=h)
+        .map(|r| {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut run = String::new();
+            let mut style = Style::default();
+            for c in 0..=w {
+                // a pixel, else the shadow of the one up and to the left
+                let (ch, st) = if r < h && on(r, c) {
+                    ('█', Style::default().fg(main))
+                } else if r >= 1 && c >= 1 && on(r - 1, c - 1) {
+                    ('█', Style::default().fg(shade))
+                } else {
+                    (' ', Style::default())
+                };
+                if st != style && !run.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut run), style));
+                }
+                style = st;
+                run.push(ch);
+            }
+            spans.push(Span::styled(run, style));
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// How tall the goal's card is: its words over the width, three lines at most.
+fn goal_height(app: &App, row: usize, width: u16) -> u16 {
+    let goal = match app.home_list.get(row) {
+        Some(HomeRow::Goal(g)) => g.clone(),
+        _ => String::new(),
+    };
+    wrap_words(&goal, width.saturating_sub(2).max(10) as usize).len().clamp(1, 3) as u16 + 2
+}
+
+/// The project and its goal, beside the banner or across the top.
+#[allow(clippy::too_many_arguments)]
+fn draw_goal(f: &mut Frame, app: &mut App, area: Rect, name: &str, row: usize, cur: usize, focused: bool) {
+    let here = row == cur && focused;
+    let b = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border(here))
+        .title(Span::styled(format!(" {name} "), theme::heading()))
+        .title_bottom(Span::styled(" goal ", theme::faint()));
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let goal = match app.home_list.get(row) {
+        Some(HomeRow::Goal(g)) if !g.is_empty() => g.clone(),
+        _ => "(no goal yet: Enter writes it)".into(),
+    };
+    let st = if here { theme::chosen() } else { theme::text() };
+    f.render_widget(Paragraph::new(Span::styled(goal, st)).wrap(Wrap { trim: true }), inner);
+    app.hits.push((inner, Hit::Row(row)));
 }
 
 /// Cards one under another, each as tall as its rows; the last one cut to
@@ -567,6 +612,56 @@ fn draw_card(
         ];
         f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
         app.hits.push((inner, Hit::Row(*row)));
+        return;
+    }
+    // what was done lately: each in full, on two lines at most
+    if title == "Lately" {
+        let w = inner.width as usize;
+        let mut y = inner.y;
+        let now = crate::output::now();
+        for &row in rows {
+            let Some(HomeRow::Lately(at, who, what)) = app.home_list.get(row) else { continue };
+            if y >= inner.y + inner.height {
+                break;
+            }
+            let head = format!("{:>9}  ", crate::output::ago(*at, now));
+            // who did it under when (its agent's first word), the text beside
+            let agent: String = who.split([' ', '·']).next().unwrap_or("").chars().take(9).collect();
+            let body = crate::output::flat(what, 400);
+            let room = w.saturating_sub(head.chars().count() + 1).max(10);
+            let mut parts = wrap_words(&body, room);
+            if parts.len() > 2 {
+                parts.truncate(2);
+                parts[1] = ellipsis(&format!("{} …", parts[1]), room);
+            }
+            let n = (parts.len() as u16).min(inner.y + inner.height - y);
+            let r = Rect { y, height: n, ..inner };
+            let chosen = row == cur;
+            let hovered =
+                app.hover.is_some_and(|(hx, hy)| hy >= r.y && hy < r.y + r.height && hx >= r.x && hx < r.x + r.width);
+            let st = if chosen && focused {
+                theme::chosen()
+            } else if hovered {
+                theme::hovered()
+            } else {
+                theme::text()
+            };
+            let text: Vec<Line> = parts
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let lead = if i == 0 {
+                        Span::styled(format!("{}{head}", if chosen { mark::BAR } else { " " }), theme::faint())
+                    } else {
+                        Span::styled(format!(" {agent:>9}  "), theme::faint())
+                    };
+                    Line::from(vec![lead, Span::styled(p.clone(), st)])
+                })
+                .collect();
+            f.render_widget(Paragraph::new(text), r);
+            app.hits.push((r, Hit::Row(row)));
+            y += n;
+        }
         return;
     }
     // more rows than room: the last line says how many are not shown
@@ -640,8 +735,9 @@ fn draw_notes(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let c = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .constraints([Constraint::Percentage(app.notes_split), Constraint::Percentage(100 - app.notes_split)])
         .split(area);
+    split_edge(app, super::app::Split::Notes, area, c[1].x);
     let t = titled("Notes", app, Section::Notes);
     let b = block(&t, app.focus == Focus::Main);
     let inner = b.inner(c[0]);
@@ -931,7 +1027,7 @@ fn draw_agents(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(b, area);
     let now = crate::output::now();
     let mut lines: Vec<Line<'static>> = vec![Line::from(vec![
-        Span::styled("✎ ", theme::accent()),
+        Span::styled("→ ", theme::accent()),
         Span::styled("Tell every conversation here…", theme::text().add_modifier(Modifier::BOLD)),
         Span::styled("   they see it at their next pg command", theme::faint()),
     ])];
@@ -1425,11 +1521,16 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+/// Keys and what they do, as the bottom line shows them: the key lit, its
+/// words quiet, a dot between them; no boxes.
 fn keys<'a>(pairs: &[(&'a str, &'a str)]) -> Vec<Span<'a>> {
-    let mut out = Vec::new();
-    for (k, what) in pairs {
-        out.push(pill(k));
-        out.push(Span::styled(format!(" {what}  "), theme::dim()));
+    let mut out = vec![Span::raw(" ")];
+    for (i, (k, what)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push(Span::styled("  ·  ", theme::faint()));
+        }
+        out.push(Span::styled(k.to_string(), theme::accent().add_modifier(Modifier::BOLD)));
+        out.push(Span::styled(format!(" {what}"), theme::dim()));
     }
     out
 }
@@ -1505,6 +1606,25 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
         }
     };
     f.render_widget(Paragraph::new(Line::from(keys(&hint))), area);
+    // at the right: what works everywhere, each a button
+    let global: [(&str, &str, &str); 3] =
+        [("Ctrl+K", "commands", "palette"), ("/", "search", "search"), ("?", "keys", "help")];
+    let used: u16 = keys(&hint).iter().map(|s| s.content.chars().count() as u16).sum();
+    let mut x = area.x + area.width;
+    for (k, what, button) in global.iter().rev().filter(|(k, _, _)| !hint.iter().any(|(h, _)| h == k)) {
+        let spans = vec![
+            Span::styled(k.to_string(), theme::accent().add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {what}  "), theme::faint()),
+        ];
+        let w = spans.iter().map(|s| s.content.chars().count() as u16).sum::<u16>();
+        if x < area.x + used + w + 2 {
+            break;
+        }
+        x -= w;
+        let r = Rect { x, y: area.y, width: w, height: 1 };
+        f.render_widget(Paragraph::new(Line::from(spans)), r);
+        app.hits.push((r, Hit::Button(button.to_string())));
+    }
 }
 
 /// Text in lines of at most `width` characters, broken between words.
@@ -1858,6 +1978,14 @@ fn ellipsis(s: &str, w: usize) -> String {
     let mut out: String = s.chars().take(w.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+/// The edge between two panes, for the mouse to drag (the two frame lines
+/// that meet there); pushed last, so it is found before the panes' rows.
+fn split_edge(app: &mut App, which: super::app::Split, area: Rect, right_x: u16) {
+    app.split_areas.push((which, area));
+    let r = Rect { x: right_x.saturating_sub(1), y: area.y, width: 2, height: area.height };
+    app.split_edges.push((which, r));
 }
 
 /// A line cut to `w` characters: what does not fit ends in an ellipsis

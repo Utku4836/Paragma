@@ -69,6 +69,10 @@ pub struct Settings {
     pub theme: String,
     /// The pg screen's icons: auto, nerd (a Nerd Font's) or plain.
     pub icons: String,
+    /// The pg screen's panes: the left one's share of the width, in percent
+    /// (Notes: the tree; Home: the first column), set by dragging their edge.
+    pub notes_split: u16,
+    pub home_split: u16,
     /// Lines of config.toml pg could not read (pg doctor shows them).
     pub problems: Vec<String>,
 }
@@ -183,6 +187,8 @@ fn from_json(v: &Value) -> Settings {
         token_cap: v["token_cap"].as_u64().filter(|c| *c > 0),
         theme: "auto".into(),
         icons: "auto".into(),
+        notes_split: 48,
+        home_split: 55,
         problems: Vec::new(),
     }
 }
@@ -318,6 +324,18 @@ impl Settings {
                 "auto".to_string()
             }
         };
+        let split = |k: &str, default: u16, bad: &mut dyn FnMut(&str, &str, &str)| match get(k) {
+            None => default,
+            Some(x) => match x.parse::<u16>() {
+                Ok(n) if (20..=80).contains(&n) => n,
+                _ => {
+                    bad(k, x, "a share of the width from 20 to 80");
+                    default
+                }
+            },
+        };
+        let notes_split = split("screen.notes_split", 48, &mut bad);
+        let home_split = split("screen.home_split", 55, &mut bad);
         let s = Settings {
             mode,
             provider,
@@ -332,6 +350,8 @@ impl Settings {
             token_cap,
             theme,
             icons,
+            notes_split,
+            home_split,
             problems,
         };
         // a key pasted into the file: to this computer's paragma.env, and
@@ -418,6 +438,16 @@ impl Settings {
             "icons",
             format!("\"{}\"", self.icons),
             "auto (a Nerd Font installed) | nerd | plain: the pg screen's icons",
+        ));
+        t.push_str(&line(
+            "notes_split",
+            self.notes_split.to_string(),
+            "Notes: the tree's share of the width in percent (drag the edge between them)",
+        ));
+        t.push_str(&line(
+            "home_split",
+            self.home_split.to_string(),
+            "Home: the first column's share of the width in percent (drag the edge)",
         ));
         t
     }

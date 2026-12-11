@@ -1,9 +1,10 @@
 //! The interface's colours and marks: Paragma's violet for what matters
 //! (headings, the chosen row, icons, titles), as the colour of letters;
-//! the keys at the top and the bottom are the only boxes of colour. Quiet
+//! the tab of the section shown is the only box of colour. Quiet
 //! greys for the rest, green for done and red for trouble, on the
 //! terminal's own background. No mark is one a terminal draws as a
-//! coloured emoji (☑, ⚙, ⚠, ▶ are).
+//! coloured emoji (☑, ⚙, ⚠, ▶ are), and every mark is in JetBrains Mono,
+//! Cascadia and Consolas (▰, ⇅, ↳, ✦, ▣ are not in all of them).
 
 use ratatui::style::{Color, Modifier, Style};
 use std::cell::Cell;
@@ -92,7 +93,7 @@ static NERD: AtomicBool = AtomicBool::new(false);
 const NERD_ICONS: [&str; 9] =
     ["\u{f015}", "\u{f07c}", "\u{f15c}", "\u{f0ae}", "\u{f0c6}", "\u{f477}", "\u{f1da}", "\u{f0c2}", "\u{f013}"];
 /// The same in shapes every font has.
-const PLAIN_ICONS: [&str; 9] = ["⌂", "◇", "▤", "✓", "□", "◉", "≡", "⇄", "✧"];
+const PLAIN_ICONS: [&str; 9] = ["⌂", "◇", "■", "✓", "□", "●", "≡", "↕", "*"];
 
 /// A section's icon, by its index in SECTIONS.
 pub fn icon(i: usize) -> &'static str {
@@ -182,6 +183,11 @@ pub fn section(i: usize) -> Color {
     p().sections[i.min(8)]
 }
 
+/// The banner's letters and their shadow (as in the README's banner).
+pub fn banner() -> (Color, Color) {
+    (Color::Rgb(139, 92, 246), Color::Rgb(76, 53, 140))
+}
+
 pub fn frame() -> Color {
     p().frame
 }
@@ -196,11 +202,11 @@ pub mod mark {
     pub const PROJECTS: &str = "◆";
     pub const NOTES: &str = "■";
     pub const PLAN: &str = "▲";
-    pub const FILES: &str = "▣";
+    pub const FILES: &str = "□";
     pub const AGENTS: &str = "●";
     pub const ACTIVITY: &str = "≡";
-    pub const SYNC: &str = "⇅";
-    pub const SETUP: &str = "✦";
+    pub const SYNC: &str = "↕";
+    pub const SETUP: &str = "◇";
     pub const FOLDER_OPEN: &str = "▾";
     pub const FOLDER: &str = "▸";
     pub const NOTE: &str = "·";
@@ -208,7 +214,7 @@ pub mod mark {
     pub const DONE: &str = "●";
     pub const LATER: &str = "◌";
     pub const QUESTION: &str = "?";
-    pub const HANDOFF: &str = "↳";
+    pub const HANDOFF: &str = "→";
     pub const CURRENT: &str = "●";
     /// Before the chosen row.
     pub const BAR: &str = "›";

@@ -94,7 +94,7 @@ impl App {
             out.push(HomeRow::Blank);
             out.push(HomeRow::Title("Lately".into()));
             for a in self.activity.iter().filter(|a| a.what != "opened the project").take(30) {
-                out.push(HomeRow::Lately(a.at, a.who.clone(), a.what.clone()));
+                out.push(HomeRow::Lately(a.at, a.who.clone(), a.full.clone()));
             }
         }
         out.push(HomeRow::Blank);
