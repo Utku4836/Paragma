@@ -50,14 +50,23 @@ pub fn run(home: crate::project::Home, project: Option<crate::project::Project>)
         leave();
         hook(info);
     }));
+    // the colours for the terminal's background (config.toml's theme)
+    theme::set_light(theme::light_background(&crate::decide::settings::Settings::load(&home).theme));
     enter()?;
     let backend = ratatui::backend::CrosstermBackend::new(stdout());
     let mut term = ratatui::Terminal::new(backend)?;
     term.clear()?;
+    // a frame at once, before the project's data is read: the screen opens
+    // the moment pg is typed
+    let _ = term.draw(draw::opening);
     let mut app = app::App::new(home, project);
     let result = (|| -> Result<()> {
         while !app.quit {
+            // the frame shown whole: the terminal holds what is drawn until
+            // the end of it, so no half-drawn screen flashes between two
+            let _ = execute!(stdout(), terminal::BeginSynchronizedUpdate);
             term.draw(|f| draw::draw(f, &mut app))?;
+            let _ = execute!(stdout(), terminal::EndSynchronizedUpdate);
             // every event waiting is taken before the next frame: keys held
             // down or a wheel turned fast do not queue up behind drawing
             let wait = if app.jobs.is_empty() { 250 } else { 80 };
@@ -68,7 +77,7 @@ pub fn run(home: crate::project::Home, project: Option<crate::project::Project>)
                         Event::Key(k) if k.kind != KeyEventKind::Release => app.key(k),
                         Event::Mouse(m) => app.mouse(m),
                         Event::Paste(t) => app.paste(&t),
-                        Event::FocusGained => app.reload(),
+                        Event::FocusGained => app.reload_if_changed(),
                         _ => {}
                     }
                     if app.quit || app.run_outside.is_some() || !event::poll(Duration::ZERO)? {

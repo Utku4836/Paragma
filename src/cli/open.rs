@@ -315,12 +315,11 @@ fn brief(
             steps.iter().filter(|s| s.done).count(),
             if deferred > 0 { format!(", {deferred} deferred (pg steps --all)") } else { String::new() }
         ));
-        // numbered as pg finish --done takes them
-        let numbered = steps.iter().enumerate().filter(|(_, s)| s.open()).take(STEPS_SHOWN);
-        for (i, s) in numbered {
+        // numbered as pg finish --done takes them, the nearest version's first
+        for (n, s) in plan::in_order(&steps).into_iter().take(STEPS_SHOWN) {
             // a long step in full: pg steps
-            let taken = crate::kernel::conversations::claim_mark(&facts, &claims, i + 1);
-            b.add(&format!("- [ ] {}. {}{taken}", i + 1, one_line(&s.text, STEP_CHARS)));
+            let taken = crate::kernel::conversations::claim_mark(&facts, &claims, n);
+            b.add(&format!("- [ ] {n}. {}{taken}", one_line(&s.text, STEP_CHARS)));
         }
         if open.len() > STEPS_SHOWN {
             b.add(&format!("+{} more: pg steps", open.len() - STEPS_SHOWN));

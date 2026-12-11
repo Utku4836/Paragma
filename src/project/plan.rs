@@ -47,6 +47,51 @@ impl Step {
     }
 }
 
+/// The version a step names at its start ("0.7.8 …", "0.7.8-0.7.9 …",
+/// "0.7.x …"): its numbers, an x after every number.
+pub fn version(text: &str) -> Option<Vec<u32>> {
+    let first = text.trim().split(|c: char| c.is_whitespace() || c == ':' || c == ',' || c == ';').next()?;
+    let first = first.split('-').next()?;
+    let parts: Vec<&str> = first.split('.').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    parts.iter().map(|p| if *p == "x" { Some(u32::MAX) } else { p.parse().ok() }).collect()
+}
+
+/// The version a step names, as written ("0.7.8" of "0.7.8-0.7.9 …").
+pub fn version_name(text: &str) -> Option<String> {
+    version(text)?;
+    let first = text.trim().split(|c: char| c.is_whitespace() || c == ':' || c == ',' || c == ';').next()?;
+    first.split('-').next().map(str::to_string)
+}
+
+/// The open steps, numbered from 1 as pg steps numbers them, in the order
+/// of the work: the nearest version's first, then by number; the steps
+/// that name no version after them.
+pub fn in_order(steps: &[Step]) -> Vec<(usize, &Step)> {
+    let latest = latest_done(steps);
+    let mut open: Vec<(usize, &Step)> =
+        steps.iter().enumerate().filter(|(_, s)| s.open()).map(|(i, s)| (i + 1, s)).collect();
+    open.sort_by_key(|(n, s)| {
+        let v = version(&s.text);
+        // the versions from the one worked on last; steps an earlier version
+        // left open after them; the ones that name no version last
+        let group = match &v {
+            None => 2,
+            Some(v) if latest.as_ref().is_some_and(|l| v < l) => 1,
+            Some(_) => 0,
+        };
+        (group, v.unwrap_or_default(), *n)
+    });
+    open
+}
+
+/// The newest version a done step names: the work has reached it.
+pub fn latest_done(steps: &[Step]) -> Option<Vec<u32>> {
+    steps.iter().filter(|s| s.done).filter_map(|s| version(&s.text)).max()
+}
+
 /// A question that waits on the user: `- [ ] question`, answered
 /// `- [x] question → answer`.
 #[derive(Clone, Debug, PartialEq)]

@@ -133,15 +133,17 @@ In scripts: `pg setup codex --global`, `pg setup claude --dir .`, `pg setup all 
 
 `pg` alone, in a terminal, opens the same memory for you, by keyboard and mouse. Every change you make there is a pg command underneath: the agents see it as they see each other's work, and what pg does by itself still undoes with one key.
 
-- **Home**: the goal, the next steps, the notes due soon, the notes you opened last, the agents at work and the last handoff.
+- **Home**: the goal, the version at work with how far it is and its next steps, the notes due soon, the notes you opened last, the agents at work and the last handoff.
 - **Notes**: the folders and notes as a tree, the chosen one shown formatted beside it, with the notes that link to it. Drag a note onto a folder to move it; drop a file on the window to keep it with a note.
 - **A note editor with the usual keys**: copy, cut and paste with the system clipboard, undo, selection with Shift or the mouse, find, line numbers. Today's date (Ctrl+D), tables (Ctrl+T; Tab goes to the next cell and lines the columns up), to-dos (Ctrl+Enter), `[[` offers the notes to link to. Several notes open in tabs. When an agent changed the note meanwhile, saving asks: merge both, take theirs, or keep yours.
 - **Ctrl+K**: every command and note by a part of its name. **/** searches the memory as you type.
-- **Plan**, **Files** kept with notes, **Agents** (who is at work, the steps they took; tell them all something), **Activity** (what the agents and pg did).
+- **Plan** by version (a step that starts with its version, `0.7.8 …`, goes under that version's heading, with a bar of how far it is), the steps left for later and the done ones folded; **Files** kept with notes; **Agents** (which agent is at work, the steps it took; tell them all something); **Activity** (what the agents and pg did, by day; Enter shows a row in full).
 - **Sync and backup**: the place the memory is kept (GitHub, another git host, a cloud folder, WebDAV), what goes with it, moving it somewhere else (checked before the old place is left), a backup now or every day, and a backup restored. Notes not sent yet are marked; a note changed on two computers is merged in the editor or one side chosen.
 - **Setup**: which agents have Paragma's instructions, hooks and MCP server, each turned on or off, and **Update everything** to this version.
 
-What agents write shows on the screen as it happens.
+What agents write shows on the screen as it happens. The colours suit a dark or a light terminal: `theme` in `~/.paragma/config.toml`.
+
+**Settings.** Every setting is in `~/.paragma/config.toml`, each with what it does: the autonomous mode, what its model may see and the kinds of work it does (`on` or `off`), the screen's colours. pg reads it on every run; the screen and `pg setup` write it. A key pasted under `[keys]` is moved to `paragma.env` (this computer only, never synced or shown) at the next pg command, and the line then says `saved`. A value pg cannot read is left out and `pg doctor` names it.
 
 ## Commands
 

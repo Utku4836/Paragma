@@ -302,13 +302,16 @@ pub enum Hit {
 /// A row of the Home section.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HomeRow {
+    /// The version at work now: its name, its steps done and all.
+    Version(String, usize, usize),
     Title(String),
     Line(String),
     Blank,
     Goal(String),
     Step(usize, String, String),
     Due(String, String, i64),
-    Recent(String),
+    /// A note opened lately: its path and its title.
+    Recent(String, String),
     Agent(String, String),
     Sync(String, bool),
     Handoff(String, String),
@@ -317,7 +320,7 @@ pub enum HomeRow {
 
 impl HomeRow {
     pub fn acts(&self) -> bool {
-        !matches!(self, HomeRow::Title(_) | HomeRow::Line(_) | HomeRow::Blank)
+        !matches!(self, HomeRow::Title(_) | HomeRow::Line(_) | HomeRow::Blank | HomeRow::Version(..))
     }
 }
 
@@ -429,6 +432,8 @@ pub struct App {
     pub cur: [usize; N],
     /// The first row shown of each section's list.
     pub top: [usize; N],
+    /// How many rows each section's list showed last: a page.
+    pub page: [usize; N],
     pub open: Option<Open>,
     /// The other notes open, behind the one shown, and the tabs' order
     /// (project, path).
@@ -486,6 +491,22 @@ pub struct App {
     pub cloud_at: Option<Instant>,
     /// The notes linking to the note previewed, and those it links to.
     pub links_for: Option<(String, Vec<String>, Vec<String>)>,
+    /// The Setup rows being looked at in the background (the agents'
+    /// files, the MCP servers): they take a tenth of a second and more.
+    pub setup_rx: Option<std::sync::mpsc::Receiver<Vec<SetupRow>>>,
+    /// The search index opened in the background at the start: the
+    /// first search does not wait for it.
+    pub index_rx: Option<std::sync::mpsc::Receiver<(String, crate::index::Index)>>,
+    /// The projects' rows (their notes counted) read in the background.
+    pub projects_rx: Option<std::sync::mpsc::Receiver<Vec<ProjectRow>>>,
+    /// Plan: the steps left for later shown, the done ones shown.
+    pub plan_later: bool,
+    pub plan_done: bool,
+    /// The notes of the folder shown in the preview, read once for it.
+    pub folder_preview: Option<(String, Vec<(String, String)>)>,
+    /// The titles of the notes opened, by (project, path): their tabs and
+    /// the header name them by title, not by file name.
+    pub titles: std::collections::HashMap<(String, String), String>,
 }
 
 pub fn index(s: Section) -> usize {
@@ -509,6 +530,7 @@ impl App {
             setup: Vec::new(),
             cur: [0; N],
             top: [0; N],
+            page: [10; N],
             open: None,
             tabs: Vec::new(),
             tab_order: Vec::new(),
@@ -544,13 +566,34 @@ impl App {
             cloud_rx: None,
             cloud_at: None,
             links_for: None,
+            setup_rx: None,
+            index_rx: None,
+            projects_rx: None,
+            plan_later: false,
+            plan_done: false,
+            folder_preview: None,
+            titles: std::collections::HashMap::new(),
         };
-        app.projects = data::projects(&app.home);
         app.open_small_trees();
         app.load_recent();
         app.reload();
         app.move_cur(0);
+        app.open_index_later();
         app
+    }
+
+    /// The project's search index opened (and brought up to date) in the
+    /// background; tick takes it.
+    pub fn open_index_later(&mut self) {
+        let Some(p) = self.project.clone() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok(mut i) = crate::index::Index::open(&p) {
+                let _ = i.sync(&p);
+                let _ = tx.send((p.name.clone(), i));
+            }
+        });
+        self.index_rx = Some(rx);
     }
 
     pub fn say(&mut self, text: impl Into<String>, bad: bool) {
@@ -574,17 +617,72 @@ impl App {
     }
 
     /// Reads again what the sections show (the notes only where they changed).
+    /// The projects' rows counted again in the background (every project's
+    /// notes are walked through); the ones shown stay until then.
+    pub fn refresh_projects(&mut self) {
+        if self.projects_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let home = Home { root: self.home.root.clone() };
+        std::thread::spawn(move || {
+            let _ = tx.send(data::projects(&home));
+        });
+        self.projects_rx = Some(rx);
+    }
+
+    /// The Setup rows looked at again in the background; the ones shown
+    /// stay until the new ones come (tick takes them).
+    pub fn refresh_setup(&mut self) {
+        if self.setup_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let home = Home { root: self.home.root.clone() };
+        let project = self.project.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(data::setup_rows(&home, project.as_ref()));
+        });
+        self.setup_rx = Some(rx);
+    }
+
+    /// When the memory was last sent (1 when it never was; 0 with no sync).
+    fn synced(&self) -> i64 {
+        match crate::sync::Config::load(&self.home) {
+            Some(_) => crate::sync::Status::load(&self.home).synced.max(1),
+            None => 0,
+        }
+    }
+
+    /// Only the notes' tree again: a folder opened or closed changes
+    /// nothing else, and the rest is not read for it.
+    fn reload_tree(&mut self) {
+        let synced = self.synced();
+        if let Some(p) = self.project.clone() {
+            self.tree = data::tree(&p, &self.expanded, &mut self.cache, synced);
+        }
+        let i = index(Section::Notes);
+        self.cur[i] = self.cur[i].min(self.tree.len().saturating_sub(1));
+    }
+
+    /// Everything read again only when the notes changed since: coming
+    /// back to the window costs nothing when nothing did.
+    pub fn reload_if_changed(&mut self) {
+        if self.project.as_ref().is_none_or(|p| data::signature(p) != self.sig) {
+            self.reload();
+        }
+    }
+
     pub fn reload(&mut self) {
-        if self.projects.is_empty() || matches!(self.section, Section::Projects | Section::Home) {
+        if self.projects.is_empty() {
             self.projects = data::projects(&self.home);
+        } else if matches!(self.section, Section::Projects | Section::Home) {
+            self.refresh_projects();
         }
         if let Some(p) = &self.project {
             self.project = self.home.project(&p.name);
         }
-        let synced = match crate::sync::Config::load(&self.home) {
-            Some(_) => crate::sync::Status::load(&self.home).synced.max(1),
-            None => 0,
-        };
+        let synced = self.synced();
         match self.project.clone() {
             Some(p) => {
                 self.tree = data::tree(&p, &self.expanded, &mut self.cache, synced);
@@ -609,8 +707,9 @@ impl App {
         }
         self.home_list = self.home_rows();
         self.links_for = None;
+        self.folder_preview = None;
         if self.section == Section::Setup || self.setup.is_empty() {
-            self.setup = data::setup_rows(&self.home, self.project.as_ref());
+            self.refresh_setup();
         }
         for (i, (s, _, _)) in SECTIONS.iter().enumerate() {
             let n = self.rows(*s).max(1);
@@ -629,7 +728,7 @@ impl App {
             Section::Plan => self.plan_rows().len(),
             Section::Files => self.files.len(),
             Section::Agents => self.agents.len() + 1,
-            Section::Activity => self.activity.len(),
+            Section::Activity => self.activity_lines().len(),
             Section::Sync => self.sync_rows().len(),
             Section::Setup => self.setup.len(),
         }
@@ -650,6 +749,8 @@ impl App {
             Section::Home => self.home_list.get(row).is_some_and(HomeRow::acts),
             Section::Setup => self.setup.get(row).is_some_and(SetupRow::acts),
             Section::Sync => self.sync_rows().get(row).is_some_and(SyncRow::acts),
+            Section::Plan => self.plan_rows().get(row).is_some_and(PlanRow::acts),
+            Section::Activity => matches!(self.activity_lines().get(row), Some(ActLine::Row { .. })),
             _ => true,
         }
     }
@@ -682,28 +783,118 @@ impl App {
     pub fn go(&mut self, s: Section) {
         self.section = s;
         self.focus = Focus::Main;
-        if s == Section::Setup || s == Section::Projects || s == Section::Home {
-            self.reload();
+        // what a section shows is read again only when the notes changed
+        // (the rest is kept fresh by tick); the slow Setup rows come from
+        // the background: the section is shown at once
+        match s {
+            Section::Setup => self.refresh_setup(),
+            Section::Projects | Section::Home => {
+                let changed = self.project.as_ref().is_some_and(|p| data::signature(p) != self.sig);
+                if changed {
+                    self.reload();
+                } else {
+                    self.refresh_projects();
+                }
+            }
+            _ => {}
         }
         self.move_cur(0);
     }
 
     // ---------- the plan's rows ----------
 
+    /// The activity by day, rows alike in a run folded into one.
+    pub fn activity_lines(&self) -> Vec<ActLine> {
+        let now = crate::output::now();
+        let mut out = Vec::new();
+        let mut day = String::new();
+        let mut i = 0;
+        while i < self.activity.len() {
+            let a = &self.activity[i];
+            let d = day_label(a.at, now);
+            if d != day {
+                out.push(ActLine::Day(d.clone()));
+                day = d;
+            }
+            let mut n = 1;
+            if let Some(kind) = act_kind(&a.what).filter(|_| !a.auto) {
+                while let Some(b) = self.activity.get(i + n) {
+                    if b.auto
+                        || b.who != a.who
+                        || act_kind(&b.what).as_ref() != Some(&kind)
+                        || day_label(b.at, now) != day
+                    {
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            out.push(ActLine::Row { first: i, count: n });
+            i += n;
+        }
+        out
+    }
+
+    /// The plan by the versions its open steps name, the nearest first,
+    /// each under its heading with how far it is; then the steps that name
+    /// none; the ones left for later and the ones done folded below.
     pub fn plan_rows(&self) -> Vec<PlanRow> {
+        use crate::project::plan;
         let Some(p) = &self.project else { return Vec::new() };
         let note = data::plan_note(p);
-        let mut out = vec![PlanRow::Goal(crate::project::plan::goal(&note))];
-        for (i, s) in crate::project::plan::steps(&note).into_iter().enumerate() {
-            if !s.dropped {
-                out.push(PlanRow::Step(i + 1, s));
+        let steps = plan::steps(&note);
+        let mut out = vec![PlanRow::Goal(plan::goal(&note))];
+        let numbered: Vec<(usize, &plan::Step)> =
+            steps.iter().enumerate().filter(|(_, s)| !s.dropped).map(|(i, s)| (i + 1, s)).collect();
+        let mut shown: Vec<Vec<u32>> = Vec::new();
+        let latest = plan::latest_done(&steps);
+        for (_, s) in plan::in_order(&steps) {
+            let Some(v) = plan::version(&s.text) else { break };
+            if shown.contains(&v) {
+                continue;
+            }
+            let of: Vec<&(usize, &plan::Step)> =
+                numbered.iter().filter(|(_, s)| plan::version(&s.text).as_ref() == Some(&v) && !s.deferred).collect();
+            let done = of.iter().filter(|(_, s)| s.done).count();
+            let mut name = plan::version_name(&s.text).unwrap_or_default();
+            if latest.as_ref().is_some_and(|l| v < *l) {
+                name.push_str("  left open");
+            }
+            out.push(PlanRow::Version(name, done, of.len()));
+            for (n, s) in of.iter().filter(|(_, s)| s.open()) {
+                out.push(PlanRow::Step(*n, (*s).clone()));
+            }
+            shown.push(v);
+        }
+        let other: Vec<&(usize, &plan::Step)> =
+            numbered.iter().filter(|(_, s)| s.open() && plan::version(&s.text).is_none()).collect();
+        if !other.is_empty() {
+            out.push(PlanRow::Title(if shown.is_empty() { "Steps".into() } else { "Other steps".into() }));
+            out.extend(other.iter().map(|(n, s)| PlanRow::Step(*n, (*s).clone())));
+        }
+        for (what, open) in [(FoldOf::Later, self.plan_later), (FoldOf::Done, self.plan_done)] {
+            let of: Vec<&(usize, &plan::Step)> = numbered
+                .iter()
+                .filter(|(_, s)| if what == FoldOf::Later { s.deferred && !s.done } else { s.done })
+                .collect();
+            if of.is_empty() {
+                continue;
+            }
+            out.push(PlanRow::Fold(what, of.len(), open));
+            if open {
+                // the newest first: the work just done is what is looked for
+                out.extend(of.iter().rev().map(|(n, s)| PlanRow::Step(*n, (*s).clone())));
             }
         }
-        for (i, q) in crate::project::plan::questions(&note).into_iter().enumerate() {
-            out.push(PlanRow::Question(i + 1, q));
+        let questions = plan::questions(&note);
+        if !questions.is_empty() {
+            out.push(PlanRow::Title("Questions".into()));
+            out.extend(questions.into_iter().enumerate().map(|(i, q)| PlanRow::Question(i + 1, q)));
         }
-        for h in crate::project::plan::handoffs(&note).into_iter().take(5) {
-            out.push(PlanRow::Handoff(h));
+        let handoffs: Vec<_> = plan::handoffs(&note).into_iter().take(5).collect();
+        if !handoffs.is_empty() {
+            out.push(PlanRow::Title("Last handoffs".into()));
+            out.extend(handoffs.into_iter().map(PlanRow::Handoff));
         }
         out
     }
@@ -764,8 +955,14 @@ impl App {
             }
             KeyCode::Up => self.move_cur(-1),
             KeyCode::Down => self.move_cur(1),
-            KeyCode::PageUp => self.move_cur(-10),
-            KeyCode::PageDown => self.move_cur(10),
+            // a page, the list with it: the cursor keeps its place on the screen
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let i = index(self.section);
+                let by = self.page[i].saturating_sub(1).max(1);
+                let down = k.code == KeyCode::PageDown;
+                self.top[i] = if down { self.top[i] + by } else { self.top[i].saturating_sub(by) };
+                self.move_cur(if down { by as isize } else { -(by as isize) });
+            }
             KeyCode::Home => {
                 self.set_cur(0);
                 self.move_cur(0);
@@ -785,7 +982,7 @@ impl App {
         }
         let Some(row) = self.tree.get(self.cur()).cloned() else { return false };
         if row.folder && self.expanded.remove(&row.rel) {
-            self.reload();
+            self.reload_tree();
             return true;
         }
         // to its folder
@@ -849,7 +1046,7 @@ impl App {
                         if !self.expanded.remove(&r.rel) {
                             self.expanded.insert(r.rel.clone());
                         }
-                        self.reload();
+                        self.reload_tree();
                     }
                     '\n' | '→' if r.conflict => self.resolve(&r.rel),
                     '\n' => self.open_note(&r.rel, false),
@@ -896,11 +1093,30 @@ impl App {
             },
             Section::Agents => self.agents_key(c, row),
             Section::Activity => {
+                let Some(ActLine::Row { first, count }) = self.activity_lines().get(row).cloned() else { return };
                 if c == 'u'
-                    && let Some(n) = self.activity.get(row).and_then(|a| a.undo)
+                    && count == 1
+                    && let Some(n) = self.activity.get(first).and_then(|a| a.undo)
                 {
-                    let what = self.activity[row].what.clone();
+                    let what = self.activity[first].what.clone();
                     self.confirm(Confirm::Undo(n), "Take it back?", vec![what]);
+                } else if c == '\n' || c == '→' {
+                    // the row in full: a handoff's whole text, every run of a fold
+                    let now = crate::output::now();
+                    let rows = &self.activity[first..first + count];
+                    let mut lines = Vec::new();
+                    for (i, a) in rows.iter().enumerate() {
+                        if i > 0 {
+                            lines.push(String::new());
+                        }
+                        if count > 1 {
+                            lines.push(crate::output::ago(a.at, now));
+                        }
+                        lines.extend(a.full.lines().map(str::to_string));
+                    }
+                    let a = &rows[0];
+                    let title = format!("{} · {}", a.who, crate::output::ago(a.at, now));
+                    self.modal = Some(Modal::Message { title, lines });
                 }
             }
             Section::Sync => {
@@ -937,6 +1153,10 @@ impl App {
                 &format!("Take step {n} out of the plan?"),
                 vec![s.text.clone(), "The other steps keep their numbers.".into()],
             ),
+            (PlanRow::Fold(what, _, open), ' ' | '\n' | '→' | '←') => match what {
+                FoldOf::Later => self.plan_later = !open,
+                FoldOf::Done => self.plan_done = !open,
+            },
             (PlanRow::Question(n, q), '\n') if q.answer.is_none() => self.ask(Ask::Answer(n), &q.text, ""),
             (PlanRow::Goal(g), '\n' | 'e') => self.ask(Ask::Goal, "The project's goal", &g),
             _ => {}
@@ -955,6 +1175,7 @@ impl App {
         self.index = None;
         self.load_recent();
         self.reload();
+        self.open_index_later();
         self.go(Section::Home);
         self.say(format!("project {name}"), false);
     }
@@ -999,6 +1220,9 @@ impl App {
         }
         let text = crate::project::files::read_text(&p.dir.join(rel)).unwrap_or_default();
         let note = crate::note::Note::parse(&text);
+        if let Some(t) = note.props.text("title") {
+            self.titles.insert(key.clone(), t.to_string());
+        }
         self.park();
         self.open = Some(Open {
             project: p.name.clone(),
@@ -1654,7 +1878,7 @@ impl App {
                     Ok(()) => self.say("The key is kept on this computer only; Status tests it".to_string(), false),
                     Err(e) => self.say(format!("The key could not be kept: {e}"), true),
                 }
-                self.setup = data::setup_rows(&self.home, self.project.as_ref());
+                self.refresh_setup();
             }
             Ask::DavPassword => {
                 self.pending.password = text;
@@ -1950,9 +2174,64 @@ pub fn parent(rel: &str) -> String {
 #[derive(Clone, Debug)]
 pub enum PlanRow {
     Goal(String),
+    /// A version's heading: its name, its steps done and all of them.
+    Version(String, usize, usize),
+    /// A heading of the rows below it (other steps, questions, handoffs).
+    Title(String),
+    /// The steps left for later, or the ones done: folded into this row
+    /// (how many; open or not), Enter shows them.
+    Fold(FoldOf, usize, bool),
     Step(usize, crate::project::plan::Step),
     Question(usize, crate::project::plan::Question),
     Handoff(crate::project::plan::Handoff),
+}
+
+/// A line of the Activity section: a day's heading, or rows of the
+/// activity (one, or several alike in a run: "ran …" five times).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ActLine {
+    Day(String),
+    Row { first: usize, count: usize },
+}
+
+/// What rows of the activity are alike by: "ran", "added a step", "wrote
+/// decision"; None for a row never folded with others.
+fn act_kind(what: &str) -> Option<String> {
+    if what.starts_with("ran ") {
+        return Some("ran".into());
+    }
+    if what.starts_with("added a step") {
+        return Some("added a step".into());
+    }
+    if let Some(rest) = what.strip_prefix("wrote ") {
+        return rest.split_whitespace().next().map(|k| format!("wrote {k}"));
+    }
+    None
+}
+
+/// "Today", "Yesterday" or the date.
+fn day_label(at: i64, now: i64) -> String {
+    let d = crate::output::date(at);
+    if d == crate::output::date(now) {
+        "Today".into()
+    } else if d == crate::output::date(now - 86_400) {
+        "Yesterday".into()
+    } else {
+        d
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FoldOf {
+    Later,
+    Done,
+}
+
+impl PlanRow {
+    /// Whether anything is done on the row (headings are passed over).
+    pub fn acts(&self) -> bool {
+        !matches!(self, PlanRow::Version(..) | PlanRow::Title(_))
+    }
 }
 
 impl Editor {

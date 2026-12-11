@@ -1,5 +1,6 @@
-//! The autonomous mode's settings (`~/.paragma/autonomy.json`) and its key
-//! (`~/.paragma/paragma.env`, this computer only, never synced or shown).
+//! Paragma's settings (`~/.paragma/config.toml`, every setting in one file
+//! with what it does) and the decision model's keys (`~/.paragma/paragma.env`,
+//! this computer only, never synced or shown).
 //!
 //! Off by default: without a key, or with the mode off, pg works as it
 //! always did. `PARAGMA_AUTONOMY` overrides the file: `off`, `dry` (only
@@ -8,7 +9,7 @@
 
 use crate::project::Home;
 use anyhow::Result;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::PathBuf;
 
 /// What the decision model may be shown, each asked for on its own.
@@ -64,6 +65,18 @@ pub struct Settings {
     pub commits_file: bool,
     /// Most tokens sent to the model in a day, in a project (none: no cap).
     pub token_cap: Option<u64>,
+    /// The pg screen's colours: auto, dark or light.
+    pub theme: String,
+    /// Lines of config.toml pg could not read (pg doctor shows them).
+    pub problems: Vec<String>,
+}
+
+/// A key's line in config.toml once it is in paragma.env.
+pub const SAVED: &str = "saved";
+
+/// Where a comment starts on a line of config.toml.
+fn pad(s: &str) -> String {
+    " ".repeat(30usize.saturating_sub(s.chars().count()).max(1))
 }
 
 /// Defaults from the tests (2026-12-02): no wrong answer at or above 0.9.
@@ -76,7 +89,15 @@ pub const PROVIDERS: &[(&str, &str, &str)] = &[
     ("openrouter", "typesafe/jev-1.14", "OPENROUTER_API_KEY"),
 ];
 
-fn file(home: &Home) -> PathBuf {
+/// Every setting of Paragma in one file pg reads on every run; the pg
+/// screen and pg setup write it.
+pub fn file(home: &Home) -> PathBuf {
+    home.root.join("config.toml")
+}
+
+/// Where the autonomous mode's settings were before 0.7.8: moved into
+/// config.toml the first time it is read.
+fn old_file(home: &Home) -> PathBuf {
     home.root.join("autonomy.json")
 }
 
@@ -84,74 +105,305 @@ pub fn key_file(home: &Home) -> PathBuf {
     home.root.join("paragma.env")
 }
 
-impl Settings {
-    pub fn load(home: &Home) -> Settings {
-        let v: Value =
-            std::fs::read_to_string(file(home)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-        let list = |k: &str| -> Vec<String> {
-            v[k].as_array()
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-                .unwrap_or_default()
-        };
-        let provider =
-            v["provider"].as_str().filter(|p| PROVIDERS.iter().any(|(n, _, _)| n == p)).unwrap_or("gemini").to_string();
-        let model = v["model"].as_str().filter(|m| !m.is_empty()).map(str::to_string).unwrap_or_else(|| {
-            PROVIDERS.iter().find(|(n, _, _)| *n == provider).map(|(_, m, _)| m.to_string()).unwrap_or_default()
-        });
-        let mut mode = match v["mode"].as_str() {
+/// How the pg screen picks its colours.
+pub const THEMES: &[&str] = &["auto", "dark", "light"];
+
+/// `section.name` → the value as written (quotes taken off), with the
+/// lines pg could not read.
+fn parse(text: &str) -> (std::collections::HashMap<String, String>, Vec<String>) {
+    let mut out = std::collections::HashMap::new();
+    let mut bad = Vec::new();
+    let mut section = String::new();
+    for (i, raw) in text.lines().enumerate() {
+        let line = strip_comment(raw).trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim().to_string();
+            continue;
+        }
+        match line.split_once('=') {
+            Some((k, v)) if !k.trim().is_empty() => {
+                out.insert(format!("{section}.{}", k.trim()), v.trim().trim_matches('"').to_string());
+            }
+            _ => bad.push(format!("line {}: {}", i + 1, raw.trim())),
+        }
+    }
+    (out, bad)
+}
+
+/// A line without its `# comment` (a # inside quotes is kept).
+fn strip_comment(line: &str) -> &str {
+    let mut quoted = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '#' if !quoted => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn on_off(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" => Some(true),
+        "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// The settings as autonomy.json kept them (before 0.7.8).
+fn from_json(v: &Value) -> Settings {
+    let list = |k: &str| -> Vec<String> {
+        v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+    };
+    let provider =
+        v["provider"].as_str().filter(|p| PROVIDERS.iter().any(|(n, _, _)| n == p)).unwrap_or("gemini").to_string();
+    let model =
+        v["model"].as_str().filter(|m| !m.is_empty()).map(str::to_string).unwrap_or_else(|| default_model(&provider));
+    Settings {
+        mode: match v["mode"].as_str() {
             Some("on") => Mode::On,
             Some("dry") => Mode::Dry,
             _ => Mode::Off,
+        },
+        provider,
+        model,
+        allowed: list("allowed"),
+        jobs_off: list("jobs_off"),
+        projects_off: list("projects_off"),
+        act: v["act"].as_f64().filter(|x| (0.5..=1.0).contains(x)).unwrap_or(ACT),
+        ask: v["ask"].as_f64().filter(|x| (0.0..=1.0).contains(x)).unwrap_or(ASK),
+        layered: v["layered"].as_bool().unwrap_or(false),
+        commits_file: v["commits_file"].as_bool().unwrap_or(false),
+        token_cap: v["token_cap"].as_u64().filter(|c| *c > 0),
+        theme: "auto".into(),
+        problems: Vec::new(),
+    }
+}
+
+fn default_model(provider: &str) -> String {
+    PROVIDERS.iter().find(|(n, _, _)| *n == provider).map(|(_, m, _)| m.to_string()).unwrap_or_default()
+}
+
+impl Settings {
+    pub fn load(home: &Home) -> Settings {
+        let path = file(home);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut s = if text.contains("[autonomy]") {
+            Settings::from_text(home, &text)
+        } else {
+            // the first run of 0.7.8: autonomy.json (and the config.toml of
+            // 0.2, read by nothing) become the one file
+            let old: Value = std::fs::read_to_string(old_file(home))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or(Value::Null);
+            let s = from_json(&old);
+            if (home.root.exists() || old.is_object()) && s.save(home).is_ok() {
+                let _ = std::fs::remove_file(old_file(home));
+            }
+            s
         };
         match std::env::var("PARAGMA_AUTONOMY").unwrap_or_default().as_str() {
-            "off" => mode = Mode::Off,
-            "dry" => mode = Mode::Dry,
-            "on" => mode = Mode::On,
-            "now" => mode = Mode::Now,
+            "off" => s.mode = Mode::Off,
+            "dry" => s.mode = Mode::Dry,
+            "on" => s.mode = Mode::On,
+            "now" => s.mode = Mode::Now,
             _ => {}
         }
-        Settings {
+        s
+    }
+
+    /// The settings in config.toml's text; a key pasted under [keys] is
+    /// moved to paragma.env and the file written again with "saved".
+    fn from_text(home: &Home, text: &str) -> Settings {
+        let (v, mut problems) = parse(text);
+        let get = |k: &str| v.get(k).map(String::as_str);
+        let mut bad =
+            |k: &str, val: &str, want: &str| problems.push(format!("{k} = {val}: {want}; the default is used"));
+        let flag = |k: &str, default: bool, bad: &mut dyn FnMut(&str, &str, &str)| match get(k) {
+            None => default,
+            Some(x) => on_off(x).unwrap_or_else(|| {
+                bad(k, x, "on or off");
+                default
+            }),
+        };
+        let mode = match get("autonomy.mode") {
+            None | Some("off") => Mode::Off,
+            Some("dry") => Mode::Dry,
+            Some("on") => Mode::On,
+            Some(x) => {
+                bad("autonomy.mode", x, "off, dry or on");
+                Mode::Off
+            }
+        };
+        let provider = match get("autonomy.provider") {
+            None => "gemini".to_string(),
+            Some(p) if PROVIDERS.iter().any(|(n, _, _)| *n == p) => p.to_string(),
+            Some(x) => {
+                bad("autonomy.provider", x, "gemini or openrouter");
+                "gemini".to_string()
+            }
+        };
+        let model = get("autonomy.model")
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| default_model(&provider));
+        let number = |k: &str,
+                      range: std::ops::RangeInclusive<f64>,
+                      default: f64,
+                      bad: &mut dyn FnMut(&str, &str, &str)| match get(k) {
+            None => default,
+            Some(x) => match x.parse::<f64>() {
+                Ok(n) if range.contains(&n) => n,
+                _ => {
+                    bad(k, x, &format!("a number from {} to {}", range.start(), range.end()));
+                    default
+                }
+            },
+        };
+        let act = number("autonomy.act", 0.5..=1.0, ACT, &mut bad);
+        let ask = number("autonomy.ask", 0.0..=1.0, ASK, &mut bad);
+        let token_cap = match get("autonomy.token_cap") {
+            None => None,
+            Some(x) => match x.parse::<u64>() {
+                Ok(n) => (n > 0).then_some(n),
+                Err(_) => {
+                    bad("autonomy.token_cap", x, "a whole number (0: no cap)");
+                    None
+                }
+            },
+        };
+        let projects_off: Vec<String> = get("autonomy.projects_off")
+            .map(|x| {
+                x.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .split(',')
+                    .map(|p| p.trim().trim_matches('"').to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let layered = flag("autonomy.layered", false, &mut bad);
+        let commits_file = flag("autonomy.commits_file", false, &mut bad);
+        let allowed: Vec<String> = SOURCES
+            .iter()
+            .filter(|(n, _)| flag(&format!("sees.{n}"), false, &mut bad))
+            .map(|(n, _)| n.to_string())
+            .collect();
+        let jobs_off: Vec<String> = JOBS
+            .iter()
+            .filter(|(n, _)| !flag(&format!("work.{n}"), true, &mut bad))
+            .map(|(n, _)| n.to_string())
+            .collect();
+        let theme = match get("screen.theme") {
+            None => "auto".to_string(),
+            Some(t) if THEMES.contains(&t) => t.to_string(),
+            Some(x) => {
+                bad("screen.theme", x, "auto, dark or light");
+                "auto".to_string()
+            }
+        };
+        let s = Settings {
             mode,
             provider,
             model,
-            allowed: if v["allowed"].is_array() { list("allowed") } else { Vec::new() },
-            jobs_off: list("jobs_off"),
-            projects_off: list("projects_off"),
-            act: v["act"].as_f64().filter(|x| (0.5..=1.0).contains(x)).unwrap_or(ACT),
-            ask: v["ask"].as_f64().filter(|x| (0.0..=1.0).contains(x)).unwrap_or(ASK),
-            layered: v["layered"].as_bool().unwrap_or(false),
-            commits_file: v["commits_file"].as_bool().unwrap_or(false),
-            token_cap: v["token_cap"].as_u64().filter(|c| *c > 0),
+            allowed,
+            jobs_off,
+            projects_off,
+            act,
+            ask,
+            layered,
+            commits_file,
+            token_cap,
+            theme,
+            problems,
+        };
+        // a key pasted into the file: to this computer's paragma.env, and
+        // its line says "saved" from now on (set_key writes it)
+        for (name, _, var) in PROVIDERS {
+            if let Some(k) = get(&format!("keys.{name}")).map(str::trim).filter(|k| !k.is_empty() && *k != SAVED) {
+                let _ = set_key(home, var, k);
+            }
         }
+        s
     }
 
     pub fn save(&self, home: &Home) -> Result<()> {
+        std::fs::create_dir_all(&home.root)?;
+        crate::project::files::write_atomic(&file(home), self.text(home).as_bytes())
+    }
+
+    /// config.toml as pg writes it: every setting with what it does.
+    pub fn text(&self, home: &Home) -> String {
         let mode = match self.mode {
             Mode::Off => "off",
             Mode::Dry => "dry",
             Mode::On | Mode::Now => "on",
         };
-        let mut v = json!({
-            "mode": mode,
-            "provider": self.provider,
-            "model": self.model,
-            "allowed": self.allowed,
-            "jobs_off": self.jobs_off,
-            "projects_off": self.projects_off,
-            "layered": self.layered,
-            "commits_file": self.commits_file,
-            "token_cap": self.token_cap,
-        });
-        if self.act != ACT {
-            v["act"] = json!(self.act);
+        let oo = |b: bool| if b { "on" } else { "off" };
+        let mut t = String::new();
+        t.push_str("# Paragma's settings. pg reads this file on every run; the pg screen and\n");
+        t.push_str("# pg setup write it. Change a value and save: it holds from the next pg\n");
+        t.push_str("# command. A value pg cannot read is left out (pg doctor names it).\n\n");
+        t.push_str("[autonomy]\n");
+        t.push_str(&format!(
+            "mode = \"{mode}\"{}# off | dry (only logs what it would do) | on\n",
+            pad(&format!("mode = \"{mode}\""))
+        ));
+        let line = |k: &str, v: String, about: &str| format!("{k} = {v}{}# {about}\n", pad(&format!("{k} = {v}")));
+        t.push_str(&line(
+            "provider",
+            format!("\"{}\"", self.provider),
+            "gemini | openrouter: the decision model's provider",
+        ));
+        t.push_str(&line("model", format!("\"{}\"", self.model), "the decision model"));
+        t.push_str(&line(
+            "layered",
+            oo(self.layered).into(),
+            "the jobs propose, an action reviewer approves before anything is done",
+        ));
+        t.push_str(&line("act", format!("{}", self.act), "pg does it at or above this certainty (0.5 to 1)"));
+        t.push_str(&line("ask", format!("{}", self.ask), "pg asks at or above this, below act; below it nothing"));
+        t.push_str(&line(
+            "token_cap",
+            format!("{}", self.token_cap.unwrap_or(0)),
+            "most tokens sent to the model a day in a project (0: no cap)",
+        ));
+        t.push_str(&line(
+            "commits_file",
+            oo(self.commits_file).into(),
+            "the linked code's commits also as lines in changes.log",
+        ));
+        let projects = self.projects_off.iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(", ");
+        t.push_str(&line("projects_off", format!("[{projects}]"), "projects the mode is off in"));
+        t.push_str("\n[sees]  # what the decision model may be shown\n");
+        for (n, about) in SOURCES {
+            t.push_str(&line(n, oo(self.allowed.iter().any(|a| a == n)).into(), about));
         }
-        if self.ask != ASK {
-            v["ask"] = json!(self.ask);
+        t.push_str("\n[work]  # the kinds of work it does\n");
+        for (n, about) in JOBS {
+            t.push_str(&line(n, oo(!self.jobs_off.iter().any(|j| j == n)).into(), about));
         }
-        std::fs::create_dir_all(&home.root)?;
-        crate::project::files::write_atomic(&file(home), format!("{}\n", serde_json::to_string_pretty(&v)?).as_bytes())
+        t.push_str("\n[keys]\n");
+        t.push_str("# Paste the provider's key between the quotes and save: the next pg command\n");
+        t.push_str("# moves it to paragma.env (this computer only, never synced or shown) and\n");
+        t.push_str("# writes \"saved\" here. Only you write keys; agents never do.\n");
+        for (name, _, var) in PROVIDERS {
+            let v = if stored_key(home, var).is_some() { SAVED } else { "" };
+            t.push_str(&format!("{name} = \"{v}\"\n"));
+        }
+        t.push_str("\n[screen]\n");
+        t.push_str(&line(
+            "theme",
+            format!("\"{}\"", self.theme),
+            "auto (the terminal's background) | dark | light: the pg screen's colours",
+        ));
+        t
     }
-
     /// Whether the mode works for a project and a job, from a source.
     pub fn works(&self, project: &str, job: &str, source: &str) -> bool {
         self.mode != Mode::Off
@@ -191,11 +443,20 @@ impl Settings {
 /// The provider's key: the environment first, else this computer's
 /// `paragma.env`. Never printed.
 pub fn key(home: &Home, var: &str) -> Option<String> {
+    // a key just pasted into config.toml is moved to paragma.env first
+    if std::fs::read_to_string(file(home)).is_ok_and(|t| t.contains("[keys]")) {
+        Settings::load(home);
+    }
     if let Ok(k) = std::env::var(var)
         && !k.trim().is_empty()
     {
         return Some(k.trim().to_string());
     }
+    stored_key(home, var)
+}
+
+/// The key kept in this computer's paragma.env.
+fn stored_key(home: &Home, var: &str) -> Option<String> {
     let text = std::fs::read_to_string(key_file(home)).ok()?;
     text.lines().find_map(|l| {
         let (n, v) = l.trim().split_once('=')?;
@@ -221,6 +482,26 @@ pub fn set_key(home: &Home, var: &str, value: &str) -> Result<()> {
     std::fs::create_dir_all(&home.root)?;
     crate::project::files::write_atomic(&path, format!("{}\n", lines.join("\n")).as_bytes())?;
     crate::project::env::private_file(&path);
+    // config.toml's line for it: "saved", or empty once it is out; the key
+    // itself is never written there
+    if let Some((name, _, _)) = PROVIDERS.iter().find(|(_, _, v)| *v == var)
+        && let Ok(text) = std::fs::read_to_string(file(home))
+    {
+        let mut section = String::new();
+        let shown = if value.is_empty() { "" } else { SAVED };
+        let out: Vec<String> = text
+            .lines()
+            .map(|l| {
+                let t = l.trim();
+                if t.starts_with('[') {
+                    section = t.to_string();
+                }
+                let is_it = section == "[keys]" && t.split_once('=').is_some_and(|(k, _)| k.trim() == *name);
+                if is_it { format!("{name} = \"{shown}\"") } else { l.to_string() }
+            })
+            .collect();
+        crate::project::files::write_atomic(&file(home), format!("{}\n", out.join("\n")).as_bytes())?;
+    }
     Ok(())
 }
 

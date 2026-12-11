@@ -6,25 +6,136 @@
 //! coloured emoji (☑, ⚙, ⚠, ▶ are).
 
 use ratatui::style::{Color, Modifier, Style};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const ACCENT: Color = Color::Rgb(167, 139, 250);
-pub const ACCENT_DEEP: Color = Color::Rgb(124, 58, 237);
-/// The frames and lines of what does not have the keys: violet, dark.
-pub const FRAME: Color = Color::Rgb(84, 66, 140);
-pub const TEXT: Color = Color::Rgb(226, 226, 232);
-pub const DIM: Color = Color::Rgb(160, 156, 178);
-pub const FAINT: Color = Color::Rgb(98, 92, 122);
-pub const OK: Color = Color::Rgb(110, 207, 150);
-pub const BAD: Color = Color::Rgb(248, 113, 113);
-pub const WARN: Color = Color::Rgb(251, 191, 36);
-pub const CODE: Color = Color::Rgb(147, 197, 253);
-pub const LINK: Color = Color::Rgb(125, 211, 252);
-/// Behind the row the mouse is over, and the line the cursor is on: a
-/// quiet grey, not a box of colour.
-pub const HOVER_BG: Color = Color::Rgb(36, 36, 42);
+/// The colours of one background: the terminal's own, dark or light.
+struct Palette {
+    accent: Color,
+    accent_deep: Color,
+    frame: Color,
+    text: Color,
+    dim: Color,
+    faint: Color,
+    ok: Color,
+    bad: Color,
+    warn: Color,
+    code: Color,
+    link: Color,
+    hover_bg: Color,
+    bright: Color,
+    /// One colour a section: its dot, its name when chosen, its headings.
+    sections: [Color; 9],
+}
+
+const DARK: Palette = Palette {
+    accent: Color::Rgb(167, 139, 250),
+    accent_deep: Color::Rgb(124, 58, 237),
+    frame: Color::Rgb(84, 66, 140),
+    text: Color::Rgb(226, 226, 232),
+    dim: Color::Rgb(160, 156, 178),
+    faint: Color::Rgb(98, 92, 122),
+    ok: Color::Rgb(110, 207, 150),
+    bad: Color::Rgb(248, 113, 113),
+    warn: Color::Rgb(251, 191, 36),
+    code: Color::Rgb(147, 197, 253),
+    link: Color::Rgb(125, 211, 252),
+    hover_bg: Color::Rgb(36, 36, 42),
+    bright: Color::Rgb(255, 255, 255),
+    sections: [
+        Color::Rgb(167, 139, 250), // Home: violet
+        Color::Rgb(96, 165, 250),  // Projects: blue
+        Color::Rgb(34, 211, 238),  // Notes: cyan
+        Color::Rgb(74, 222, 128),  // Plan: green
+        Color::Rgb(250, 204, 21),  // Files: yellow
+        Color::Rgb(251, 146, 60),  // Agents: orange
+        Color::Rgb(244, 114, 182), // Activity: pink
+        Color::Rgb(56, 189, 248),  // Sync: sky
+        Color::Rgb(161, 161, 170), // Setup: grey
+    ],
+};
+
+/// For a light background: the same colours, deep enough to read on white.
+const LIGHT: Palette = Palette {
+    accent: Color::Rgb(109, 40, 217),
+    accent_deep: Color::Rgb(124, 58, 237),
+    frame: Color::Rgb(186, 170, 232),
+    text: Color::Rgb(28, 28, 36),
+    dim: Color::Rgb(82, 78, 102),
+    faint: Color::Rgb(140, 134, 160),
+    ok: Color::Rgb(21, 128, 61),
+    bad: Color::Rgb(185, 28, 28),
+    warn: Color::Rgb(161, 98, 7),
+    code: Color::Rgb(29, 78, 216),
+    link: Color::Rgb(3, 105, 161),
+    hover_bg: Color::Rgb(234, 234, 240),
+    bright: Color::Rgb(0, 0, 0),
+    sections: [
+        Color::Rgb(109, 40, 217),
+        Color::Rgb(29, 78, 216),
+        Color::Rgb(14, 116, 144),
+        Color::Rgb(21, 128, 61),
+        Color::Rgb(161, 98, 7),
+        Color::Rgb(194, 65, 12),
+        Color::Rgb(190, 24, 93),
+        Color::Rgb(3, 105, 161),
+        Color::Rgb(82, 82, 91),
+    ],
+};
+
+static ON_LIGHT: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// The section shown: its colour for the headings drawn now.
+    static SECTION: Cell<usize> = const { Cell::new(0) };
+}
+
+fn p() -> &'static Palette {
+    if ON_LIGHT.load(Ordering::Relaxed) { &LIGHT } else { &DARK }
+}
+
+/// The colours for a light background, or a dark one.
+pub fn set_light(on: bool) {
+    ON_LIGHT.store(on, Ordering::Relaxed);
+}
+
+/// Whether the terminal's background is light: config.toml's theme
+/// (dark, light), else what the terminal says of itself (COLORFGBG, set by
+/// some terminals: its last number 7 or 15 is a light background). A
+/// terminal that says nothing is taken as dark.
+pub fn light_background(setting: &str) -> bool {
+    match setting {
+        "light" => true,
+        "dark" => false,
+        _ => std::env::var("COLORFGBG")
+            .ok()
+            .and_then(|v| v.rsplit(';').next().and_then(|b| b.trim().parse::<u8>().ok()))
+            .is_some_and(|bg| bg == 7 || bg == 15),
+    }
+}
+
+/// The section drawn now (its index in SECTIONS): headings take its colour.
+pub fn set_section(i: usize) {
+    SECTION.with(|s| s.set(i.min(8)));
+}
+
+/// A section's own colour, by its index in SECTIONS.
+pub fn section(i: usize) -> Color {
+    p().sections[i.min(8)]
+}
+
+pub fn frame() -> Color {
+    p().frame
+}
+/// Behind the editor's line the cursor is on: a quiet grey.
+pub fn hover_bg() -> Color {
+    p().hover_bg
+}
 
 /// The marks of the sections and of what is in them.
 pub mod mark {
+    /// A section's mark in the sidebar: a dot in its own colour.
+    pub const DOT: &str = "●";
     pub const HOME: &str = "⌂";
     pub const PROJECTS: &str = "◆";
     pub const NOTES: &str = "■";
@@ -53,64 +164,69 @@ pub mod mark {
 }
 
 pub fn text() -> Style {
-    Style::default().fg(TEXT)
+    Style::default().fg(p().text)
 }
 pub fn dim() -> Style {
-    Style::default().fg(DIM)
+    Style::default().fg(p().dim)
 }
 pub fn faint() -> Style {
-    Style::default().fg(FAINT)
+    Style::default().fg(p().faint)
 }
 pub fn accent() -> Style {
-    Style::default().fg(ACCENT)
+    Style::default().fg(p().accent)
 }
+/// A heading: bold, in the colour of the section shown.
 pub fn heading() -> Style {
-    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+    Style::default().fg(section(SECTION.with(|s| s.get()))).add_modifier(Modifier::BOLD)
 }
 pub fn ok() -> Style {
-    Style::default().fg(OK)
+    Style::default().fg(p().ok)
 }
 pub fn bad() -> Style {
-    Style::default().fg(BAD)
+    Style::default().fg(p().bad)
 }
 pub fn warn() -> Style {
-    Style::default().fg(WARN)
+    Style::default().fg(p().warn)
 }
 pub fn code() -> Style {
-    Style::default().fg(CODE)
+    Style::default().fg(p().code)
 }
 pub fn link() -> Style {
-    Style::default().fg(LINK).add_modifier(Modifier::UNDERLINED)
+    Style::default().fg(p().link).add_modifier(Modifier::UNDERLINED)
 }
 /// The chosen row of the list that has the keys: its letters violet and
 /// bold, with › before it; no box of colour.
 pub fn chosen() -> Style {
-    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+    Style::default().fg(p().accent).add_modifier(Modifier::BOLD)
+}
+/// The row the mouse is over: its letters lit, white and bold; no box.
+pub fn hovered() -> Style {
+    Style::default().fg(p().bright).add_modifier(Modifier::BOLD)
 }
 /// The chosen row of a list that does not have the keys now.
 pub fn chosen_idle() -> Style {
-    Style::default().fg(ACCENT)
+    Style::default().fg(p().accent)
 }
 /// Selected text in the editor.
 pub fn selected() -> Style {
-    Style::default().fg(Color::White).bg(ACCENT_DEEP)
+    Style::default().fg(Color::White).bg(p().accent_deep)
 }
 pub fn border(focused: bool) -> Style {
-    if focused { Style::default().fg(ACCENT) } else { Style::default().fg(FRAME) }
+    if focused { Style::default().fg(p().accent) } else { Style::default().fg(p().frame) }
 }
 /// A key in the hints at the top and the bottom: a violet pill (the only
 /// boxes of colour).
 pub fn key() -> Style {
-    Style::default().fg(Color::White).bg(ACCENT_DEEP).add_modifier(Modifier::BOLD)
+    Style::default().fg(Color::White).bg(p().accent_deep).add_modifier(Modifier::BOLD)
 }
 /// A button, a tab, a title: words, the main one violet.
 pub fn button() -> Style {
-    Style::default().fg(DIM)
+    Style::default().fg(p().dim)
 }
 pub fn button_main() -> Style {
-    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+    Style::default().fg(p().accent).add_modifier(Modifier::BOLD)
 }
 /// A section's icon: violet, bold when it is the chosen section.
 pub fn tile(lit: bool) -> Style {
-    if lit { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default().fg(ACCENT) }
+    if lit { Style::default().fg(p().accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(p().accent) }
 }

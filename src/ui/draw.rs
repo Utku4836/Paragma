@@ -3,7 +3,7 @@
 //! notes open above it, keys and messages at the bottom, windows on top.
 //! Each frame also keeps where things are, for the mouse (`App::hits`).
 
-use super::app::{App, Focus, Hit, HomeRow, Modal, PlanRow, SECTIONS, Section, SyncRow, SyncView};
+use super::app::{App, Focus, FoldOf, Hit, HomeRow, Modal, PlanRow, SECTIONS, Section, SyncRow, SyncView};
 use super::data::{AgentState, SetupRow};
 use super::markdown;
 use super::theme::{self, mark};
@@ -23,7 +23,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let [header, body, footer] = rows3(area);
     draw_header(f, app, header);
-    let side_w = if body.width >= 70 { 22 } else { 18.min(body.width / 3) };
+    theme::set_section(super::app::index(app.section));
+    // the sidebar takes room only when there is room: dots and keys below 100 columns
+    let side_w = if body.width >= 100 { 22 } else { 7.min(body.width / 3) };
     let [side, main] = {
         let c = Layout::default()
             .direction(Direction::Horizontal)
@@ -67,6 +69,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
+/// The first frame, drawn before the project's data is read.
+pub fn opening(f: &mut Frame) {
+    let [header, body, _] = rows3(f.area());
+    f.render_widget(Paragraph::new(Span::styled(" ◆ PARAGMA ", theme::button_main())), header);
+    let b = block("Paragma", true);
+    let inner = b.inner(body);
+    f.render_widget(b, body);
+    f.render_widget(Paragraph::new(Span::styled(" Opening the memory…", theme::dim())), inner);
+}
+
 fn rows3(area: Rect) -> [Rect; 3] {
     let c = Layout::default()
         .direction(Direction::Vertical)
@@ -76,7 +88,9 @@ fn rows3(area: Rect) -> [Rect; 3] {
 }
 
 fn block<'a>(title: &str, focused: bool) -> Block<'a> {
-    let title = if focused {
+    let title = if title.is_empty() {
+        Span::raw("")
+    } else if focused {
         Span::styled(format!(" {title} "), theme::button_main())
     } else {
         Span::styled(format!(" {title} "), theme::heading())
@@ -101,7 +115,15 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let label = SECTIONS.iter().find(|s| s.0 == app.section).map(|s| s.2).unwrap_or("");
     if let Some(o) = &app.open {
-        spans.push(Span::styled(o.rel.trim_end_matches(".md").to_string(), theme::dim()));
+        // the folder, then the note by its title
+        let folder = o.rel.rsplit_once('/').map(|(f, _)| format!("{f}  ›  ")).unwrap_or_default();
+        let name = app
+            .titles
+            .get(&(o.project.clone(), o.rel.clone()))
+            .cloned()
+            .unwrap_or_else(|| o.rel.trim_end_matches(".md").rsplit('/').next().unwrap_or(&o.rel).to_string());
+        spans.push(Span::styled(folder, theme::faint()));
+        spans.push(Span::styled(name, theme::dim()));
     } else {
         spans.push(Span::styled(label, theme::dim()));
     }
@@ -161,9 +183,9 @@ fn draw_working(f: &mut Frame, app: &App, area: Rect) {
         rest.split_at(rest.char_indices().nth(seg.min(rest.chars().count())).map(|(i, _)| i).unwrap_or(rest.len()));
     let line = Line::from(vec![
         Span::styled(left, theme::accent().add_modifier(Modifier::BOLD)),
-        Span::styled(before.to_string(), Style::default().fg(theme::FRAME)),
+        Span::styled(before.to_string(), Style::default().fg(theme::frame())),
         Span::styled(lit.to_string(), theme::accent().add_modifier(Modifier::BOLD)),
-        Span::styled(after.to_string(), Style::default().fg(theme::FRAME)),
+        Span::styled(after.to_string(), Style::default().fg(theme::frame())),
         Span::styled(right, theme::dim()),
     ]);
     f.render_widget(Paragraph::new(line), area);
@@ -189,14 +211,16 @@ fn sync_chip<'a>(app: &App) -> Option<Span<'a>> {
 
 fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Sidebar && app.open.is_none() && app.modal.is_none();
-    let b = block("Paragma", focused);
+    // a narrow window: the dots and their keys only
+    let compact = area.width < 16;
+    let b = block(if compact { "" } else { "Paragma" }, focused);
     let inner = b.inner(area);
     f.render_widget(b, area);
     // a line above the first and between the sections when there is room
     let n = SECTIONS.len();
     let gap = if inner.height as usize > n * 2 { 2 } else { 1 };
     let top = if inner.height as usize > n * gap { 1 } else { 0 };
-    for (i, (s, icon, label)) in SECTIONS.iter().enumerate() {
+    for (i, (s, _, label)) in SECTIONS.iter().enumerate() {
         let y = inner.y + top + (i * gap) as u16;
         if y >= inner.y + inner.height {
             break;
@@ -204,26 +228,33 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         let r = Rect { x: inner.x, y, width: inner.width, height: 1 };
         let chosen = *s == app.section && app.open.is_none();
         let hovered = app.hover.is_some_and(|(hx, hy)| hy == y && hx >= r.x && hx < r.x + r.width);
-        let bg = if hovered && !chosen { Some(theme::HOVER_BG) } else { None };
-        if let Some(bg) = bg {
-            f.render_widget(Block::default().style(Style::default().bg(bg)), r);
-        }
-        // the names in capitals and bold: they read larger in a terminal
-        let fg = if chosen { theme::accent() } else { theme::text() }.add_modifier(Modifier::BOLD);
-        let label_w = (inner.width as usize).saturating_sub(9);
-        let mut spans = vec![
-            Span::styled(
-                if chosen { format!(" {}", mark::BAR) } else { "  ".into() },
-                theme::accent().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!(" {icon} "), theme::tile(chosen)),
-            Span::raw(" "),
-            Span::styled(fit(&label.to_uppercase(), label_w), fg),
-            Span::styled(format!("{}", i + 1), theme::faint()),
-        ];
-        if let Some(bg) = bg {
-            spans = spans.into_iter().map(|sp| sp.patch_style(Style::default().bg(bg))).collect();
-        }
+        // each section its dot in its own colour; the chosen one's name in
+        // that colour, the one the mouse is over lit; no box behind any
+        let colour = Style::default().fg(theme::section(i));
+        let fg = if chosen {
+            colour.add_modifier(Modifier::BOLD)
+        } else if hovered {
+            theme::hovered()
+        } else {
+            theme::dim()
+        };
+        let bar = Span::styled(if chosen { mark::BAR } else { " " }, colour.add_modifier(Modifier::BOLD));
+        let spans = if compact {
+            vec![
+                bar,
+                Span::styled(format!("{} ", mark::DOT), colour),
+                Span::styled(format!("{}", i + 1), theme::faint()),
+            ]
+        } else {
+            let label_w = (inner.width as usize).saturating_sub(8);
+            vec![
+                Span::raw(" "),
+                bar,
+                Span::styled(format!(" {}  ", mark::DOT), colour),
+                Span::styled(fit(label, label_w), fg),
+                Span::styled(format!("{}", i + 1), theme::faint()),
+            ]
+        };
         f.render_widget(Paragraph::new(Line::from(spans)), r);
         app.hits.push((r, Hit::Section(i)));
     }
@@ -237,7 +268,11 @@ fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
     let order = app.tab_order.clone();
     let here = app.project_name().unwrap_or_default();
     for (i, (project, rel)) in order.iter().enumerate() {
-        let name = rel.trim_end_matches(".md").rsplit('/').next().unwrap_or(rel).to_string();
+        let name = app
+            .titles
+            .get(&(project.clone(), rel.clone()))
+            .cloned()
+            .unwrap_or_else(|| rel.trim_end_matches(".md").rsplit('/').next().unwrap_or(rel).to_string());
         let name = if *project != here { format!("{project}: {name}") } else { name };
         let dirty = if active == Some(i) {
             app.open.as_ref().is_some_and(|o| o.ed.dirty)
@@ -267,6 +302,15 @@ fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
 /// A list of rows that scrolls with its chosen one; each row clickable,
 /// the chosen one lit with › before it, the one under the mouse shaded, a
 /// scrollbar when it is longer than the room.
+/// How far a version is: a bar of `cells`, done ones lit.
+fn progress(done: usize, all: usize, cells: usize) -> [Span<'static>; 2] {
+    let lit = (done * cells + all / 2).checked_div(all).unwrap_or(0).min(cells);
+    [Span::styled("▰".repeat(lit), theme::accent()), Span::styled("▱".repeat(cells - lit), theme::faint())]
+}
+
+/// Rows kept in sight above and below the cursor in a list.
+const SCROLL_MARGIN: usize = 3;
+
 fn draw_list(f: &mut Frame, app: &mut App, area: Rect, section: Section, lines: Vec<Line<'static>>, empty: &str) {
     let k = super::app::index(section);
     if lines.is_empty() {
@@ -283,13 +327,18 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, section: Section, lines: 
     let long = total > area.height as usize;
     let width = if long { area.width.saturating_sub(1) } else { area.width };
     let height = area.height as usize;
+    app.page[k] = height;
     let cur = app.cur[k];
-    if cur < app.top[k] {
-        app.top[k] = cur;
+    // rows kept in sight above and below the cursor, as editors keep them:
+    // the list moves before the cursor reaches its edge
+    let margin = SCROLL_MARGIN.min(height.saturating_sub(1) / 2);
+    if cur < app.top[k] + margin {
+        app.top[k] = cur.saturating_sub(margin);
     }
-    if cur >= app.top[k] + height {
-        app.top[k] = cur + 1 - height;
+    if cur + margin >= app.top[k] + height {
+        app.top[k] = (cur + margin + 1).saturating_sub(height);
     }
+    app.top[k] = app.top[k].min(total.saturating_sub(height));
     let focused = app.focus == Focus::Main && app.modal.is_none() && app.open.is_none();
     let dragging = app.drag_over.is_some() && section == Section::Notes;
     for (row, line) in lines.into_iter().enumerate().skip(app.top[k]).take(height) {
@@ -297,20 +346,19 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, section: Section, lines: 
         let r = Rect { x: area.x, y, width, height: 1 };
         let hovered = app.hover.is_some_and(|(hx, hy)| hy == y && hx >= r.x && hx < r.x + r.width);
         let target = dragging && app.drag_over == Some(row);
-        let (bg, style) = if target {
-            (None, Some(theme::chosen().add_modifier(Modifier::UNDERLINED)))
+        // no box behind a row: the chosen one and the one the mouse is
+        // over are lit by their letters
+        let style = if target {
+            Some(theme::chosen().add_modifier(Modifier::UNDERLINED))
         } else if row == cur && focused {
-            (None, Some(theme::chosen()))
+            Some(theme::chosen())
         } else if row == cur {
-            (None, Some(theme::chosen_idle()))
+            Some(theme::chosen_idle())
         } else if hovered {
-            (Some(theme::HOVER_BG), None)
+            Some(theme::hovered())
         } else {
-            (None, None)
+            None
         };
-        if let Some(bg) = bg {
-            f.render_widget(Block::default().style(Style::default().bg(bg)), r);
-        }
         let bar = if row == cur {
             Span::styled(
                 mark::BAR,
@@ -321,12 +369,10 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, section: Section, lines: 
         };
         let mut spans = vec![bar];
         spans.extend(line.spans);
-        let mut line = Line::from(spans);
+        let mut line = cut_line(Line::from(spans), width as usize);
         if let Some(st) = style {
-            // the chosen row in one colour over its band, so it reads at once
+            // the chosen row in one colour, so it reads at once
             line = Line::from(line.spans.into_iter().map(|sp| sp.style(st)).collect::<Vec<_>>());
-        } else if let Some(bg) = bg {
-            line = line.patch_style(Style::default().bg(bg));
         }
         f.render_widget(Paragraph::new(line), r);
         app.hits.push((r, Hit::Row(row)));
@@ -338,7 +384,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, section: Section, lines: 
                 .begin_symbol(None)
                 .end_symbol(None)
                 .thumb_style(theme::accent())
-                .track_style(Style::default().fg(theme::FRAME)),
+                .track_style(Style::default().fg(theme::frame())),
             area,
             &mut state,
         );
@@ -365,6 +411,12 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .map(|r| match r {
             HomeRow::Title(t) => Line::from(Span::styled(t.clone(), theme::heading())),
+            HomeRow::Version(name, done, all) => {
+                let mut spans = vec![Span::styled(format!("{name}  "), theme::heading())];
+                spans.extend(progress(*done, *all, 16));
+                spans.push(Span::styled(format!("  {done}/{all} done"), theme::faint()));
+                Line::from(spans)
+            }
             HomeRow::Line(t) => Line::from(Span::styled(format!("  {t}"), theme::faint())),
             HomeRow::Blank => Line::from(""),
             HomeRow::Goal(g) => Line::from(vec![
@@ -388,9 +440,10 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
                     if *left < 0 { theme::bad() } else { theme::warn() },
                 ),
             ]),
-            HomeRow::Recent(rel) => Line::from(vec![
-                Span::styled(format!("  {} ", mark::NOTES), theme::accent()),
-                Span::styled(rel.trim_end_matches(".md").to_string(), theme::text()),
+            HomeRow::Recent(rel, title) => Line::from(vec![
+                Span::styled(format!("  {} ", mark::NOTE), theme::accent()),
+                Span::styled(title.clone(), theme::text()),
+                Span::styled(format!("   {}", rel.rsplit_once('/').map(|(f, _)| f).unwrap_or("")), theme::faint()),
             ]),
             HomeRow::Agent(who, doing) => Line::from(vec![
                 Span::styled(format!("  {} ", mark::AGENTS), theme::ok()),
@@ -457,7 +510,7 @@ fn draw_notes(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let c = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
         .split(area);
     let t = titled("Notes", app, Section::Notes);
     let b = block(&t, app.focus == Focus::Main);
@@ -488,10 +541,12 @@ fn draw_notes(f: &mut Frame, app: &mut App, area: Rect) {
                 spans.extend(marks(r));
                 Line::from(spans)
             } else {
+                // the id only: the folder already says what kind it is
+                let id = r.tag.split_whitespace().next().filter(|i| *i != "-").unwrap_or("");
                 let mut spans = vec![
                     Span::styled(format!("{pad}{} ", mark::NOTE), theme::accent()),
                     Span::styled(r.title.clone(), theme::text()),
-                    Span::styled(format!("  {}", r.tag), theme::faint()),
+                    Span::styled(if id.is_empty() { String::new() } else { format!("  {id}") }, theme::faint()),
                 ];
                 spans.extend(marks(r));
                 Line::from(spans)
@@ -505,15 +560,40 @@ fn draw_notes(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(pb, c[1]);
     let Some(row) = app.tree.get(app.cur()).cloned() else { return };
     if row.folder {
-        let lines = vec![
-            Line::from(Span::styled(
-                format!("{} in {}", crate::output::count(row.count as i64, "note"), row.rel),
-                theme::dim(),
-            )),
+        // what is in it, as a list to look over
+        if app.folder_preview.as_ref().is_none_or(|(r, _)| *r != row.rel)
+            && let Some(p) = app.project.clone()
+        {
+            let notes = super::data::folder_notes(&p, &mut app.cache, &row.rel);
+            app.folder_preview = Some((row.rel.clone(), notes));
+        }
+        let notes = app.folder_preview.as_ref().map(|(_, n)| n.clone()).unwrap_or_default();
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled(row.rel.trim_end_matches('/').to_string(), theme::heading()),
+                Span::styled(format!("   {}", crate::output::count(row.count as i64, "note")), theme::faint()),
+            ]),
             Line::from(""),
-            Line::from(Span::styled("Enter opens the folder; n makes a note in it.", theme::faint())),
-            Line::from(Span::styled("Drag a note onto it with the mouse to move it here.", theme::faint())),
         ];
+        let room = pin.height.saturating_sub(5) as usize;
+        let w = pin.width as usize;
+        for (title, id) in notes.iter().take(room) {
+            let id = if id == "-" { "" } else { id.as_str() };
+            let title_w = w.saturating_sub(id.chars().count() + 5);
+            lines.push(Line::from(vec![
+                Span::styled(format!("{} ", mark::NOTE), theme::accent()),
+                Span::styled(ellipsis(title, title_w), theme::text()),
+                Span::styled(format!("  {id}"), theme::faint()),
+            ]));
+        }
+        if notes.len() > room {
+            lines.push(Line::from(Span::styled(format!("  and {} more", notes.len() - room), theme::faint())));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Enter opens the folder · n a note in it · drag a note here to move it",
+            theme::faint(),
+        )));
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), pin);
         return;
     }
@@ -547,7 +627,7 @@ fn draw_notes(f: &mut Frame, app: &mut App, area: Rect) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "─".repeat(pin.width.saturating_sub(1) as usize),
-            Style::default().fg(theme::FRAME),
+            Style::default().fg(theme::frame()),
         )));
         if !from.is_empty() {
             let mut s = vec![Span::styled("Linked from  ", theme::heading())];
@@ -585,7 +665,7 @@ fn draw_notes(f: &mut Frame, app: &mut App, area: Rect) {
                 .begin_symbol(None)
                 .end_symbol(None)
                 .thumb_style(theme::accent())
-                .track_style(Style::default().fg(theme::FRAME)),
+                .track_style(Style::default().fg(theme::frame())),
             c[1],
             &mut state,
         );
@@ -609,6 +689,28 @@ fn draw_plan(f: &mut Frame, app: &mut App, area: Rect) {
             PlanRow::Goal(g) => Line::from(vec![
                 Span::styled("Goal  ", theme::heading()),
                 Span::styled(if g.is_empty() { "(none yet)".into() } else { g }, theme::text()),
+            ]),
+            PlanRow::Version(name, done, all) => {
+                let mut spans = vec![Span::styled(format!("{name:<8}"), theme::heading()), Span::raw("  ")];
+                spans.extend(progress(done, all, 12));
+                spans.push(Span::styled(format!("  {done}/{all}"), theme::faint()));
+                Line::from(spans)
+            }
+            PlanRow::Title(t) => Line::from(Span::styled(t, theme::heading())),
+            PlanRow::Fold(what, count, open) => Line::from(vec![
+                Span::styled(
+                    if open { format!("{} ", mark::FOLDER_OPEN) } else { format!("{} ", mark::FOLDER) },
+                    theme::faint(),
+                ),
+                Span::styled(
+                    match what {
+                        FoldOf::Later => "Left for later",
+                        FoldOf::Done => "Done",
+                    },
+                    theme::dim().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {count}"), theme::faint()),
+                Span::styled(if open { "" } else { "   Enter shows them" }, theme::faint()),
             ]),
             PlanRow::Step(n, s) => {
                 let (m, style) = if s.done {
@@ -717,7 +819,7 @@ fn draw_agents(f: &mut Frame, app: &mut App, area: Rect) {
         };
         lines.push(Line::from(vec![
             Span::styled(format!("{m} "), st),
-            Span::styled(format!("{:<22}", fit(&a.who, 22)), theme::text().add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{:<26}", fit(&a.who, 26)), theme::text().add_modifier(Modifier::BOLD)),
             Span::styled(format!("{:<20}", label), st),
             Span::styled(format!("{:>12}  ", crate::output::ago(a.last, now)), theme::faint()),
             Span::styled(a.doing.clone(), theme::dim()),
@@ -740,15 +842,29 @@ fn draw_activity(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(b, area);
     let now = crate::output::now();
     let lines: Vec<Line<'static>> = app
-        .activity
-        .iter()
-        .map(|a| {
-            Line::from(vec![
-                Span::styled(format!("{:>12}  ", crate::output::ago(a.at, now)), theme::faint()),
-                Span::styled(format!("{:<18}", fit(&a.who, 18)), if a.auto { theme::accent() } else { theme::dim() }),
-                Span::styled(a.what.clone(), theme::text()),
-                Span::styled(if a.undo.is_some() { "   u: undo".to_string() } else { String::new() }, theme::warn()),
-            ])
+        .activity_lines()
+        .into_iter()
+        .map(|l| match l {
+            super::app::ActLine::Day(d) => Line::from(Span::styled(d, theme::heading())),
+            super::app::ActLine::Row { first, count } => {
+                let a = &app.activity[first];
+                Line::from(vec![
+                    Span::styled(format!("{:>11}  ", crate::output::ago(a.at, now)), theme::faint()),
+                    Span::styled(
+                        format!("{:<24}", fit(&a.who, 24)),
+                        if a.auto { theme::accent() } else { theme::dim() },
+                    ),
+                    Span::styled(a.what.clone(), theme::text()),
+                    Span::styled(
+                        if count > 1 { format!("   and {} more like it", count - 1) } else { String::new() },
+                        theme::faint(),
+                    ),
+                    Span::styled(
+                        if a.undo.is_some() { "   u: undo".to_string() } else { String::new() },
+                        theme::warn(),
+                    ),
+                ])
+            }
         })
         .collect();
     draw_list(f, app, inner, Section::Activity, lines, "Nothing done here in the last two weeks.");
@@ -985,7 +1101,7 @@ fn draw_setup(f: &mut Frame, app: &mut App, area: Rect) {
                 Span::styled(format!("   {about}"), theme::faint()),
             ]),
             SetupRow::AutoJob { name, about, on } => Line::from(vec![
-                Span::styled(format!("  work: {:<21}", name), bold),
+                Span::styled(format!("  work: {:<22}", name), bold),
                 on_off(*on),
                 Span::styled(format!("   {about}"), theme::faint()),
             ]),
@@ -1001,7 +1117,7 @@ fn draw_setup(f: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
     let list = Rect { height: inner.height.saturating_sub(2), ..inner };
-    draw_list(f, app, list, Section::Setup, lines, "");
+    draw_list(f, app, list, Section::Setup, lines, "Looking at your agents…");
     if inner.height > 3 {
         let about = Line::from(vec![
             Span::styled(format!("Paragma {}", env!("CARGO_PKG_VERSION")), theme::accent()),
@@ -1104,7 +1220,7 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
         // the line the cursor is on, shaded; its number lit
         if *r == cur_row {
             f.render_widget(
-                Block::default().style(Style::default().bg(theme::HOVER_BG)),
+                Block::default().style(Style::default().bg(theme::hover_bg())),
                 Rect { x: gutter_area.x, y, width: gutter + text_area.width, height: 1 },
             );
         }
@@ -1115,7 +1231,7 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 " ".repeat(gutter as usize - 1)
             };
-            let style = if *r == cur_row { theme::accent().bg(theme::HOVER_BG) } else { theme::faint() };
+            let style = if *r == cur_row { theme::accent().bg(theme::hover_bg()) } else { theme::faint() };
             f.render_widget(
                 Paragraph::new(Span::styled(n, style)),
                 Rect { x: gutter_area.x, y, width: gutter, height: 1 },
@@ -1140,7 +1256,7 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
         };
         let mut line = Line::from(spans);
         if *r == cur_row {
-            line = line.patch_style(Style::default().bg(theme::HOVER_BG));
+            line = line.patch_style(Style::default().bg(theme::hover_bg()));
         }
         f.render_widget(Paragraph::new(line), Rect { x: text_area.x, y, width: text_area.width, height: 1 });
     }
@@ -1250,7 +1366,7 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
                 vec![("Enter", "open"), ("a", "keep a file"), ("g", "go to its note"), ("drop", "a file")]
             }
             Section::Agents => vec![("Enter", "what it did"), ("t", "tell them all"), ("F5", "refresh")],
-            Section::Activity => vec![("u", "undo what pg did"), ("F5", "refresh")],
+            Section::Activity => vec![("Enter", "in full"), ("u", "undo what pg did"), ("F5", "refresh")],
             Section::Sync if matches!(app.sync_view, SyncView::Repos { .. }) => {
                 vec![("type", "narrow"), ("Enter", "choose"), ("Esc", "back")]
             }
@@ -1259,6 +1375,23 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
         }
     };
     f.render_widget(Paragraph::new(Line::from(keys(&hint))), area);
+}
+
+/// Text in lines of at most `width` characters, broken between words.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    out.push(line);
+    out
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
@@ -1384,26 +1517,35 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
             finder(f, app, area, "Commands and notes", &text, &rows, cur, "↑↓ choose · Enter do it · Esc close");
         }
         Modal::Search { text, results, cur, note } => {
+            // what the note says first, where it is after it (once)
             let rows: Vec<(String, String, bool)> = results
                 .iter()
                 .map(|r| {
-                    let head = if r.heading.is_empty() { String::new() } else { format!(" › {}", r.heading) };
-                    (format!("{}{head}", r.path), format!("{}  {}", r.tag, r.snippet), true)
+                    let id = r.tag.split_whitespace().next().unwrap_or("");
+                    let folder = r.path.rsplit_once('/').map(|(f, _)| f).unwrap_or(&r.path);
+                    let text = if r.snippet.is_empty() { r.path.clone() } else { r.snippet.clone() };
+                    (text, format!("{id} · {folder}"), true)
                 })
                 .collect();
             finder(f, app, area, "Search the memory", &text, &rows, cur, &note);
         }
         Modal::Message { title, lines } => {
-            let r = centered(area, 96, lines.len() as u16 + 4);
+            // as wide as the window lets it be, the text broken between words
+            let w = area.width.saturating_sub(4).min(110);
+            let room = (w as usize).saturating_sub(4).max(10);
+            let mut body: Vec<Line> = lines
+                .iter()
+                .flat_map(|l| wrap_words(l, room))
+                .map(|l| Line::from(Span::styled(format!(" {l}"), theme::text())))
+                .collect();
+            body.push(Line::from(""));
+            body.push(Line::from(Span::styled(" c copies the text · any key closes", theme::faint())));
+            let r = centered(area, w, body.len() as u16 + 2);
             f.render_widget(Clear, r);
             let b = block(&title, true);
             let inner = b.inner(r);
             f.render_widget(b, r);
-            let mut body: Vec<Line> =
-                lines.iter().map(|l| Line::from(Span::styled(format!(" {l}"), theme::text()))).collect();
-            body.push(Line::from(""));
-            body.push(Line::from(Span::styled(" c copies the text · any key closes", theme::faint())));
-            f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), inner);
+            f.render_widget(Paragraph::new(body), inner);
         }
         Modal::Help => {
             let rows: Vec<(&str, &str)> = vec![
@@ -1427,24 +1569,26 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
                 ("[[", "a link to another note: its name offered"),
                 ("Ctrl+O, Ctrl+P", "keep a file with this note;  read it formatted"),
             ];
-            let r = centered(area, 100, rows.len() as u16 + 2);
+            // as wide as the window lets it be; a long line goes on below
+            // its key, under its own words
+            let w = area.width.saturating_sub(4).min(112);
+            let room = (w as usize).saturating_sub(2 + 23).max(10);
+            let mut lines: Vec<Line> = Vec::new();
+            for (k, v) in rows {
+                if v.is_empty() {
+                    lines.push(Line::from(Span::styled(format!(" {k}"), theme::heading())));
+                    continue;
+                }
+                for (i, part) in wrap_words(v, room).into_iter().enumerate() {
+                    let key = if i == 0 { format!(" {k:<22}") } else { " ".repeat(23) };
+                    lines.push(Line::from(vec![Span::styled(key, theme::accent()), Span::styled(part, theme::text())]));
+                }
+            }
+            let r = centered(area, w, lines.len() as u16 + 2);
             f.render_widget(Clear, r);
             let b = block("Keys", true);
             let inner = b.inner(r);
             f.render_widget(b, r);
-            let lines: Vec<Line> = rows
-                .into_iter()
-                .map(|(k, v)| {
-                    if v.is_empty() {
-                        Line::from(Span::styled(format!(" {k}"), theme::heading()))
-                    } else {
-                        Line::from(vec![
-                            Span::styled(format!(" {k:<22}"), theme::accent()),
-                            Span::styled(v, theme::text()),
-                        ])
-                    }
-                })
-                .collect();
             f.render_widget(Paragraph::new(lines), inner);
         }
     }
@@ -1464,7 +1608,7 @@ fn finder(
 ) {
     // as tall as what is found, between 8 rows and the window's height
     let h = (rows.len() as u16 + 5).max(8).min(area.height.saturating_sub(4).max(3));
-    let r = centered(area, 100, h);
+    let r = centered(area, area.width.saturating_sub(6).min(120), h);
     f.render_widget(Clear, r);
     let b = block(title, true);
     let inner = b.inner(r);
@@ -1484,7 +1628,7 @@ fn finder(
         return;
     }
     f.render_widget(
-        Paragraph::new(Span::styled("─".repeat(inner.width as usize), Style::default().fg(theme::FRAME))),
+        Paragraph::new(Span::styled("─".repeat(inner.width as usize), Style::default().fg(theme::frame()))),
         Rect { y: inner.y + 1, height: 1, ..inner },
     );
     let list = Rect { y: inner.y + 2, height: inner.height.saturating_sub(3), ..inner };
@@ -1492,7 +1636,7 @@ fn finder(
     for (i, (label, hint, note_like)) in rows.iter().enumerate().skip(top).take(list.height as usize) {
         let y = list.y + (i - top) as u16;
         let rr = Rect { y, height: 1, ..list };
-        let lw = (label.chars().count() + 4).min(list.width as usize * 3 / 5);
+        let lw = (label.chars().count() + 4).min(list.width as usize * 3 / 4);
         let icon = if *note_like { mark::NOTE } else { mark::BAR };
         let line = Line::from(vec![
             Span::styled(if i == cur { format!(" {} ", mark::BAR) } else { format!(" {icon} ") }, theme::accent()),
@@ -1576,6 +1720,46 @@ fn folders(f: &mut Frame, app: &mut App, area: Rect, p: &super::folders::Picker)
 }
 
 /// A text cut to a width, with "…".
+/// A text cut to `w` characters, an ellipsis at its end when it was cut.
+fn ellipsis(s: &str, w: usize) -> String {
+    if s.chars().count() <= w {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(w.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// A line cut to `w` characters: what does not fit ends in an ellipsis
+/// (a terminal would cut it with no sign that there is more).
+fn cut_line(line: Line<'static>, w: usize) -> Line<'static> {
+    let total: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+    if total <= w || w == 0 {
+        return line;
+    }
+    let style = line.style;
+    let mut left = w.saturating_sub(1);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut last = Style::default();
+    for sp in line.spans {
+        if left == 0 {
+            break;
+        }
+        let n = sp.content.chars().count();
+        last = sp.style;
+        if n <= left {
+            left -= n;
+            spans.push(sp);
+        } else {
+            let part: String = sp.content.chars().take(left).collect();
+            spans.push(Span::styled(part.trim_end().to_string(), sp.style));
+            left = 0;
+        }
+    }
+    spans.push(Span::styled("…", last));
+    Line::from(spans).style(style)
+}
+
 fn fit(s: &str, w: usize) -> String {
     let n = s.chars().count();
     if n <= w {

@@ -155,6 +155,22 @@ pub fn links_in(body: &str) -> Vec<String> {
     out
 }
 
+/// The notes right in a folder ("errors/"), for its preview: title and id,
+/// by title.
+pub fn folder_notes(p: &Project, cache: &mut Cache, folder: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = crate::project::scan::notes(&p.dir)
+        .iter()
+        .filter(|n| n.rel.strip_prefix(folder).is_some_and(|rest| !rest.contains('/')))
+        .map(|n| {
+            let meta = cache.meta(p, n);
+            let stem = n.rel.rsplit('/').next().unwrap_or(&n.rel).trim_end_matches(".md").to_string();
+            (meta.title.unwrap_or(stem), meta.id)
+        })
+        .collect();
+    out.sort_by_key(|(t, _)| t.to_lowercase());
+    out
+}
+
 /// A row of the notes tree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TreeRow {
@@ -387,14 +403,69 @@ pub struct ActRow {
     pub undo: Option<i64>,
     /// pg's own (a handoff it wrote, a draft): it can be taken back.
     pub auto: bool,
+    /// What it did in full (a handoff's whole text, the whole command).
+    pub full: String,
+}
+
+/// What a row of the activity says in full: the text the row cuts.
+fn full_text(e: &Entry) -> Option<String> {
+    match &e.did {
+        Did::Finish { summary } => Some(format!("handed off: {summary}")),
+        Did::Step { text } => Some(format!("added a step: {text}")),
+        Did::Told { text } => Some(format!("left a note: {text}")),
+        Did::Run { command, passed, failing } => Some(format!(
+            "ran {command}\n→ {}",
+            match (*passed, *failing) {
+                (true, _) => "passed".to_string(),
+                (false, 0) => "failed".to_string(),
+                (false, n) => format!("{n} failing"),
+            }
+        )),
+        _ => describe(e),
+    }
 }
 
 fn who(e: &Entry, folders: &HashMap<String, String>) -> String {
     if e.conversation == "interface" {
-        "you".to_string()
-    } else {
-        folders.get(&e.conversation).filter(|f| !f.is_empty()).cloned().unwrap_or_else(|| "a conversation".into())
+        return "you".to_string();
     }
+    let agent = agent_name(&e.conversation);
+    match folders.get(&e.conversation).filter(|f| !f.is_empty()) {
+        Some(folder) if agent.is_empty() => folder.clone(),
+        Some(folder) => format!("{agent} · {folder}"),
+        None if agent.is_empty() => "a conversation".into(),
+        None => agent,
+    }
+}
+
+/// The agent a conversation is of, from its key ("claude:…" is Claude
+/// Code); "" when the key does not say.
+pub fn agent_name(conversation: &str) -> String {
+    let kind = conversation.split(':').next().unwrap_or("");
+    match kind {
+        "claude" => "Claude Code".into(),
+        "codex" => "Codex".into(),
+        "gemini" | "agy" | "antigravity" => "Antigravity".into(),
+        "opencode" => "OpenCode".into(),
+        "cursor" => "Cursor".into(),
+        "" => String::new(),
+        k if conversation.contains(':') => k.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// A command as a row shows it: its program without the folders before
+/// it (C:\\tools\\cargo.exe test is cargo.exe test), on one line.
+pub fn run_label(command: &str) -> String {
+    let command = command.trim();
+    let (program, rest) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
+    // a program's path only: "X=1 cmd" or "a; b" start with no program
+    if program.contains(['=', ';', '|', '&']) {
+        return crate::output::flat(command, 60);
+    }
+    let program = program.trim_matches('"');
+    let program = program.rsplit(['/', '\\']).next().filter(|p| !p.is_empty()).unwrap_or(program);
+    crate::output::flat(&format!("{program} {rest}"), 60)
 }
 
 pub fn activity(p: &Project) -> Vec<ActRow> {
@@ -412,6 +483,7 @@ pub fn activity(p: &Project) -> Vec<ActRow> {
             Some(ActRow {
                 at: e.at,
                 who: who(e, &folders),
+                full: full_text(e).unwrap_or_else(|| what.clone()),
                 what,
                 undo: (auto && !undone.contains(&e.seq)).then_some(e.seq),
                 auto,
@@ -529,8 +601,12 @@ fn describe(e: &Entry) -> Option<String> {
         Did::Edit { file } => Some(format!("edited {file}")),
         Did::Run { command, passed, failing } => Some(format!(
             "ran {}: {}",
-            crate::output::one_line(command.rsplit(['/', '\\']).next().unwrap_or(command), 40),
-            if *passed { "passed".to_string() } else { format!("{failing} failing") }
+            run_label(command),
+            match (*passed, *failing) {
+                (true, _) => "passed".to_string(),
+                (false, 0) => "failed".to_string(),
+                (false, n) => format!("{n} failing"),
+            }
         )),
         Did::Told { text } => Some(format!("left a note: {}", crate::output::one_line(text, 70))),
         Did::Take { step } => Some(format!("took step {step}")),

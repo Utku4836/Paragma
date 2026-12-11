@@ -170,12 +170,9 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
             text.push_str(&format!("\nTests: {}", testrun::describe(r)));
         }
         plan::add_handoff(n, &heading, &text, earlier.as_deref());
-        let open: Vec<String> = plan::steps(n)
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.open())
-            .map(|(i, s)| format!("{}. {}", i + 1, one_line(&s.text, 60)))
-            .collect();
+        let steps = plan::steps(n);
+        let open: Vec<String> =
+            plan::in_order(&steps).into_iter().map(|(n, s)| format!("{n}. {}", one_line(&s.text, 60))).collect();
         // what was closed, by number and text: a wrong one is seen at once
         let named: Vec<String> = plan::steps(n)
             .iter()

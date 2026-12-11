@@ -243,6 +243,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         }
         None => println!("code: no folder linked (pg open in the code's folder links it)"),
     }
+    for problem in crate::decide::settings::Settings::load(&cx.home).problems {
+        println!("config.toml, not read: {problem}");
+    }
     // the whole memory looked over now (what the sleep after pg finish does)
     let found = super::sleep::look(cx, project)?;
     if !found.outdated.is_empty() {

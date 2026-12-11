@@ -33,19 +33,32 @@ impl App {
         };
         let note = data::plan_note(&p);
         let mut out = vec![HomeRow::Goal(crate::project::plan::goal(&note)), HomeRow::Blank];
-        out.push(HomeRow::Title("Next steps".into()));
         let claims: std::collections::HashMap<usize, String> =
             self.agents.iter().flat_map(|a| a.steps.iter().map(move |s| (*s, a.who.clone()))).collect();
-        let open: Vec<(usize, crate::project::plan::Step)> = crate::project::plan::steps(&note)
-            .into_iter()
-            .enumerate()
-            .filter(|(_, s)| s.open() && !s.deferred)
-            .map(|(i, s)| (i + 1, s))
-            .collect();
+        let all = crate::project::plan::steps(&note);
+        let mut open: Vec<(usize, crate::project::plan::Step)> =
+            crate::project::plan::in_order(&all).into_iter().map(|(n, s)| (n, s.clone())).collect();
+        let total = open.len();
+        // the version at work now on top, how far it is, its steps next
+        match open.first().and_then(|(_, s)| crate::project::plan::version(&s.text).map(|v| (v, s.text.clone()))) {
+            Some((v, text)) => {
+                let of: Vec<&crate::project::plan::Step> = all
+                    .iter()
+                    .filter(|s| {
+                        !s.dropped && !s.deferred && crate::project::plan::version(&s.text).as_ref() == Some(&v)
+                    })
+                    .collect();
+                let done = of.iter().filter(|s| s.done).count();
+                let name = crate::project::plan::version_name(&text).unwrap_or_default();
+                out.push(HomeRow::Version(name, done, of.len()));
+                open.retain(|(_, s)| crate::project::plan::version(&s.text).as_ref() == Some(&v));
+            }
+            None => out.push(HomeRow::Title("Next steps".into())),
+        }
         if open.is_empty() {
             out.push(HomeRow::Line("Nothing open. a in Plan adds a step.".into()));
         }
-        let more = open.len().saturating_sub(5);
+        let more = total.saturating_sub(open.len().min(5));
         for (n, s) in open.into_iter().take(5) {
             let by = claims.get(&n).map(|w| format!("taken by {w}")).unwrap_or_default();
             out.push(HomeRow::Step(n, s.text, by));
@@ -69,7 +82,11 @@ impl App {
             out.push(HomeRow::Line("The notes you open are kept here.".into()));
         }
         for r in recent {
-            out.push(HomeRow::Recent(r.clone()));
+            let title = crate::project::files::read_text(&p.dir.join(r))
+                .ok()
+                .and_then(|t| crate::note::Note::parse(&t).props.text("title").map(str::to_string))
+                .unwrap_or_else(|| r.trim_end_matches(".md").rsplit('/').next().unwrap_or(r).to_string());
+            out.push(HomeRow::Recent(r.clone(), title));
         }
         out.push(HomeRow::Blank);
         out.push(HomeRow::Title("Agents".into()));
@@ -129,7 +146,7 @@ impl App {
                 self.reveal(&rel);
                 self.open_note(&rel, false);
             }
-            Some(HomeRow::Recent(rel)) => {
+            Some(HomeRow::Recent(rel, _)) => {
                 self.reveal(&rel);
                 self.open_note(&rel, false);
             }
@@ -1052,6 +1069,41 @@ impl App {
     /// typed, and what changed outside (agents, a sync).
     pub fn tick(&mut self) {
         self.poll_jobs();
+        if let Some(rx) = &self.index_rx
+            && let Ok((name, index)) = rx.try_recv()
+        {
+            self.index_rx = None;
+            if self.index.is_none() && self.project.as_ref().is_some_and(|p| p.name == name) {
+                self.index = Some((name, index));
+            }
+        }
+        if let Some(rx) = &self.projects_rx {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    self.projects = rows;
+                    self.projects_rx = None;
+                    let i = super::app::index(super::app::Section::Projects);
+                    self.cur[i] = self.cur[i].min(self.projects.len().saturating_sub(1));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.projects_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.setup_rx {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    self.setup = rows;
+                    self.setup_rx = None;
+                    let i = super::app::index(super::app::Section::Setup);
+                    self.cur[i] = self.cur[i].min(self.setup.len().saturating_sub(1));
+                    if self.section == super::app::Section::Setup {
+                        self.move_cur(0);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.setup_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         self.watch_cloud();
         if self.search_due.is_some_and(|t| t.elapsed() >= TYPED) {
             self.search_due = None;
@@ -1123,7 +1175,7 @@ impl App {
                         }
                     }
                     if self.section == Section::Setup {
-                        self.setup = data::setup_rows(&self.home, self.project.as_ref());
+                        self.refresh_setup();
                     }
                     self.reload();
                 }
@@ -1189,14 +1241,32 @@ impl App {
             }
         }
         let mut scored: Vec<(i64, PItem)> = Vec::new();
+        // the commands used last: on top with nothing typed, ahead of the
+        // others when they match as well
+        let last = used_commands(&self.home);
+        let rank = |key: &str| last.iter().position(|x| x == key).map(|i| 100 - i as i64);
+        let mut first: Vec<(i64, PItem)> = Vec::new();
         for (label, hint, cmd) in CMDS {
-            scored
-                .push((fuzzy(text, label) + 5, PItem { label: label.into(), hint: hint.into(), act: PAct::Cmd(cmd) }));
+            let item = PItem { label: label.into(), hint: hint.into(), act: PAct::Cmd(cmd) };
+            match rank(&format!("cmd:{cmd}")) {
+                Some(r) if text.is_empty() => first.push((r, PItem { hint: format!("used last · {hint}"), ..item })),
+                Some(_) => scored.push((fuzzy(text, label) + 8, item)),
+                None => scored.push((fuzzy(text, label) + 5, item)),
+            }
         }
         for (i, (s, _, name)) in SECTIONS.iter().enumerate() {
             let label = format!("Go to {name}");
-            scored.push((fuzzy(text, &label), PItem { label, hint: format!("{}", i + 1), act: PAct::Section(*s) }));
+            let item = PItem { label: label.clone(), hint: format!("{}", i + 1), act: PAct::Section(*s) };
+            match rank(&format!("section:{i}")) {
+                Some(r) if text.is_empty() => first.push((r, PItem { hint: format!("used last · {}", i + 1), ..item })),
+                Some(_) => scored.push((fuzzy(text, &label) + 3, item)),
+                None => scored.push((fuzzy(text, &label), item)),
+            }
         }
+        first.sort_by_key(|f| std::cmp::Reverse(f.0));
+        let recent_notes: Vec<PItem> = std::mem::take(&mut all);
+        all.extend(first.into_iter().map(|(_, i)| i).take(4));
+        all.extend(recent_notes);
         if !text.is_empty() {
             for (rel, title) in &notes {
                 let s = fuzzy(text, rel).max(fuzzy(text, title));
@@ -1256,7 +1326,8 @@ impl App {
         };
         let top = hits.first().map(|h| h.score).unwrap_or(0.0);
         let mut found: Vec<Found> = Vec::new();
-        for h in hits.into_iter().filter(|h| h.score >= top * 0.3) {
+        // the weak ones left out: a list of what is near, not of everything
+        for h in hits.into_iter().filter(|h| h.score >= top * 0.5) {
             let path = h.path.trim_end_matches(".md").to_string();
             if found.iter().any(|f| f.path == path) {
                 continue;
@@ -1267,14 +1338,14 @@ impl App {
                 heading: h.heading.clone(),
                 snippet: crate::output::one_line(&h.text, 200),
             });
-            if found.len() >= 30 {
+            if found.len() >= 20 {
                 break;
             }
         }
         let note = if found.is_empty() {
             format!("nothing in memory on \u{201c}{text}\u{201d}")
         } else {
-            crate::output::count(found.len() as i64, "note")
+            format!("{} found", found.len())
         };
         self.set_found(found, note);
     }
@@ -1363,6 +1434,19 @@ impl App {
     }
 
     fn run_palette(&mut self, a: PAct) {
+        // the commands used last come first the next time
+        let used = match &a {
+            PAct::Cmd(c) => Some(format!("cmd:{c}")),
+            PAct::Section(s) => SECTIONS.iter().position(|x| x.0 == *s).map(|i| format!("section:{i}")),
+            _ => None,
+        };
+        if let Some(u) = used {
+            let mut last = used_commands(&self.home);
+            last.retain(|x| *x != u);
+            last.insert(0, u);
+            last.truncate(8);
+            let _ = std::fs::write(used_file(&self.home), last.join("\n"));
+        }
         let pg = |args: &[&str], project: bool, then: Then| Act::Pg {
             args: args.iter().map(|s| s.to_string()).collect(),
             project,
@@ -1464,6 +1548,17 @@ impl App {
 
 /// Paths of files, as a terminal pastes a file dropped on it: quoted when
 /// they have spaces, several on one line. None when it is not only files.
+/// Where the palette keeps the commands used last (this computer's, for
+/// every project): ~/.paragma/palette.txt.
+fn used_file(home: &crate::project::Home) -> std::path::PathBuf {
+    home.root.join("palette.txt")
+}
+
+/// The commands and sections chosen in the palette lately, the last first.
+fn used_commands(home: &crate::project::Home) -> Vec<String> {
+    std::fs::read_to_string(used_file(home)).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default()
+}
+
 pub fn dropped_paths(text: &str) -> Option<Vec<String>> {
     let t = text.trim();
     if t.is_empty() || t.len() > 8192 {
