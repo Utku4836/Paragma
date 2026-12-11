@@ -67,6 +67,8 @@ pub struct Settings {
     pub token_cap: Option<u64>,
     /// The pg screen's colours: auto, dark or light.
     pub theme: String,
+    /// The pg screen's icons: auto, nerd (a Nerd Font's) or plain.
+    pub icons: String,
     /// Lines of config.toml pg could not read (pg doctor shows them).
     pub problems: Vec<String>,
 }
@@ -180,6 +182,7 @@ fn from_json(v: &Value) -> Settings {
         commits_file: v["commits_file"].as_bool().unwrap_or(false),
         token_cap: v["token_cap"].as_u64().filter(|c| *c > 0),
         theme: "auto".into(),
+        icons: "auto".into(),
         problems: Vec::new(),
     }
 }
@@ -307,6 +310,14 @@ impl Settings {
                 "auto".to_string()
             }
         };
+        let icons = match get("screen.icons") {
+            None => "auto".to_string(),
+            Some(t) if ["auto", "nerd", "plain"].contains(&t) => t.to_string(),
+            Some(x) => {
+                bad("screen.icons", x, "auto, nerd or plain");
+                "auto".to_string()
+            }
+        };
         let s = Settings {
             mode,
             provider,
@@ -320,6 +331,7 @@ impl Settings {
             commits_file,
             token_cap,
             theme,
+            icons,
             problems,
         };
         // a key pasted into the file: to this computer's paragma.env, and
@@ -401,6 +413,11 @@ impl Settings {
             "theme",
             format!("\"{}\"", self.theme),
             "auto (the terminal's background) | dark | light: the pg screen's colours",
+        ));
+        t.push_str(&line(
+            "icons",
+            format!("\"{}\"", self.icons),
+            "auto (a Nerd Font installed) | nerd | plain: the pg screen's icons",
         ));
         t
     }

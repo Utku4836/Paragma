@@ -133,7 +133,8 @@ In scripts: `pg setup codex --global`, `pg setup claude --dir .`, `pg setup all 
 
 `pg` alone, in a terminal, opens the same memory for you, by keyboard and mouse. Every change you make there is a pg command underneath: the agents see it as they see each other's work, and what pg does by itself still undoes with one key.
 
-- **Home**: the goal, the version at work with how far it is and its next steps, the notes due soon, the notes you opened last, the agents at work and the last handoff.
+- The sections are tabs across the top, each with its icon (a Nerd Font's when one is installed; `icons` in `~/.paragma/config.toml`).
+- **Home**: a board of cards: the goal, the version at work with how far it is and its next steps, the notes due soon, the notes you opened last, what was done lately, the agents at work, the sync and the last handoff.
 - **Notes**: the folders and notes as a tree, the chosen one shown formatted beside it, with the notes that link to it. Drag a note onto a folder to move it; drop a file on the window to keep it with a note.
 - **A note editor with the usual keys**: copy, cut and paste with the system clipboard, undo, selection with Shift or the mouse, find, line numbers. Today's date (Ctrl+D), tables (Ctrl+T; Tab goes to the next cell and lines the columns up), to-dos (Ctrl+Enter), `[[` offers the notes to link to. Several notes open in tabs. When an agent changed the note meanwhile, saving asks: merge both, take theirs, or keep yours.
 - **Ctrl+K**: every command and note by a part of its name. **/** searches the memory as you type.

@@ -312,6 +312,8 @@ pub enum HomeRow {
     Due(String, String, i64),
     /// A note opened lately: its path and its title.
     Recent(String, String),
+    /// Something done lately: when, who, what.
+    Lately(i64, String, String),
     Agent(String, String),
     Sync(String, bool),
     Handoff(String, String),
@@ -934,17 +936,18 @@ impl App {
                 self.reload();
                 self.say("read again", false);
             }
-            KeyCode::Up if self.focus == Focus::Sidebar => {
+            // the section tabs have the keys: ← → go along them, ↓ or Enter into one
+            KeyCode::Left if self.focus == Focus::Sidebar => {
                 let i = index(self.section);
                 self.section = SECTIONS[(i + N - 1) % N].0;
                 self.move_cur(0);
             }
-            KeyCode::Down if self.focus == Focus::Sidebar => {
+            KeyCode::Right if self.focus == Focus::Sidebar => {
                 let i = index(self.section);
                 self.section = SECTIONS[(i + 1) % N].0;
                 self.move_cur(0);
             }
-            KeyCode::Enter | KeyCode::Right if self.focus == Focus::Sidebar => self.go(self.section),
+            KeyCode::Enter | KeyCode::Down if self.focus == Focus::Sidebar => self.go(self.section),
             KeyCode::Left | KeyCode::Esc if self.focus == Focus::Main && !self.in_tree_folder_left(&k) => {
                 if self.section == Section::Sync && self.sync_view != SyncView::Main {
                     self.sync_view = SyncView::Main;

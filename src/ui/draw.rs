@@ -24,16 +24,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let [header, body, footer] = rows3(area);
     draw_header(f, app, header);
     theme::set_section(super::app::index(app.section));
-    // the sidebar takes room only when there is room: dots and keys below 100 columns
-    let side_w = if body.width >= 100 { 22 } else { 7.min(body.width / 3) };
-    let [side, main] = {
+    // the sections as tabs across the top; what they show below, the whole width
+    let [tabs, main] = {
         let c = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(side_w), Constraint::Min(10)])
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(2), Constraint::Min(1)])
             .split(body);
         [c[0], c[1]]
     };
-    draw_sidebar(f, app, side);
+    draw_section_tabs(f, app, tabs);
     // work going on: a band at the top, moving while it runs
     let main = if app.jobs.is_empty() || main.height < 6 {
         main
@@ -209,54 +208,49 @@ fn sync_chip<'a>(app: &App) -> Option<Span<'a>> {
     })
 }
 
-fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
+/// The sections as tabs: each its icon (in its colour) and its name; the
+/// one shown lit, the one the mouse is over lit by its letters; a line
+/// under them. A narrow window: the icons and keys only.
+fn draw_section_tabs(f: &mut Frame, app: &mut App, area: Rect) {
+    if area.height == 0 {
+        return;
+    }
     let focused = app.focus == Focus::Sidebar && app.open.is_none() && app.modal.is_none();
-    // a narrow window: the dots and their keys only
-    let compact = area.width < 16;
-    let b = block(if compact { "" } else { "Paragma" }, focused);
-    let inner = b.inner(area);
-    f.render_widget(b, area);
-    // a line above the first and between the sections when there is room
-    let n = SECTIONS.len();
-    let gap = if inner.height as usize > n * 2 { 2 } else { 1 };
-    let top = if inner.height as usize > n * gap { 1 } else { 0 };
+    let full: usize = SECTIONS.iter().map(|(_, _, l)| l.chars().count() + 6).sum();
+    let short = full > area.width as usize;
+    let mut x = area.x + 1;
+    let end = area.x + area.width;
     for (i, (s, _, label)) in SECTIONS.iter().enumerate() {
-        let y = inner.y + top + (i * gap) as u16;
-        if y >= inner.y + inner.height {
+        let chosen = *s == app.section && app.open.is_none();
+        let text =
+            if short { format!(" {} {} ", theme::icon(i), i + 1) } else { format!(" {}  {} ", theme::icon(i), label) };
+        let w = text.chars().count() as u16;
+        if x + w > end {
             break;
         }
-        let r = Rect { x: inner.x, y, width: inner.width, height: 1 };
-        let chosen = *s == app.section && app.open.is_none();
-        let hovered = app.hover.is_some_and(|(hx, hy)| hy == y && hx >= r.x && hx < r.x + r.width);
-        // each section its dot in its own colour; the chosen one's name in
-        // that colour, the one the mouse is over lit; no box behind any
+        let r = Rect { x, y: area.y, width: w, height: 1 };
+        let hovered = app.hover.is_some_and(|(hx, hy)| hy == r.y && hx >= r.x && hx < r.x + r.width);
         let colour = Style::default().fg(theme::section(i));
-        let fg = if chosen {
-            colour.add_modifier(Modifier::BOLD)
-        } else if hovered {
-            theme::hovered()
+        let line = if chosen {
+            // the one shown: a tab of colour, underlined when the tabs have the keys
+            let st = theme::key().add_modifier(if focused { Modifier::UNDERLINED } else { Modifier::empty() });
+            Line::from(Span::styled(text, st))
         } else {
-            theme::dim()
+            let (icon_part, rest) = text.split_at(text.char_indices().nth(2).map(|(b, _)| b).unwrap_or(0));
+            Line::from(vec![
+                Span::styled(icon_part.to_string(), colour),
+                Span::styled(rest.to_string(), if hovered { theme::hovered() } else { theme::dim() }),
+            ])
         };
-        let bar = Span::styled(if chosen { mark::BAR } else { " " }, colour.add_modifier(Modifier::BOLD));
-        let spans = if compact {
-            vec![
-                bar,
-                Span::styled(format!("{} ", mark::DOT), colour),
-                Span::styled(format!("{}", i + 1), theme::faint()),
-            ]
-        } else {
-            let label_w = (inner.width as usize).saturating_sub(8);
-            vec![
-                Span::raw(" "),
-                bar,
-                Span::styled(format!(" {}  ", mark::DOT), colour),
-                Span::styled(fit(label, label_w), fg),
-                Span::styled(format!("{}", i + 1), theme::faint()),
-            ]
-        };
-        f.render_widget(Paragraph::new(Line::from(spans)), r);
+        f.render_widget(Paragraph::new(line), r);
         app.hits.push((r, Hit::Section(i)));
+        x += w + 1;
+    }
+    if area.height > 1 {
+        f.render_widget(
+            Paragraph::new(Span::styled("─".repeat(area.width as usize), Style::default().fg(theme::frame()))),
+            Rect { y: area.y + 1, height: 1, ..area },
+        );
     }
 }
 
@@ -398,74 +392,210 @@ fn titled(name: &str, app: &App, section: Section) -> String {
     if n == 0 { name.to_string() } else { format!("{name}  {}/{n}", app.cur[k] + 1) }
 }
 
+/// A row of Home as a line.
+fn home_line(r: &HomeRow) -> Line<'static> {
+    match r {
+        HomeRow::Title(t) => Line::from(Span::styled(t.clone(), theme::heading())),
+        HomeRow::Version(name, done, all) => {
+            let mut spans = vec![Span::styled(format!("{name}  "), theme::heading())];
+            spans.extend(progress(*done, *all, 16));
+            spans.push(Span::styled(format!("  {done}/{all} done"), theme::faint()));
+            Line::from(spans)
+        }
+        HomeRow::Line(t) => Line::from(Span::styled(format!("  {t}"), theme::faint())),
+        HomeRow::Blank => Line::from(""),
+        HomeRow::Goal(g) => Line::from(Span::styled(
+            if g.is_empty() { "(none yet: Enter writes it)".into() } else { g.clone() },
+            theme::text(),
+        )),
+        HomeRow::Step(n, t, by) => Line::from(vec![
+            Span::styled(format!("  {} ", mark::TODO), theme::accent()),
+            Span::styled(format!("{n:>3}. "), theme::faint()),
+            Span::styled(t.clone(), theme::text()),
+            Span::styled(if by.is_empty() { String::new() } else { format!("   {by}") }, theme::warn()),
+        ]),
+        HomeRow::Due(rel, d, left) => Line::from(vec![
+            Span::styled(format!("  {} ", mark::NOTE), theme::faint()),
+            Span::styled(rel.clone(), theme::text()),
+            Span::styled(
+                format!("   due {d} ({})", crate::project::items::when(*left)),
+                if *left < 0 { theme::bad() } else { theme::warn() },
+            ),
+        ]),
+        HomeRow::Recent(rel, title) => Line::from(vec![
+            Span::styled(format!("  {} ", mark::NOTE), theme::accent()),
+            Span::styled(title.clone(), theme::text()),
+            Span::styled(format!("   {}", rel.rsplit_once('/').map(|(f, _)| f).unwrap_or("")), theme::faint()),
+        ]),
+        HomeRow::Lately(at, who, what) => Line::from(vec![
+            Span::styled(format!("  {:>8}  ", crate::output::ago(*at, crate::output::now())), theme::faint()),
+            Span::styled(what.clone(), theme::text()),
+            Span::styled(format!("   {who}"), theme::faint()),
+        ]),
+        HomeRow::Agent(who, doing) => Line::from(vec![
+            Span::styled(format!("  {} ", mark::AGENTS), theme::ok()),
+            Span::styled(format!("{who}  "), theme::text().add_modifier(Modifier::BOLD)),
+            Span::styled(doing.clone(), theme::dim()),
+        ]),
+        HomeRow::Sync(t, bad) => Line::from(vec![
+            Span::styled(format!("  {} ", mark::SYNC), theme::accent()),
+            Span::styled(t.clone(), if *bad { theme::bad() } else { theme::dim() }),
+        ]),
+        HomeRow::Handoff(h, t) => Line::from(vec![
+            Span::styled(format!("  {} ", mark::HANDOFF), theme::faint()),
+            Span::styled(format!("{h}  "), theme::dim()),
+            Span::styled(crate::output::one_line(t, 160), theme::text()),
+        ]),
+        HomeRow::Projects => Line::from(vec![
+            Span::styled(format!("  {} ", mark::PROJECTS), theme::accent()),
+            Span::styled("Choose a project", theme::text().add_modifier(Modifier::BOLD)),
+        ]),
+    }
+}
+
+/// Home as a board of cards: the goal across the top; the version at work,
+/// the notes due and the notes opened last on the left; the agents, the
+/// sync and the last handoff on the right (one column when narrow).
 fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
-    let title = match &app.project {
-        Some(p) => format!("Home  ·  {}", p.name),
-        None => "Home".into(),
-    };
-    let b = block(&title, app.focus == Focus::Main);
+    let lines: Vec<Line<'static>> = app.home_list.iter().map(home_line).collect();
+    // the rows in cards: a card starts at a heading, ends at a blank row
+    let mut goal: Option<usize> = None;
+    let mut cards: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut open = false;
+    for (i, r) in app.home_list.iter().enumerate() {
+        match r {
+            HomeRow::Goal(_) => goal = Some(i),
+            HomeRow::Blank => open = false,
+            HomeRow::Title(t) => {
+                cards.push((t.clone(), Vec::new()));
+                open = true;
+            }
+            HomeRow::Version(..) => {
+                cards.push(("Now".into(), vec![i]));
+                open = true;
+            }
+            _ => {
+                if !open {
+                    cards.push((String::new(), Vec::new()));
+                    open = true;
+                }
+                if let Some(c) = cards.last_mut() {
+                    c.1.push(i);
+                }
+            }
+        }
+    }
+    let cur = app.cur[super::app::index(Section::Home)];
+    let focused = app.focus == Focus::Main && app.modal.is_none() && app.open.is_none();
+    let mut rest = area;
+    if let Some(g) = goal {
+        let r = Rect { height: 3.min(rest.height), ..rest };
+        draw_card(f, app, r, "Goal", &[g], &lines, cur, focused);
+        rest = Rect { y: rest.y + r.height, height: rest.height - r.height, ..rest };
+    }
+    let left_titles = ["Now", "Next steps", "Due soon", "Recent notes", "Lately"];
+    let (left, right): (Vec<_>, Vec<_>) = cards.into_iter().partition(|(t, _)| left_titles.contains(&t.as_str()));
+    if rest.width >= 90 && !right.is_empty() {
+        let c = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(rest);
+        draw_column(f, app, c[0], &left, &lines, cur, focused);
+        draw_column(f, app, c[1], &right, &lines, cur, focused);
+    } else {
+        let all: Vec<(String, Vec<usize>)> = left.into_iter().chain(right).collect();
+        draw_column(f, app, rest, &all, &lines, cur, focused);
+    }
+}
+
+/// Cards one under another, each as tall as its rows; the last one cut to
+/// what is left of the column.
+fn draw_column(
+    f: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    cards: &[(String, Vec<usize>)],
+    lines: &[Line<'static>],
+    cur: usize,
+    focused: bool,
+) {
+    let mut y = area.y;
+    let end = area.y + area.height;
+    for (i, (title, rows)) in cards.iter().enumerate() {
+        if y + 2 >= end {
+            break;
+        }
+        // the last card takes what is left of the column: no empty space below
+        let h = if i + 1 == cards.len() { end - y } else { (rows.len() as u16 + 2).min(end - y) };
+        draw_card(f, app, Rect { y, height: h, ..area }, title, rows, lines, cur, focused);
+        y += h;
+    }
+}
+
+/// A card: its frame lit when the cursor is in it, its rows with the chosen
+/// one lit (›) and the one the mouse is over lit by its letters.
+#[allow(clippy::too_many_arguments)]
+fn draw_card(
+    f: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    title: &str,
+    rows: &[usize],
+    lines: &[Line<'static>],
+    cur: usize,
+    focused: bool,
+) {
+    let here = rows.contains(&cur) && focused;
+    let b = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border(here))
+        .title(if title.is_empty() { Span::raw("") } else { Span::styled(format!(" {title} "), theme::heading()) });
     let inner = b.inner(area);
     f.render_widget(b, area);
-    let lines: Vec<Line<'static>> = app
-        .home_list
-        .iter()
-        .map(|r| match r {
-            HomeRow::Title(t) => Line::from(Span::styled(t.clone(), theme::heading())),
-            HomeRow::Version(name, done, all) => {
-                let mut spans = vec![Span::styled(format!("{name}  "), theme::heading())];
-                spans.extend(progress(*done, *all, 16));
-                spans.push(Span::styled(format!("  {done}/{all} done"), theme::faint()));
-                Line::from(spans)
-            }
-            HomeRow::Line(t) => Line::from(Span::styled(format!("  {t}"), theme::faint())),
-            HomeRow::Blank => Line::from(""),
-            HomeRow::Goal(g) => Line::from(vec![
-                Span::styled("Goal  ", theme::heading()),
-                Span::styled(
-                    if g.is_empty() { "(none yet: Enter writes it)".into() } else { g.clone() },
-                    theme::text(),
-                ),
+    // a handoff in full, its words wrapped over the card
+    if let [row] = rows
+        && let Some(HomeRow::Handoff(h, t)) = app.home_list.get(*row)
+    {
+        let chosen = *row == cur;
+        let text = vec![
+            Line::from(vec![
+                Span::styled(if chosen { mark::BAR } else { " " }, theme::chosen()),
+                Span::styled(format!("{} {h}", mark::HANDOFF), theme::faint()),
             ]),
-            HomeRow::Step(n, t, by) => Line::from(vec![
-                Span::styled(format!("  {} ", mark::TODO), theme::accent()),
-                Span::styled(format!("{n:>3}. "), theme::faint()),
-                Span::styled(t.clone(), theme::text()),
-                Span::styled(if by.is_empty() { String::new() } else { format!("   {by}") }, theme::warn()),
-            ]),
-            HomeRow::Due(rel, d, left) => Line::from(vec![
-                Span::styled(format!("  {} ", mark::NOTE), theme::faint()),
-                Span::styled(rel.clone(), theme::text()),
-                Span::styled(
-                    format!("   due {d} ({})", crate::project::items::when(*left)),
-                    if *left < 0 { theme::bad() } else { theme::warn() },
-                ),
-            ]),
-            HomeRow::Recent(rel, title) => Line::from(vec![
-                Span::styled(format!("  {} ", mark::NOTE), theme::accent()),
-                Span::styled(title.clone(), theme::text()),
-                Span::styled(format!("   {}", rel.rsplit_once('/').map(|(f, _)| f).unwrap_or("")), theme::faint()),
-            ]),
-            HomeRow::Agent(who, doing) => Line::from(vec![
-                Span::styled(format!("  {} ", mark::AGENTS), theme::ok()),
-                Span::styled(format!("{who}  "), theme::text().add_modifier(Modifier::BOLD)),
-                Span::styled(doing.clone(), theme::dim()),
-            ]),
-            HomeRow::Sync(t, bad) => Line::from(vec![
-                Span::styled(format!("  {} ", mark::SYNC), theme::accent()),
-                Span::styled(t.clone(), if *bad { theme::bad() } else { theme::dim() }),
-            ]),
-            HomeRow::Handoff(h, t) => Line::from(vec![
-                Span::styled(format!("  {} ", mark::HANDOFF), theme::faint()),
-                Span::styled(format!("{h}  "), theme::dim()),
-                Span::styled(crate::output::one_line(t, 160), theme::text()),
-            ]),
-            HomeRow::Projects => Line::from(vec![
-                Span::styled(format!("  {} ", mark::PROJECTS), theme::accent()),
-                Span::styled("Choose a project", theme::text().add_modifier(Modifier::BOLD)),
-            ]),
-        })
-        .collect();
-    draw_list(f, app, inner, Section::Home, lines, "");
+            Line::from(Span::styled(format!(" {}", crate::output::flat(t, 2000)), theme::text())),
+        ];
+        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
+        app.hits.push((inner, Hit::Row(*row)));
+        return;
+    }
+    // more rows than room: the last line says how many are not shown
+    let room = inner.height as usize;
+    let cut = rows.len() > room && room > 0;
+    if cut {
+        let r = Rect { y: inner.y + inner.height - 1, height: 1, ..inner };
+        let left = rows.len() - (room - 1);
+        f.render_widget(Paragraph::new(Span::styled(format!("   … and {left} more"), theme::faint())), r);
+    }
+    for (k, &row) in rows.iter().enumerate() {
+        if k >= if cut { room - 1 } else { room } {
+            break;
+        }
+        let r = Rect { y: inner.y + k as u16, height: 1, ..inner };
+        let hovered = app.hover.is_some_and(|(hx, hy)| hy == r.y && hx >= r.x && hx < r.x + r.width);
+        let chosen = row == cur && app.home_list.get(row).is_some_and(HomeRow::acts);
+        let mut spans = vec![Span::styled(if chosen { mark::BAR } else { " " }, theme::chosen())];
+        spans.extend(lines[row].spans.clone());
+        let mut line = cut_line(Line::from(spans), r.width as usize);
+        if chosen {
+            let st = if focused { theme::chosen() } else { theme::chosen_idle() };
+            line = Line::from(line.spans.into_iter().map(|sp| sp.style(st)).collect::<Vec<_>>());
+        } else if hovered && app.home_list.get(row).is_some_and(HomeRow::acts) {
+            line = Line::from(line.spans.into_iter().map(|sp| sp.style(theme::hovered())).collect::<Vec<_>>());
+        }
+        f.render_widget(Paragraph::new(line), r);
+        app.hits.push((r, Hit::Row(row)));
+    }
 }
 
 fn draw_projects(f: &mut Frame, app: &mut App, area: Rect) {

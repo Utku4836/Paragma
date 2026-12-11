@@ -58,8 +58,9 @@ impl App {
         if open.is_empty() {
             out.push(HomeRow::Line("Nothing open. a in Plan adds a step.".into()));
         }
-        let more = total.saturating_sub(open.len().min(5));
-        for (n, s) in open.into_iter().take(5) {
+        // as many as the board has room for: the card cuts what it cannot show
+        let more = total.saturating_sub(open.len().min(12));
+        for (n, s) in open.into_iter().take(12) {
             let by = claims.get(&n).map(|w| format!("taken by {w}")).unwrap_or_default();
             out.push(HomeRow::Step(n, s.text, by));
         }
@@ -77,7 +78,7 @@ impl App {
         }
         out.push(HomeRow::Blank);
         out.push(HomeRow::Title("Recent notes".into()));
-        let recent: Vec<&String> = self.recent.iter().filter(|r| p.dir.join(r).is_file()).take(6).collect();
+        let recent: Vec<&String> = self.recent.iter().filter(|r| p.dir.join(r).is_file()).take(10).collect();
         if recent.is_empty() {
             out.push(HomeRow::Line("The notes you open are kept here.".into()));
         }
@@ -87,6 +88,14 @@ impl App {
                 .and_then(|t| crate::note::Note::parse(&t).props.text("title").map(str::to_string))
                 .unwrap_or_else(|| r.trim_end_matches(".md").rsplit('/').next().unwrap_or(r).to_string());
             out.push(HomeRow::Recent(r.clone(), title));
+        }
+        // what was done lately, the newest first: as much as the board shows (the left column, read before the right)
+        if !self.activity.is_empty() {
+            out.push(HomeRow::Blank);
+            out.push(HomeRow::Title("Lately".into()));
+            for a in self.activity.iter().filter(|a| a.what != "opened the project").take(30) {
+                out.push(HomeRow::Lately(a.at, a.who.clone(), a.what.clone()));
+            }
         }
         out.push(HomeRow::Blank);
         out.push(HomeRow::Title("Agents".into()));
@@ -153,6 +162,7 @@ impl App {
             Some(HomeRow::Agent(..)) => self.go(Section::Agents),
             Some(HomeRow::Sync(..)) => self.go(Section::Sync),
             Some(HomeRow::Handoff(..)) => self.go(Section::Plan),
+            Some(HomeRow::Lately(..)) => self.go(Section::Activity),
             Some(HomeRow::Projects) => self.go(Section::Projects),
             _ => {}
         }

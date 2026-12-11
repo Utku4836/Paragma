@@ -51,7 +51,9 @@ pub fn run(home: crate::project::Home, project: Option<crate::project::Project>)
         hook(info);
     }));
     // the colours for the terminal's background (config.toml's theme)
-    theme::set_light(theme::light_background(&crate::decide::settings::Settings::load(&home).theme));
+    let settings = crate::decide::settings::Settings::load(&home);
+    theme::set_light(theme::light_background(&settings.theme));
+    theme::set_icons(&settings.icons);
     enter()?;
     let backend = ratatui::backend::CrosstermBackend::new(stdout());
     let mut term = ratatui::Terminal::new(backend)?;

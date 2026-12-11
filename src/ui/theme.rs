@@ -84,6 +84,64 @@ const LIGHT: Palette = Palette {
 };
 
 static ON_LIGHT: AtomicBool = AtomicBool::new(false);
+static NERD: AtomicBool = AtomicBool::new(false);
+
+/// The sections' icons from a Nerd Font (Font Awesome and Octicons, in
+/// every Nerd Font): house, folders, note, checklist, paperclip, robot,
+/// history, cloud, gear.
+const NERD_ICONS: [&str; 9] =
+    ["\u{f015}", "\u{f07c}", "\u{f15c}", "\u{f0ae}", "\u{f0c6}", "\u{f477}", "\u{f1da}", "\u{f0c2}", "\u{f013}"];
+/// The same in shapes every font has.
+const PLAIN_ICONS: [&str; 9] = ["⌂", "◇", "▤", "✓", "□", "◉", "≡", "⇄", "✧"];
+
+/// A section's icon, by its index in SECTIONS.
+pub fn icon(i: usize) -> &'static str {
+    if NERD.load(Ordering::Relaxed) { NERD_ICONS[i.min(8)] } else { PLAIN_ICONS[i.min(8)] }
+}
+
+/// Nerd Font icons, or the plain ones: config.toml's icons (nerd, plain),
+/// else nerd when a Nerd Font is installed on this computer (the terminal
+/// then shows them once its font is that one).
+pub fn set_icons(setting: &str) {
+    let nerd = match setting {
+        "nerd" => true,
+        "plain" => false,
+        _ => nerd_font_installed(),
+    };
+    NERD.store(nerd, Ordering::Relaxed);
+}
+
+/// Whether a Nerd Font is in this computer's font folders.
+fn nerd_font_installed() -> bool {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(w) = std::env::var_os("WINDIR") {
+        dirs.push(std::path::PathBuf::from(w).join("Fonts"));
+    }
+    if let Some(l) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(std::path::PathBuf::from(l).join("Microsoft").join("Windows").join("Fonts"));
+    }
+    if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let h = std::path::PathBuf::from(h);
+        dirs.extend([h.join("Library/Fonts"), h.join(".local/share/fonts"), h.join(".fonts")]);
+    }
+    dirs.extend(["/Library/Fonts", "/usr/share/fonts", "/usr/local/share/fonts"].map(std::path::PathBuf::from));
+    let nerd = |name: &str| {
+        let n = name.to_lowercase();
+        n.contains("nerd") || n.contains("nerdfont") || n.ends_with("nf.ttf") || n.contains("nf-")
+    };
+    dirs.iter().any(|d| {
+        std::fs::read_dir(d).is_ok_and(|rd| {
+            rd.flatten().any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                // fonts in folders of their own (Linux): one level down
+                nerd(&name)
+                    || (e.path().is_dir()
+                        && std::fs::read_dir(e.path())
+                            .is_ok_and(|r| r.flatten().any(|f| nerd(&f.file_name().to_string_lossy()))))
+            })
+        })
+    })
+}
 
 thread_local! {
     /// The section shown: its colour for the headings drawn now.
@@ -134,8 +192,6 @@ pub fn hover_bg() -> Color {
 
 /// The marks of the sections and of what is in them.
 pub mod mark {
-    /// A section's mark in the sidebar: a dot in its own colour.
-    pub const DOT: &str = "●";
     pub const HOME: &str = "⌂";
     pub const PROJECTS: &str = "◆";
     pub const NOTES: &str = "■";
