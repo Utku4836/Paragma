@@ -87,9 +87,11 @@ pub fn in_order(steps: &[Step]) -> Vec<(usize, &Step)> {
     open
 }
 
-/// The newest version a done step names: the work has reached it.
+/// The version the work is at: the one the last step done names (steps
+/// are added in order; an old plan's other numbering, a "2.8" done long
+/// ago, does not count over it).
 pub fn latest_done(steps: &[Step]) -> Option<Vec<u32>> {
-    steps.iter().filter(|s| s.done).filter_map(|s| version(&s.text)).max()
+    steps.iter().rev().filter(|s| s.done).find_map(|s| version(&s.text))
 }
 
 /// A question that waits on the user: `- [ ] question`, answered
