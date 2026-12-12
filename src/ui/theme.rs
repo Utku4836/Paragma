@@ -101,46 +101,49 @@ pub fn icon(i: usize) -> &'static str {
 }
 
 /// Nerd Font icons, or the plain ones: config.toml's icons (nerd, plain),
-/// else nerd when a Nerd Font is installed on this computer (the terminal
-/// then shows them once its font is that one).
+/// else nerd only where the terminal is known to show them. A Nerd Font
+/// installed but not the terminal's own shows as question marks.
 pub fn set_icons(setting: &str) {
     let nerd = match setting {
         "nerd" => true,
         "plain" => false,
-        _ => nerd_font_installed(),
+        _ => terminal_has_nerd_font(),
     };
     NERD.store(nerd, Ordering::Relaxed);
 }
 
-/// Whether a Nerd Font is in this computer's font folders.
-fn nerd_font_installed() -> bool {
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(w) = std::env::var_os("WINDIR") {
-        dirs.push(std::path::PathBuf::from(w).join("Fonts"));
+/// Whether this terminal shows a Nerd Font's icons: WezTerm, Ghostty and
+/// kitty draw them whatever the font; Windows Terminal when its settings
+/// name a Nerd Font.
+fn terminal_has_nerd_font() -> bool {
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    if ["WezTerm", "ghostty"].contains(&var("TERM_PROGRAM").as_str()) || var("TERM") == "xterm-kitty" {
+        return true;
     }
-    if let Some(l) = std::env::var_os("LOCALAPPDATA") {
-        dirs.push(std::path::PathBuf::from(l).join("Microsoft").join("Windows").join("Fonts"));
+    if var("WT_SESSION").is_empty() {
+        return false;
     }
-    if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let h = std::path::PathBuf::from(h);
-        dirs.extend([h.join("Library/Fonts"), h.join(".local/share/fonts"), h.join(".fonts")]);
-    }
-    dirs.extend(["/Library/Fonts", "/usr/share/fonts", "/usr/local/share/fonts"].map(std::path::PathBuf::from));
-    let nerd = |name: &str| {
-        let n = name.to_lowercase();
-        n.contains("nerd") || n.contains("nerdfont") || n.ends_with("nf.ttf") || n.contains("nf-")
-    };
-    dirs.iter().any(|d| {
-        std::fs::read_dir(d).is_ok_and(|rd| {
-            rd.flatten().any(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                // fonts in folders of their own (Linux): one level down
-                nerd(&name)
-                    || (e.path().is_dir()
-                        && std::fs::read_dir(e.path())
-                            .is_ok_and(|r| r.flatten().any(|f| nerd(&f.file_name().to_string_lossy()))))
-            })
-        })
+    let local = std::path::PathBuf::from(var("LOCALAPPDATA"));
+    [
+        "Packages/Microsoft.WindowsTerminal_8wekyb3d8bbwe/LocalState/settings.json",
+        "Packages/Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe/LocalState/settings.json",
+        "Microsoft/Windows Terminal/settings.json",
+    ]
+    .iter()
+    .any(|f| std::fs::read_to_string(local.join(f)).is_ok_and(|text| names_nerd_font(&text)))
+}
+
+/// Whether Windows Terminal's settings name a Nerd Font as a font: its
+/// name says Nerd Font, or ends in NF, NFM or NFP.
+pub(super) fn names_nerd_font(settings: &str) -> bool {
+    settings.lines().any(|l| {
+        let Some((key, value)) = l.trim().split_once(':') else { return false };
+        if !["\"face\"", "\"fontFace\""].contains(&key.trim()) {
+            return false;
+        }
+        value
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| ["nerd", "nf", "nfm", "nfp"].contains(&w.to_lowercase().as_str()))
     })
 }
 

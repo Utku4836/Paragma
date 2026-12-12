@@ -437,7 +437,7 @@ impl Settings {
         t.push_str(&line(
             "icons",
             format!("\"{}\"", self.icons),
-            "auto (a Nerd Font installed) | nerd | plain: the pg screen's icons",
+            "auto (nerd where the terminal is known to show them) | nerd | plain: the pg screen's icons",
         ));
         t.push_str(&line(
             "notes_split",
