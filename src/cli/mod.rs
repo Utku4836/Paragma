@@ -322,6 +322,12 @@ fn dispatch(cli: Cli) -> Result<()> {
         Cli::command().print_help()?;
         return Ok(());
     };
+    // Like --help, the setup guide must work before pg can write to its home.
+    if let Command::Setup(a) = &command
+        && setup::show_guide(a)?
+    {
+        return Ok(());
+    }
     let cli = Parsed { project: cli.project, budget: cli.budget, command };
     let home = Home::locate();
     crate::upgrade::run(&home);

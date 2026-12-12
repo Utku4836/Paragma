@@ -20,6 +20,8 @@
 
 ## Install
 
+An agent can [set up Paragma for you](INSTALL.md). With no terminal, `pg setup` prints a guide and lists the apps it finds. In a terminal, use `pg setup guide` for the same text or `pg setup` for the interactive screen.
+
 ```bash
 npm install -g paragma
 pg setup
@@ -126,6 +128,8 @@ pg setup
 | OpenCode | `~/.config/opencode/AGENTS.md` | `AGENTS.md` |
 
 In scripts: `pg setup codex --global`, `pg setup claude --dir .`, `pg setup all --global`, `pg setup --list`, `pg setup --update`.
+
+For commands on one topic, run `pg setup hooks` (also `pg setup hook`), `pg setup mcp`, `pg setup autonomy`, `pg setup sync` or `pg setup import`. These only print help. For example, `pg setup mcp` shows the choices and `pg setup codex --mcp` adds the server to Codex.
 
 **MCP.** Apps that start MCP servers can run Paragma as one: the app gets the project's brief when a conversation starts and pg's commands as tools, which helps most in apps without a shell or hooks. In `pg setup` choose **MCP** and an app (Claude Code, Claude Desktop, Codex, Antigravity, Cursor; for every conversation), or `pg setup all --mcp`; `--no-mcp` takes it out. Where Paragma's hooks already give the brief, the server does not repeat it. Every tool takes a `project` and a `budget`; `pg_batch` runs several calls in one, and tool calls the app sends together run side by side.
 

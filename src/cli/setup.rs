@@ -5,10 +5,12 @@
 //!
 //! With hooks (Claude Code and Codex), the agent also runs Paragma by
 //! itself: the brief when a conversation starts, the known fix when a test
-//! fails, a reminder to hand off (see cli/hook.rs, agents/hooks.rs).
+//! fails, a handoff in the background (see cli/hook.rs, agents/hooks.rs).
 //!
 //! ```text
 //! pg setup                          a screen to choose on, in a terminal
+//! pg setup guide                    the setup steps, also shown without a terminal
+//! pg setup mcp                      just the MCP commands
 //! pg setup codex --global           every Codex conversation
 //! pg setup claude --dir .           Claude Code conversations in this folder
 //! pg setup claude --global --hooks  and Paragma's hooks
@@ -28,11 +30,21 @@ use anyhow::Result;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
+mod guide;
+
 #[derive(clap::Args)]
 pub struct Args {
-    /// claude, codex, antigravity, opencode, or all (the ones found)
+    /// Agent: claude, codex, antigravity, opencode, or all (the ones found).
+    /// For help only: guide, hooks, mcp, autonomy, sync or import
+    #[arg(value_name = "AGENT_OR_TOPIC")]
     agent: Option<String>,
 
+    #[command(flatten)]
+    options: Options,
+}
+
+#[derive(clap::Args, Default, PartialEq)]
+struct Options {
     /// Every conversation of the agent (its global instructions file)
     #[arg(long, conflicts_with = "dir")]
     global: bool,
@@ -118,7 +130,29 @@ pub struct Args {
     yes: bool,
 }
 
+pub(super) fn show_guide(a: &Args) -> Result<bool> {
+    let plain = a.options == Options::default();
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let topic = match a.agent.as_deref() {
+        None if plain && !terminal => "guide",
+        Some(id) => id,
+        _ => return Ok(false),
+    };
+    let Some(text) = guide::topic(topic) else {
+        return Ok(false);
+    };
+    if !plain {
+        return Err(fail(USAGE, format!("pg setup {topic} only shows help. Run it without setup options.")));
+    }
+    println!("{text}");
+    if topic == "guide" {
+        list(&Style::new());
+    }
+    Ok(true)
+}
+
 pub fn run(cx: &Context, a: Args) -> Result<()> {
+    let Args { agent, options: a } = a;
     if a.autonomy.is_some()
         || a.autonomy_key.is_some()
         || a.provider.is_some()
@@ -158,11 +192,14 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         update(cx, &style);
         return Ok(());
     }
-    let Some(id) = &a.agent else {
-        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && screen::run(cx, &style)? {
+    let Some(id) = &agent else {
+        if a != Options::default() {
+            return Err(fail(USAGE, "choose an agent first (pg setup guide)"));
+        }
+        if screen::run(cx, &style)? {
             return Ok(());
         }
-        println!("pg setup chooses on a screen in a terminal; in a script: pg setup <agent> --global | --dir <folder>");
+        println!("{}", guide::OVERVIEW);
         list(&style);
         return Ok(());
     };
@@ -173,10 +210,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         agents::known().into_iter().filter(|x| x.installed).collect()
     } else {
         let names: Vec<&str> = agents::known().iter().map(|x| x.id).collect();
-        vec![
-            agents::find(id)
-                .ok_or_else(|| fail(USAGE, format!("unknown agent {id:?} (agents: {}, all)", names.join(", "))))?,
-        ]
+        vec![agents::find(id).ok_or_else(|| {
+            fail(USAGE, format!("unknown agent {id:?} (agents: {}, all). See pg setup guide", names.join(", ")))
+        })?]
     };
     let folder = match (&a.dir, a.global) {
         (Some(d), false) => Some(std::path::absolute(d)?),
