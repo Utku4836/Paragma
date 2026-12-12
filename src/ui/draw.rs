@@ -66,6 +66,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_footer(f, app, footer);
     // the panes' edges: found before the rows under them
     let edges = app.split_edges.clone();
+    // lit under the mouse and while dragged: it can be taken hold of
+    for (which, r) in &edges {
+        let held = app.resizing.is_some_and(|(w, _)| w == *which);
+        let under = app.modal.is_none() && app.hover.is_some_and(|(x, y)| r.contains((x, y).into()));
+        if held || under {
+            f.buffer_mut().set_style(*r, theme::accent());
+        }
+    }
     app.hits.extend(edges.into_iter().map(|(w, r)| (r, Hit::Split(w))));
     if app.modal.is_some() {
         draw_modal(f, app, area);
