@@ -89,7 +89,7 @@ pub enum Did {
         what: String,
         about: String,
     },
-    /// Asked once to hand off (the Stop hook).
+    /// Asked once to hand off (the Stop hook, before 0.8; kept in old logs).
     AskedFinish,
     /// Took a step of the plan: the others see it taken.
     Take {

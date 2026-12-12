@@ -329,29 +329,28 @@ impl State {
             .flatten()
     }
 
-    /// The notes kept for after this conversation's edit (hook.rs), taken:
-    /// (the files, the note ids); None when nothing waits.
+    /// The notes kept for after this conversation's edits (hook.rs), taken:
+    /// (the files, the note ids); None when nothing waits. All that wait:
+    /// several edits may be made side by side.
     pub fn take_after_edit(&self) -> Result<Option<(String, Vec<String>)>> {
-        let row: Option<(i64, String, String)> = self
-            .db
-            .query_row(
-                "SELECT rowid, target, detail FROM events WHERE conversation = ?1 AND action = 'after-edit' ORDER BY rowid DESC LIMIT 1",
-                [conversation::key()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .ok();
-        let Some((rowid, files, ids)) = row else { return Ok(None) };
-        // shown once: said by a later event, the log is only appended to
-        let shown: bool = self.db.query_row(
-            "SELECT COUNT(*) > 0 FROM events WHERE conversation = ?1 AND action = 'after-edit-shown' AND target = ?2",
-            params![conversation::key(), rowid.to_string()],
-            |r| r.get(0),
+        let mut st = self.db.prepare(
+            "SELECT rowid, target, detail FROM events e WHERE conversation = ?1 AND action = 'after-edit' AND NOT EXISTS \
+             (SELECT 1 FROM events s WHERE s.conversation = ?1 AND s.action = 'after-edit-shown' AND s.target = CAST(e.rowid AS TEXT)) \
+             ORDER BY rowid",
         )?;
-        if shown {
-            return Ok(None);
+        let rows: Vec<(i64, String, String)> = st
+            .query_map([conversation::key()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let (mut files, mut ids) = (Vec::new(), Vec::new());
+        for (rowid, f, i) in rows {
+            // shown once: said by a later event, the log is only appended to
+            self.record(journal::Did::AfterEditShown { of: rowid })?;
+            if !files.contains(&f) {
+                files.push(f);
+            }
+            ids.extend(i.split_whitespace().map(str::to_string));
         }
-        self.record(journal::Did::AfterEditShown { of: rowid })?;
-        Ok(Some((files, ids.split_whitespace().map(str::to_string).collect())))
+        Ok((!ids.is_empty()).then(|| (files.join(" "), ids)))
     }
 
     /// When the last `pg finish` of any conversation was.

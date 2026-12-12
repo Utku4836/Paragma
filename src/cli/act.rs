@@ -8,7 +8,7 @@
 //!
 //! And what it says without writing: at `pg finish` without `--done`, the
 //! steps this conversation took and left open (named in its handoff as
-//! worked on, not closed: "half done" is not done); before an edit, that
+//! worked on, not closed: "half done" is not done); after an edit, that
 //! another conversation still at work changed the same file.
 //!
 //! Never: deleting or moving a note the user or an agent wrote, changing
@@ -350,7 +350,7 @@ pub fn taken_open(project: &Project, state: &State, since: i64) -> Result<Vec<(u
 
 /// Another conversation, still at work, changed one of these files (paths
 /// as the hooks keep them): a key for each (said once) and who and when, to
-/// say before an edit there.
+/// say after an edit there.
 pub fn others_editing(state: &State, files: &[String]) -> Result<Vec<(String, String)>> {
     let me = crate::state::conversation::key();
     let since = now() - QUIET;

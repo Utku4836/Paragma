@@ -277,6 +277,10 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
         println!("{}", h.text);
     }
     state.say(&hints.iter().map(|h| h.key.clone()).collect::<Vec<_>>())?;
+    // one upkeep task that needs writing, for an agent that has room
+    if let Some(l) = crate::decide::upkeep_task(project, &state) {
+        println!("{l}");
+    }
     super::sleep::start(cx, project);
     Ok(())
 }

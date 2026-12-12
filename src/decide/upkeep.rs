@@ -14,7 +14,7 @@
 //! - a skill another skill already holds: archived;
 //! - a [[link]] to a note that was moved: pointed to its new place;
 //! - with the agent: notes that say nearly the same but neither holds the
-//!   other need writing; the agent gets one such task at a turn's end, and
+//!   other need writing; the agent gets one such task at `pg finish`, and
 //!   pg checks the result.
 
 use super::gate::Proposal;
@@ -463,7 +463,7 @@ pub const LOST: &str = "decide:lost";
 /// holding the other ({"ids", "given", "rel"...}).
 pub const TASK: &str = "decide:task";
 
-/// The task given to an agent at a turn's end, once (cli/hook.rs): a line.
+/// The task given to an agent at `pg finish`, once (cli/finish.rs): a line.
 pub fn task_line(state: &crate::state::State) -> Option<String> {
     let mut v: serde_json::Value = serde_json::from_str(&state.get(TASK)?).ok()?;
     if v["given"].as_i64().unwrap_or(0) > 0 {

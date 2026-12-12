@@ -7,21 +7,24 @@
 //!
 //! ```text
 //! SessionStart            the brief of the project linked to the folder
-//! PreToolUse, an edit     the rules, decisions and notes binding the code it
-//!                         touches: the edit waits once until they are read
+//! PreToolUse, an edit     nothing: finds the rules, decisions and notes about
+//!                         the code it touches, for after it
 //! PostToolUse, a command  a failing test or build: the fix memory has for it
-//! PostToolUse, an edit    the other notes about that code (past errors of the
-//!                         file), and remembers the files changed
+//! PostToolUse, an edit    those rules and notes, another conversation at work
+//!                         in the file, callers left as they were; and
+//!                         remembers the files changed
 //! UserPromptSubmit        what this conversation's work calls for: a plan
 //!                         recorded, a handoff kept (from what it did, never
 //!                         from the words of the message); with the autonomous
 //!                         mode, the notes the message needs and what pg asks
 //!                         about this conversation's work
-//! Stop                    work done but no handoff: asks once for pg finish;
-//!                         pg's questions about this work, once; the turn is
-//!                         heard by the autonomous mode at once
+//! Stop                    nothing: the turn is heard by the autonomous mode
 //! PreCompact (Claude)     a handoff from what the conversation did so far
 //! ```
+//!
+//! Hooks work in the background: none denies an edit, and none speaks once
+//! the agent has stopped (an app shows that as a message of the user's, and
+//! the agent answers it).
 //!
 //! The same hooks serve with the autonomous mode off and on: off, its parts
 //! say nothing. Each hook's time is kept (pg doctor, pg setup --autonomy
@@ -76,7 +79,7 @@ impl Agent {
 const EXPLAINED: usize = 3;
 /// A known fix shown to a conversation is not shown again for this long.
 const SHOWN_AGAIN: i64 = 30 * 60;
-/// Most notes shown before an edit.
+/// Most notes shown after an edit.
 const JUST_IN_TIME: usize = 5;
 /// Most bytes of `hook.log` kept.
 const LOG_SIZE: u64 = 200_000;
@@ -129,10 +132,12 @@ pub fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
     }
     let text = match name {
         "SessionStart" => Some(session_start(&cx, project, event["source"].as_str().unwrap_or(""))?),
-        "PreToolUse" => before_edit(&cx, project, &event)?,
+        "PreToolUse" => {
+            before_edit(&cx, project, &event)?;
+            None
+        }
         "UserPromptSubmit" => user_said(&cx, project, event["prompt"].as_str().unwrap_or(""), started)?,
         "PostToolUse" | "PostToolUseFailure" => after_tool(&cx, project, &event)?,
-        "Stop" if event["stop_hook_active"].as_bool() != Some(true) => stop(project)?,
         "PreCompact" => before_compact(project)?,
         _ => None,
     };
@@ -146,7 +151,7 @@ pub fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
     }
     // how the hooks of this agent fare: pg doctor and the status say it
     crate::decide::hook_seen(project, agent.id(), name, started.elapsed().as_millis() as u64);
-    Ok(text.map(|t| reply(agent, name, &t)))
+    Ok(text.map(|t| reply(name, &t)))
 }
 
 /// Before Claude Code compacts the conversation: a handoff from what it did
@@ -160,20 +165,8 @@ fn before_compact(project: &crate::project::Project) -> Result<Option<String>> {
 }
 
 /// The JSON that puts `text` in front of the agent.
-fn reply(agent: Agent, event: &str, text: &str) -> String {
-    let v = match (event, agent) {
-        // Codex goes on after Stop only for a block with a reason
-        ("Stop", Agent::Codex) => json!({ "decision": "block", "reason": text }),
-        // context given before a tool reaches the model only with the tool's
-        // result, after the edit: the edit waits until the memory is read
-        ("PreToolUse", _) => json!({ "hookSpecificOutput": {
-            "hookEventName": event,
-            "permissionDecision": "deny",
-            "permissionDecisionReason": text,
-        } }),
-        _ => json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": text } }),
-    };
-    v.to_string()
+fn reply(event: &str, text: &str) -> String {
+    json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": text } }).to_string()
 }
 
 fn session_start(cx: &Context, project: &crate::project::Project, source: &str) -> Result<String> {
@@ -189,15 +182,13 @@ fn session_start(cx: &Context, project: &crate::project::Project, source: &str) 
 /// file, the functions and types around the changed lines), each once a
 /// conversation. Only what names that code: nothing found by likeness.
 ///
-/// The edit waits (once: everything found counts as shown) only for what
-/// binds it: a rule or decision on that code, or a note naming the
-/// function it changes. Notes that only name the file (past errors there)
-/// come after the edit instead, with no turn lost.
-fn before_edit(cx: &Context, project: &crate::project::Project, event: &Value) -> Result<Option<String>> {
+/// Found here, while the code is as it was, and kept for `after_edit`: the
+/// edit itself is never held up.
+fn before_edit(cx: &Context, project: &crate::project::Project, event: &Value) -> Result<()> {
     let cwd = cx.cwd.clone();
     let targets = edit_targets(event["tool_name"].as_str().unwrap_or(""), &event["tool_input"], &cwd);
     if targets.is_empty() {
-        return Ok(None);
+        return Ok(());
     }
     let folders = Links::load(&cx.home).folders_of(&project.name);
     let index = Index::open(project)?;
@@ -205,22 +196,6 @@ fn before_edit(cx: &Context, project: &crate::project::Project, event: &Value) -
     let state = State::open(project)?;
     // since this conversation started, or was compacted and lost what it saw
     let since = state.my_last("open").unwrap_or(0);
-    // another conversation still at work changed the same file: said once
-    let mut conflicts = Vec::new();
-    let paths: Vec<String> = targets.iter().map(|t| t.file.to_string_lossy().into_owned()).collect();
-    for (key, line) in super::act::others_editing(&state, &paths)? {
-        if !state.shown_to_me(&key, 0)? {
-            state.shown(std::slice::from_ref(&key))?;
-            conflicts.push(line);
-        }
-    }
-    let conflict = (!conflicts.is_empty()).then(|| {
-        format!(
-            "Not a refusal: Paragma: {}. Check with it first (pg write --tell \"...\" reaches it; pg steps shows the step it took), \
-             so neither undoes the other's change. If the edit still fits, make it again unchanged.",
-            conflicts.join("; ")
-        )
-    });
     let mut found: Vec<(&Linked, bool)> = Vec::new();
     for t in &targets {
         let Some(rel) = relative(&folders, &t.file) else { continue };
@@ -238,28 +213,19 @@ fn before_edit(cx: &Context, project: &crate::project::Project, event: &Value) -
         }
     }
     if found.is_empty() {
-        return Ok(conflict);
+        return Ok(());
     }
-    let binds = |(l, by_symbol): &(&Linked, bool)| matches!(l.kind, Kind::Rule | Kind::Decision) || *by_symbol;
     let files: Vec<String> = targets.iter().filter_map(|t| relative(&folders, &t.file).map(|r| r.1)).collect();
-    // everything found counts as shown: the next edit here goes through
-    let ids: Vec<String> = found.iter().map(|f| f.0.id.clone()).collect();
-    state.shown(&ids)?;
-    if !found.iter().any(binds) {
-        // only the file's past errors and notes: after the edit, no turn lost
-        state.record(Did::AfterEdit { files: files.join(" "), ids: ids.clone() })?;
-        return Ok(conflict);
-    }
-    let mut text = format!(
-        "Not a refusal: Paragma holds memory about the code this edit touches ({}), shown once before the first edit there:\n{}\nIf the edit still fits, make it again unchanged; otherwise change it to fit.",
-        files.join(", "),
-        listing(project, &index, found)?.join("\n")
-    );
-    if let Some(c) = conflict {
-        text.push_str(&format!("\nAlso: {}", c.trim_start_matches("Not a refusal: Paragma: ")));
-    }
-    Ok(Some(text))
+    state.shown(&found.iter().map(|f| f.0.id.clone()).collect::<Vec<_>>())?;
+    // what names the changed function is marked: it goes before what only
+    // names the file
+    let ids =
+        found.iter().map(|(l, by_symbol)| format!("{}{}", l.id, if *by_symbol { BY_SYMBOL } else { "" })).collect();
+    state.record(Did::AfterEdit { files: files.join(" "), ids })
 }
+
+/// After an id kept for after an edit: the note names the function changed.
+const BY_SYMBOL: &str = "*";
 
 /// The notes found, most binding first (rules, decisions, what names the
 /// changed function, then the newest), notes saying the same in one line,
@@ -307,20 +273,43 @@ fn listing(project: &crate::project::Project, index: &Index, mut found: Vec<(&Li
     Ok(out)
 }
 
-/// After an edit: the notes found before it that did not bind it (the
-/// file's past errors), now that it is made.
+/// After an edit: the rules and notes found before it, now that it is made.
 fn after_edit(project: &crate::project::Project, state: &State) -> Result<Option<String>> {
     let Some((files, ids)) = state.take_after_edit()? else { return Ok(None) };
     let index = Index::open(project)?;
     let notes = CodeNotes::load(&index)?;
-    let found: Vec<(&Linked, bool)> = notes.linked().filter(|l| ids.contains(&l.id)).map(|l| (l, false)).collect();
+    let found: Vec<(&Linked, bool)> = notes
+        .linked()
+        .filter_map(|l| {
+            let kept = ids.iter().find(|id| id.trim_end_matches(BY_SYMBOL) == l.id)?;
+            Some((l, kept.ends_with(BY_SYMBOL)))
+        })
+        .collect();
     if found.is_empty() {
         return Ok(None);
     }
     Ok(Some(format!(
-        "Paragma: memory about the code just changed ({files}), in case it bears on the change:\n{}",
+        "Paragma: memory about the code just changed ({files}); where the change does not fit it, put the change right:\n{}",
         listing(project, &index, found)?.join("\n")
     )))
+}
+
+/// Another conversation still at work changed one of these files: said once.
+fn others_there(state: &State, files: &[String]) -> Result<Option<String>> {
+    let mut said = Vec::new();
+    for (key, line) in super::act::others_editing(state, files)? {
+        if !state.shown_to_me(&key, 0)? {
+            state.shown(std::slice::from_ref(&key))?;
+            said.push(line);
+        }
+    }
+    Ok((!said.is_empty()).then(|| {
+        format!(
+            "Paragma: {}. See that neither undoes the other's change (pg write --tell \"...\" reaches it; pg steps \
+             shows the step it took).",
+            said.join("; ")
+        )
+    }))
 }
 
 /// One line about a linked note: an error with its fix, the others with
@@ -533,12 +522,15 @@ fn after_tool(cx: &Context, project: &crate::project::Project, event: &Value) ->
     if !edited.is_empty() {
         let state = State::open(project)?;
         let linked = crate::state::links::Links::load(&cx.home).folders_of(&project.name);
+        let mut here = Vec::new();
         for f in &edited {
             // as the code folder has it ("payments/refund.go"), not where it is on this disk
             let file = relative(&linked, &cx.cwd.join(f)).map(|(_, p)| p).unwrap_or_else(|| f.to_string());
-            state.record(Did::Edit { file })?;
+            state.record(Did::Edit { file: file.clone() })?;
+            here.push(file);
         }
-        let mut text = after_edit(project, &state)?;
+        let mut text: Vec<String> = after_edit(project, &state)?.into_iter().collect();
+        text.extend(others_there(&state, &here)?);
         // the edit changed a function's shape and left its callers as they were
         if let Some(code) = crate::code::notes::open(&cx.home, project)? {
             let folders = crate::state::links::Links::load(&cx.home).folders_of(&project.name);
@@ -546,14 +538,10 @@ fn after_tool(cx: &Context, project: &crate::project::Project, event: &Value) ->
                 edited.iter().filter_map(|f| relative(&folders, &cx.cwd.join(f))).collect();
             let left = super::ripple::warnings(project, &code, Some(&files), false);
             if !left.is_empty() {
-                let said = format!("Paragma: this change leaves code that calls it as it was:\n{}", left.join("\n"));
-                text = Some(match text {
-                    Some(t) => format!("{t}\n{said}"),
-                    None => said,
-                });
+                text.push(format!("Paragma: this change leaves code that calls it as it was:\n{}", left.join("\n")));
             }
         }
-        return Ok(text);
+        return Ok((!text.is_empty()).then(|| text.join("\n")));
     }
     // a document read that is not kept with the notes: remembered (one
     // read again and again is worth keeping, kernel/watch.rs)
@@ -738,34 +726,6 @@ fn user_said(
 ",
         )
     }))
-}
-
-/// Asks once for a handoff when this conversation changed something since
-/// its last `pg finish`.
-fn stop(project: &crate::project::Project) -> Result<Option<String>> {
-    let state = State::open(project)?;
-    let events = state.my_events(0)?;
-    if events.iter().any(|e| e.action == "ask-finish") {
-        return Ok(None);
-    }
-    if !events.iter().any(|e| matches!(e.action.as_str(), "edit" | "write" | "step" | "run" | "rm" | "mv")) {
-        return Ok(None);
-    }
-    state.record(Did::AskedFinish)?;
-    let mut text =
-        "Paragma: this conversation changed the project and has not handed off. If its work is done or stops \
-         here, run: pg finish --done <numbers of the steps it finished> \"what changed, what is next\". If you \
-         are only waiting for the user, go on without it."
-            .to_string();
-    // pg's questions about this conversation's work, while the agent is here
-    for l in crate::decide::asks_for(project, &state, conversation::key()) {
-        text.push_str(&format!("\nParagma: {l}"));
-    }
-    // one upkeep task that needs writing, for an agent that has room
-    if let Some(l) = crate::decide::upkeep_task(project, &state) {
-        text.push_str(&format!("\nParagma: {l}"));
-    }
-    Ok(Some(text))
 }
 
 /// The files an edit tool changed: Claude Code's Edit, Write, MultiEdit and

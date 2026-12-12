@@ -699,7 +699,7 @@ pub fn hook_seen(project: &Project, agent: &str, event: &str, ms: u64) {
     }
 }
 
-/// The upkeep task for an agent at the end of its turn, once.
+/// The upkeep task for an agent at its `pg finish`, once.
 pub fn upkeep_task(project: &Project, state: &State) -> Option<String> {
     let s = Settings::load(&Home::locate());
     if !s.works(&project.name, "upkeep", "writes") {
