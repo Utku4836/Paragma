@@ -219,6 +219,16 @@ From then on every change goes there by itself, a few seconds after it is made, 
 
 `pg sync` alone says where the memory is, how the last sync went, and for a cloud folder whether its files are in the cloud yet; also `pg sync now`, `pg sync pause` / `resume`, `pg sync projects --skip <names>` (projects that stay on this computer), `pg sync history`, `pg sync env on|off`, `pg sync files on|off --limit <MB>`, `pg sync disconnect`. `pg git` works as before.
 
+### Commands that depend on earlier calls
+
+In a batch, add `--order` to each dependent command. Steps start at 1 with no gaps. All members of a step run together. The next step starts only after every member succeeds. Results stay in input order. A failed step stops its chain. A search with no matches counts as a completed lookup. Unnumbered commands retain their usual batch behavior.
+
+```sh
+pg batch '[["write","plan/check","Verified","--order","1"],["read","plan/check","--order","2"]]'
+```
+
+For calls sent separately use a **fresh group name** per chain, in the same conversation, project and directory. For example, send `pg write plan/check Verified --order build42:1` and `pg read plan/check --order build42:2` together. For two parallel members of step 1, give **both** the value `build42:1/2`. The last number tells pg how many members must finish. MCP tools take the same value in `order`, including calls inside `pg_batch`. Use a different name for a retry. Standalone calls wait up to 10 seconds for missing stages, or 10 minutes for a running stage. Start the next stage within a minute. Only local coordination metadata is stored, for up to a day before the next cleanup.
+
 ## How it works
 
 - **Plain Markdown.** Each project is a folder in `~/.paragma/projects/`: `project.md` (goal, steps, handoffs), `rules.md`, `decisions/`, `errors/` and any notes you like. Open it in any editor; edits are picked up on the next call.

@@ -18,6 +18,7 @@ mod ls;
 mod mcp;
 pub(crate) mod mv;
 mod open;
+mod order;
 pub(crate) mod perceive;
 mod read;
 mod ripple;
@@ -95,6 +96,10 @@ struct Cli {
     /// Most tokens of output
     #[arg(long, global = true, default_value_t = 1200)]
     budget: usize,
+
+    /// Run after earlier stages succeed. Use a fresh group for each chain, e.g. build42:1
+    #[arg(long, global = true, value_name = "[GROUP:]STEP[/COUNT]")]
+    order: Option<order::Order>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -260,7 +265,7 @@ pub const NOT_FOUND: u8 = 3;
 
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
-    match dispatch(cli) {
+    match order::dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => match e.downcast_ref::<Exit>() {
             Some(x) if x.code == NOTHING_FOUND => {

@@ -72,9 +72,21 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
 /// The answer to one tool call: the pg command it stands for, run in `cwd`.
 fn call(cwd: &std::path::Path, id: Value, params: &Value) -> Value {
     let name = params["name"].as_str().unwrap_or("");
+    if !valid_order(&params["arguments"]) {
+        return error(id, -32602, "order must be [group:]step[/count] starting at 1");
+    }
     if name == "pg_batch" {
         return match batch_commands(&params["arguments"]) {
             Ok(commands) => {
+                if let Some(order) = s(&params["arguments"], "order") {
+                    let mut argv = vec!["--order".into(), order];
+                    if let Some(project) = s(&params["arguments"], "project") {
+                        argv.extend(["--project".into(), project]);
+                    }
+                    argv.extend(["batch".into(), json!(commands).to_string()]);
+                    let (code, text) = pg(cwd, &argv);
+                    return ok(id, json!({"content":[{"type":"text","text":text}],"isError":code != 0}));
+                }
                 let done = super::batch::run_all(cwd, &commands);
                 let failed = super::batch::any_failed(&commands, &done);
                 let text = super::batch::report(&commands, &done);
@@ -134,7 +146,7 @@ fn instructions(cx: &Context, hooked: bool) -> String {
     let tools = "Here the pg commands are tools (pg_open, pg_find, pg_read, pg_write, pg_run, pg_steps, pg_finish, \
                  pg_ls, pg_undo; pg for any other command), each taking \
                  project and budget. Several lookups at once: one pg_batch call, or calls sent together; they run \
-                 side by side.";
+                 side by side. For dependent calls use order 1, 2, ... in pg_batch or a fresh group like build42:1, build42:2 across calls.";
     let brief = match &cx.project {
         Some(_) if hooked => "\n\nParagma's hooks give this conversation the project's brief at its start.".to_string(),
         Some(_) => {
@@ -150,6 +162,10 @@ fn instructions(cx: &Context, hooked: bool) -> String {
 /// started in: its exit code and what it printed.
 fn pg(cwd: &std::path::Path, argv: &[String]) -> (i32, String) {
     super::batch::pg(cwd, argv)
+}
+
+fn valid_order(args: &Value) -> bool {
+    args.get("order").is_none() || s(args, "order").is_some_and(|v| v.parse::<super::order::Order>().is_ok())
 }
 
 fn s(v: &Value, key: &str) -> Option<String> {
@@ -335,6 +351,7 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
     let mut out = Vec::new();
     flag(&mut out, "--project", s(a, "project"));
     flag(&mut out, "--budget", s(a, "budget"));
+    flag(&mut out, "--order", s(a, "order"));
     out.append(&mut v);
     Some(out)
 }
@@ -360,6 +377,9 @@ pub fn batch_commands(a: &Value) -> Result<Vec<Vec<String>>, String> {
         };
         if tool == "pg_batch" {
             return Err(format!("call {}: a batch inside a batch", i + 1));
+        }
+        if !valid_order(&args) {
+            return Err(format!("call {}: invalid order", i + 1));
         }
         for key in ["project", "budget"] {
             if args.get(key).is_none() && !a[key].is_null() {
@@ -387,6 +407,7 @@ fn tools() -> Value {
     let numbers = |about: &str| json!({ "type": "array", "items": { "type": "integer" }, "description": about });
     // every tool may name another project and a budget
     let t = |name: &str, about: &str, mut props: Value, required: &[&str]| {
+        props["order"] = json!({"type":["integer","string"],"description":"[group:]step[/count] from 1"});
         props["project"] = json!({ "type": "string", "description": "Another project than this folder's" });
         props["budget"] = json!({ "type": "integer", "description": "Most tokens of output (default 1200)" });
         json!({ "name": name, "description": about, "inputSchema": { "type": "object", "properties": props, "required": required } })

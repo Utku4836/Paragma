@@ -162,8 +162,12 @@ fn with_globals(mut c: Vec<String>, globals: &[String]) -> Vec<String> {
 pub(super) fn command_args(mut args: &[String]) -> &[String] {
     while let Some(a) = args.first() {
         match a.as_str() {
-            "--project" | "-p" | "--budget" => args = args.get(2..).unwrap_or_default(),
-            s if s.starts_with("--project=") || s.starts_with("--budget=") || s.starts_with("-p") => {
+            "--project" | "-p" | "--budget" | "--order" => args = args.get(2..).unwrap_or_default(),
+            s if s.starts_with("--project=")
+                || s.starts_with("--budget=")
+                || s.starts_with("--order=")
+                || s.starts_with("-p") =>
+            {
                 args = &args[1..];
             }
             _ => break,
@@ -209,6 +213,17 @@ fn only(rest: &[String], allowed: &[&str]) -> bool {
 /// Runs the commands: those that only look side by side, the others one at
 /// a time in their place. Each one's exit code and output, in order.
 pub fn run_all(cwd: &Path, commands: &[Vec<String>]) -> Vec<(i32, String)> {
+    if commands.iter().flatten().any(|s| s == "--order" || s.starts_with("--order=")) {
+        match super::order::batch_ordered(cwd, commands) {
+            Ok(Some(out)) => return out,
+            Err(e) => return vec![(2, format!("invalid ordered batch: {e}")); commands.len()],
+            Ok(None) => {}
+        }
+    }
+    run_regular(cwd, commands)
+}
+
+pub(super) fn run_regular(cwd: &Path, commands: &[Vec<String>]) -> Vec<(i32, String)> {
     let mut out: Vec<Option<(i32, String)>> = vec![None; commands.len()];
     let mut i = 0;
     while i < commands.len() {

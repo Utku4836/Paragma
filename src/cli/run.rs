@@ -472,6 +472,10 @@ fn finish(b: &Budget, exit: i32) -> ! {
 
 fn exit_with(exit: i32) -> ! {
     let _ = std::io::stdout().flush();
+    if let Err(e) = super::order::complete(exit == 0) {
+        eprintln!("pg: could not finish order: {e}");
+        std::process::exit(7);
+    }
     std::process::exit(if exit == 0 { 0 } else { exit.clamp(1, 255) });
 }
 

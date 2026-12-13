@@ -6,6 +6,7 @@ Start and end:
 - Always, before your final answer on real work: `pg finish "<what was done; what is next>" --done <step numbers>`.
 
 While working:
+- Dependent calls sent together: in pg batch use --order 1, 2, ... (same number runs together). Across calls use a fresh group, e.g. --order build42:1 then --order build42:2. MCP: order.
 - An error or a problem that may have been seen before: `pg find "<error line, question or code name>"` first (memory and code), then test your theory. Independent lookups: parallel calls, or one `pg batch`.
 - Before changing a function's signature, name or existence: `pg read <function>` shows its callers and the tests that reach it.
 - Tests, builds, commands that need a key: `pg run -- <command>`. It tells new and old failures and flaky tests.
