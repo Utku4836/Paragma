@@ -95,15 +95,21 @@ impl WebDav {
         }
         let done = child.wait_with_output()?;
         let _ = std::fs::remove_file(&input);
-        let body = std::fs::read(&out).unwrap_or_default();
+        let body = std::fs::read(&out);
         let _ = std::fs::remove_file(&out);
         let code = String::from_utf8_lossy(&done.stdout).trim().parse::<u16>().unwrap_or(0);
-        if code == 0 {
+        // Headers can say 200 even when the connection broke mid-body.
+        if code == 0 || !done.status.success() {
             bail!("{} did not answer: {}", self.place(), String::from_utf8_lossy(&done.stderr).trim());
         }
         if code == 401 {
             bail!("{} refused the user name or password", self.place());
         }
+        let body = if matches!(method, "GET" | "PROPFIND") && matches!(code, 200 | 207) {
+            body.context("read WebDAV response")?
+        } else {
+            body.unwrap_or_default()
+        };
         Ok(Answer { code, body })
     }
 
@@ -150,7 +156,8 @@ impl WebDav {
             }
         }
         let mut child = Command::new("curl")
-            .args(["--config", "-"])
+            // Propagate a failed transfer even if another parallel request finishes last.
+            .args(["--fail-early", "--config", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -171,9 +178,15 @@ impl WebDav {
             }
         }
         let mut out = Vec::with_capacity(reqs.len());
+        let mut read_error = None;
         for (i, code) in codes.into_iter().enumerate() {
             let _ = std::fs::remove_file(file("in", i));
-            let body = std::fs::read(file("out", i)).unwrap_or_default();
+            let body = std::fs::read(file("out", i)).unwrap_or_else(|e| {
+                if matches!(reqs[i].method, "GET" | "PROPFIND") && matches!(code, 200 | 207) {
+                    read_error = Some(e);
+                }
+                Vec::new()
+            });
             let _ = std::fs::remove_file(file("out", i));
             out.push(Answer { code, body });
         }
@@ -188,8 +201,11 @@ impl WebDav {
                 })
                 .collect();
         }
-        if out.iter().any(|a| a.code == 0) {
+        if !done.status.success() || out.iter().any(|a| a.code == 0) {
             bail!("{} did not answer: {}", self.place(), String::from_utf8_lossy(&done.stderr).trim());
+        }
+        if let Some(e) = read_error {
+            return Err(e).context("read WebDAV response");
         }
         if out.iter().any(|a| a.code == 401) {
             bail!("{} refused the user name or password", self.place());
