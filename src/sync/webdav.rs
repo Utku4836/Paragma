@@ -3,13 +3,14 @@
 //! PUT (folders with MKCOL), removed with DELETE, through curl, as the
 //! GitHub calls are. Many files go in one curl, `PARALLEL` at a time over
 //! connections it keeps open (TLS once); a server that says it is busy
-//! (429, 503) is waited for and asked again. The whole tree is listed in one
+//! (429, 503) is waited for and asked again, and so is a file another
+//! client holds locked while it writes it (423). The whole tree is listed in one
 //! PROPFIND when the server allows it (Depth: infinity), else folder by
 //! folder, each level at once. The password is kept by git's credential
 //! helper (the system's key store) when there is one, else in pg's own
 //! folder, never in the memory.
 
-use super::store::{Listed, Store};
+use super::store::{Listed, ReadBack, Store};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -31,6 +32,7 @@ struct Answer {
 }
 
 /// One request of many sent together.
+#[derive(Clone)]
 struct Req {
     method: &'static str,
     url: String,
@@ -42,6 +44,10 @@ struct Req {
 const PARALLEL: usize = 8;
 /// Requests one curl is given (their files meanwhile on disk).
 const CHUNK: usize = 200;
+/// A file another client is writing is locked (423): asked again this
+/// many times, the wait doubling from `LOCKED_WAIT` each time.
+const LOCKED_TRIES: u32 = 3;
+const LOCKED_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 const PROPS: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"#;
 
@@ -63,8 +69,23 @@ impl WebDav {
         format!("{}/{}", self.url, path.join("/"))
     }
 
-    /// One request; the body sent from a file, the answer read from one.
+    /// One request, asked again while the file is locked.
     fn call(&self, method: &str, url: &str, headers: &[&str], body: Option<&[u8]>) -> Result<Answer> {
+        let mut wait = LOCKED_WAIT;
+        let mut a = self.call_once(method, url, headers, body)?;
+        for _ in 0..LOCKED_TRIES {
+            if a.code != 423 {
+                break;
+            }
+            std::thread::sleep(wait);
+            wait *= 2;
+            a = self.call_once(method, url, headers, body)?;
+        }
+        Ok(a)
+    }
+
+    /// One request; the body sent from a file, the answer read from one.
+    fn call_once(&self, method: &str, url: &str, headers: &[&str], body: Option<&[u8]>) -> Result<Answer> {
         crate::sync::fsx::create_dir_all(&self.scratch)?;
         let n = format!("{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')', ' '], "");
         let out = self.scratch.join(format!("dav-out-{n}"));
@@ -114,16 +135,36 @@ impl WebDav {
         let mut reqs = reqs.into_iter().peekable();
         while reqs.peek().is_some() {
             let chunk: Vec<Req> = reqs.by_ref().take(CHUNK).collect();
-            out.extend(self.many_at_once(chunk)?);
+            out.extend(self.many_unlocked(chunk)?);
         }
         Ok(out)
+    }
+
+    /// Requests sent at once; those a lock refused (423) asked again, the
+    /// answers kept in their order.
+    fn many_unlocked(&self, reqs: Vec<Req>) -> Result<Vec<Answer>> {
+        let mut answers = self.many_at_once(reqs.clone())?;
+        let mut wait = LOCKED_WAIT;
+        for _ in 0..LOCKED_TRIES {
+            let locked: Vec<usize> = (0..answers.len()).filter(|&i| answers[i].code == 423).collect();
+            if locked.is_empty() {
+                break;
+            }
+            std::thread::sleep(wait);
+            wait *= 2;
+            let again = self.many_at_once(locked.iter().map(|&i| reqs[i].clone()).collect())?;
+            for (i, a) in locked.into_iter().zip(again) {
+                answers[i] = a;
+            }
+        }
+        Ok(answers)
     }
 
     fn many_at_once(&self, reqs: Vec<Req>) -> Result<Vec<Answer>> {
         if reqs.len() == 1 {
             let r = &reqs[0];
             let headers: Vec<&str> = r.headers.iter().map(String::as_str).collect();
-            return Ok(vec![self.call(r.method, &r.url, &headers, r.body.as_deref())?]);
+            return Ok(vec![self.call_once(r.method, &r.url, &headers, r.body.as_deref())?]);
         }
         crate::sync::fsx::create_dir_all(&self.scratch)?;
         let n = format!("{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')', ' '], "");
@@ -184,7 +225,7 @@ impl WebDav {
                 .iter()
                 .map(|r| {
                     let headers: Vec<&str> = r.headers.iter().map(String::as_str).collect();
-                    self.call(r.method, &r.url, &headers, r.body.as_deref())
+                    self.call_once(r.method, &r.url, &headers, r.body.as_deref())
                 })
                 .collect();
         }
@@ -401,10 +442,14 @@ impl Store for WebDav {
         }
         // each read back, then its stamp there now
         let back = self.read_many(&files.iter().map(|f| f.0.clone()).collect::<Vec<_>>())?;
-        for ((rel, bytes), b) in files.iter().zip(back) {
-            if b.as_deref() != Some(bytes.as_slice()) {
-                bail!("{rel} in {} reads back other than written", self.place());
-            }
+        let damaged: Vec<String> = files
+            .iter()
+            .zip(back)
+            .filter(|((_, bytes), b)| b.as_deref() != Some(bytes.as_slice()))
+            .map(|((rel, _), _)| rel.clone())
+            .collect();
+        if !damaged.is_empty() {
+            return Err(ReadBack { rels: damaged, place: self.place() }.into());
         }
         // their stamps: from one listing of everything when there are many
         if files.len() > 8 {
@@ -450,7 +495,7 @@ impl Store for WebDav {
             bail!("{} answered {} to writing {rel}", self.place(), a.code);
         }
         if self.read(rel)? != bytes {
-            bail!("{rel} in {} reads back other than written", self.place());
+            return Err(ReadBack { rels: vec![rel.to_string()], place: self.place() }.into());
         }
         Ok(self.propfind(rel, "0")?.into_iter().next().map(|(_, _, s)| s).unwrap_or_default())
     }
