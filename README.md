@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <strong>Local-first project memory for AI coding agents.</strong><br>
-  Plans, decisions and fixes stay in Markdown, ready for the next session.
+  <strong>A local second brain for you and your coding agents.</strong><br>
+  Share notes, decisions and fixes across sessions. Keep each project’s memory separate.
 </p>
 
 <p align="center">
@@ -19,8 +19,17 @@
 
 <p align="center">
   <strong>Claude Code &nbsp;·&nbsp; Codex &nbsp;·&nbsp; Antigravity &nbsp;·&nbsp; OpenCode</strong><br>
-  Switch agents and keep the same rules, open tasks and handoffs.<br>
-  Access your projects through the <a href="GUIDE.md#terminal">terminal</a>, <a href="GUIDE.md#commands">CLI</a> or <a href="GUIDE.md#mcp">MCP</a>.
+  Switch agents without losing project rules, open tasks or handoffs.<br>
+  <a href="GUIDE.md#hooks">Hooks</a> bring the project brief into Claude Code and Codex at startup.<br>
+  The built-in <a href="GUIDE.md#mcp">MCP server</a> lets connected apps search, read and update project memory.
+</p>
+
+<img src=".github/assets/pg-notes.png" width="100%" alt="The pg Notes screen with project folders, a linked note, a checklist and the project skills folder.">
+
+<p align="center">
+  <strong>Your notebook in the terminal</strong><br>
+  Open <a href="GUIDE.md#terminal"><code>pg</code></a> to switch projects, link Markdown notes and track tasks.<br>
+  Attach PDFs, images, spreadsheets and slides. <a href="GUIDE.md#notes-and-files-across-projects">Search across projects</a>.
 </p>
 
 <a href="GUIDE.md#internals">
@@ -28,8 +37,10 @@
 </a>
 
 <p align="center">
-  Search offline by keyword or meaning. Trace a function to its callers and tests.<br>
-  Match recurring failures to recorded fixes and spot flaky tests.
+  <strong>How agents learn from past work</strong><br>
+  Search offline by keyword or meaning. Trace callers and spot flaky tests.<br>
+  When an error returns, Paragma shows the recorded fix.<br>
+  Agents can save lessons and repeatable workflows in each project’s <a href="GUIDE.md#project-skills">skills folder</a>.
 </p>
 
 <a href="GUIDE.md#sync-and-backups">
@@ -45,7 +56,7 @@
 ---
 
 <p align="center">
-  Rust &nbsp;·&nbsp; Windows, macOS and Linux &nbsp;·&nbsp;
+  <a href="GUIDE.md#commands">CLI</a> &nbsp;·&nbsp; Rust &nbsp;·&nbsp; Windows, macOS and Linux &nbsp;·&nbsp;
   <a href="GUIDE.md#data-controls">Data controls</a> &nbsp;·&nbsp;
   <a href="LICENSE">MIT</a>
 </p>

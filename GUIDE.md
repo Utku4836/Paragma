@@ -1,6 +1,6 @@
 # Paragma field guide
 
-[Overview](README.md) · [Agent setup](INSTALL.md) · [MCP](#mcp) · [Terminal](#terminal) · [Commands](#commands) · [Data controls](#data-controls) · [Sync](#sync-and-backups) · [Internals](#internals) · [Build](#building-from-source)
+[Overview](README.md) · [Agent setup](INSTALL.md) · [Hooks](#hooks) · [MCP](#mcp) · [Terminal](#terminal) · [Skills](#project-skills) · [Commands](#commands) · [Data controls](#data-controls) · [Sync](#sync-and-backups) · [Internals](#internals) · [Build](#building-from-source)
 
 ## Connect your agent
 
@@ -19,6 +19,12 @@ For scripts, `pg setup codex --global` and `pg setup claude --dir .` select a sc
 - **Explore a topic.** `pg setup hooks`, `pg setup mcp`, `pg setup autonomy`, `pg setup import` and `pg setup sync` print help without changing settings. Claude Code and Codex can run hooks automatically.
 - **Upgrade.** The first CLI command after an update refreshes managed instructions, hooks and MCP entries while preserving user additions. `pg setup --update` runs the refresh explicitly. Check the project with `pg doctor`.
 - **Install without npm.** Download the executable for your platform from [Releases](https://github.com/Utku4836/Paragma/releases), check it against `SHA256SUMS`, put it on your `PATH` and run `pg setup`. The npm installer checks the executable too. If npm skips its install script, the first `pg` invocation can fetch the binary.
+
+## Hooks
+
+Claude Code and Codex can load a project brief at session start. After an edit, hooks can surface rules for the changed code and callers that may need updates. When a test fails, they can bring back a recorded fix. Hooks leave the edit decision to the agent.
+
+Choose a folder or global scope in `pg setup`. Use `pg setup hooks` to see the commands for both scopes. In Codex, review the hooks with `/hooks`. Hooks and the MCP server work independently.
 
 ## MCP
 
@@ -53,6 +59,20 @@ Run `pg` on its own. You and your agents share the same project files. Changes f
 **Ctrl+K** opens the command and note picker. **/** searches memory. In the editor use **Ctrl+D** for today's date, **Ctrl+T** for a table, **Tab** to move between cells, **Ctrl+Enter** for a to-do and `[[` for note links. The editor supports tabs, clipboard operations, selection, undo and find.
 
 Set `theme` in `~/.paragma/config.toml` for a light or dark terminal. Use `icons = "nerd"` if your font supports Nerd Font glyphs and the terminal shows fallback shapes.
+
+### Notes and files across projects
+
+Each project has its own notes, plan, attachments and skills. Switch projects in **Projects** or use `pg --project <name> find "<topic>"`. To look across projects, use `pg find "<topic>" --all`.
+
+In **Notes**, group Markdown notes by folder and connect them with `[[links]]`. The preview shows outgoing links and backlinks. Attach PDFs, images and Office files to keep the originals alongside the note. Paragma can read a Word section, an Excel range or a PowerPoint slide individually. [File and task commands](#write-and-maintain-memory)
+
+### Project skills
+
+When a test fails again, Paragma looks for a matching fix. If the same problem keeps coming back, it can suggest saving a skill. An agent can also write a skill for a routine task such as publishing a release.
+
+Each project has a `<project>-skills/` folder. Keep one procedure per file, grouped by topic. Record when to use it, the steps, the pitfalls and how to verify the result. Link to the original error or test so the next agent can check the reasoning.
+
+The project brief lists skills. `pg find` searches them with other notes, and `pg skill <name>` opens the full procedure.
 
 ## Commands
 
