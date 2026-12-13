@@ -212,11 +212,12 @@ fn codex_files(since: i64) -> Vec<(String, PathBuf, PathBuf)> {
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let p = e.path();
-            if p.is_dir() {
-                if modified(&p) >= since - 86_400 {
-                    stack.push(p);
-                }
-            } else if p.extension().is_some_and(|x| x == "jsonl") && modified(&p) >= since {
+            // Appending to an old session does not change any ancestor's
+            // timestamp. Follow real directories only, never symlink cycles.
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                stack.push(p);
+            } else if kind.is_file() && p.extension().is_some_and(|x| x == "jsonl") && modified(&p) >= since {
                 let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 // rollout-2026-12-02T10-00-00-<uuid>: the id is the last 5 dashed parts
                 let parts: Vec<&str> = stem.split('-').collect();
