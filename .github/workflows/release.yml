@@ -139,8 +139,13 @@ jobs:
           cp dist/SHA256SUMS npm/SHA256SUMS
           cd npm
           npm version "$v" --no-git-tag-version --allow-same-version
-          # npm does not resolve the README's relative image paths
-          sed 's#src="\.github/#src="https://raw.githubusercontent.com/Utku4836/Paragma/main/.github/#' ../README.md > README.md
+          # npm renders the README outside the checkout. Pin images and file links to this build.
+          repo="Utku4836/Paragma"
+          blob="https://github.com/$repo/blob/$GITHUB_SHA"
+          sed -E \
+            -e "s|src=\"\\.github/|src=\"https://raw.githubusercontent.com/$repo/$GITHUB_SHA/.github/|g" \
+            -e "s@(\]\(|href=\")((INSTALL|GUIDE)\.md|LICENSE|bench/)@\1$blob/\2@g" \
+            ../README.md > README.md
           # a pre-release goes to the "next" tag, so npm install paragma keeps the last release
           tag=latest; case "$v" in *-*) tag=next;; esac
           npm publish --access public --tag "$tag"
