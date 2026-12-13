@@ -13,6 +13,14 @@
   <a href="https://github.com/Utku4836/Paragma/releases">Releases</a>
 </p>
 
+<p align="center">
+  <strong><a href="GUIDE.md#commands">Command line (CLI)</a></strong><br>
+  Install with <code>npm install -g paragma</code> and connect your agent with <code>pg setup</code>.<br>
+  In your project folder, run <code>pg open my-project</code> once. Use <code>pg open</code> to resume.<br>
+  Save a note with <code>pg write notes/idea "text"</code> and find it with <code>pg find "idea"</code>.<br>
+  <code>pg steps</code> lists open tasks &nbsp;·&nbsp; <code>pg --help</code> lists commands
+</p>
+
 <a href="GUIDE.md#connect-your-agent">
   <img src=".github/assets/memory.svg" width="100%" alt="Shared project memory across agents. A paper plane carries a note between rooftops.">
 </a>
@@ -41,6 +49,12 @@
   Search offline by keyword or meaning. Trace callers and spot flaky tests.<br>
   When an error returns, Paragma shows the recorded fix.<br>
   Agents can save lessons and repeatable workflows in each project’s <a href="GUIDE.md#project-skills">skills folder</a>.
+</p>
+
+<p align="center">
+  <strong><a href="GUIDE.md#data-controls">Autonomous mode</a> (optional)</strong><br>
+  Paragma can organize notes, record decisions and track completed tasks in the background.<br>
+  You choose which data the model can see. <code>pg setup --autonomy status</code> shows your settings.
 </p>
 
 <a href="GUIDE.md#sync-and-backups">

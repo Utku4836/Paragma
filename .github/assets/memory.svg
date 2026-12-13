@@ -2,7 +2,7 @@
 <title id="title">A paper plane carries a note between rooftops</title>
 <style>
 @media (prefers-reduced-motion: no-preference) {
-.letter { animation: delivery 7s steps(32) 1 }
+.letter { animation: delivery 7s steps(32) infinite }
 @keyframes delivery {
   0% {transform:translate(-176px,21px)}
   22% {transform:translate(-130px,4px)}
@@ -11,7 +11,7 @@
   84% {transform:translate(-21px,1px)}
   100% {transform:translate(0,0)}
 }
-.windows {animation: lights 9s steps(1) 1}
+.windows {animation: lights 9s steps(1) infinite}
 @keyframes lights {0%,62% {opacity:0} 64%,100% {opacity:1}}
 }
 </style>
