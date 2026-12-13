@@ -20,6 +20,8 @@
 
 ## Install
 
+For a bundled MCP server, see [Claude Desktop, Claude Code and Codex packages](INSTALL.md#install-a-bundled-server).
+
 An agent can [set up Paragma for you](INSTALL.md). With no terminal, `pg setup` prints a guide and lists the apps it finds. In a terminal, use `pg setup guide` for the same text or `pg setup` for the interactive screen.
 
 ```bash

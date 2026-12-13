@@ -86,6 +86,13 @@ jobs:
           "$pg" open smoke --goal "Smoke test"
           "$pg" write --rule "Smoke tests run in CI on every platform."
           "$pg" find "smoke test platform" | grep -q "Smoke tests"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Package the desktop extension and coding agent plugins
+        shell: bash
+        run: |
+          python tools/package-plugins.py "dist/pg-${{ matrix.name }}${{ matrix.ext }}" "${{ matrix.name }}" --out dist
       - uses: actions/upload-artifact@v4
         with:
           name: pg-${{ matrix.name }}
@@ -105,7 +112,7 @@ jobs:
       - name: Checksums and compressed copies
         run: |
           cd dist
-          sha256sum pg-* > SHA256SUMS
+          sha256sum pg-* paragma-*.mcpb paragma-*.zip > SHA256SUMS
           # the installer downloads the compressed copy (half the size) and checks the binary
           for f in pg-*; do gzip -9 -k "$f"; done
           ls -la

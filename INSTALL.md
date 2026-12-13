@@ -28,6 +28,46 @@ For example, choose **one** of these for Codex.
 
 Paragma maintains its own section. Keep the user's other instructions intact.
 
+## Install a bundled server
+
+Choose **one** MCP installation per client. If `pg setup --list` already shows
+a server for that app, keep it or remove that registration with
+`pg setup <app> --no-mcp` before switching. Hooks and normal CLI instructions
+still work independently. The packages include their own pg executable.
+Use the archive for your OS and CPU and check its SHA-256 against the release.
+
+| Client | Installation |
+| --- | --- |
+| Claude Desktop | Open `paragma-desktop-<target>.mcpb`, review the local server and confirm installation in Claude Desktop. |
+| Claude Code | Extract `paragma-claude-code-<target>.zip` into its own folder. Run `claude plugin validate <folder>` followed by `claude --plugin-dir <folder>` for a session. |
+| Codex | Extract `paragma-codex-<target>.zip` into a folder, including the hidden `.agents` directory. Run `codex plugin marketplace add <folder>` and `codex plugin add paragma@paragma-local`. |
+
+The coding plugins include the coding, projects and knowledge skills. The
+server uses the same local memory as the CLI. When the client starts pg
+in the plugin directory, specify the intended project with the tool's
+`project` field. For an unambiguous default and project prompts, set
+`PARAGMA_PROJECT` in the server environment before starting the client.
+Run project builds from the actual source checkout. The bundle directory
+is never automatically linked as a code folder.
+
+To remove the local Codex plugin, run `codex plugin remove paragma@paragma-local`.
+For Claude Code, start a session without `--plugin-dir`. Remove the Desktop
+extension in Claude Desktop. Removing a bundle leaves project memory intact.
+
+### Build packages locally
+
+The release workflow uses Python 3.12 and the same pg binary for the CLI
+and all three archives. For example, on Windows x64, after building pg:
+
+```sh
+python tools/package-plugins.py target/release/pg.exe windows-x64
+```
+
+Find the archives in `target/plugins/`. The supported target names match
+the GitHub build matrix (windows, linux or darwin with x64 or arm64).
+Use a native binary for the selected target. On Unix, preserve executable
+permissions when extracting the archive.
+
 ## Offer the optional features
 
 Basic setup works locally without a key. Each topic below prints help.

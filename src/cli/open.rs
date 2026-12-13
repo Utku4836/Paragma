@@ -236,6 +236,13 @@ fn first_line(name: &str, how: &How) -> String {
 /// root or Paragma's own folder, which would link everything below them.
 fn linkable(cx: &Context) -> bool {
     let home = std::env::home_dir();
+    // A bundled stdio server may be started in the plugin root. Never
+    // attach that installation directory as a project's source checkout.
+    if crate::upgrade::bundle_root().is_some_and(|root| {
+        cx.cwd.canonicalize().is_ok_and(|cwd| root.canonicalize().is_ok_and(|r| cwd.starts_with(r)))
+    }) {
+        return false;
+    }
     cx.cwd.parent().is_some() && home.as_deref() != Some(cx.cwd.as_path()) && !cx.cwd.starts_with(&cx.home.root)
 }
 

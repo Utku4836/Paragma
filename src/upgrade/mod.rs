@@ -25,6 +25,14 @@ const HOOKS_LIST: &str = "hooks.txt";
 /// The apps `pg setup` put the MCP server into, one id per line.
 const MCP_LIST: &str = "mcp.txt";
 
+/// Plugin managers own this executable's lifetime. Removing a plugin must
+/// leave the standalone installation and its hook paths intact.
+pub fn bundle_root() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let root = exe.parent()?.parent()?;
+    root.join("paragma-bundle.json").is_file().then(|| root.to_path_buf())
+}
+
 /// Runs once per version (and whenever the instructions changed). Never
 /// fails a command: what goes wrong, or keeps the user's lines aside, is
 /// said on stderr.
@@ -33,6 +41,9 @@ pub fn run(home: &Home) {
     let path = home.root.join(STAMP);
     let found = std::fs::read_to_string(&path).unwrap_or_default();
     if found.trim() == stamp {
+        return;
+    }
+    if bundle_root().is_some() {
         return;
     }
     // a newer pg wrote its instructions: an older one (a version taken back)
