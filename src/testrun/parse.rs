@@ -160,7 +160,52 @@ pub fn counts(output: &str) -> Option<Counts> {
             tool: "node",
         });
     }
-    cargo.or(dotnet).or(jest).or(pytest).or(mocha)
+    cargo.or(dotnet).or(jest).or(pytest).or(mocha).or_else(|| unittest_counts(output))
+}
+
+/// A bare OK or FAILED could be anything. Require unittest's timing line
+/// followed by a summary, and keep its counters out of pytest's test names.
+fn unittest_counts(output: &str) -> Option<Counts> {
+    if !output.contains("Ran ") {
+        return None;
+    }
+    let mut total = None;
+    let mut result = None;
+    for raw in output.lines() {
+        let clean = plain(raw);
+        let line = clean.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(n) = line.strip_prefix("Ran ")
+            && let Some((n, tail)) = n.split_once(' ')
+            && (tail.starts_with("test in ") || tail.starts_with("tests in "))
+        {
+            total = n.parse::<usize>().ok();
+            continue;
+        }
+        let Some(n) = total.take() else { continue };
+        let (status, details) = line.split_once(" (").unwrap_or((line, ""));
+        if !matches!(status, "OK" | "FAILED") {
+            continue;
+        }
+        let mut c = Counts { tool: "unittest", ..Default::default() };
+        for item in details.trim_end_matches(')').split(',') {
+            let Some((name, count)) = item.trim().split_once('=') else { continue };
+            let Ok(value) = count.parse::<usize>() else { continue };
+            match name {
+                "failures" | "errors" | "unexpected successes" => c.failed = c.failed.saturating_add(value),
+                "skipped" | "expected failures" => c.skipped = c.skipped.saturating_add(value),
+                _ => {}
+            }
+        }
+        if status == "FAILED" && c.failed == 0 {
+            c.failed = 1;
+        }
+        c.passed = n.saturating_sub(c.failed).saturating_sub(c.skipped);
+        add(&mut result, c);
+    }
+    result
 }
 
 /// Whether the output says a test suite passed without listing its tests:
@@ -168,6 +213,9 @@ pub fn counts(output: &str) -> Option<Counts> {
 /// pytest's "5 passed in 0.1s", jest's "Tests: 5 passed", dotnet's
 /// "Passed!".
 pub fn suite_passed(output: &str) -> bool {
+    if unittest_counts(output).is_some() {
+        return !suite_failed(output);
+    }
     output.lines().map(str::trim).any(|line| {
         let lower = line.to_lowercase();
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -191,6 +239,9 @@ pub fn suite_passed(output: &str) -> bool {
 /// failed", dotnet's "Failed!" or "Build FAILED". Error-like lines alone
 /// (a source file printed, a log) are not.
 pub fn suite_failed(output: &str) -> bool {
+    if unittest_counts(output).is_some_and(|c| c.failed > 0) {
+        return true;
+    }
     output.lines().map(str::trim).any(|line| {
         let lower = line.to_lowercase();
         let counted = lower.contains(" failed") && {
@@ -215,6 +266,8 @@ pub fn parse(output: &str) -> Parsed {
     let mut without = Vec::new();
     let cleaned: Vec<String> = output.lines().map(|l| plain(l).into_owned()).collect();
     let all: Vec<&str> = cleaned.iter().map(String::as_str).collect();
+    let unittest = unittest_counts(output);
+    let mut traceback_at = None;
     // a suite's own result line is not a test: node's spec opens one with
     // "▶ math" and ends it with "✔ math (2ms)"; in TAP it is the "ok" line
     // less indented than the test line before it
@@ -237,6 +290,38 @@ pub fn parse(output: &str) -> Parsed {
         let line = raw.trim();
         if line.is_empty() {
             continue;
+        }
+        if unittest.is_some() {
+            if let Some(name) = ["FAIL: ", "ERROR: ", "UNEXPECTED SUCCESS: "].iter().find_map(|s| line.strip_prefix(s))
+            {
+                if !p.failed.iter().any(|s| s == name) {
+                    p.failed.push(name.to_owned());
+                }
+                traceback_at = None;
+                continue;
+            }
+            if line.starts_with("FAILED (")
+                || line.starts_with("OK (")
+                || line == "FAILED"
+                || (line.contains(" ... ") && line.contains(" (") && !line.starts_with("test "))
+                || line.starts_with("Traceback (")
+            {
+                continue;
+            }
+            if let Some(file) = line.strip_prefix("File \"")
+                && let Some((path, rest)) = file.split_once("\", line ")
+                && let Some(n) = rest.split(',').next().and_then(|s| s.parse::<usize>().ok())
+            {
+                traceback_at = Some(format!("{path}:{n}"));
+                continue;
+            }
+            if !raw.starts_with(char::is_whitespace)
+                && line.contains(':')
+                && let Some(at) = traceback_at.take()
+            {
+                keep(format!("{at}: {line}"), &mut with_place, &mut without);
+                continue;
+            }
         }
         if let Some(block) = yaml.as_mut() {
             if line == "..." {
@@ -327,6 +412,9 @@ pub fn parse(output: &str) -> Parsed {
     // an error said twice (node lists the failing tests again with their
     // place): once, where it is
     without.retain(|w| !with_place.iter().any(|p| p.contains(w.as_str())));
+    if let Some(c) = unittest {
+        p.passed = c.passed;
+    }
     p.errors = with_place.into_iter().chain(without).take(ERRORS).collect();
     p
 }
