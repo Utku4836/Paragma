@@ -72,7 +72,12 @@ pub(super) fn dispatch(cli: Cli) -> Result<()> {
     if conversation.is_empty() && order.group.is_empty() {
         return Err(fail(USAGE, "no session ID: use a unique group, e.g. --order build42:1"));
     }
-    let scope = serde_json::to_string(&(conversation, cx.project.map(|p| p.name), cx.cwd, &order.group))?;
+    let group = order.group.clone();
+    let scope = |project: Option<&crate::project::Project>| {
+        serde_json::to_string(&(conversation, project.map(|p| &p.name), &cx.cwd, &group))
+    };
+    let first_open = cx.project.is_none() && matches!(cli.command, Some(Command::Open(_)));
+    let budget = cli.budget;
     let mut db = crate::db::open(&cx.home.root.join("orders.db"))?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS stages(
@@ -81,9 +86,26 @@ pub(super) fn dispatch(cli: Cli) -> Result<()> {
         done INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL
     )",
     )?;
-    let id = order.enter(&mut db, &scope)?;
+    let id = order.enter(&mut db, || {
+        // A later command can arrive before the first open links this folder.
+        if cx.project.is_none() && order.step > 1 {
+            return Ok(scope(super::context(None, budget)?.project.as_ref())?);
+        }
+        Ok(scope(cx.project.as_ref())?)
+    })?;
     CURRENT.set(Some(Ticket { db, id }));
     let result = super::dispatch(cli);
+    if first_open && let Some(project) = super::context(None, budget)?.project {
+        // Transfer this ticket while it is still pending. Never overwrite
+        // another conversation's stage or an existing named chain.
+        let linked = scope(Some(&project))?;
+        CURRENT.with_borrow(|ticket| -> Result<()> {
+            if let Some(ticket) = ticket {
+                ticket.db.execute("UPDATE stages SET scope=?1 WHERE id=?2", params![linked, id])?;
+            }
+            Ok(())
+        })?;
+    }
     let empty = result
         .as_ref()
         .err()
@@ -94,16 +116,17 @@ pub(super) fn dispatch(cli: Cli) -> Result<()> {
 }
 
 impl Order {
-    fn enter(&self, db: &mut Connection, scope: &str) -> Result<i64> {
+    fn enter(&self, db: &mut Connection, resolve: impl Fn() -> Result<String>) -> Result<i64> {
         let start = Instant::now();
         let width = self.width.unwrap_or(1);
         db.execute("DELETE FROM stages WHERE at < unixepoch()-86400", [])?;
         loop {
+            let scope = resolve()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let prev = tx
                 .query_row(
                     "SELECT id,step,width,started,done,failed,unixepoch()-at FROM stages WHERE scope=?1",
-                    [scope],
+                    [&scope],
                     |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
