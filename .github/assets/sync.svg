@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 480 90" width="960" height="180" role="img" aria-labelledby="title">
+<title id="title">Optional sync across computers</title>
+<defs>
+<g id="mac">
+<path fill="#a88beb" d="M2 0h43v2h2v36H0V2h2Z"/>
+<path fill="#c7b6f7" d="M2 1h42v36h-42Z"/>
+<path fill="#7961a8" d="M4 4h36v24h-36Z"/>
+<path fill="#171429" d="M5 5h34v22h-34Z"/>
+<path fill="#a88beb" d="M13 11h8v2h10v9H13Z"/>
+<path fill="#d9c9ff" d="M13 14h18v1h-18Z"/>
+<path fill="#d9c9ff" d="M13 15h1v7h-1Z"/>
+<path fill="#5a4493" d="M16 19h12v1h-12Z"/>
+<path fill="#746596" d="M10 32h10v2h-10Z"/>
+<path fill="#171429" d="M27 32h10v2h-10Z"/>
+<path fill="#ffd7a1" d="M6 32h2v2h-2Z"/>
+<path fill="#5e4989" d="M3 38h41v2h-41Z"/>
+<path fill="#a88beb" d="M0 40h47v3h-47Z"/>
+<path fill="#746596" d="M-2 44h51v1h-51Z"/>
+</g>
+</defs>
+<g shape-rendering="crispEdges">
+<path fill="#171429" d="M0 0h480v90h-480Z"/>
+<use xlink:href="#mac" x="34" y="16"/>
+<g transform="translate(394 17)">
+<path fill="#c7b6f7" d="M6 2h44v2h2v30H4V4h2Z"/>
+<path fill="#746596" d="M6 4h44v28h-44Z"/>
+<path fill="#171429" d="M7 5h42v26h-42Z"/>
+<path fill="#a88beb" d="M19 12h8v2h10v9H19Z"/>
+<path fill="#d9c9ff" d="M19 15h18v1h-18Z"/>
+<path fill="#d9c9ff" d="M19 16h1v7h-1Z"/>
+<path fill="#5a4493" d="M22 20h12v1h-12Z"/>
+<path fill="#a88beb" d="M4 35h48v2h2v2h2v3H0v-3h2v-2h2Z"/>
+<path fill="#c7b6f7" d="M0 41h56v2h-56Z"/>
+<path fill="#746596" d="M21 41h14v2h-14Z"/>
+<path fill="#544078" d="M7 37h3v1h-3Z"/>
+<path fill="#544078" d="M11 37h3v1h-3Z"/>
+<path fill="#544078" d="M15 37h3v1h-3Z"/>
+<path fill="#544078" d="M19 37h3v1h-3Z"/>
+<path fill="#544078" d="M23 37h3v1h-3Z"/>
+<path fill="#544078" d="M27 37h3v1h-3Z"/>
+<path fill="#544078" d="M31 37h3v1h-3Z"/>
+<path fill="#544078" d="M35 37h3v1h-3Z"/>
+<path fill="#544078" d="M39 37h3v1h-3Z"/>
+<path fill="#544078" d="M43 37h3v1h-3Z"/>
+<path fill="#544078" d="M47 37h3v1h-3Z"/>
+<path fill="#ffd7a1" d="M48 41h3v1h-3Z"/>
+</g>
+<text x="57" y="77" text-anchor="middle" font-size="12" fill="#c7b6f7" font-family="Consolas,Menlo,monospace">Desktop</text>
+<text x="422" y="77" text-anchor="middle" font-size="12" fill="#c7b6f7" font-family="Consolas,Menlo,monospace">Laptop</text>
+<g>
+<path d="M90 44H142V19H184M142 44V69H184M142 44H184" stroke="#746596" fill="none" stroke-width="1" stroke-dasharray="3 2"/>
+<path fill="#c7b6f7" d="M140 42h5v5h-5Z"/>
+<path fill="#171429" d="M141 43h3v3h-3Z"/>
+<path fill="#a88beb" d="M89 43h2v-2h2v-2h2v3h-2v1h-1v2h1v1h2v3h-2v-2h-2v-2h-2Z"/>
+<path fill="#a88beb" d="M183 17h5v5h-5Z"/>
+<path fill="#171429" d="M184 18h3v3h-3Z"/>
+<path fill="#a88beb" d="M183 42h5v5h-5Z"/>
+<path fill="#171429" d="M184 43h3v3h-3Z"/>
+<path fill="#a88beb" d="M183 67h5v5h-5Z"/>
+<path fill="#171429" d="M184 68h3v3h-3Z"/>
+</g>
+<g transform="translate(480 0) scale(-1 1)">
+<path d="M90 44H142V19H184M142 44V69H184M142 44H184" stroke="#746596" fill="none" stroke-width="1" stroke-dasharray="3 2"/>
+<path fill="#c7b6f7" d="M140 42h5v5h-5Z"/>
+<path fill="#171429" d="M141 43h3v3h-3Z"/>
+<path fill="#a88beb" d="M89 43h2v-2h2v-2h2v3h-2v1h-1v2h1v1h2v3h-2v-2h-2v-2h-2Z"/>
+<path fill="#a88beb" d="M183 17h5v5h-5Z"/>
+<path fill="#171429" d="M184 18h3v3h-3Z"/>
+<path fill="#a88beb" d="M183 42h5v5h-5Z"/>
+<path fill="#171429" d="M184 43h3v3h-3Z"/>
+<path fill="#a88beb" d="M183 67h5v5h-5Z"/>
+<path fill="#171429" d="M184 68h3v3h-3Z"/>
+</g>
+<text x="240" y="23" text-anchor="middle" font-size="13" fill="#ede9ff" font-family="Consolas,Menlo,monospace">Git</text>
+<text x="240" y="48" text-anchor="middle" font-size="13" fill="#ede9ff" font-family="Consolas,Menlo,monospace">Cloud folders</text>
+<text x="240" y="73" text-anchor="middle" font-size="13" fill="#ede9ff" font-family="Consolas,Menlo,monospace">WebDAV</text>
+</g>
+</svg>

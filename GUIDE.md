@@ -1,6 +1,6 @@
 # Paragma field guide
 
-[Quick start](README.md#install) · [Agent setup](INSTALL.md) · [MCP](#mcp) · [Terminal](#terminal) · [Commands](#commands) · [Data controls](#data-controls) · [Sync](#sync-and-backups) · [Internals](#internals) · [Build](#building-from-source)
+[Overview](README.md) · [Agent setup](INSTALL.md) · [MCP](#mcp) · [Terminal](#terminal) · [Commands](#commands) · [Data controls](#data-controls) · [Sync](#sync-and-backups) · [Internals](#internals) · [Build](#building-from-source)
 
 ## Connect your agent
 
@@ -28,8 +28,8 @@ Start the server in a linked folder or use `pg --project shop mcp`. Restart the 
 
 | Task | Tool | Example arguments |
 | --- | --- | --- |
-| Get a brief | `pg_open` | `{"project":"byte-demo"}` |
-| Look for a past failure | `pg_find` | `{"query":"catalog checksum mismatch","budget":500}` |
+| Get a brief | `pg_open` | `{"project":"shop"}` |
+| Look for a past failure | `pg_find` | `{"query":"refund window","budget":500}` |
 | Reopen a result by ID | `pg_read` | `{"target":"e1"}` |
 | Get setup help | `pg` | `{"args":["setup","guide"]}` |
 
@@ -168,7 +168,7 @@ cargo build --release --locked
 cargo test --release --locked
 ```
 
-The executable is in `target/release/`. See [package builds](INSTALL.md#build-packages-locally) for the optional client bundles. For evaluation, start with the [benchmark guide](bench/README.md). The [quality suite](bench/quality.py) checks multilingual retrieval. The [rehearsal](bench/rehearsal.py) replays agent tasks without calling a model.
+The executable is in `target/release/`. See [package builds](INSTALL.md#build-packages-locally) for the optional client bundles.
 
 ## Credits
 
