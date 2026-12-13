@@ -43,14 +43,28 @@ pub struct Skill {
 /// The project's skills, by path.
 pub fn list(project: &Project) -> Vec<Skill> {
     let mut out = Vec::new();
-    walk(&dir(project), &folder(project), &mut out);
+    walk(&dir(project), &folder(project), &mut out, false);
     out.sort_by_key(|s| s.path.to_lowercase());
     out
 }
 
-fn walk(dir: &Path, rel: &str, out: &mut Vec<Skill>) {
+/// Only ordinary files in this project may be published as MCP prompts.
+pub fn local(project: &Project) -> Vec<Skill> {
+    let mut out = Vec::new();
+    walk(&dir(project), &folder(project), &mut out, true);
+    out.sort_by_key(|s| s.path.to_lowercase());
+    out
+}
+
+fn walk(dir: &Path, rel: &str, out: &mut Vec<Skill>, local: bool) {
+    if local && dir.is_symlink() {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
+        if local && !e.file_type().is_ok_and(|t| t.is_file() || t.is_dir()) {
+            continue;
+        }
         let name = e.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
@@ -58,7 +72,7 @@ fn walk(dir: &Path, rel: &str, out: &mut Vec<Skill>) {
         let path = e.path();
         let here = format!("{rel}/{name}");
         if path.is_dir() {
-            walk(&path, &here, out);
+            walk(&path, &here, out, local);
         } else if let Some(stem) = name.strip_suffix(".md") {
             let text = super::files::read_text(&path).unwrap_or_default();
             out.push(Skill { path: format!("{rel}/{stem}"), about: about(&text, stem) });

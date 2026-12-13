@@ -133,6 +133,10 @@ For commands on one topic, run `pg setup hooks` (also `pg setup hook`), `pg setu
 
 **MCP.** Apps that start MCP servers can run Paragma as one: the app gets the project's brief when a conversation starts and pg's commands as tools, which helps most in apps without a shell or hooks. In `pg setup` choose **MCP** and an app (Claude Code, Claude Desktop, Codex, Antigravity, Cursor; for every conversation), or `pg setup all --mcp`; `--no-mcp` takes it out. Where Paragma's hooks already give the brief, the server does not repeat it. Every tool takes a `project` and a `budget`; `pg_batch` runs several calls in one, and tool calls the app sends together run side by side.
 
+The server keeps the text answer for existing clients. New clients can use `pg_find`'s `structuredContent.matches` for the records visible within the text budget. Project skills appear under `prompts/list` and `prompts/get`. Start the server in a linked folder or run `pg --project shop mcp` to select a project for that session. Restart the server to switch its prompt list to another project.
+
+Without hooks, a connected server checks the selected project for background work every 20 seconds. The same permissions, pause setting and per-project lock apply. Turning autonomous mode off stops model work. Lookups still maintain local indexes and usage history. The server advertises read-only hints for find, read and ls only when autonomous mode is off.
+
 ## For you: `pg`
 
 `pg` alone, in a terminal, opens the same memory for you, by keyboard and mouse. Every change you make there is a pg command underneath: the agents see it as they see each other's work, and what pg does by itself still undoes with one key.

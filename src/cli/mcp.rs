@@ -13,6 +13,8 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
+mod protocol;
+
 #[derive(clap::Args)]
 pub struct Args {
     /// The app that starts it (pg setup writes it): with Paragma's hooks in
@@ -22,10 +24,14 @@ pub struct Args {
 }
 
 /// The protocol versions this server speaks, newest first.
-const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
     let hooked = a.client.as_deref().is_some_and(|c| crate::agents::mcp::hooks_give_the_brief(c, &cx.cwd));
+    // Children already inherit the directory and environment. Only pass a
+    // project flag when the server was explicitly pointed somewhere else.
+    let inherited = super::context(None, cx.budget).ok().and_then(|c| c.project);
+    let pinned = cx.project.as_ref().filter(|p| inherited.as_ref().is_none_or(|d| d.name != p.name));
     let stdin = std::io::stdin();
     let out = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
     let say = |out: &std::sync::Mutex<std::io::Stdout>, r: &Value| -> std::io::Result<()> {
@@ -36,6 +42,8 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     // tool calls run side by side: an app that sends several at once gets
     // each answer as soon as it is ready (pg's commands are safe together)
     let mut running = Vec::new();
+    let mut upkeep = None;
+    let mut legacy = false;
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -48,20 +56,66 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 continue;
             }
         };
+        if let Some(e) = protocol::version_error(&msg) {
+            say(&out, &e)?;
+            continue;
+        }
+        if !hooked
+            && upkeep.is_none()
+            && matches!(msg["method"].as_str(), Some("initialize" | "server/discover" | "tools/call"))
+            && let Some(project) = cx.project.clone()
+        {
+            // Dropping the sender on EOF also wakes a sleeping worker.
+            let (stop, rx) = std::sync::mpsc::channel::<()>();
+            let home = crate::project::Home { root: cx.home.root.clone() };
+            std::thread::spawn(move || {
+                let period = std::time::Duration::from_secs(crate::decide::EVERY as u64);
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(period) {
+                    if !project.dir.is_dir() {
+                        break;
+                    }
+                    let settings = crate::decide::settings::Settings::load(&home);
+                    if settings.mode != crate::decide::settings::Mode::Off
+                        && !settings.projects_off.contains(&project.name)
+                    {
+                        crate::decide::start(&home, &project);
+                    }
+                }
+            });
+            upkeep = Some(stop);
+        }
+        if msg["method"] == "initialize" {
+            legacy = matches!(msg["params"]["protocolVersion"].as_str(), Some("2024-11-05" | "2025-03-26"));
+        }
+        let modern = protocol::modern(&msg);
         if msg["method"] == "tools/call"
             && let Some(id) = msg.get("id").cloned()
         {
             let (out, cwd) = (out.clone(), cx.cwd.clone());
+            let mut params = msg["params"].clone();
+            if let Some(project) = pinned
+                && params["arguments"]["project"].is_null()
+                && (params["arguments"].is_object() || params["arguments"].is_null())
+                && !(params["name"] == "pg"
+                    && list(&params["arguments"], "args")
+                        .iter()
+                        .any(|s| s == "--project" || s.starts_with("--project=") || s.starts_with("-p")))
+                && !(params["name"] == "pg_open" && params["arguments"]["name"].is_string())
+            {
+                params["arguments"]["project"] = json!(project.name);
+            }
             running.retain(|t: &std::thread::JoinHandle<()>| !t.is_finished());
             running.push(std::thread::spawn(move || {
-                let _ = say(&out, &call(&cwd, id, &msg["params"]));
+                let result = call(&cwd, id, &params);
+                let _ = say(&out, &protocol::format(result, "tools/call", modern, legacy));
             }));
             continue;
         }
         if let Some(r) = answer(cx, &msg, hooked) {
-            say(&out, &r)?;
+            say(&out, &protocol::format(r, msg["method"].as_str().unwrap_or(""), modern, legacy))?;
         }
     }
+    drop(upkeep);
     // the input closed: the calls still running answer first
     for t in running {
         let _ = t.join();
@@ -96,9 +150,22 @@ fn call(cwd: &std::path::Path, id: Value, params: &Value) -> Value {
         };
     }
     match command(name, &params["arguments"]) {
-        Some(argv) => {
+        Some(mut argv) => {
+            if name == "pg_find" {
+                argv.push("--mcp-result".into());
+            }
             let (code, text) = pg(cwd, &argv);
             let failed = super::batch::failed(&argv, code);
+            if name == "pg_find" && !failed {
+                let result = serde_json::from_str::<Value>(&text).ok();
+                let message = result.as_ref().and_then(|r| r["text"].as_str()).unwrap_or(&text);
+                let records =
+                    result.as_ref().and_then(|r| r["matches"].as_array()).map(Vec::as_slice).unwrap_or_default();
+                return ok(
+                    id,
+                    json!({"content":[{"type":"text","text":message}],"structuredContent":{"matches":records},"isError":false}),
+                );
+            }
             ok(id, json!({ "content": [{ "type": "text", "text": text }], "isError": failed }))
         }
         None => error(id, -32602, &format!("no tool {name:?}, or its arguments are missing")),
@@ -126,14 +193,21 @@ fn answer(cx: &Context, msg: &Value, hooked: bool) -> Option<Value> {
                 id,
                 json!({
                     "protocolVersion": version,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "paragma", "version": env!("CARGO_PKG_VERSION") },
+                    "capabilities": protocol::capabilities(),
+                    "serverInfo": protocol::info(),
                     "instructions": instructions(cx, hooked),
                 }),
             )
         }
+        "server/discover" => ok(
+            id,
+            json!({"supportedVersions":[protocol::CURRENT],
+            "capabilities":protocol::capabilities(),"_meta":{"io.modelcontextprotocol/serverInfo":protocol::info()},
+            "instructions":crate::skills::CORE}),
+        ),
         "ping" => ok(id, json!({})),
-        "tools/list" => ok(id, json!({ "tools": tools() })),
+        "tools/list" => ok(id, json!({ "tools": protocol::listed_tools(cx) })),
+        "prompts/list" | "prompts/get" => protocol::prompts(cx, id, msg),
         "tools/call" => call(&cx.cwd, id, &msg["params"]),
         _ => error(id, -32601, &format!("no method {method:?}")),
     })
@@ -143,14 +217,12 @@ fn answer(cx: &Context, msg: &Value, hooked: bool) -> Option<Value> {
 /// (unless the app's hooks give it: the agent would read it twice).
 fn instructions(cx: &Context, hooked: bool) -> String {
     let core = crate::skills::CORE;
-    let tools = "Here the pg commands are tools (pg_open, pg_find, pg_read, pg_write, pg_run, pg_steps, pg_finish, \
-                 pg_ls, pg_undo; pg for any other command), each taking \
-                 project and budget. Several lookups at once: one pg_batch call, or calls sent together; they run \
-                 side by side. For dependent calls use order 1, 2, ... in pg_batch or a fresh group like build42:1, build42:2 across calls.";
+    let tools = "Use pg_<command> or pg with args. All accept project, budget (tokens, default 1200) and order. \
+                 pg_batch runs independent reads together. Prompts are the selected project's skills.";
     let brief = match &cx.project {
         Some(_) if hooked => "\n\nParagma's hooks give this conversation the project's brief at its start.".to_string(),
-        Some(_) => {
-            let (code, text) = pg(&cx.cwd, &["open".to_string()]);
+        Some(project) => {
+            let (code, text) = pg(&cx.cwd, &["--project".into(), project.name.clone(), "open".into()]);
             if code == 0 { format!("\n\nThe brief of this folder's project (pg open):\n{text}") } else { String::new() }
         }
         None => "\n\nNo project is linked to this folder: pg_open with a name starts or continues one.".to_string(),
@@ -403,124 +475,109 @@ pub fn batch_commands(a: &Value) -> Result<Vec<Vec<String>>, String> {
 
 /// The tools, each with what its arguments are.
 fn tools() -> Value {
-    let text = |about: &str| json!({ "type": "string", "description": about });
-    let numbers = |about: &str| json!({ "type": "array", "items": { "type": "integer" }, "description": about });
-    // every tool may name another project and a budget
-    let t = |name: &str, about: &str, mut props: Value, required: &[&str]| {
-        props["order"] = json!({"type":["integer","string"],"description":"[group:]step[/count] from 1"});
-        props["project"] = json!({ "type": "string", "description": "Another project than this folder's" });
-        props["budget"] = json!({ "type": "integer", "description": "Most tokens of output (default 1200)" });
-        json!({ "name": name, "description": about, "inputSchema": { "type": "object", "properties": props, "required": required } })
+    let text = json!({"type":"string"});
+    let flag = json!({"type":"boolean"});
+    let texts = json!({"type":"array","items":text});
+    let steps = json!({"type":"array","items":{"type":"integer"}});
+    let tool = |name: &str, title: &str, about: &str, mut fields: Value, required: &[&str]| {
+        fields["order"] = json!({"type":["integer","string"]});
+        fields["project"] = text.clone();
+        fields["budget"] = json!({"type":"integer"});
+        let mut schema = json!({"type":"object","properties":fields});
+        if !required.is_empty() {
+            schema["required"] = json!(required);
+        }
+        let mut item = json!({"name":name,"title":title,"description":about,"inputSchema":schema});
+        if name == "pg_find" {
+            item["outputSchema"] = json!({"type":"object","required":["matches"],"properties":{
+                "matches":{"type":"array","items":{"type":"object","required":["kind"],"properties":{
+                    "project":text,"id":text,"kind":text,"path":text,"text":text
+                }}}
+            }});
+        }
+        item
     };
     json!([
-        t(
+        tool(
             "pg_open",
-            "Start or continue a project's work and get its brief (goal, steps, last handoff, rules, likely code). Alone: the project of this folder. Give every step and decision of the user's plan in this one call.",
-            json!({
-                "name": text("The project (omit: the one linked to this folder)"),
-                "goal": text("The goal of the work"),
-                "steps": { "type": "array", "items": { "type": "string" }, "description": "Every step of the user's plan" },
-                "decisions": { "type": "array", "items": { "type": "string" }, "description": "Decisions the user made" }
-            }),
-            &[],
+            "Open project",
+            "Start or continue work. Give the user's full plan and decisions. Returns the brief.",
+            json!({"name":text,"goal":text,"steps":texts,"decisions":texts}),
+            &[]
         ),
-        t(
+        tool(
             "pg_find",
-            "Search memory before searching files: a question, an error line, a code name, or '<library> <names>' for a library's real API.",
-            json!({ "query": text("What to find"), "all": { "type": "boolean", "description": "Every project" }, "in": text("Search this other project") }),
-            &["query"],
+            "Search memory",
+            "Search a question, error, symbol or library. Use in for another project or all for every project.",
+            json!({"query":text,"all":flag,"in":text}),
+            &["query"]
         ),
-        t(
+        tool(
             "pg_read",
-            "Read a record (e12, r3, d7), a note's or a skill's path, or code: a function by name or file#Function (with what calls it and tests it), file:10-20.",
-            json!({ "target": text("What to read") }),
-            &["target"],
+            "Read record or code",
+            "Record ID, note or skill path, function, file#Function or file:10-20. Includes callers and tests.",
+            json!({"target":text}),
+            &["target"]
         ),
-        t(
+        tool(
             "pg_write",
-            "Keep what the next conversation needs: a rule, a decision (with why), an error (with cause and fix), a note or a skill (path and text); confirm: a record still right; tell: a note for the other conversations; ask: a question for the user; question and answer: the user's answer.",
-            json!({
-                "rule": text("A rule, in a sentence"),
-                "decision": text("A decision"), "why": text("Why it was decided"),
-                "error": text("The error line as printed"), "cause": text("What caused it"), "fix": text("How it was fixed"),
-                "path": text("A note's path: folder/name"), "text": text("The note's text"),
-                "append": { "type": "boolean", "description": "Add to the note instead of replacing it" },
-                "confirm": text("A record's id: still right as the code is now (or a draft kept)"),
-                "tell": text("A short note for the other conversations on this project (each sees it once)"),
-                "ask": text("A question that waits on the user (the brief lists it until answered)"),
-                "question": text("With answer: the question's number, or words only it has"),
-                "answer": text("The user's answer to that question"),
-                "answers": { "type": "array", "items": { "type": "object" }, "description": "Many answers: [{\"question\": \"2\", \"answer\": \"...\"}]" }
-            }),
-            &[],
+            "Record knowledge",
+            "Give one rule, decision+why, error+cause+fix, note or skill (path+text), confirm ID, tell, ask, or question+answer. Answers may be batched.",
+            json!({"rule":text,"decision":text,"why":text,"error":text,"cause":text,"fix":text,
+                "path":text,"text":text,"append":flag,"confirm":text,"tell":text,"ask":text,
+                "question":text,"answer":text,"answers":{"type":"array","items":{"type":"object","properties":{"question":text,"answer":text}}}}),
+            &[]
         ),
-        t(
+        tool(
             "pg_run",
-            "Run tests, a build or a command that needs a key ($NAME): what fails, what is new, the values compared, the fix memory has.",
-            json!({ "command": text("The command line") }),
-            &["command"],
+            "Run command",
+            "Run tests or builds. Use $NAME for stored keys. Returns failures and known fixes.",
+            json!({"command":text}),
+            &["command"]
         ),
-        t(
+        tool(
             "pg_steps",
-            "The plan's steps with their numbers; take one so other conversations leave it; drop, defer, resume, reopen or edit one.",
-            json!({
-                "take": { "type": "integer", "description": "Take this step" },
-                "drop": numbers("Steps gone stale or wrong"),
-                "defer": numbers("Steps left for later on purpose"),
-                "resume": numbers("Deferred steps back in the plan"),
-                "reopen": numbers("Steps closed by mistake"),
-                "edit": { "type": "integer", "description": "Rewrite this step (with text)" },
-                "text": text("The step's new text, with edit"),
-                "all": { "type": "boolean", "description": "Done and deferred ones too" }
-            }),
-            &[],
+            "Project steps",
+            "List, take or update numbered steps. Edit with text. All includes done and deferred.",
+            json!({"take":{"type":"integer"},"drop":steps,"defer":steps,"resume":steps,"reopen":steps,
+                "edit":{"type":"integer"},"text":text,"all":flag}),
+            &[]
         ),
-        t(
+        tool(
             "pg_finish",
-            "Before the final answer on real work: what was done and what is next, and the steps it finished.",
-            json!({
-                "summary": text("What was done; what is next"),
-                "done": numbers("Numbers of the steps finished"),
-                "left": { "type": "array", "items": { "type": "string" }, "description": "Steps left for later" }
-            }),
-            &["summary"],
+            "Finish work",
+            "Record what was done and what is next. Give completed step numbers and any work left.",
+            json!({"summary":text,"done":steps,"left":texts}),
+            &["summary"]
         ),
-        t(
+        tool(
             "pg_ls",
-            "Projects, a project's notes and skills, its code map (code), what changed in the code and what it reaches (changed), to-dos, due dates.",
-            json!({
-                "path": text("A project, a folder of notes, or a folder or file of the code"),
-                "code": { "type": "boolean", "description": "The map of the code" },
-                "changed": { "type": "boolean", "description": "What changed since the last commit: callers not updated, the tests to run" },
-                "todo": { "type": "boolean", "description": "The to-dos of every note" },
-                "due": { "type": "boolean", "description": "The notes with a due date" }
-            }),
-            &[],
+            "List project contents",
+            "List projects, notes, code, affected callers, to-dos or due dates.",
+            json!({"path":text,"code":flag,"changed":flag,"todo":flag,"due":flag}),
+            &[]
         ),
-        t(
+        tool(
             "pg_undo",
-            "What pg did by itself (a handoff, a draft record, steps closed): listed; with a number, taken back.",
-            json!({ "which": text("Its number, or last") }),
-            &[],
+            "Review automatic actions",
+            "List actions or undo one by number or last.",
+            json!({"which":text}),
+            &[]
         ),
-        t(
+        tool(
             "pg_batch",
-            "Several calls at once, each answered in order: those that only look (find, read, ls) run side by side, one that writes waits for those before it.",
-            json!({
-                "calls": {
-                    "type": "array",
-                    "description": "[{\"tool\": \"pg_find\", \"arguments\": {\"query\": \"refund\"}}, {\"tool\": \"pg_read\", \"arguments\": {\"target\": \"e12\"}}]",
-                    "items": { "type": "object" }
-                }
-            }),
-            &["calls"],
+            "Run several calls",
+            "Calls as {tool, arguments} or argument arrays. Reads can overlap. Use order for dependencies.",
+            json!({"calls":{"type":"array","items":{"anyOf":[{"type":"object"},texts]}}}),
+            &["calls"]
         ),
-        t(
+        tool(
             "pg",
-            "Any other pg command, its arguments as a list: [\"doctor\"], [\"skill\", \"coding\"], [\"ls\"].",
-            json!({ "args": { "type": "array", "items": { "type": "string" } } }),
-            &["args"],
-        ),
+            "Other pg commands",
+            "CLI arguments without pg, e.g. [\"setup\",\"guide\"] or [\"doctor\"].",
+            json!({"args":texts}),
+            &["args"]
+        )
     ])
 }
 

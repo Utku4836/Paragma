@@ -26,6 +26,10 @@ pub struct Args {
     /// Search every project
     #[arg(long)]
     all: bool,
+
+    /// Send the MCP adapter the displayed records alongside the CLI answer.
+    #[arg(long, hide = true)]
+    mcp_result: bool,
 }
 
 /// Results below this share of the best score are not shown.
@@ -45,6 +49,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         (None, false, Some(p)) => vec![p.clone()],
         _ => cx.home.projects(),
     };
+    if projects.is_empty() {
+        return Err(fail(NOTHING_FOUND, format!("no results for {query:?}")));
+    }
     let several = projects.len() > 1;
     let mut hits: Vec<(String, Hit)> = Vec::new();
     // each project's state, opened once: outcomes now, what was shown below
@@ -112,8 +119,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let scope = if several { "all projects".to_string() } else { format!("project {}", projects[0].name) };
     let mut b = Budget::new(cx.budget);
     b.add(&format!("ok {} ({scope})", count((hits.len() + code.len()) as i64, "result")));
+    let mut records = Vec::new();
     for line in &code {
-        b.add(line);
+        if b.add(line) && a.mcp_result {
+            records.push(serde_json::json!({"kind":"code","text":line}));
+        }
     }
     // shown in full lately and not changed since: still in the agent's
     // context. A note edited or a record updated since is shown again.
@@ -140,7 +150,8 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         let id = if several { format!("{project}:{}", h.id) } else { h.id.clone() };
         let props = indexes.iter().find(|i| i.0 == *project).map(|i| i.1.props_at(&h.path)).unwrap_or_default();
         let from = props["from"].as_str().filter(|f| crate::record::outside(f)).map(|f| format!(" (from {f})"));
-        let block = if seen.contains(&(project.clone(), h.id.clone())) {
+        let short = seen.contains(&(project.clone(), h.id.clone()));
+        let block = if short {
             format!(
                 "{id} {} {}{}: {} (shown above; pg read {id})",
                 h.kind.as_str(),
@@ -165,23 +176,38 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             }
         };
         if b.add(&block) {
+            if a.mcp_result {
+                records.push(serde_json::json!({"id":h.id,"project":project,"kind":h.kind.as_str(),"path":h.path}));
+            }
             shown += 1;
         } else {
-            in_full.pop();
+            if !short {
+                in_full.pop();
+            }
             break;
         }
     }
     let rest = &hits[shown..];
+    let mut snippets = Vec::new();
     for (project, h) in rest.iter().take(ONE_LINERS) {
         let id = if several { format!("{project}:{}", h.id) } else { h.id.clone() };
-        b.add(&format!("{id} {} {}{}: {}", h.kind.as_str(), where_(h), similar(h), one_line(&h.text, 90)));
+        if b.add(&format!("{id} {} {}{}: {}", h.kind.as_str(), where_(h), similar(h), one_line(&h.text, 90))) {
+            snippets.push((project, h));
+            if a.mcp_result {
+                records.push(serde_json::json!({"id":h.id,"project":project,"kind":h.kind.as_str(),"path":h.path}));
+            }
+        }
     }
     if rest.len() > ONE_LINERS {
         b.add(&format!("+{} more: pg find \"{query}\" --budget {}", rest.len() - ONE_LINERS, cx.budget * 2));
     }
     // what was shown: a record read right after it answered the question
     if !several && let Some(state) = &states[0] {
-        let ids: Vec<&str> = hits.iter().take(shown + ONE_LINERS).map(|(_, h)| h.id.as_str()).collect();
+        let ids: Vec<&str> = hits[..shown]
+            .iter()
+            .map(|(_, h)| h.id.as_str())
+            .chain(snippets.iter().map(|(_, h)| h.id.as_str()))
+            .collect();
         let _ = state.record(crate::state::journal::Did::Find {
             query: query.clone(),
             ids: ids.iter().map(|s| s.to_string()).collect(),
@@ -204,7 +230,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             b.add(&line);
         }
     }
-    print!("{}", b.out);
+    if a.mcp_result {
+        println!("{}", serde_json::json!({"text":b.out.trim_end(),"matches":records}));
+    } else {
+        print!("{}", b.out);
+    }
     if let Some(state) = &states[0] {
         crate::decide::measure(state, "find", crate::output::tokens(&b.out) as u64);
     }
@@ -214,10 +244,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         let version = |id: &String| versions.get(&p.name).and_then(|v| v.get(id)).copied().unwrap_or(0);
         let full: Vec<(String, i64)> =
             in_full.iter().filter(|(n, _)| *n == p.name).map(|(_, id)| (id.clone(), version(id))).collect();
-        let lines: Vec<String> = hits
+        let lines: Vec<String> = hits[..shown]
             .iter()
-            .take(shown + ONE_LINERS)
-            .filter(|(name, h)| *name == p.name && !full.iter().any(|(id, _)| *id == h.id))
+            .map(|(name, h)| (name, h))
+            .chain(snippets.iter().copied())
+            .filter(|(name, h)| **name == p.name && !full.iter().any(|(id, _)| *id == h.id))
             .map(|(_, h)| h.id.clone())
             .collect();
         // a search that found something never fails over bookkeeping
