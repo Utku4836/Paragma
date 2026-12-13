@@ -514,7 +514,11 @@ fn stored_key(home: &Home, var: &str) -> Option<String> {
 /// Keeps the key in this computer's `paragma.env` (replacing the one there).
 pub fn set_key(home: &Home, var: &str, value: &str) -> Result<()> {
     let path = key_file(home);
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let old = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
     let mut lines: Vec<String> = old
         .lines()
         .filter(|l| l.trim().split_once('=').is_none_or(|(n, _)| n.trim() != var))

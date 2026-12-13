@@ -329,28 +329,35 @@ impl State {
             .flatten()
     }
 
-    /// The notes kept for after this conversation's edits (hook.rs), taken:
-    /// (the files, the note ids); None when nothing waits. All that wait:
-    /// several edits may be made side by side.
-    pub fn take_after_edit(&self) -> Result<Option<(String, Vec<String>)>> {
-        let mut st = self.db.prepare(
-            "SELECT rowid, target, detail FROM events e WHERE conversation = ?1 AND action = 'after-edit' AND NOT EXISTS \
+    /// Consume only the matching tool's pending notes. Serialize the claim
+    /// and the once-per-conversation check across concurrent hook processes.
+    pub fn take_after_edit(&self, target: &str, success: bool) -> Result<Vec<String>> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        let rows: Vec<(i64, String)> = tx.prepare(
+            "SELECT rowid, detail FROM events e WHERE conversation = ?1 AND action = 'after-edit' AND target = ?2 AND NOT EXISTS \
              (SELECT 1 FROM events s WHERE s.conversation = ?1 AND s.action = 'after-edit-shown' AND s.target = CAST(e.rowid AS TEXT)) \
              ORDER BY rowid",
-        )?;
-        let rows: Vec<(i64, String, String)> = st
-            .query_map([conversation::key()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        )?
+            .query_map(params![conversation::key(), target], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        let (mut files, mut ids) = (Vec::new(), Vec::new());
-        for (rowid, f, i) in rows {
-            // shown once: said by a later event, the log is only appended to
+        let mut ids = Vec::new();
+        let since = self.my_last("open").unwrap_or(0);
+        for (rowid, detail) in rows {
             self.record(journal::Did::AfterEditShown { of: rowid })?;
-            if !files.contains(&f) {
-                files.push(f);
+            if success {
+                for id in detail.split_whitespace() {
+                    let note = id.trim_end_matches(journal::BY_SYMBOL);
+                    if !self.shown_to_me(note, since)? {
+                        ids.push(id.to_string());
+                    }
+                }
             }
-            ids.extend(i.split_whitespace().map(str::to_string));
         }
-        Ok((!ids.is_empty()).then(|| (files.join(" "), ids)))
+        if !ids.is_empty() {
+            self.shown(&ids.iter().map(|id| id.trim_end_matches(journal::BY_SYMBOL).to_string()).collect::<Vec<_>>())?;
+        }
+        tx.commit()?;
+        Ok(ids)
     }
 
     /// When the last `pg finish` of any conversation was.

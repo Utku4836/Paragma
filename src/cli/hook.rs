@@ -36,7 +36,7 @@ use crate::index::Index;
 use crate::note::{Kind, Note};
 use crate::output::{now, one_line};
 use crate::project::files;
-use crate::state::journal::Did;
+use crate::state::journal::{BY_SYMBOL, Did};
 use crate::state::links::{Links, folder_key};
 use crate::state::{State, conversation};
 use crate::testrun::{self, Run, parse};
@@ -215,17 +215,23 @@ fn before_edit(cx: &Context, project: &crate::project::Project, event: &Value) -
     if found.is_empty() {
         return Ok(());
     }
-    let files: Vec<String> = targets.iter().filter_map(|t| relative(&folders, &t.file).map(|r| r.1)).collect();
-    state.shown(&found.iter().map(|f| f.0.id.clone()).collect::<Vec<_>>())?;
     // what names the changed function is marked: it goes before what only
     // names the file
     let ids =
         found.iter().map(|(l, by_symbol)| format!("{}{}", l.id, if *by_symbol { BY_SYMBOL } else { "" })).collect();
-    state.record(Did::AfterEdit { files: files.join(" "), ids })
+    state.record(Did::AfterEdit { files: edit_key(event), ids })
 }
 
-/// After an id kept for after an edit: the note names the function changed.
-const BY_SYMBOL: &str = "*";
+// Some clients omit the call ID. Preserve path boundaries even for names
+// containing spaces, and match patch moves using the same input both times.
+fn edit_key(event: &Value) -> String {
+    if let Some(id) = event["tool_use_id"].as_str().filter(|id| !id.is_empty()) {
+        return format!("call:{id}");
+    }
+    let tool = event["tool_name"].as_str().unwrap_or("");
+    let paths = json!([tool, edited_files(tool, &event["tool_input"])]).to_string();
+    crate::project::attach::hash(paths.as_bytes())
+}
 
 /// The notes found, most binding first (rules, decisions, what names the
 /// changed function, then the newest), notes saying the same in one line,
@@ -274,8 +280,10 @@ fn listing(project: &crate::project::Project, index: &Index, mut found: Vec<(&Li
 }
 
 /// After an edit: the rules and notes found before it, now that it is made.
-fn after_edit(project: &crate::project::Project, state: &State) -> Result<Option<String>> {
-    let Some((files, ids)) = state.take_after_edit()? else { return Ok(None) };
+fn after_edit(project: &crate::project::Project, files: &str, ids: &[String]) -> Result<Option<String>> {
+    if ids.is_empty() {
+        return Ok(None);
+    }
     let index = Index::open(project)?;
     let notes = CodeNotes::load(&index)?;
     let found: Vec<(&Linked, bool)> = notes
@@ -521,6 +529,11 @@ fn after_tool(cx: &Context, project: &crate::project::Project, event: &Value) ->
     let edited = edited_files(tool, &event["tool_input"]);
     if !edited.is_empty() {
         let state = State::open(project)?;
+        let success = event["hook_event_name"] != "PostToolUseFailure";
+        let ids = state.take_after_edit(&edit_key(event), success)?;
+        if !success {
+            return Ok(None);
+        }
         let linked = crate::state::links::Links::load(&cx.home).folders_of(&project.name);
         let mut here = Vec::new();
         for f in &edited {
@@ -529,13 +542,12 @@ fn after_tool(cx: &Context, project: &crate::project::Project, event: &Value) ->
             state.record(Did::Edit { file: file.clone() })?;
             here.push(file);
         }
-        let mut text: Vec<String> = after_edit(project, &state)?.into_iter().collect();
+        let mut text: Vec<String> = after_edit(project, &here.join(" "), &ids)?.into_iter().collect();
         text.extend(others_there(&state, &here)?);
         // the edit changed a function's shape and left its callers as they were
         if let Some(code) = crate::code::notes::open(&cx.home, project)? {
-            let folders = crate::state::links::Links::load(&cx.home).folders_of(&project.name);
             let files: Vec<(String, String)> =
-                edited.iter().filter_map(|f| relative(&folders, &cx.cwd.join(f))).collect();
+                edited.iter().filter_map(|f| relative(&linked, &cx.cwd.join(f))).collect();
             let left = super::ripple::warnings(project, &code, Some(&files), false);
             if !left.is_empty() {
                 text.push(format!("Paragma: this change leaves code that calls it as it was:\n{}", left.join("\n")));

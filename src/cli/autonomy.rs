@@ -46,6 +46,9 @@ pub fn run(cx: &Context, c: Change) -> Result<()> {
         let value = if k == "-" {
             let mut v = String::new();
             std::io::stdin().read_to_string(&mut v)?;
+            if v.trim().is_empty() {
+                return Err(fail(USAGE, "no key on stdin. Enter the key locally in config.toml under [keys]."));
+            }
             v.trim().to_string()
         } else {
             k.trim().to_string()

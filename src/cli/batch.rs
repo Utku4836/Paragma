@@ -75,9 +75,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let done = run_all(&cx.cwd, &run);
     // each named as it was given
     print!("{}", report(&commands, &done));
-    // the worst of them: 1 (nothing found) is an answer, more a failure
-    let worst = done.iter().map(|(c, _)| *c).max().unwrap_or(0);
-    if worst > 1 {
+    if any_failed(&commands, &done) {
         return Err(fail(7, "a command of the batch failed (above)"));
     }
     Ok(())
@@ -129,10 +127,10 @@ pub fn parse(text: &str) -> Result<Vec<Vec<String>>, String> {
         if args[0] == "pg" {
             args.remove(0);
         }
-        match args.first().map(String::as_str) {
+        match command_args(&args).first().map(String::as_str) {
             None => return Err(format!("command {}: empty", i + 1)),
-            Some("batch" | "mcp" | "hook" | "sleep") => {
-                return Err(format!("command {}: pg {} cannot run inside a batch", i + 1, args[0]));
+            Some(name @ ("batch" | "mcp" | "hook" | "sleep")) => {
+                return Err(format!("command {}: pg {name} cannot run inside a batch", i + 1));
             }
             _ => {}
         }
@@ -148,7 +146,7 @@ fn with_globals(mut c: Vec<String>, globals: &[String]) -> Vec<String> {
     let has = |flag: &str| c[..own].iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")));
     let mut add = Vec::new();
     for pair in globals.chunks(2) {
-        let own = has(&pair[0]) || (pair[0] == "--project" && has("-p"));
+        let own = has(&pair[0]) || (pair[0] == "--project" && c[..own].iter().any(|a| a.starts_with("-p")));
         if !own {
             add.extend(pair.iter().cloned());
         }
@@ -159,8 +157,33 @@ fn with_globals(mut c: Vec<String>, globals: &[String]) -> Vec<String> {
     add
 }
 
+/// Both batch and MCP put global flags before the command. Stop at the
+/// command itself: a program run by pg may use the same flags.
+pub(super) fn command_args(mut args: &[String]) -> &[String] {
+    while let Some(a) = args.first() {
+        match a.as_str() {
+            "--project" | "-p" | "--budget" => args = args.get(2..).unwrap_or_default(),
+            s if s.starts_with("--project=") || s.starts_with("--budget=") || s.starts_with("-p") => {
+                args = &args[1..];
+            }
+            _ => break,
+        }
+    }
+    args
+}
+
+/// pg run passes through the program's exit status, including 1.
+pub(super) fn failed(args: &[String], code: i32) -> bool {
+    code != 0 && (code != 1 || command_args(args).first().is_some_and(|s| s == "run"))
+}
+
+pub(super) fn any_failed(commands: &[Vec<String>], done: &[(i32, String)]) -> bool {
+    commands.iter().zip(done).any(|(args, (code, _))| failed(args, *code))
+}
+
 /// Whether a command only looks: it may run beside others.
 pub fn only_looks(args: &[String]) -> bool {
+    let args = command_args(args);
     let rest = &args[1.min(args.len())..];
     match args.first().map(String::as_str) {
         Some("find" | "read" | "tree" | "ls" | "skill") => true,
@@ -214,16 +237,21 @@ pub fn run_all(cwd: &Path, commands: &[Vec<String>]) -> Vec<(i32, String)> {
 pub fn report(commands: &[Vec<String>], done: &[(i32, String)]) -> String {
     let mut s = String::new();
     for (k, (c, (code, text))) in commands.iter().zip(done).enumerate() {
-        let shown: Vec<String> = c.iter().map(|a| if a.contains(' ') { format!("{a:?}") } else { a.clone() }).collect();
+        // A secret value can be positional, even before the option naming it.
+        let shown = if c.iter().any(|a| matches!(a.split('=').next(), Some("--secret" | "--autonomy-key"))) {
+            format!("{} [redacted]", command_args(c).first().map_or("", String::as_str))
+        } else {
+            c.iter().map(|a| if a.contains(' ') { format!("{a:?}") } else { a.clone() }).collect::<Vec<_>>().join(" ")
+        };
         let status = match code {
             0 => String::new(),
-            1 => " (nothing found)".to_string(),
+            1 if !failed(c, *code) => " (nothing found)".to_string(),
             n => format!(" (failed, exit {n})"),
         };
         if k > 0 {
             s.push('\n');
         }
-        s.push_str(&format!("── {}. pg {}{status}\n", k + 1, crate::output::one_line(&shown.join(" "), 100)));
+        s.push_str(&format!("── {}. pg {}{status}\n", k + 1, crate::output::one_line(&shown, 100)));
         if !text.is_empty() {
             s.push_str(text);
             s.push('\n');

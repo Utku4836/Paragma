@@ -70,7 +70,7 @@ or supply it on stdin. Never ask for a key in chat.
 
   pg setup --autonomy status
   pg setup --provider gemini
-  pg setup --autonomy-key -                  user supplies stdin
+  pg setup --autonomy-key -                  user supplies stdin in a terminal
   pg setup --allow none --allow writes       only writes (--allow adds sources)
   pg setup --autonomy dry                    sends data and logs decisions
   pg setup --autonomy on                     applies decisions

@@ -69,7 +69,7 @@ fn files(home: &crate::project::Home, project: &Project, state: &State) -> Vec<(
     // conversations whose hooks told pg their file: tied to this project for sure
     for (conv, path, at) in hooked_list(state) {
         let path = PathBuf::from(path);
-        if at >= since && path.is_file() && !out.iter().any(|(_, p, _)| *p == path) {
+        if at >= since && path.is_file() && !out.iter().any(|(_, p, _)| *p == path) && cwd_of(&path).is_some() {
             out.push((conv, path, false));
         }
     }
@@ -151,20 +151,37 @@ fn modified(p: &Path) -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// The first `cwd` in a file's first lines.
-fn cwd_of(p: &Path) -> PathBuf {
-    let Ok(f) = std::fs::File::open(p) else { return PathBuf::new() };
-    let mut head = Vec::new();
-    let _ = f.take(64 * 1024).read_to_end(&mut head);
-    for l in String::from_utf8_lossy(&head).lines() {
-        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+/// None excludes automated sessions, even if a hook or journal linked them.
+/// Their user turns may contain copied instructions and earlier tool output.
+fn cwd_of(p: &Path) -> Option<PathBuf> {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(std::fs::File::open(p).ok()?.take(READ));
+    let mut line = Vec::new();
+    let mut read = 0;
+    while read < 64 * 1024 {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).ok()?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+        if read as u64 == READ && !line.ends_with(b"\n") {
+            return None;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
+        if v["type"] == "session_meta" {
+            let source = &v["payload"]["source"];
+            if source.get("subagent").is_some() || source == "subagent" {
+                return None;
+            }
+        }
         for c in [&v["cwd"], &v["payload"]["cwd"]] {
             if let Some(s) = c.as_str().filter(|s| !s.is_empty()) {
-                return PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(s));
+                return Some(PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(s)));
             }
         }
     }
-    PathBuf::new()
+    Some(PathBuf::new())
 }
 
 /// Claude Code: `~/.claude/projects/<folder>/<session>.jsonl`
@@ -179,10 +196,12 @@ fn claude_files(since: i64) -> Vec<(String, PathBuf, PathBuf)> {
                 continue;
             }
             let id = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            out.push((crate::state::conversation::of_agent("claude", &id), cwd_of(&p), p));
+            if let Some(cwd) = cwd_of(&p) {
+                out.push((crate::state::conversation::of_agent("claude", &id), p, cwd));
+            }
         }
     }
-    out.into_iter().map(|(c, cwd, p)| (c, p, cwd)).collect()
+    out
 }
 
 /// Codex: `~/.codex/sessions/<y>/<m>/<d>/rollout-...-<id>.jsonl`.
@@ -202,7 +221,9 @@ fn codex_files(since: i64) -> Vec<(String, PathBuf, PathBuf)> {
                 // rollout-2026-12-02T10-00-00-<uuid>: the id is the last 5 dashed parts
                 let parts: Vec<&str> = stem.split('-').collect();
                 let id = if parts.len() >= 5 { parts[parts.len() - 5..].join("-") } else { stem.clone() };
-                out.push((crate::state::conversation::of_agent("codex", &id), p.clone(), cwd_of(&p)));
+                if let Some(cwd) = cwd_of(&p) {
+                    out.push((crate::state::conversation::of_agent("codex", &id), p, cwd));
+                }
             }
         }
     }
@@ -259,9 +280,31 @@ fn line_messages(l: &str, out: &mut Vec<Message>) {
         }
         let text = p["content"]
             .as_array()
-            .map(|a| a.iter().filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join("\n"))
-            .unwrap_or_default();
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x["text"].as_str())
+            .map(|s| if user { codex_user_text(s) } else { s })
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         push(out, user, &text);
+    }
+}
+
+/// Codex may prepend project instructions and environment metadata to a
+/// user turn. Strip only complete leading envelopes, before truncation.
+fn codex_user_text(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        let end = if text.starts_with("# AGENTS.md instructions") && text.contains("<INSTRUCTIONS>") {
+            "</INSTRUCTIONS>"
+        } else if text.starts_with("<environment_context>") {
+            "</environment_context>"
+        } else {
+            return text;
+        };
+        let Some((_, rest)) = text.split_once(end) else { return "" };
+        text = rest;
     }
 }
 

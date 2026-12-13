@@ -76,7 +76,7 @@ fn call(cwd: &std::path::Path, id: Value, params: &Value) -> Value {
         return match batch_commands(&params["arguments"]) {
             Ok(commands) => {
                 let done = super::batch::run_all(cwd, &commands);
-                let failed = done.iter().any(|(c, _)| *c > 1);
+                let failed = super::batch::any_failed(&commands, &done);
                 let text = super::batch::report(&commands, &done);
                 ok(id, json!({ "content": [{ "type": "text", "text": text.trim_end() }], "isError": failed }))
             }
@@ -86,8 +86,8 @@ fn call(cwd: &std::path::Path, id: Value, params: &Value) -> Value {
     match command(name, &params["arguments"]) {
         Some(argv) => {
             let (code, text) = pg(cwd, &argv);
-            // 1: memory has nothing on it, an answer, not a failure
-            ok(id, json!({ "content": [{ "type": "text", "text": text }], "isError": code > 1 }))
+            let failed = super::batch::failed(&argv, code);
+            ok(id, json!({ "content": [{ "type": "text", "text": text }], "isError": failed }))
         }
         None => error(id, -32602, &format!("no tool {name:?}, or its arguments are missing")),
     }
@@ -325,7 +325,7 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
         "pg" => {
             v = list(a, "args");
             // the server is not started again from inside itself
-            if v.first().is_none_or(|c| matches!(c.as_str(), "mcp" | "hook")) {
+            if super::batch::command_args(&v).first().is_none_or(|c| matches!(c.as_str(), "mcp" | "hook")) {
                 return None;
             }
         }
@@ -367,7 +367,12 @@ pub fn batch_commands(a: &Value) -> Result<Vec<Vec<String>>, String> {
             }
         }
         match command(&tool, &args) {
-            Some(argv) if !matches!(argv.iter().find(|x| !x.starts_with('-')).map(String::as_str), Some("batch")) => {
+            Some(argv)
+                if !matches!(
+                    super::batch::command_args(&argv).first().map(String::as_str),
+                    Some("batch" | "sleep")
+                ) =>
+            {
                 out.push(argv)
             }
             _ => return Err(format!("call {}: no tool {tool:?}, or its arguments are missing", i + 1)),
