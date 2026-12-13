@@ -33,128 +33,130 @@ use std::io::Read;
 
 #[derive(clap::Args)]
 #[command(after_help = "Examples:
-  pg write setup/dev-server \"How the dev server starts: ...\"   a note (made or replaced)
-  pg write setup/dev-server --append \"One more thing\"
-  pg write setup/dev-server --file notes.md
+  pg write setup/dev-server \"Run npm start\"      # replace the note body
+  pg write setup/dev-server --append \"Port 3000\"
   pg write --rule \"Tests run with --release\" --group Tests
-  pg write --decision \"Postgres, not SQLite\" --why \"several writers\"
-  pg write --error \"<the error line>\" --cause \"...\" --fix \"...\"
-  pg write --secret \"Stripe key\" sk_test_...   then $STRIPE_KEY in pg run
-  pg write --tell \"I am changing refund.go, leave it\"   the other conversations here see it once
-  pg write --ask \"Which address goes on the invoices?\"   a question that waits on the user
-  pg write --answer 2 \"The registered office\"   the user's answer to question 2")]
+  pg write --decision \"Use Postgres\" --why \"Several writers\"
+  pg write --error \"catalog checksum mismatch\" --cause \"CRLF\" --fix \"Normalize to LF\"
+  pg write --secret \"Build key\" -                # read from stdin
+  pg write --tell \"I am changing refund.go\"
+  pg write --ask \"Which address goes on invoices?\"
+  pg write --answer 2 \"The registered office\"")]
 pub struct Args {
-    /// Where: note, folder/ or project/ (a name ending in '/' is a folder)
+    /// A note path, folder/ or project/
     path: Option<String>,
 
     /// The note's text ("-" reads it from stdin)
     text: Vec<String>,
 
     /// Add the text at the end instead of replacing the body
-    #[arg(long)]
+    #[arg(long, help_heading = "Notes and files")]
     append: bool,
 
-    /// A file: a text file's text is the note's; any other file (a workbook, a PDF, an image) is kept with the note
-    #[arg(long, value_name = "FILE")]
+    /// Import text as the note body or attach a binary file
+    #[arg(long, value_name = "FILE", help_heading = "Notes and files")]
     file: Option<std::path::PathBuf>,
 
-    /// With --file: keep the file itself with the note, also a text file
-    #[arg(long, requires = "file")]
+    /// Keep the original file with the note, even for text
+    #[arg(long, requires = "file", help_heading = "Notes and files")]
     attach: bool,
 
-    /// Keep a secret (API key, token, password) under this title in the project's env file;
-    /// the value follows, or "-" reads it from stdin
-    #[arg(long, value_name = "TITLE", conflicts_with_all = ["rule", "decision", "error"])]
+    /// Save the next value in the project's env file. Use "-" to read from stdin
+    #[arg(long, value_name = "TITLE", conflicts_with_all = ["rule", "decision", "error"], help_heading = "Project secrets")]
     secret: Option<String>,
 
     /// Record a rule (to rules.md)
-    #[arg(long, value_name = "TEXT", conflicts_with_all = ["decision", "error"], allow_hyphen_values = true)]
+    #[arg(long, value_name = "TEXT", conflicts_with_all = ["decision", "error"], allow_hyphen_values = true, help_heading = "Rules and decisions")]
     rule: Option<String>,
 
     /// The rule's group in rules.md (default: General)
-    #[arg(long, requires = "rule")]
+    #[arg(long, requires = "rule", help_heading = "Rules and decisions")]
     group: Option<String>,
 
     /// Record a decision (to decisions/)
-    #[arg(long, value_name = "TEXT", conflicts_with = "error", allow_hyphen_values = true)]
+    #[arg(
+        long,
+        value_name = "TEXT",
+        conflicts_with = "error",
+        allow_hyphen_values = true,
+        help_heading = "Rules and decisions"
+    )]
     decision: Option<String>,
 
     /// Why it was decided
-    #[arg(long, requires = "decision", allow_hyphen_values = true)]
+    #[arg(long, requires = "decision", allow_hyphen_values = true, help_heading = "Rules and decisions")]
     why: Option<String>,
 
     /// What else was considered
-    #[arg(long, requires = "decision", allow_hyphen_values = true)]
+    #[arg(long, requires = "decision", allow_hyphen_values = true, help_heading = "Rules and decisions")]
     alternatives: Option<String>,
 
-    /// The decision or rule this one replaces (its id): the old one stays readable, with its end
-    #[arg(long, value_name = "ID")]
+    /// Replace a rule or decision by ID and keep its history
+    #[arg(long, value_name = "ID", help_heading = "Rules and decisions")]
     supersedes: Option<String>,
 
-    /// Where the text came from, when not your own: user (their words), web (a page), tool (a tool's output).
-    /// Text from a page or a tool is named, not quoted, in the next brief
-    #[arg(long, value_name = "SOURCE", value_parser = ["user", "agent", "web", "tool"])]
+    /// Mark the source. The next brief shows only the title for web and tool records
+    #[arg(long, value_name = "SOURCE", value_parser = ["user", "agent", "web", "tool"], help_heading = "Record details")]
     from: Option<String>,
 
     /// A short title (default: the first sentence)
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long, allow_hyphen_values = true, help_heading = "Record details")]
     title: Option<String>,
 
     /// Record an error: the error line as printed (to errors/)
-    #[arg(long, value_name = "LINE", allow_hyphen_values = true)]
+    #[arg(long, value_name = "LINE", allow_hyphen_values = true, help_heading = "Errors and fixes")]
     error: Option<String>,
 
     /// What caused the error
-    #[arg(long, requires = "error", allow_hyphen_values = true)]
+    #[arg(long, requires = "error", allow_hyphen_values = true, help_heading = "Errors and fixes")]
     cause: Option<String>,
 
     /// How it was fixed
-    #[arg(long, requires = "error", allow_hyphen_values = true)]
+    #[arg(long, requires = "error", allow_hyphen_values = true, help_heading = "Errors and fixes")]
     fix: Option<String>,
 
     /// Files the error is about, comma separated
-    #[arg(long, value_delimiter = ',', requires = "error")]
+    #[arg(long, value_delimiter = ',', requires = "error", help_heading = "Errors and fixes")]
     files: Vec<String>,
 
-    /// Say a record marked "may be outdated" is still right: it keeps the
-    /// code as it is now
-    #[arg(long, value_name = "ID", conflicts_with_all = ["rule", "decision", "error", "secret"])]
+    /// Confirm an outdated record still applies to the current code
+    #[arg(long, value_name = "ID", conflicts_with_all = ["rule", "decision", "error", "secret"], help_heading = "Record details")]
     confirm: Option<String>,
 
-    /// A due date for the note: 2026-12-01, +7d, +2w; none takes it off (pg ls --due lists them)
-    #[arg(long, value_name = "DATE")]
+    /// Set a due date (YYYY-MM-DD, +7d, +2w) or clear it with none
+    #[arg(long, value_name = "DATE", help_heading = "Notes and files")]
     due: Option<String>,
 
-    /// The note's table: add "a | b | c" (a row), sort <column> (desc: -<column>), sum <column> (a total row)
-    #[arg(long, num_args = 1.., value_name = "ACTION", allow_hyphen_values = true)]
+    /// Edit a table with add "a | b | c", sort <column> (- for descending) or sum <column>
+    #[arg(long, num_args = 1.., value_name = "ACTION", allow_hyphen_values = true, help_heading = "Notes and files")]
     table: Vec<String>,
 
     /// With --table: the table under this heading (default: the note's first)
-    #[arg(long, value_name = "HEADING", requires = "table")]
+    #[arg(long, value_name = "HEADING", requires = "table", help_heading = "Notes and files")]
     under: Option<String>,
 
     /// Tick off a to-do: <note id>.<number> as pg ls --todo gives it (n4.2); several with commas
-    #[arg(long, value_name = "TODO", value_delimiter = ',', conflicts_with_all = ["rule", "decision", "error", "secret"])]
+    #[arg(long, value_name = "TODO", value_delimiter = ',', conflicts_with_all = ["rule", "decision", "error", "secret"], help_heading = "Notes and files")]
     check: Vec<String>,
 
     /// Open a ticked to-do again: <note id>.<number>
-    #[arg(long, value_name = "TODO", value_delimiter = ',')]
+    #[arg(long, value_name = "TODO", value_delimiter = ',', help_heading = "Notes and files")]
     uncheck: Vec<String>,
 
-    /// A short note for the other conversations on this project: each sees it once, at its next pg command (for a day)
-    #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with_all = ["rule", "decision", "error", "secret"])]
+    /// Tell other conversations here once, at their next pg command within a day
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with_all = ["rule", "decision", "error", "secret"], help_heading = "Conversations")]
     tell: Option<String>,
 
     /// A question that waits on the user: the brief and pg steps list it until it is answered
-    #[arg(long, value_name = "QUESTION", allow_hyphen_values = true, conflicts_with_all = ["rule", "decision", "error", "secret", "tell"])]
+    #[arg(long, value_name = "QUESTION", allow_hyphen_values = true, conflicts_with_all = ["rule", "decision", "error", "secret", "tell"], help_heading = "Conversations")]
     ask: Option<String>,
 
     /// The user's answer to a question: its number (or words only it has); the answer follows
-    #[arg(long, value_name = "QUESTION", conflicts_with_all = ["rule", "decision", "error", "secret", "tell", "ask"])]
+    #[arg(long, value_name = "QUESTION", conflicts_with_all = ["rule", "decision", "error", "secret", "tell", "ask"], help_heading = "Conversations")]
     answer: Option<String>,
 
     /// Many answers at once, as JSON (or a file of it, - for stdin): [{"question": "2", "answer": "..."}] or {"2": "..."}
-    #[arg(long, value_name = "JSON", conflicts_with_all = ["rule", "decision", "error", "secret", "tell", "ask", "answer"])]
+    #[arg(long, value_name = "JSON", conflicts_with_all = ["rule", "decision", "error", "secret", "tell", "ask", "answer"], help_heading = "Conversations")]
     answers: Option<String>,
 }
 
