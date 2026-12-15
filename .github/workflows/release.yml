@@ -69,6 +69,13 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -yq musl-tools
           t="${{ matrix.target }}"
           echo "CC_${t//-/_}=musl-gcc" >> "$GITHUB_ENV"
+      # x86-64 C code (SQLite, tree-sitter) for the baseline CPU: the runner's
+      # GCC otherwise emits AVX2, and pg dies with SIGILL on older CPUs (AMD FX)
+      - if: startsWith(matrix.target, 'x86_64-')
+        shell: bash
+        run: |
+          t="${{ matrix.target }}"
+          echo "CFLAGS_${t//-/_}=-march=x86-64 -mtune=generic" >> "$GITHUB_ENV"
       - name: Build
         shell: bash
         run: |
@@ -86,6 +93,17 @@ jobs:
           "$pg" open smoke --goal "Smoke test"
           "$pg" write --rule "Smoke tests run in CI on every platform."
           "$pg" find "smoke test platform" | grep -q "Smoke tests"
+      # the Linux x64 binary also runs on a CPU without AVX/AVX2 (qemu's Nehalem)
+      - if: matrix.name == 'linux-x64'
+        shell: bash
+        run: |
+          sudo apt-get install -yq qemu-user
+          pg="$PWD/dist/pg-linux-x64"
+          export PARAGMA_HOME="$RUNNER_TEMP/pghome-old-cpu"
+          mkdir -p "$RUNNER_TEMP/work-old-cpu" && cd "$RUNNER_TEMP/work-old-cpu"
+          qemu-x86_64 -cpu Nehalem "$pg" open smoke --goal "Smoke test on an old CPU"
+          qemu-x86_64 -cpu Nehalem "$pg" write --rule "pg runs without AVX2."
+          qemu-x86_64 -cpu Nehalem "$pg" find "without AVX2" | grep -q "AVX2"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

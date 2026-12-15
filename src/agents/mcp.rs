@@ -36,9 +36,15 @@ fn home() -> PathBuf {
 }
 
 fn codex_home() -> PathBuf {
-    match std::env::var_os("CODEX_HOME") {
-        Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => home().join(".codex"),
+    super::codex_home()
+}
+
+/// Claude Code's .claude.json: next to its other files when `$CLAUDE_CONFIG_DIR`
+/// is set (that is where `claude mcp add` writes it), else `~/.claude.json`.
+fn claude_json() -> PathBuf {
+    match std::env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(p) if !p.is_empty() => PathBuf::from(p).join(".claude.json"),
+        _ => home().join(".claude.json"),
     }
 }
 
@@ -76,8 +82,8 @@ pub fn clients() -> Vec<Client> {
         Client {
             id: "claude",
             name: "Claude Code",
-            files: vec![h.join(".claude.json")],
-            installed: super::which("claude").is_some() || h.join(".claude").is_dir(),
+            files: vec![claude_json()],
+            installed: super::which("claude").is_some() || super::claude_home().is_dir(),
             cli: claude_cli,
         },
         Client {

@@ -163,6 +163,9 @@ impl<'a> Mirror<'a> {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never")
             .env("GIT_OPTIONAL_LOCKS", "0")
+            // git's messages are read below ("couldn't find remote ref", "rejected"): keep them English
+            .env("LC_ALL", "C")
+            .env_remove("LANGUAGE")
             .stdin(std::process::Stdio::null());
         c.output().context("run git (is it installed?)")
     }
