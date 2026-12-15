@@ -22,6 +22,9 @@ pub struct WebDav {
     pub password: String,
     /// Where curl's bodies go meanwhile.
     pub scratch: PathBuf,
+    /// Seconds one request may take (each try), `TIMEOUT` unless a test
+    /// sets a shorter one.
+    pub timeout: u64,
 }
 
 /// What one call answered.
@@ -42,6 +45,8 @@ struct Req {
 const PARALLEL: usize = 8;
 /// Requests one curl is given (their files meanwhile on disk).
 const CHUNK: usize = 200;
+/// Seconds one request (one try of it) may take.
+const TIMEOUT: u64 = 120;
 
 const PROPS: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"#;
 
@@ -52,7 +57,13 @@ fn quoted(s: &str) -> String {
 
 impl WebDav {
     pub fn new(url: &str, user: &str, password: &str, scratch: PathBuf) -> WebDav {
-        WebDav { url: url.trim_end_matches('/').to_string(), user: user.into(), password: password.into(), scratch }
+        WebDav {
+            url: url.trim_end_matches('/').to_string(),
+            user: user.into(),
+            password: password.into(),
+            scratch,
+            timeout: TIMEOUT,
+        }
     }
 
     fn at(&self, rel: &str) -> String {
@@ -83,7 +94,7 @@ impl WebDav {
             config.push_str(&format!("data-binary = {}\n", quoted(&format!("@{}", input.to_string_lossy()))));
         }
         let mut child = Command::new("curl")
-            .args(["--config", "-", "--max-time", "120", "--retry", "2"])
+            .args(["--config", "-", "--max-time", &self.timeout.to_string(), "--retry", "2"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -140,11 +151,12 @@ impl WebDav {
                 config.push_str("next\n");
             }
             config.push_str(&format!(
-                "url = {}\nrequest = \"{}\"\nuser = {}\noutput = {}\nwrite-out = \"%{{http_code}} {i}\\n\"\nmax-time = 120\nretry = 3\n",
+                "url = {}\nrequest = \"{}\"\nuser = {}\noutput = {}\nwrite-out = \"%{{http_code}} {i}\\n\"\nmax-time = {}\nretry = 3\n",
                 quoted(&r.url),
                 r.method,
                 quoted(&format!("{}:{}", self.user, self.password)),
-                quoted(&file("out", i).to_string_lossy())
+                quoted(&file("out", i).to_string_lossy()),
+                self.timeout
             ));
             for h in &r.headers {
                 config.push_str(&format!("header = {}\n", quoted(h)));

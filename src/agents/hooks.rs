@@ -41,19 +41,11 @@ const TIMEOUT: u64 = 30;
 /// Where the agent reads hooks: every conversation (`folder` None) or one
 /// folder's.
 pub fn file(agent: &str, folder: Option<&Path>) -> PathBuf {
-    let home = std::env::home_dir().unwrap_or_default();
     match (agent, folder) {
-        ("claude", None) => home.join(".claude").join("settings.json"),
+        ("claude", None) => super::claude_home().join("settings.json"),
         ("claude", Some(f)) => f.join(".claude").join("settings.local.json"),
-        (_, None) => codex_home(&home).join("hooks.json"),
+        (_, None) => super::codex_home().join("hooks.json"),
         (_, Some(f)) => f.join(".codex").join("hooks.json"),
-    }
-}
-
-fn codex_home(home: &Path) -> PathBuf {
-    match std::env::var_os("CODEX_HOME") {
-        Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => home.join(".codex"),
     }
 }
 

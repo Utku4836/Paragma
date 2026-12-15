@@ -571,8 +571,16 @@ impl<'a> Mirror<'a> {
                             }
                             None => {
                                 // this computer's stays; theirs beside it, on both sides
-                                let side = free_name(&conflict_name(rel), there);
-                                let s = self.store.write(&side, b)?;
+                                // (a sync that failed after it wrote the copy: that
+                                // copy is taken again, not a second one made)
+                                let (side, s) = match self.same_copy(rel, b, there)? {
+                                    Some(c) => c,
+                                    None => {
+                                        let side = free_name(&conflict_name(rel), there);
+                                        let s = self.store.write(&side, b)?;
+                                        (side, s)
+                                    }
+                                };
                                 write_atomic(&projects.join(&side), b)?;
                                 base.insert(side.clone(), Was { hash: fingerprint(b), stamp: s.clone() });
                                 there.insert(side.clone(), s);
@@ -585,6 +593,25 @@ impl<'a> Mirror<'a> {
             }
         }
         Ok(())
+    }
+
+    /// A conflict copy of `rel` that is in the place with exactly `bytes`
+    /// already (one an earlier sync wrote and then failed before it was
+    /// recorded): its name and stamp. Nothing is lost by taking it, the
+    /// same bytes are kept in it.
+    fn same_copy(&self, rel: &str, bytes: &[u8], there: &BTreeMap<String, String>) -> Result<Option<(String, String)>> {
+        let first = conflict_name(rel);
+        let (stem, ext) = first.rsplit_once('.').unwrap_or((first.as_str(), ""));
+        let mut name = first.clone();
+        let mut i = 1;
+        while let Some(stamp) = there.get(&name) {
+            if self.store.read(&name)? == bytes {
+                return Ok(Some((name, stamp.clone())));
+            }
+            i += 1;
+            name = format!("{stem}-{i}.{ext}");
+        }
+        Ok(None)
     }
 
     /// Both sides' changes to a note joined: with the base, git merge-file

@@ -54,6 +54,23 @@ fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_default()
 }
 
+/// Claude Code's own folder: `$CLAUDE_CONFIG_DIR` when set (where it reads
+/// CLAUDE.md and settings.json and keeps .claude.json), else `~/.claude`.
+pub fn claude_home() -> PathBuf {
+    match std::env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => home().join(".claude"),
+    }
+}
+
+/// Codex's own folder: `$CODEX_HOME` when set, else `~/.codex`.
+pub fn codex_home() -> PathBuf {
+    match std::env::var_os("CODEX_HOME") {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => home().join(".codex"),
+    }
+}
+
 /// %LocalAppData% and %AppData% on Windows (empty elsewhere).
 fn app_data() -> (PathBuf, PathBuf) {
     let get = |k| std::env::var_os(k).map(PathBuf::from).unwrap_or_default();
@@ -82,7 +99,7 @@ pub fn known() -> Vec<Agent> {
         agent(
             "claude",
             "Claude Code",
-            home.join(".claude").join("CLAUDE.md"),
+            claude_home().join("CLAUDE.md"),
             "CLAUDE.md",
             apps(&[
                 (on_path(&["claude"]), "CLI"),
@@ -93,18 +110,18 @@ pub fn known() -> Vec<Agent> {
                     "desktop",
                 ),
             ]),
-            home.join(".claude"),
+            claude_home(),
         ),
         agent(
             "codex",
             "Codex",
-            home.join(".codex").join("AGENTS.md"),
+            codex_home().join("AGENTS.md"),
             "AGENTS.md",
             apps(&[
                 (on_path(&["codex"]), "CLI"),
-                (exists(home.join(".codex").join(".desktop-created")) || mac("Codex.app"), "desktop"),
+                (exists(codex_home().join(".desktop-created")) || mac("Codex.app"), "desktop"),
             ]),
-            home.join(".codex"),
+            codex_home(),
         ),
         agent(
             "antigravity",

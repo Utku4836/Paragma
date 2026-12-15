@@ -19,8 +19,8 @@ pub struct Conversation {
 pub fn of(agent: &str) -> Vec<Conversation> {
     let home = std::env::home_dir().unwrap_or_default();
     let mut all = match agent {
-        "claude" => claude(&home.join(".claude").join("projects")),
-        "codex" => codex(&home.join(".codex")),
+        "claude" => claude(&super::claude_home().join("projects")),
+        "codex" => codex(&super::codex_home()),
         "antigravity" => antigravity(&home.join(".gemini")),
         "opencode" => opencode(&home.join(".local").join("share").join("opencode")),
         _ => Vec::new(),
