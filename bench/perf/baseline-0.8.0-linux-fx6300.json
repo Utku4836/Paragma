@@ -1,0 +1,947 @@
+{
+ "version": "pg 0.8.0",
+ "machine": {
+  "cpu": "AMD FX(tm)-6300 Six-Core Processor",
+  "cores": 6,
+  "ram_mb": 15882,
+  "os": "Linux-7.3.7-2-cachyos-x86_64-with-glibc2.44",
+  "python": "3.14.10"
+ },
+ "runs": 20,
+ "heavy_runs": 10,
+ "digest": "4fa7aa9e75d2f181c28c7d528ee2b1de3840112c51872012aa502dc9a30d72e0",
+ "results": {
+  "cold-all-first": {
+   "p50": 4296.7,
+   "p95": 6098.4,
+   "min": 3707.4,
+   "max": 6098.4,
+   "n": 10
+  },
+  "cold-all-second": {
+   "p50": 1786.8,
+   "p95": 2046.1,
+   "min": 1712.1,
+   "max": 2046.1,
+   "n": 10
+  },
+  "cold-code-first": {
+   "p50": 2095.4,
+   "p95": 3583.3,
+   "min": 1743.7,
+   "max": 3583.3,
+   "n": 10
+  },
+  "cold-code-second": {
+   "p50": 1933.5,
+   "p95": 3108.7,
+   "min": 1753.5,
+   "max": 3108.7,
+   "n": 10
+  },
+  "cold-index-first": {
+   "p50": 3938.6,
+   "p95": 4329.5,
+   "min": 3739.4,
+   "max": 4329.5,
+   "n": 10
+  },
+  "cold-index-second": {
+   "p50": 1821.1,
+   "p95": 2086.0,
+   "min": 1739.2,
+   "max": 2086.0,
+   "n": 10
+  },
+  "detect-1-changed-first": {
+   "p50": 98.1,
+   "p95": 1798.3,
+   "min": 94.4,
+   "max": 1798.3,
+   "n": 10
+  },
+  "detect-1-changed-second": {
+   "p50": 97.0,
+   "p95": 1790.1,
+   "min": 92.9,
+   "max": 1790.1,
+   "n": 10
+  },
+  "detect-50-changed-first": {
+   "p50": 119.2,
+   "p95": 148.1,
+   "min": 110.4,
+   "max": 148.1,
+   "n": 10
+  },
+  "detect-50-changed-second": {
+   "p50": 112.4,
+   "p95": 2125.5,
+   "min": 93.9,
+   "max": 2125.5,
+   "n": 10
+  },
+  "detect-branch-switch-back-first": {
+   "p50": 130.6,
+   "p95": 157.9,
+   "min": 99.4,
+   "max": 157.9,
+   "n": 10
+  },
+  "detect-branch-switch-first": {
+   "p50": 123.7,
+   "p95": 183.9,
+   "min": 107.0,
+   "max": 183.9,
+   "n": 10
+  },
+  "detect-commit-first": {
+   "p50": 104.4,
+   "p95": 118.1,
+   "min": 99.8,
+   "max": 118.1,
+   "n": 10
+  },
+  "detect-delete20-first": {
+   "p50": 109.6,
+   "p95": 125.4,
+   "min": 103.6,
+   "max": 125.4,
+   "n": 10
+  },
+  "detect-nochange-find": {
+   "p50": 95.3,
+   "p95": 102.4,
+   "min": 93.0,
+   "max": 103.4,
+   "n": 20
+  },
+  "detect-nochange-lschanged": {
+   "p50": 8.7,
+   "p95": 9.8,
+   "min": 8.1,
+   "max": 14.4,
+   "n": 20
+  },
+  "doctor-big": {
+   "p50": 8132.4,
+   "p95": 8626.1,
+   "min": 7942.7,
+   "max": 8626.1,
+   "n": 10
+  },
+  "doctor-small": {
+   "p50": 53.7,
+   "p95": 62.1,
+   "min": 51.0,
+   "max": 70.8,
+   "n": 20
+  },
+  "find-all-big": {
+   "p50": 1798.3,
+   "p95": 2000.0,
+   "min": 42.7,
+   "max": 2879.1,
+   "n": 200
+  },
+  "find-code-big": {
+   "p50": 105.7,
+   "p95": 131.9,
+   "min": 94.8,
+   "max": 134.8,
+   "n": 20
+  },
+  "find-code2-big": {
+   "p50": 102.0,
+   "p95": 111.6,
+   "min": 93.6,
+   "max": 114.0,
+   "n": 20
+  },
+  "find-en1-big": {
+   "p50": 1789.9,
+   "p95": 1951.5,
+   "min": 1700.9,
+   "max": 2025.1,
+   "n": 20
+  },
+  "find-en1-small": {
+   "p50": 18.2,
+   "p95": 19.3,
+   "min": 17.2,
+   "max": 19.6,
+   "n": 20
+  },
+  "find-en2-big": {
+   "p50": 1826.7,
+   "p95": 1951.8,
+   "min": 1743.7,
+   "max": 1980.9,
+   "n": 20
+  },
+  "find-en3-big": {
+   "p50": 1841.7,
+   "p95": 2229.5,
+   "min": 1707.9,
+   "max": 2879.1,
+   "n": 20
+  },
+  "find-err-big": {
+   "p50": 1849.6,
+   "p95": 2019.9,
+   "min": 1767.4,
+   "max": 2584.4,
+   "n": 20
+  },
+  "find-err-small": {
+   "p50": 20.8,
+   "p95": 22.4,
+   "min": 19.7,
+   "max": 22.6,
+   "n": 20
+  },
+  "find-err2-big": {
+   "p50": 1778.1,
+   "p95": 1973.0,
+   "min": 1704.1,
+   "max": 2209.8,
+   "n": 20
+  },
+  "find-none-big": {
+   "p50": 46.5,
+   "p95": 50.3,
+   "min": 42.7,
+   "max": 62.2,
+   "n": 20
+  },
+  "find-none-small": {
+   "p50": 9.4,
+   "p95": 10.7,
+   "min": 8.7,
+   "max": 11.6,
+   "n": 20
+  },
+  "find-tr1-big": {
+   "p50": 1861.2,
+   "p95": 1927.2,
+   "min": 1786.7,
+   "max": 1957.9,
+   "n": 20
+  },
+  "find-tr1-small": {
+   "p50": 21.0,
+   "p95": 23.7,
+   "min": 19.9,
+   "max": 23.9,
+   "n": 20
+  },
+  "find-tr2-big": {
+   "p50": 1837.3,
+   "p95": 2010.9,
+   "min": 1712.1,
+   "max": 2360.9,
+   "n": 20
+  },
+  "finish": {
+   "p50": 2242.3,
+   "p95": 2596.2,
+   "min": 2125.8,
+   "max": 2695.1,
+   "n": 20
+  },
+  "ls": {
+   "p50": 49.9,
+   "p95": 59.1,
+   "min": 44.6,
+   "max": 63.5,
+   "n": 20
+  },
+  "ls-code": {
+   "p50": 221.2,
+   "p95": 258.3,
+   "min": 201.5,
+   "max": 268.0,
+   "n": 20
+  },
+  "open-big": {
+   "p50": 431.4,
+   "p95": 455.7,
+   "min": 413.4,
+   "max": 608.4,
+   "n": 20
+  },
+  "open-small": {
+   "p50": 55.5,
+   "p95": 61.3,
+   "min": 50.9,
+   "max": 63.2,
+   "n": 20
+  },
+  "read-code": {
+   "p50": 105.3,
+   "p95": 127.5,
+   "min": 92.6,
+   "max": 129.6,
+   "n": 20
+  },
+  "read-error": {
+   "p50": 1955.8,
+   "p95": 2107.9,
+   "min": 1798.3,
+   "max": 3069.2,
+   "n": 20
+  },
+  "read-note": {
+   "p50": 1848.9,
+   "p95": 1982.7,
+   "min": 1788.7,
+   "max": 2193.0,
+   "n": 20
+  },
+  "run-fail": {
+   "p50": 275.9,
+   "p95": 429.0,
+   "min": 259.8,
+   "max": 444.6,
+   "n": 20
+  },
+  "run-pass": {
+   "p50": 41.7,
+   "p95": 59.3,
+   "min": 37.3,
+   "max": 62.4,
+   "n": 20
+  },
+  "sleep-big": {
+   "p50": 7656.8,
+   "p95": 8256.6,
+   "min": 7243.8,
+   "max": 8256.6,
+   "n": 10
+  },
+  "steps": {
+   "p50": 65.1,
+   "p95": 86.8,
+   "min": 54.1,
+   "max": 94.9,
+   "n": 20
+  },
+  "write-decision": {
+   "p50": 94.0,
+   "p95": 106.4,
+   "min": 87.1,
+   "max": 111.3,
+   "n": 20
+  },
+  "write-error": {
+   "p50": 173.4,
+   "p95": 211.9,
+   "min": 164.9,
+   "max": 218.4,
+   "n": 20
+  },
+  "write-note": {
+   "p50": 39.5,
+   "p95": 56.3,
+   "min": 35.0,
+   "max": 57.8,
+   "n": 20
+  },
+  "write-rule": {
+   "p50": 94.0,
+   "p95": 114.3,
+   "min": 87.4,
+   "max": 123.1,
+   "n": 20
+  }
+ },
+ "brief_tokens": {
+  "big": 660,
+  "small": 920
+ },
+ "brief_chars": {
+  "big": 2308,
+  "small": 3217
+ },
+ "checks": {
+  "archive_after_writes_autonomy_off": 0,
+  "archive_big_after_all_commands_autonomy_off": 0,
+  "archive_home_dirs_present": false,
+  "find_after_cold_rebuild_ok": true,
+  "detection": {
+   "changed_1_found": true,
+   "changed_50_found": true,
+   "branch_switch_found": true,
+   "branch_switch_gone": true,
+   "commit_found": true,
+   "delete20_gone": true,
+   "restored_found": true
+  },
+  "archive_final": 0
+ },
+ "maintenance": {
+  "notes_indexed": 6152,
+  "pieces": 6213,
+  "index_ms_reported": 187,
+  "code_files": 413,
+  "code_symbols": 824,
+  "flagged_outdated": 125,
+  "tidier_lines": 32,
+  "labelled_outdated": 125,
+  "labelled_current": 125,
+  "outdated_found": 125,
+  "outdated_missed": 0,
+  "current_flagged_wrongly": 0,
+  "unlabelled_flagged": 0
+ },
+ "dry_mode": {
+  "archived": 0,
+  "exit_codes": [
+   0,
+   0,
+   0
+  ],
+  "tend_says": [],
+  "note": "dry mode asks a decision model; no key is used in this benchmark, so it would archive nothing"
+ },
+ "load": {
+  "start": [
+   3.5068359375,
+   4.90625,
+   4.51220703125
+  ],
+  "end": [
+   4.09619140625,
+   4.0771484375,
+   4.08251953125
+  ]
+ },
+ "results_first_run": {
+  "cold-all-first": {
+   "p50": 4045.2,
+   "p95": 4618.0,
+   "min": 3797.2,
+   "max": 4618.0,
+   "n": 10
+  },
+  "cold-all-second": {
+   "p50": 1897.0,
+   "p95": 2051.6,
+   "min": 1816.4,
+   "max": 2051.6,
+   "n": 10
+  },
+  "cold-code-first": {
+   "p50": 2176.2,
+   "p95": 2472.5,
+   "min": 1882.9,
+   "max": 2472.5,
+   "n": 10
+  },
+  "cold-code-second": {
+   "p50": 2195.2,
+   "p95": 2979.2,
+   "min": 1854.3,
+   "max": 2979.2,
+   "n": 10
+  },
+  "cold-index-first": {
+   "p50": 3831.9,
+   "p95": 3975.6,
+   "min": 3736.9,
+   "max": 3975.6,
+   "n": 10
+  },
+  "cold-index-second": {
+   "p50": 1856.9,
+   "p95": 2013.4,
+   "min": 1820.5,
+   "max": 2013.4,
+   "n": 10
+  },
+  "detect-1-changed-first": {
+   "p50": 102.5,
+   "p95": 1918.1,
+   "min": 98.5,
+   "max": 1918.1,
+   "n": 10
+  },
+  "detect-1-changed-second": {
+   "p50": 101.0,
+   "p95": 1897.6,
+   "min": 96.9,
+   "max": 1897.6,
+   "n": 10
+  },
+  "detect-50-changed-first": {
+   "p50": 115.1,
+   "p95": 123.9,
+   "min": 111.5,
+   "max": 123.9,
+   "n": 10
+  },
+  "detect-50-changed-second": {
+   "p50": 98.6,
+   "p95": 1924.0,
+   "min": 97.2,
+   "max": 1924.0,
+   "n": 10
+  },
+  "detect-branch-switch-back-first": {
+   "p50": 108.1,
+   "p95": 114.0,
+   "min": 103.7,
+   "max": 114.0,
+   "n": 10
+  },
+  "detect-branch-switch-first": {
+   "p50": 104.7,
+   "p95": 113.0,
+   "min": 102.0,
+   "max": 113.0,
+   "n": 10
+  },
+  "detect-commit-first": {
+   "p50": 104.1,
+   "p95": 107.2,
+   "min": 98.5,
+   "max": 107.2,
+   "n": 10
+  },
+  "detect-delete20-first": {
+   "p50": 113.3,
+   "p95": 121.7,
+   "min": 109.7,
+   "max": 121.7,
+   "n": 10
+  },
+  "detect-nochange-find": {
+   "p50": 98.7,
+   "p95": 102.6,
+   "min": 94.9,
+   "max": 106.9,
+   "n": 20
+  },
+  "detect-nochange-lschanged": {
+   "p50": 9.0,
+   "p95": 10.8,
+   "min": 7.6,
+   "max": 10.9,
+   "n": 20
+  },
+  "doctor-big": {
+   "p50": 8211.5,
+   "p95": 9850.8,
+   "min": 7841.6,
+   "max": 9850.8,
+   "n": 10
+  },
+  "doctor-small": {
+   "p50": 68.6,
+   "p95": 84.8,
+   "min": 56.9,
+   "max": 88.5,
+   "n": 20
+  },
+  "find-all-big": {
+   "p50": 1787.4,
+   "p95": 2782.2,
+   "min": 56.7,
+   "max": 3437.0,
+   "n": 200
+  },
+  "find-code-big": {
+   "p50": 163.0,
+   "p95": 244.1,
+   "min": 143.7,
+   "max": 257.9,
+   "n": 20
+  },
+  "find-code2-big": {
+   "p50": 167.3,
+   "p95": 183.9,
+   "min": 128.0,
+   "max": 196.4,
+   "n": 20
+  },
+  "find-en1-big": {
+   "p50": 1814.1,
+   "p95": 1997.9,
+   "min": 1697.8,
+   "max": 2039.5,
+   "n": 20
+  },
+  "find-en1-small": {
+   "p50": 33.3,
+   "p95": 45.5,
+   "min": 26.0,
+   "max": 48.5,
+   "n": 20
+  },
+  "find-en2-big": {
+   "p50": 2179.2,
+   "p95": 3010.5,
+   "min": 1884.3,
+   "max": 3104.4,
+   "n": 20
+  },
+  "find-en3-big": {
+   "p50": 1787.4,
+   "p95": 2112.6,
+   "min": 1712.1,
+   "max": 2443.3,
+   "n": 20
+  },
+  "find-err-big": {
+   "p50": 1795.9,
+   "p95": 1872.4,
+   "min": 1730.7,
+   "max": 1916.5,
+   "n": 20
+  },
+  "find-err-small": {
+   "p50": 41.5,
+   "p95": 66.8,
+   "min": 29.2,
+   "max": 72.6,
+   "n": 20
+  },
+  "find-err2-big": {
+   "p50": 2515.6,
+   "p95": 3145.4,
+   "min": 1771.7,
+   "max": 3437.0,
+   "n": 20
+  },
+  "find-none-big": {
+   "p50": 70.4,
+   "p95": 86.5,
+   "min": 56.7,
+   "max": 89.7,
+   "n": 20
+  },
+  "find-none-small": {
+   "p50": 17.7,
+   "p95": 28.5,
+   "min": 13.0,
+   "max": 35.0,
+   "n": 20
+  },
+  "find-tr1-big": {
+   "p50": 1785.1,
+   "p95": 1899.3,
+   "min": 1715.7,
+   "max": 2068.2,
+   "n": 20
+  },
+  "find-tr1-small": {
+   "p50": 40.7,
+   "p95": 79.3,
+   "min": 30.3,
+   "max": 85.7,
+   "n": 20
+  },
+  "find-tr2-big": {
+   "p50": 1821.4,
+   "p95": 2035.0,
+   "min": 1740.7,
+   "max": 2133.5,
+   "n": 20
+  },
+  "finish": {
+   "p50": 2587.1,
+   "p95": 2894.1,
+   "min": 2268.9,
+   "max": 3175.8,
+   "n": 20
+  },
+  "ls": {
+   "p50": 77.9,
+   "p95": 113.5,
+   "min": 65.6,
+   "max": 121.7,
+   "n": 20
+  },
+  "ls-code": {
+   "p50": 337.8,
+   "p95": 368.3,
+   "min": 293.1,
+   "max": 374.4,
+   "n": 20
+  },
+  "open-big": {
+   "p50": 422.5,
+   "p95": 445.8,
+   "min": 404.5,
+   "max": 454.5,
+   "n": 20
+  },
+  "open-small": {
+   "p50": 53.2,
+   "p95": 62.6,
+   "min": 50.0,
+   "max": 63.5,
+   "n": 20
+  },
+  "read-code": {
+   "p50": 141.9,
+   "p95": 201.6,
+   "min": 118.7,
+   "max": 262.6,
+   "n": 20
+  },
+  "read-error": {
+   "p50": 2322.3,
+   "p95": 3235.8,
+   "min": 2145.7,
+   "max": 3378.3,
+   "n": 20
+  },
+  "read-note": {
+   "p50": 2699.8,
+   "p95": 3134.3,
+   "min": 2202.6,
+   "max": 3592.6,
+   "n": 20
+  },
+  "run-fail": {
+   "p50": 422.6,
+   "p95": 494.1,
+   "min": 359.2,
+   "max": 586.6,
+   "n": 20
+  },
+  "run-pass": {
+   "p50": 77.8,
+   "p95": 131.2,
+   "min": 63.7,
+   "max": 189.7,
+   "n": 20
+  },
+  "sleep-big": {
+   "p50": 7484.1,
+   "p95": 10204.8,
+   "min": 7409.6,
+   "max": 10204.8,
+   "n": 10
+  },
+  "steps": {
+   "p50": 108.0,
+   "p95": 141.7,
+   "min": 80.5,
+   "max": 196.0,
+   "n": 20
+  },
+  "write-decision": {
+   "p50": 142.1,
+   "p95": 174.8,
+   "min": 116.8,
+   "max": 205.6,
+   "n": 20
+  },
+  "write-error": {
+   "p50": 251.3,
+   "p95": 329.4,
+   "min": 227.2,
+   "max": 379.3,
+   "n": 20
+  },
+  "write-note": {
+   "p50": 56.7,
+   "p95": 79.2,
+   "min": 39.3,
+   "max": 83.9,
+   "n": 20
+  },
+  "write-rule": {
+   "p50": 138.2,
+   "p95": 161.8,
+   "min": 113.6,
+   "max": 163.8,
+   "n": 20
+  }
+ },
+ "noise_p50_pct": {
+  "cold-all-first": 6.2,
+  "cold-all-second": -5.8,
+  "cold-code-first": -3.7,
+  "cold-code-second": -11.9,
+  "cold-index-first": 2.8,
+  "cold-index-second": -1.9,
+  "detect-1-changed-first": -4.3,
+  "detect-1-changed-second": -4.0,
+  "detect-50-changed-first": 3.6,
+  "detect-50-changed-second": 14.0,
+  "detect-branch-switch-back-first": 20.8,
+  "detect-branch-switch-first": 18.1,
+  "detect-commit-first": 0.3,
+  "detect-delete20-first": -3.3,
+  "detect-nochange-find": -3.4,
+  "detect-nochange-lschanged": -3.3,
+  "doctor-big": -1.0,
+  "doctor-small": -21.7,
+  "find-all-big": 0.6,
+  "find-code-big": -35.2,
+  "find-code2-big": -39.0,
+  "find-en1-big": -1.3,
+  "find-en1-small": -45.3,
+  "find-en2-big": -16.2,
+  "find-en3-big": 3.0,
+  "find-err-big": 3.0,
+  "find-err-small": -49.9,
+  "find-err2-big": -29.3,
+  "find-none-big": -33.9,
+  "find-none-small": -46.9,
+  "find-tr1-big": 4.3,
+  "find-tr1-small": -48.4,
+  "find-tr2-big": 0.9,
+  "finish": -13.3,
+  "ls": -35.9,
+  "ls-code": -34.5,
+  "open-big": 2.1,
+  "open-small": 4.3,
+  "read-code": -25.8,
+  "read-error": -15.8,
+  "read-note": -31.5,
+  "run-fail": -34.7,
+  "run-pass": -46.4,
+  "sleep-big": 2.3,
+  "steps": -39.7,
+  "write-decision": -33.8,
+  "write-error": -31.0,
+  "write-note": -30.3,
+  "write-rule": -32.0
+ },
+ "load_first_run": {
+  "start": [
+   2.67138671875,
+   2.5537109375,
+   2.58251953125
+  ],
+  "end": [
+   3.51220703125,
+   4.95458984375,
+   4.5234375
+  ]
+ },
+ "quality": {
+  "ids": {
+   "notes": 1000,
+   "errors": 200,
+   "decisions": 50,
+   "budget": 4000,
+   "summary": {
+    "all": {
+     "n": 195,
+     "top1": 163,
+     "top5": 167,
+     "found": 174,
+     "mrr": 0.848
+    },
+    "cross-lingual": {
+     "n": 30,
+     "top1": 1,
+     "top5": 2,
+     "found": 9,
+     "mrr": 0.07
+    },
+    "decision": {
+     "n": 15,
+     "top1": 14,
+     "top5": 15,
+     "found": 15,
+     "mrr": 0.967
+    },
+    "error-line": {
+     "n": 40,
+     "top1": 40,
+     "top5": 40,
+     "found": 40,
+     "mrr": 1.0
+    },
+    "note-en": {
+     "n": 40,
+     "top1": 40,
+     "top5": 40,
+     "found": 40,
+     "mrr": 1.0
+    },
+    "note-tr": {
+     "n": 35,
+     "top1": 33,
+     "top5": 35,
+     "found": 35,
+     "mrr": 0.967
+    },
+    "question-en": {
+     "n": 20,
+     "top1": 20,
+     "top5": 20,
+     "found": 20,
+     "mrr": 1.0
+    },
+    "question-tr": {
+     "n": 15,
+     "top1": 15,
+     "top5": 15,
+     "found": 15,
+     "mrr": 1.0
+    }
+   },
+   "ms_p50": 105.7
+  },
+  "facts": {
+   "questions": 109,
+   "facts_found": 151,
+   "facts_total": 168,
+   "held_found": 29,
+   "held_total": 35,
+   "absent_quiet": 8,
+   "absent_total": 9,
+   "by_set": {
+    "topic": [
+     24,
+     24
+    ],
+    "paraphrase": [
+     20,
+     24
+    ],
+    "turkish": [
+     20,
+     24
+    ],
+    "spanish": [
+     21,
+     24
+    ],
+    "german": [
+     22,
+     24
+    ],
+    "french": [
+     22,
+     24
+    ],
+    "portuguese": [
+     22,
+     24
+    ],
+    "held-en": [
+     15,
+     16
+    ],
+    "held-other": [
+     4,
+     8
+    ],
+    "held-late": [
+     10,
+     11
+    ]
+   }
+  },
+  "seconds": 27.1
+ },
+ "note": "pg 0.8.0 release build (cargo build --release --locked --bin pg, no cfg), AMD FX-6300, CachyOS, tr_TR locale. results = second full run, results_first_run = first full run, noise_p50_pct = change of p50 between them. A game (Java, about 120 percent of one core) was running on the machine during both runs: operations under 150 ms moved 30 to 50 percent between runs, those over 1 s moved under 6 percent."
+}
