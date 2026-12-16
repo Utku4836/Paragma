@@ -186,7 +186,7 @@ class Gen:
     def __init__(self, out, pg, notes=5000, errors=1000, decisions=150):
         self.sizes = (notes, errors, decisions)
         self.out = os.path.abspath(out)
-        self.pg = pg
+        self.pg = os.path.abspath(pg)
         self.home = os.path.join(self.out, "home")
         self.rng = random.Random(SEED)
         self.written = []  # (relative path, bytes) for the digest

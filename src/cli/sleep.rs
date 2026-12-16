@@ -150,7 +150,7 @@ fn outdated_skills(stale: &mut Staleness<'_>, project: &Project) -> Result<Vec<(
 /// skills naming code that is gone.
 pub(super) fn outdated(project: &Project, index: &Index, mut stale: Staleness<'_>) -> Result<Vec<(String, String)>> {
     let mut out = outdated_skills(&mut stale, project)?;
-    for row in index.notes()? {
+    for row in index.code_candidates()? {
         let props = index.props_at(&row.path);
         let names_code = props["code_state"].is_string()
             || (props["commit"].is_string() && (props["files"].is_array() || props["symbols"].is_array()));

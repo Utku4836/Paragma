@@ -233,13 +233,33 @@ fn quote(v: &str) -> String {
     if v.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '#' | '\\')) {
         v.to_string()
     } else {
-        format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n"))
+        format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r"))
     }
 }
 
 fn unquote(v: &str) -> String {
     if let Some(inner) = v.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
-        return inner.replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\");
+        // Decode once. Chaining replacements turns the second slash of
+        // a literal "\\n" into a newline before we can unescape the first.
+        let mut value = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                value.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('n') => value.push('\n'),
+                Some('r') => value.push('\r'),
+                Some(c @ ('\\' | '"')) => value.push(c),
+                Some(c) => {
+                    value.push('\\');
+                    value.push(c);
+                }
+                None => value.push('\\'),
+            }
+        }
+        return value;
     }
     if let Some(inner) = v.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
         return inner.to_string();
@@ -266,3 +286,27 @@ fn private(p: &std::path::Path) {
 #[rustfmt::skip]
 #[path = "../../unit/src/project/env.rs"]
 mod tests;
+
+#[cfg(test)]
+mod escaping {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn literal_slashes_are_not_interpreted_twice() {
+        for v in ["\\n", "C:\\new\\reports", "\\\"", "a\nb\r\n", "čış 🌎", "\\\\", ""] {
+            assert_eq!(unquote(&quote(v)), v);
+        }
+        assert_eq!(unquote("\"\\q\""), "\\q");
+        assert_eq!(unquote("'\\n'"), "\\n");
+    }
+
+    proptest! {
+        #[test]
+        fn env_round_trip(value in any::<String>()) {
+            let serialized = quote(&value);
+            prop_assert!(!serialized.contains(['\r','\n']));
+            prop_assert_eq!(unquote(&serialized), value);
+        }
+    }
+}

@@ -33,3 +33,28 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --release --all-targets -- -D warnings
       - run: cargo test --release
+      - name: Build and check the offline npm package
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked --bin pg
+          cp target/release/pg "$RUNNER_TEMP/pg-candidate"
+          node tools/npm-smoke.cjs "$RUNNER_TEMP/pg-candidate"
+          python -I bench/perf/test_replay.py
+      - name: Check out the comparison revision
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: target/compare-src
+          persist-credentials: false
+      - name: Compare the same generated memory on the same runner
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        timeout-minutes: 20
+        run: |
+          src=target/compare-src
+          cp -R model "$src/model"
+          cargo build --release --locked --bin pg --manifest-path "$src/Cargo.toml" --target-dir target
+          python -I bench/perf/run.py target/release/pg --runs 3 --heavy 2 --out "$RUNNER_TEMP/base.json"
+          python -I bench/perf/run.py "$RUNNER_TEMP/pg-candidate" --runs 3 --heavy 2 --out "$RUNNER_TEMP/new.json"
+          python -I bench/perf/quality.py "$RUNNER_TEMP/pg-candidate" --json "$RUNNER_TEMP/quality.json"
+          python -I bench/perf/gate.py "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/new.json" "$RUNNER_TEMP/quality.json"

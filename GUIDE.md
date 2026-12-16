@@ -68,6 +68,17 @@ In **Notes** (**3**), press **n** to write a new note or **N** to create a folde
 
 Press **l** on a note to follow outgoing links or backlinks. Markdown remains on disk: Obsidian-style `[[path#heading|label]]` displays the label and opens the linked note. The picker recognizes YAML `aliases` too. Attach PDFs, images and Office files to keep the originals alongside the note. Paragma can read a Word section, an Excel range or a PowerPoint slide individually. [File and task commands](#write-and-maintain-memory)
 
+### Local preferences and code fragments
+
+To provide a short cue in every project, put non-sensitive text in
+`preferences.md` directly under your Paragma home. The brief uses up to 240
+characters from this regular, non-symlink file (16 KiB limit). It does not
+load other projects' preferences. As with every brief, an agent reading it
+may share it with its model provider. Remove the file to opt out.
+
+`pg find --contains refund_` adds up to three literal matches in qualified
+symbol names in one project. It does not change the default query policy.
+
 ### Project skills
 
 When a test fails again, Paragma looks for a matching fix. If the same problem keeps coming back, it can suggest saving a skill. An agent can also write a skill for a routine task such as publishing a release.

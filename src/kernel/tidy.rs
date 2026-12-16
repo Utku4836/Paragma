@@ -84,6 +84,9 @@ fn similarity(a: &[f32], b: &[f32]) -> f32 {
 /// How alike a note's headed parts are, on average (None: fewer than
 /// `PARTS`): low, they are about different things.
 pub fn spread(pieces: &[(String, Vec<f32>)]) -> Option<f32> {
+    if pieces.len() < PARTS {
+        return None;
+    }
     let parts: Vec<&(String, Vec<f32>)> = pieces.iter().filter(|p| !p.0.is_empty()).collect();
     if parts.len() < PARTS {
         return None;
@@ -99,22 +102,67 @@ pub fn spread(pieces: &[(String, Vec<f32>)]) -> Option<f32> {
     (pairs > 0).then(|| sum / pairs as f32)
 }
 
+/// Compute the same upper triangle, but score several notes at once.
+/// Each lane still accumulates its own f32 products in dimension order:
+/// a horizontal SIMD reduction, fast-math or quantisation could move a
+/// score across SAME. Only the current tile and its matches need storage.
+fn matching(whole: &[Vec<f32>], mut emit: impl FnMut(usize, usize)) {
+    const LANES: usize = 16;
+    let Some(dim) = whole.iter().find(|v| !v.is_empty()).map(Vec::len) else { return };
+    if whole.len() < LANES * 2 || whole.iter().any(|v| !v.is_empty() && v.len() != dim) {
+        // Tiny inputs and non-uniform dimensions retain the scalar path.
+        for (i, v) in whole.iter().enumerate() {
+            for (j, other) in whole.iter().enumerate().skip(i + 1) {
+                if similarity(v, other) >= SAME {
+                    emit(i, j);
+                }
+            }
+        }
+        return;
+    }
+    let mut tile = vec![[0.0; LANES]; dim];
+    let mut matches: [Vec<usize>; LANES] = std::array::from_fn(|_| Vec::new());
+    for (block, notes) in whole.chunks(LANES).enumerate() {
+        let start = block * LANES;
+        for (lane, v) in notes.iter().enumerate() {
+            for (d, column) in tile.iter_mut().enumerate() {
+                column[lane] = v.get(d).copied().unwrap_or_default();
+            }
+        }
+        for (j, other) in whole.iter().enumerate().skip(start + 1) {
+            if other.is_empty() {
+                continue;
+            }
+            let mut scores = [0.0f32; LANES];
+            for (column, &y) in tile.iter().zip(other) {
+                for k in 0..LANES {
+                    scores[k] += column[k] * y;
+                }
+            }
+            for k in 0..notes.len().min(j - start) {
+                if scores[k] >= SAME {
+                    matches[k].push(j);
+                }
+            }
+        }
+        // Preserve the original (i, j) order, including ties across tiles.
+        for (lane, hits) in matches.iter_mut().enumerate() {
+            for j in hits.drain(..) {
+                emit(start + lane, j);
+            }
+        }
+    }
+}
+
 pub fn tidy(notes: &[NoteFacts]) -> Vec<Tidy> {
     let mut out = Vec::new();
     // nearly the same: the whole of each note, compared
     let whole: Vec<Vec<f32>> = notes.iter().map(|n| mean(&n.pieces.iter().map(|p| &p.1).collect::<Vec<_>>())).collect();
-    for i in 0..notes.len() {
-        for j in i + 1..notes.len() {
-            if similarity(&whole[i], &whole[j]) >= SAME {
-                out.push(Tidy::Same { a: notes[i].id.clone(), b: notes[j].id.clone() });
-            }
-        }
-    }
+    matching(&whole, |i, j| out.push(Tidy::Same { a: notes[i].id.clone(), b: notes[j].id.clone() }));
     // several topics: parts that are, on average, about different things
     for n in notes {
-        let parts: Vec<&(String, Vec<f32>)> = n.pieces.iter().filter(|p| !p.0.is_empty()).collect();
         if spread(&n.pieces).is_some_and(|s| s < APART) {
-            let mut headings: Vec<String> = parts.iter().map(|p| p.0.clone()).collect();
+            let mut headings: Vec<String> = n.pieces.iter().filter(|p| !p.0.is_empty()).map(|p| p.0.clone()).collect();
             headings.dedup();
             out.push(Tidy::Topics { id: n.id.clone(), headings });
         }
@@ -127,7 +175,8 @@ pub fn tidy(notes: &[NoteFacts]) -> Vec<Tidy> {
         }
     }
     // a folder that holds folders is not alone
-    let parents: Vec<&str> = folders.keys().filter_map(|f| f.rsplit_once('/').map(|(p, _)| p)).collect();
+    let parents: std::collections::HashSet<&str> =
+        folders.keys().filter_map(|f| f.rsplit_once('/').map(|(p, _)| p)).collect();
     for (folder, list) in &folders {
         // a project's skills folder is a place of its own: its categories
         // may hold one skill each
@@ -146,3 +195,65 @@ pub fn tidy(notes: &[NoteFacts]) -> Vec<Tidy> {
 #[rustfmt::skip]
 #[path = "../../unit/src/kernel/tidy.rs"]
 mod tests;
+
+#[cfg(test)]
+mod pairing {
+    use super::*;
+
+    fn check(rows: &[Vec<f32>]) {
+        let mut expected = Vec::new();
+        for i in 0..rows.len() {
+            for j in (i + 1)..rows.len() {
+                if similarity(&rows[i], &rows[j]) >= SAME {
+                    expected.push((i, j));
+                }
+            }
+        }
+        let mut got = Vec::new();
+        matching(rows, |i, j| got.push((i, j)));
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn tile_boundaries_and_mixed_dimensions_match_the_scalar_order() {
+        for n in [0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 97] {
+            let mut rows = Vec::new();
+            for i in 0..n {
+                let mut v = vec![0f32; 17];
+                v[i % 9] = 1.0;
+                if i % 7 == 0 {
+                    v.clear();
+                }
+                rows.push(v);
+            }
+            check(&rows);
+            rows.push(vec![1.0]);
+            rows.push(vec![1.0]);
+            check(&rows);
+        }
+        check(&vec![vec![]; 128]);
+    }
+
+    #[test]
+    fn every_lane_respects_the_exact_threshold() {
+        let mut rows = vec![vec![1., 0.]; 48];
+        for x in [SAME.next_down(), SAME, SAME.next_up(), f32::NAN, -1.0] {
+            rows.push(vec![x, (1.0 - x * x).sqrt()]);
+        }
+        check(&rows);
+        let mut state = 8273u32;
+        let random = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state as i32) as f32 / i32::MAX as f32
+        };
+        let mut rng = std::iter::repeat_with(random);
+        let base: Vec<_> = rng.by_ref().take(256).collect();
+        let notes: Vec<_> = (0..64)
+            .map(|_| {
+                let noisy: Vec<_> = base.iter().zip(&mut rng).map(|(&x, y)| x + y * 0.275).collect();
+                mean(&[&noisy])
+            })
+            .collect();
+        check(&notes);
+    }
+}

@@ -130,6 +130,19 @@ impl Index {
         Ok(rows)
     }
 
+    /// Narrow the code-drift pass to possible references without decoding
+    /// thousands of unrelated JSON objects. The index writer serialises
+    /// these ASCII keys literally. Read the matching notes' current properties
+    /// separately: a symbol rename may update them during the pass.
+    pub fn code_candidates(&self) -> Result<Vec<NoteRow>> {
+        let mut st = self.db.prepare(
+            r#"SELECT path, id, kind FROM notes
+               WHERE instr(props, '"code_state"') OR instr(props, '"commit"')
+               ORDER BY path"#,
+        )?;
+        Ok(st.query_map([], row_to_note)?.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn note_by_path(&self, path: &str) -> Result<Option<NoteRow>> {
         Ok(self.db.query_row("SELECT path, id, kind FROM notes WHERE path = ?1", [path], row_to_note).optional()?)
     }

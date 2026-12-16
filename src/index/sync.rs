@@ -29,7 +29,10 @@ impl Index {
         let fresh: bool = tx.query_row("SELECT NOT EXISTS (SELECT 1 FROM notes)", [], |r| r.get(0))?;
         let at = crate::output::now();
         let mut to_read = Vec::new();
-        for change in changes_in(&tx, &disk)? {
+        // The writer ahead of us may have added or removed notes since
+        // our first scan. Do not erase their index entries with a stale list.
+        let current = scan::notes(&project.dir);
+        for change in changes_in(&tx, &current)? {
             let (rel, gone) = match change {
                 Change::Gone(rel) => {
                     remove_file(&tx, &rel)?;
@@ -65,7 +68,7 @@ enum Change {
 }
 
 fn changes_in(db: &rusqlite::Connection, disk: &[scan::FileState]) -> Result<Vec<Change>> {
-    let mut known: HashMap<String, (i64, u64)> = HashMap::new();
+    let mut known: HashMap<String, (i64, u64)> = HashMap::with_capacity(disk.len());
     let mut st = db.prepare("SELECT path, mtime, size FROM notes")?;
     for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))? {
         let (p, m, s) = r?;

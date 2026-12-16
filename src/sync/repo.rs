@@ -253,10 +253,10 @@ impl<'a> Mirror<'a> {
         let total = local.len();
         for (i, rel) in local.into_iter().enumerate() {
             super::progress::set(self.home, "copying", i + 1, total);
-            let Ok(bytes) = std::fs::read(projects.join(&rel)) else { continue };
+            let bytes = super::fsx::read(projects.join(&rel))?;
             seen.insert(rel.clone(), fingerprint(&bytes));
             let to = root.join(&rel);
-            if std::fs::read(&to).ok().as_deref() != Some(bytes.as_slice()) {
+            if super::fsx::read_optional(&to)?.as_deref() != Some(bytes.as_slice()) {
                 if let Some(d) = to.parent() {
                     crate::sync::fsx::create_dir_all(d)?;
                 }
@@ -382,8 +382,8 @@ impl<'a> Mirror<'a> {
         all.extend(self.clone_files()?.into_iter().filter(|r| ours(r) && kept(r, false, self.env.get())));
         let (projects, root) = (self.home.projects_dir(), self.root());
         for rel in all {
-            let here = std::fs::read(projects.join(&rel)).ok();
-            let there = std::fs::read(root.join(&rel)).ok();
+            let here = super::fsx::read_optional(projects.join(&rel))?;
+            let there = super::fsx::read_optional(root.join(&rel))?;
             let joined = match (&here, &there) {
                 (Some(h), Some(t)) if h != t => {
                     let text = [".md", ".env", ".txt"].iter().any(|e| rel.ends_with(e));
@@ -465,7 +465,7 @@ impl<'a> Mirror<'a> {
             };
             for (rel, gone) in files {
                 let here = projects.join(&rel);
-                let now = std::fs::read(&here).ok().map(|b| fingerprint(&b));
+                let now = super::fsx::read_optional(&here)?.map(|b| fingerprint(&b));
                 if now != seen.get(&rel).copied() {
                     continue; // changed here meanwhile: it goes next time
                 }
@@ -475,11 +475,12 @@ impl<'a> Mirror<'a> {
                         remove_empty_dirs(&projects, &rel);
                         n += 1;
                     }
-                } else if let Ok(bytes) = std::fs::read(root.join(&rel))
-                    && now != Some(fingerprint(&bytes))
-                {
-                    write_atomic(&here, &bytes)?;
-                    n += 1;
+                } else {
+                    let bytes = super::fsx::read(root.join(&rel))?;
+                    if now != Some(fingerprint(&bytes)) {
+                        write_atomic(&here, &bytes)?;
+                        n += 1;
+                    }
                 }
             }
         }
@@ -510,8 +511,8 @@ impl<'a> Mirror<'a> {
                 let seen: HashMap<String, u64> = self
                     .local_files()?
                     .into_iter()
-                    .filter_map(|r| std::fs::read(self.home.projects_dir().join(&r)).ok().map(|b| (r, fingerprint(&b))))
-                    .collect();
+                    .map(|r| super::fsx::read(self.home.projects_dir().join(&r)).map(|b| (r, fingerprint(&b))))
+                    .collect::<Result<_>>()?;
                 let before = self.head();
                 self.merge(&theirs)?;
                 self.copy_out(before.as_deref(), &seen)?;
@@ -530,15 +531,15 @@ impl<'a> Mirror<'a> {
         let root = self.root();
         let mut joined = 0;
         for rel in self.local_files()? {
-            let Ok(here) = std::fs::read(projects.join(&rel)) else { continue };
+            let here = super::fsx::read(projects.join(&rel))?;
             let there_path = root.join(&rel);
-            match std::fs::read(&there_path) {
-                Ok(there) if there == here => {}
-                Ok(there) => {
+            match super::fsx::read_optional(&there_path)? {
+                Some(there) if there == here => {}
+                Some(there) => {
                     crate::sync::fsx::write(&there_path, union(&here, &there, &self.dir)?)?;
                     joined += 1;
                 }
-                Err(_) => {
+                None => {
                     if let Some(d) = there_path.parent() {
                         crate::sync::fsx::create_dir_all(d)?;
                     }
@@ -555,9 +556,9 @@ impl<'a> Mirror<'a> {
         }
         // everything there, into the projects
         for rel in self.clone_files()?.into_iter().filter(|r| kept(r, false, self.env.get())) {
-            let Ok(bytes) = std::fs::read(root.join(&rel)) else { continue };
+            let bytes = super::fsx::read(root.join(&rel))?;
             let here = projects.join(&rel);
-            if std::fs::read(&here).ok().as_deref() != Some(bytes.as_slice()) {
+            if super::fsx::read_optional(&here)?.as_deref() != Some(bytes.as_slice()) {
                 let project = rel.split('/').next().unwrap_or("");
                 let _lock = if project.starts_with('.') {
                     None
@@ -661,8 +662,10 @@ impl<'a> Mirror<'a> {
         for (i, rel) in local.into_iter().enumerate() {
             super::progress::set(self.home, "checking", i + 1, total);
             // a file taken out here meanwhile is not one that went wrong
-            let Ok(here) = std::fs::read(projects.join(&rel)) else { continue };
-            if !tracked.contains(&rel) || std::fs::read(root.join(&rel)).ok().as_deref() != Some(here.as_slice()) {
+            let here = super::fsx::read(projects.join(&rel))?;
+            if !tracked.contains(&rel)
+                || super::fsx::read_optional(root.join(&rel))?.as_deref() != Some(here.as_slice())
+            {
                 wrong.push(rel);
             }
         }
@@ -699,8 +702,11 @@ impl<'a> Mirror<'a> {
 /// Both versions of a note, lines of each kept (git's union merge, from an
 /// empty base).
 pub(crate) fn union(here: &[u8], there: &[u8], scratch: &Path) -> Result<Vec<u8>> {
-    let dir = scratch.join(".git").join("paragma-join");
-    crate::sync::fsx::create_dir_all(&dir)?;
+    let git = scratch.join(".git");
+    crate::sync::fsx::create_dir_all(&git)?;
+    // Independent merges must not overwrite or clean up one another's inputs.
+    let work = super::fsx::merge_scratch(&git)?;
+    let dir = work.path();
     let (a, base, b) = (dir.join("here"), dir.join("base"), dir.join("there"));
     crate::sync::fsx::write(&a, here)?;
     crate::sync::fsx::write(&base, b"")?;
@@ -710,7 +716,11 @@ pub(crate) fn union(here: &[u8], there: &[u8], scratch: &Path) -> Result<Vec<u8>
         .args([&a, &base, &b])
         .output()
         .context("run git merge-file")?;
-    let _ = std::fs::remove_dir_all(&dir);
+    // In --union mode even competing lines merge successfully. An I/O
+    // error or a non-text file is not permission to save an empty note.
+    if !out.status.success() {
+        bail!("git merge-file --union failed ({}); no merged copy was written", out.status);
+    }
     Ok(out.stdout)
 }
 
@@ -720,6 +730,12 @@ pub(crate) fn conflict_name(path: &str) -> String {
         Some((stem, ext)) if !stem.ends_with('/') && !stem.is_empty() => format!("{stem}.conflict.{ext}"),
         _ => format!("{path}.conflict"),
     }
+}
+
+pub(crate) fn is_env(rel: &str) -> bool {
+    rel.rsplit('/')
+        .next()
+        .is_some_and(|name| name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("env")))
 }
 
 /// What goes into the repository, by its path under projects/: not the
@@ -733,17 +749,22 @@ pub(crate) fn kept(rel: &str, is_dir: bool, env: bool) -> bool {
     if rel == ".links" || name.ends_with(".tmp") {
         return false;
     }
-    env || !name.ends_with(".env")
+    env || !is_env(name)
 }
 
 /// Files below `root`, by their path with '/', as `keep` allows.
 pub(crate) fn walk(root: &Path, rel: &str, out: &mut Vec<String>, keep: &dyn Fn(&str, bool) -> bool) -> Result<()> {
     let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
-    let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(()) };
-    for e in entries.flatten() {
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if rel.is_empty() && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("list {}", dir.display())),
+    };
+    for entry in entries {
+        let e = entry.with_context(|| format!("read an entry in {}", dir.display()))?;
         let name = e.file_name().to_string_lossy().into_owned();
         let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
-        let Ok(t) = e.file_type() else { continue };
+        let t = e.file_type().with_context(|| format!("look at {}", e.path().display()))?;
         if t.is_dir() {
             if keep(&path, true) {
                 walk(root, &path, out, keep)?;
@@ -764,7 +785,7 @@ pub(crate) fn take_files(home: &Home, files: &[(String, Vec<u8>)], local: &[Stri
     let mut n = 0;
     for (rel, bytes) in files {
         let here = projects.join(rel);
-        if std::fs::read(&here).ok().as_deref() == Some(bytes.as_slice()) {
+        if super::fsx::read_optional(&here)?.as_deref() == Some(bytes.as_slice()) {
             continue;
         }
         let project = rel.split('/').next().unwrap_or("");
@@ -826,4 +847,50 @@ pub(crate) fn host() -> String {
         }
     }
     std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "a computer".into())
+}
+
+#[cfg(test)]
+mod safe_sync {
+    use super::*;
+    #[test]
+    fn failed_reads_are_not_deletions() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        assert!(crate::sync::fsx::read_optional(d.path().join("missing"))?.is_none());
+        assert!(crate::sync::fsx::read_optional(d.path()).is_err());
+        assert!(!kept("project/SERVICE.ENV", false, false));
+        assert!(kept("project/SERVICE.ENV", false, true));
+        let p = d.path().join("not-a-directory");
+        std::fs::write(&p, b"not a directory")?;
+        assert!(walk(&p, "", &mut vec![], &|_, _| true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reject_failed_union_without_leaking_scratch_files() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let text = union(b"local\n", b"remote\n", d.path())?;
+        assert_eq!(text, b"local\nremote\n");
+        assert!(union(b"first\0binary", b"second\0binary", d.path()).is_err());
+        assert_eq!(std::fs::read_dir(d.path().join(".git"))?.count(), 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_folder_and_mirror_env_copies() -> Result<()> {
+        use crate::sync::store::{Folder, Store};
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir()?;
+        let temp = crate::sync::fsx::merge_scratch(d.path())?;
+        assert_eq!(std::fs::metadata(temp.path())?.permissions().mode() & 0o077, 0);
+        drop(temp);
+        let folder = Folder::new(d.path().to_owned());
+        folder.write("service.env", b"test value")?;
+        crate::sync::fsx::write(d.path().join("mirror.env"), b"test value")?;
+        for name in ["service.env", "mirror.env"] {
+            assert_eq!(std::fs::metadata(d.path().join(name))?.permissions().mode() & 0o077, 0);
+        }
+        assert_eq!(folder.list()?.len(), 2);
+        Ok(())
+    }
 }

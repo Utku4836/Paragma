@@ -27,6 +27,10 @@ pub struct Args {
     #[arg(long)]
     all: bool,
 
+    /// Also list code symbols containing this literal fragment (one project)
+    #[arg(long, conflicts_with = "all")]
+    contains: bool,
+
     /// Send the MCP adapter the displayed records alongside the CLI answer.
     #[arg(long, hide = true)]
     mcp_result: bool,
@@ -70,7 +74,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     crate::output::mark("find: notes searched");
     let mut code = if several { Vec::new() } else { secret_lines(&projects[0], &query) };
     if !several {
-        code.extend(code_lines(cx, &projects[0], &query)?);
+        code.extend(code_lines(cx, &projects[0], &query, a.contains)?);
         crate::output::mark("find: code lines");
         code.extend(doc_lines(cx, &projects[0], &query));
         crate::output::mark("find: doc lines");
@@ -350,13 +354,13 @@ fn secret_lines(project: &Project, query: &str) -> Vec<String> {
 
 /// The project's code a query names: a file, file#Symbol, or a symbol
 /// ("Refund", "Cart.Total"), each with the notes about it.
-fn code_lines(cx: &Context, project: &Project, query: &str) -> Result<Vec<String>> {
+fn code_lines(cx: &Context, project: &Project, query: &str, contains: bool) -> Result<Vec<String>> {
     let q = query.trim();
     let single_name = !q.contains(' ')
         && q.chars().next().is_some_and(char::is_uppercase)
         && q.chars().all(|c| c.is_alphanumeric() || c == '.');
     let codey = search::classify(q) == QueryKind::Code || Lang::of(q).is_some() || single_name;
-    if !codey || q.split_whitespace().count() > 2 {
+    if !contains && (!codey || q.split_whitespace().count() > 2) {
         return Ok(Vec::new());
     }
     let Some(code) = crate::code::notes::open(&cx.home, project)? else { return Ok(Vec::new()) };
@@ -367,7 +371,9 @@ fn code_lines(cx: &Context, project: &Project, query: &str) -> Result<Vec<String
         None => (None, Some(q)),
     };
     let mut symbols = Vec::new();
-    if let Some(f) = file {
+    if contains {
+        symbols = code.containing_name(q)?;
+    } else if let Some(f) = file {
         let Some((folder, path)) = code.file(f)? else { return Ok(Vec::new()) };
         match symbol {
             Some(s) => {

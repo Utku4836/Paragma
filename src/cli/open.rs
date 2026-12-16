@@ -246,6 +246,18 @@ fn linkable(cx: &Context) -> bool {
     cx.cwd.parent().is_some() && home.as_deref() != Some(cx.cwd.as_path()) && !cx.cwd.starts_with(&cx.home.root)
 }
 
+fn local_preferences(home: &Path) -> Option<String> {
+    let path = home.join("preferences.md");
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 16 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let (safe, _) = crate::record::secrets::mask(&text);
+    let line = one_line(safe.trim(), 240);
+    (!line.is_empty()).then(|| format!("local preferences (preferences.md): {line}"))
+}
+
 fn brief(
     cx: &Context,
     project: &Project,
@@ -270,6 +282,11 @@ fn brief(
     }
     let mut b = Budget::new(cx.budget);
     b.add(first);
+    // Only preferences explicitly saved by the user on this computer.
+    // No other project's memory is ever searched or shared implicitly.
+    if let Some(line) = local_preferences(&cx.home.root) {
+        b.add(&line);
+    }
     // a newer pg on npm
     if let Some(line) = crate::decide::newer_line(&cx.home) {
         b.add(&line);
@@ -712,4 +729,30 @@ fn open_steps(project: Option<&Project>) -> i64 {
         .and_then(|p| files::read_text(&p.note_file(plan::FILE)).ok())
         .map(|t| plan::steps(&Note::parse(&t)).iter().filter(|s| s.open()).count() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod explicit_preferences {
+    use super::*;
+
+    #[test]
+    fn preferences_are_local_bounded_and_masked() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(local_preferences(d.path()).is_none());
+        let p = d.path().join("preferences.md");
+        std::fs::write(&p, "short replies\npassword=sample123456\n").unwrap();
+        let line = local_preferences(d.path()).unwrap();
+        assert!(!line.contains("sample123456"));
+        assert!(line.contains("short replies"));
+        std::fs::write(&p, "x".repeat(16 * 1024 + 1)).unwrap();
+        assert!(local_preferences(d.path()).is_none());
+        #[cfg(unix)]
+        {
+            let elsewhere = d.path().join("elsewhere");
+            std::fs::write(&elsewhere, "other project's text").unwrap();
+            std::fs::remove_file(&p).unwrap();
+            std::os::unix::fs::symlink(elsewhere, p).unwrap();
+            assert!(local_preferences(d.path()).is_none());
+        }
+    }
 }

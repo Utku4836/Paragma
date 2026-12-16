@@ -25,7 +25,7 @@ pub fn memory(home: &Home, env: bool, files_on: bool, limit_mb: u64, skip: &[Str
         if skip.iter().any(|s| s == project) {
             continue;
         }
-        if rel.ends_with(".env") {
+        if super::repo::is_env(rel) {
             keys += 1;
             if !env {
                 continue;
