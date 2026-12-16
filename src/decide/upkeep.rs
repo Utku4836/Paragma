@@ -400,7 +400,7 @@ fn skills(t: &Tend) -> Result<bool> {
 /// it went (from pg's own record of the moves). No model needed.
 fn links(t: &Tend) -> Result<bool> {
     let all: Vec<String> = crate::project::scan::notes(&t.project.dir).into_iter().map(|f| f.rel).collect();
-    let paths: Vec<&str> = all.iter().map(String::as_str).collect();
+    let paths = crate::search::graph::WikiPaths::new(all.iter().map(String::as_str));
     let moves: Vec<(String, String)> = t
         .state
         .journal(0)
@@ -426,7 +426,7 @@ fn links(t: &Tend) -> Result<bool> {
             let inner = &after[..j];
             rest = &after[j..];
             let target = inner[..inner.find(['|', '#', '^']).unwrap_or(inner.len())].trim();
-            if target.is_empty() || crate::search::graph::resolve(target, rel, &paths).is_some() {
+            if target.is_empty() || paths.resolve(target, rel).is_some() {
                 continue;
             }
             // where a note of that name went, last

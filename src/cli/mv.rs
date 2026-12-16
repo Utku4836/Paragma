@@ -164,7 +164,7 @@ fn rename_project(cx: &Context, p: &Project, to: &str) -> Result<()> {
 /// |label stays. What a link names is worked out as it was before the move
 /// (search/graph.rs resolve). Runs under the project's write lock.
 fn follow_links(project: &Project, before: &[String], moved: &[(String, String)]) -> Result<()> {
-    let paths: Vec<&str> = before.iter().map(String::as_str).collect();
+    let paths = crate::search::graph::WikiPaths::new(before.iter().map(String::as_str));
     for f in scan::notes(&project.dir) {
         let path = project.dir.join(&f.rel);
         let Ok(text) = files::read_text(&path) else { continue };
@@ -182,8 +182,9 @@ fn follow_links(project: &Project, before: &[String], moved: &[(String, String)]
             let inner = &after[..j];
             let cut = inner.find(['|', '#', '^']).unwrap_or(inner.len());
             let (target, tail) = inner.split_at(cut);
-            let new_target = crate::search::graph::resolve(target.trim(), was, &paths)
-                .and_then(|p| moved.iter().find(|(old, _)| *old == p))
+            let new_target = paths
+                .resolve(target.trim(), was)
+                .and_then(|p| moved.iter().find(|(old, _)| old == p))
                 .map(|(_, new)| {
                     let new = new.trim_end_matches(".md");
                     if target.contains('/') {
