@@ -52,8 +52,8 @@ Run `pg` on its own. You and your agents share the same project files. Changes f
 | Home | Review the goal, version progress, upcoming notes, active agents, sync state and handoff. Drag a divider to resize a pane. |
 | Notes | Follow backlinks, drag a note to another folder or drop a file into the window to attach it. When another writer saves first, merge the edits or choose a version. |
 | Plan | Track open, deferred and completed steps. Prefix a step with a version such as `0.8.0` to group it under that version. |
-| Files | Browse attachments. |
-| Agents and Activity | Check who took a step, leave a message and inspect the full entry for a change. |
+| Files | Select a PDF, image or other attachment to inspect its card. **Enter** opens the copy; **g** takes you to its note. |
+| Agents and Activity | Check who took a step, leave a message and inspect the full entry for a change. In Activity, **w** summarizes agent writes from the past 14 days. **r** drafts release notes from completed steps for the latest version worked on. **c** copies the full text; neither view publishes anything. |
 | Sync and Setup | Manage backups, resolve conflicts and adjust agent connections, hooks and servers. |
 
 **Ctrl+K** opens the command and note picker. **/** searches memory. In the editor use **Ctrl+D** for today's date, **Ctrl+T** for a table, **Tab** to move between cells, **Ctrl+Enter** for a to-do and `[[` for note links. The editor supports tabs, clipboard operations, selection, undo and find.
@@ -64,7 +64,9 @@ Set `theme` in `~/.paragma/config.toml` for a light or dark terminal. Use `icons
 
 Each project has its own notes, plan, attachments and skills. Switch projects in **Projects** or use `pg --project <name> find "<topic>"`. To look across projects, use `pg find "<topic>" --all`.
 
-In **Notes**, group Markdown notes by folder and connect them with `[[links]]`. The preview shows outgoing links and backlinks. Attach PDFs, images and Office files to keep the originals alongside the note. Paragma can read a Word section, an Excel range or a PowerPoint slide individually. [File and task commands](#write-and-maintain-memory)
+In **Notes** (**3**), press **n** to write a new note or **N** to create a folder. **Enter** edits a note and **→** reads it. **Ctrl+P** switches between writing and reading. Use **Ctrl+G** to browse without losing the current draft, **Ctrl+PgUp/PgDn** to change tabs, and **Ctrl+S** to save. The library stays beside the editor on wide terminals; **Ctrl+B** hides or shows it. On smaller screens, opening a note uses the whole width.
+
+Press **l** on a note to follow outgoing links or backlinks. Markdown remains on disk: Obsidian-style `[[path#heading|label]]` displays the label and opens the linked note. The picker recognizes YAML `aliases` too. Attach PDFs, images and Office files to keep the originals alongside the note. Paragma can read a Word section, an Excel range or a PowerPoint slide individually. [File and task commands](#write-and-maintain-memory)
 
 ### Project skills
 

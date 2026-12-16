@@ -475,6 +475,7 @@ pub struct App {
     pub hover: Option<(u16, u16)>,
     /// How far the preview is scrolled, and the note it is of.
     pub preview_scroll: usize,
+    pub message_scroll: usize,
     pub preview_of: String,
     /// Notes read once, by their time and size.
     pub cache: data::Cache,
@@ -502,8 +503,10 @@ pub struct App {
     pub cloud_line: Option<(String, bool)>,
     pub cloud_rx: Option<std::sync::mpsc::Receiver<Option<(String, bool)>>>,
     pub cloud_at: Option<Instant>,
-    /// The notes linking to the note previewed, and those it links to.
-    pub links_for: Option<(String, Vec<String>, Vec<String>)>,
+    pub catalog: data::Catalog,
+    /// Current, already laid out reading surface. Invalidated by reload/resize.
+    pub preview: Option<super::markdown::Page>,
+    pub hide_library: bool,
     /// The Setup rows being looked at in the background (the agents'
     /// files, the MCP servers): they take a tenth of a second and more.
     pub setup_rx: Option<std::sync::mpsc::Receiver<Vec<SetupRow>>>,
@@ -515,8 +518,6 @@ pub struct App {
     /// Plan: the steps left for later shown, the done ones shown.
     pub plan_later: bool,
     pub plan_done: bool,
-    /// The notes of the folder shown in the preview, read once for it.
-    pub folder_preview: Option<(String, Vec<(String, String)>)>,
     /// The titles of the notes opened, by (project, path): their tabs and
     /// the header name them by title, not by file name.
     pub titles: std::collections::HashMap<(String, String), String>,
@@ -571,6 +572,7 @@ impl App {
             pending_path: String::new(),
             hover: None,
             preview_scroll: 0,
+            message_scroll: 0,
             preview_of: String::new(),
             cache: data::Cache::default(),
             recent: Vec::new(),
@@ -587,15 +589,16 @@ impl App {
             cloud_line: None,
             cloud_rx: None,
             cloud_at: None,
-            links_for: None,
+            catalog: data::Catalog::default(),
+            preview: None,
+            hide_library: false,
             setup_rx: None,
             index_rx: None,
             projects_rx: None,
             plan_later: false,
             plan_done: false,
-            folder_preview: None,
             titles: std::collections::HashMap::new(),
-            notes_split: 48,
+            notes_split: 34,
             home_split: 55,
             resizing: None,
             split_areas: Vec::new(),
@@ -606,9 +609,8 @@ impl App {
             app.notes_split = s.notes_split;
             app.home_split = s.home_split;
         }
-        app.open_small_trees();
         app.load_recent();
-        app.reload();
+        app.reload_project(true);
         app.move_cur(0);
         app.open_index_later();
         app
@@ -634,18 +636,6 @@ impl App {
 
     pub fn project_name(&self) -> Option<String> {
         self.project.as_ref().map(|p| p.name.clone())
-    }
-
-    /// A project with few notes shows them all at once: its folders open.
-    fn open_small_trees(&mut self) {
-        if let Some(p) = &self.project {
-            let notes = crate::project::scan::notes(&p.dir);
-            if notes.len() <= 40 {
-                for f in crate::project::scan::folders(&p.dir) {
-                    self.expanded.insert(format!("{}/", f.trim_end_matches('/')));
-                }
-            }
-        }
     }
 
     /// Reads again what the sections show (the notes only where they changed).
@@ -706,6 +696,10 @@ impl App {
     }
 
     pub fn reload(&mut self) {
+        self.reload_project(false);
+    }
+
+    fn reload_project(&mut self, open_small: bool) {
         if self.projects.is_empty() {
             self.projects = data::projects(&self.home);
         } else if matches!(self.section, Section::Projects | Section::Home) {
@@ -717,19 +711,25 @@ impl App {
         let synced = self.synced();
         match self.project.clone() {
             Some(p) => {
-                self.tree = data::tree(&p, &self.expanded, &mut self.cache, synced);
-                self.files = data::kept_files(&p, &mut self.cache);
+                let notes = crate::project::scan::notes(&p.dir);
+                let folders = crate::project::scan::folders(&p.dir);
+                if open_small && notes.len() <= 40 {
+                    self.expanded.extend(folders.iter().map(|f| format!("{}/", f.trim_end_matches('/'))));
+                }
+                self.tree = data::tree_from(&p, &self.expanded, &mut self.cache, synced, &notes, &folders);
+                self.files = data::kept_files_from(&p, &mut self.cache, &notes);
+                self.catalog = data::Catalog::build(&p, &notes, &mut self.cache);
                 self.activity = data::activity(&p);
                 self.agents = data::agents(&p);
                 let ns = synced.saturating_mul(1_000_000_000);
-                let notes = crate::project::scan::notes(&p.dir);
                 self.unsent = if synced > 0 { notes.iter().filter(|n| n.mtime > ns).count() } else { 0 };
+                self.sig = data::signature_from(&p, &notes, &folders);
                 self.conflicts =
                     notes.into_iter().filter(|n| data::conflict_of(&n.rel).is_some()).map(|n| n.rel).collect();
-                self.sig = data::signature(&p);
             }
             None => {
                 self.tree.clear();
+                self.catalog = data::Catalog::default();
                 self.files.clear();
                 self.activity.clear();
                 self.agents.clear();
@@ -738,8 +738,7 @@ impl App {
             }
         }
         self.home_list = self.home_rows();
-        self.links_for = None;
-        self.folder_preview = None;
+        self.preview = None;
         if self.section == Section::Setup || self.setup.is_empty() {
             self.refresh_setup();
         }
@@ -939,9 +938,26 @@ impl App {
             self.modal_key(k);
             return;
         }
+        if let Some(o) = self.open.as_mut() {
+            o.ed.manual_scroll = false;
+        }
         // everywhere: the palette, and the tabs of the notes open
         match k.code {
             KeyCode::Char('k') if ctrl => return self.palette(),
+            KeyCode::Char('g') if ctrl && self.open.is_some() => {
+                let note = self.open.as_ref().map(|o| o.rel.clone()).unwrap_or_default();
+                self.park();
+                self.go(Section::Notes);
+                if let Some(i) = self.tree.iter().position(|r| r.rel == note) {
+                    self.set_cur(i);
+                }
+                return;
+            }
+            KeyCode::Char('b') if ctrl && self.open.is_some() && self.section == Section::Notes => {
+                self.hide_library = !self.hide_library;
+                return;
+            }
+            KeyCode::Char('n') if ctrl && self.project.is_some() => return self.new_in_library(false),
             KeyCode::PageDown if ctrl => return self.next_tab(1),
             KeyCode::PageUp if ctrl => return self.next_tab(-1),
             _ => {}
@@ -1046,6 +1062,43 @@ impl App {
         });
     }
 
+    fn new_in_library(&mut self, folder: bool) {
+        let here = if self.section == Section::Notes {
+            self.tree.get(self.cur()).map(|r| if r.folder { r.rel.clone() } else { parent(&r.rel) }).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if folder {
+            self.ask(Ask::NewFolder, "New folder", &here);
+        } else {
+            self.ask(Ask::NewNote, "New note (folder/name)", &here);
+        }
+    }
+
+    fn jump_links(&mut self, rel: &str) {
+        let Some(links) = self.catalog.connections(rel) else {
+            return self.say("No linked notes yet. Type [[ in the editor to link one.", false);
+        };
+        let mut seen = std::collections::HashSet::new();
+        let items = links
+            .to
+            .iter()
+            .map(|s| (s, "Links to"))
+            .chain(links.from.iter().map(|s| (s, "Linked from")))
+            .filter(|(path, _)| seen.insert(*path))
+            .map(|(path, hint)| PItem {
+                label: path.clone(),
+                hint: hint.into(),
+                act: if path == crate::project::plan::FILE.trim_end_matches(".md") {
+                    PAct::Section(Section::Plan)
+                } else {
+                    PAct::Note(path.clone())
+                },
+            })
+            .collect();
+        self.modal = Some(Modal::Palette { text: String::new(), items, cur: 0 });
+    }
+
     /// Keys of the section shown.
     pub fn section_key(&mut self, k: KeyEvent) {
         let c = match k.code {
@@ -1085,6 +1138,7 @@ impl App {
                     '\n' => self.open_note(&r.rel, false),
                     '→' | 'v' => self.open_note(&r.rel, true),
                     'e' => self.open_note(&r.rel, false),
+                    'l' if !r.folder => self.jump_links(&r.rel),
                     'n' => self.ask(Ask::NewNote, "New note (folder/name)", &here),
                     'N' => self.ask(Ask::NewFolder, "New folder", &here),
                     'm' | 'r' => {
@@ -1126,6 +1180,23 @@ impl App {
             },
             Section::Agents => self.agents_key(c, row),
             Section::Activity => {
+                if let Some(p) = &self.project {
+                    match c {
+                        'w' => {
+                            self.modal = Some(Modal::Message {
+                                title: "What agents wrote".into(),
+                                lines: data::recent_changes(p),
+                            });
+                            return;
+                        }
+                        'r' => {
+                            let (title, lines) = data::release_draft(&data::plan_note(p));
+                            self.modal = Some(Modal::Message { title, lines });
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 let Some(ActLine::Row { first, count }) = self.activity_lines().get(row).cloned() else { return };
                 if c == 'u'
                     && count == 1
@@ -1200,14 +1271,13 @@ impl App {
         let Some(name) = self.projects.get(row).map(|p| p.name.clone()) else { return };
         self.project = self.home.project(&name);
         self.expanded.clear();
-        self.open_small_trees();
         for s in [Section::Home, Section::Notes, Section::Plan, Section::Files, Section::Agents, Section::Activity] {
             self.cur[index(s)] = 0;
             self.top[index(s)] = 0;
         }
         self.index = None;
         self.load_recent();
-        self.reload();
+        self.reload_project(true);
         self.open_index_later();
         self.go(Section::Home);
         self.say(format!("project {name}"), false);
@@ -1215,6 +1285,10 @@ impl App {
 
     /// Opens the folders down to a note and puts the cursor on it.
     pub fn reveal(&mut self, rel: &str) {
+        if let Some(i) = self.tree.iter().position(|r| r.rel == rel) {
+            self.cur[index(Section::Notes)] = i;
+            return;
+        }
         let mut acc = String::new();
         for part in rel.split('/').collect::<Vec<_>>().iter().rev().skip(1).rev() {
             acc.push_str(part);
@@ -1251,7 +1325,10 @@ impl App {
             self.watch_outside();
             return;
         }
-        let text = crate::project::files::read_text(&p.dir.join(rel)).unwrap_or_default();
+        let text = match crate::project::files::read_text(&p.dir.join(rel)) {
+            Ok(text) => text,
+            Err(e) => return self.say(format!("Cannot open {rel}: {e}"), true),
+        };
         let note = crate::note::Note::parse(&text);
         if let Some(t) = note.props.text("title") {
             self.titles.insert(key.clone(), t.to_string());
@@ -1279,6 +1356,7 @@ impl App {
     /// The note shown goes behind: its tab stays.
     pub fn park(&mut self) {
         if let Some(o) = self.open.take() {
+            self.preview = None;
             self.tabs.push(o);
         }
     }
@@ -1291,6 +1369,11 @@ impl App {
         }
         let Some(j) = self.tabs.iter().position(|t| t.project == key.0 && t.rel == key.1) else { return };
         self.park();
+        if self.project.as_ref().is_some_and(|p| p.name == key.0)
+            && let Some(row) = self.tree.iter().position(|r| r.rel == key.1)
+        {
+            self.cur[index(Section::Notes)] = row;
+        }
         let mut t = self.tabs.remove(j);
         t.checked = Instant::now() - std::time::Duration::from_secs(10);
         self.open = Some(t);
@@ -1440,10 +1523,11 @@ impl App {
                 KeyCode::Char('e') | KeyCode::Enter => o.reading = false,
                 KeyCode::Char('p') if ctrl => o.reading = false,
                 KeyCode::Up => o.ed.scroll = o.ed.scroll.saturating_sub(1),
-                KeyCode::Down => o.ed.scroll += 1,
+                KeyCode::Down => o.ed.scroll = o.ed.scroll.saturating_add(1),
                 KeyCode::PageUp => o.ed.scroll = o.ed.scroll.saturating_sub(height),
-                KeyCode::PageDown => o.ed.scroll += height,
+                KeyCode::PageDown => o.ed.scroll = o.ed.scroll.saturating_add(height),
                 KeyCode::Home => o.ed.scroll = 0,
+                KeyCode::End => o.ed.scroll = usize::MAX,
                 _ => {}
             }
             return;
@@ -1551,15 +1635,14 @@ impl App {
             return;
         };
         let t = typed.to_lowercase();
-        let names: Vec<String> = match self.project.clone() {
-            Some(p) => data::all_notes(&p, &mut self.cache)
-                .into_iter()
-                .map(|(rel, _)| rel)
-                .filter(|n| n.to_lowercase().contains(&t))
-                .take(8)
-                .collect(),
-            None => Vec::new(),
-        };
+        let names: Vec<String> = self
+            .catalog
+            .notes
+            .iter()
+            .filter(|note| note.terms.iter().any(|term| term.contains(&t)))
+            .take(8)
+            .map(|note| note.rel.clone())
+            .collect();
         if let Some(o) = self.open.as_mut() {
             o.link_cur = o.link_cur.min(names.len().saturating_sub(1));
             o.links = names;
@@ -1574,7 +1657,11 @@ impl App {
         }
         o.checked = Instant::now();
         let Some(p) = self.home.project(&o.project) else { return };
-        let now = crate::project::files::read_text(&p.dir.join(&o.rel)).unwrap_or_default();
+        let Ok(now) = crate::project::files::read_text(&p.dir.join(&o.rel)) else {
+            // Never replace the buffer with a blank page on a transient read failure.
+            o.outside = true;
+            return;
+        };
         o.outside = now != o.base;
         // nothing changed here: just take theirs
         if o.outside && !o.ed.dirty {
@@ -1595,21 +1682,36 @@ impl App {
         let Some(o) = self.open.as_mut() else { return };
         let Some(p) = self.home.project(&o.project) else { return };
         let path = p.dir.join(&o.rel);
-        let now = crate::project::files::read_text(&path).unwrap_or_default();
-        if !force && now != o.base {
-            self.modal = Some(Modal::Changed { theirs: now });
+        let read = || match crate::project::files::read_text(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        };
+        let now = match read() {
+            Ok(text) => text,
+            Err(e) => return self.say(format!("Cannot verify the current note: {e}. Draft kept."), true),
+        };
+        if !force && now.as_ref() != Some(&o.base) {
+            self.modal = Some(Modal::Changed { theirs: now.unwrap_or_default() });
             return;
         }
         let body = o.ed.text();
         let rel = o.rel.clone();
         let resolving = o.resolving.clone();
-        let result = crate::index::update_note(&p, &rel, |n, _, _| {
+        let result = crate::index::update_note(&p, &rel, |n, exists, _| {
+            // Another pg writer may have saved while we waited for the
+            // project write lock. Never replace a change we did not see.
+            if exists != now.is_some() || read()? != now {
+                anyhow::bail!("the note changed while waiting to save; save again to review it");
+            }
             n.body = if body.ends_with('\n') { body.clone() } else { format!("{body}\n") };
             Ok(())
         });
         match result {
             Ok((id, ())) => {
-                let saved = crate::project::files::read_text(&path).unwrap_or_default();
+                let Ok(saved) = crate::project::files::read_text(&path) else {
+                    return self.say("Written, but could not verify the saved copy. Draft kept.", true);
+                };
                 if let Some(o) = self.open.as_mut() {
                     o.base = saved;
                     o.ed.dirty = false;
@@ -1715,7 +1817,16 @@ impl App {
                 self.modal = None;
                 self.say("copied", false);
             }
-            Modal::Help | Modal::Message { .. } => self.modal = None,
+            Modal::Message { .. } => match k.code {
+                KeyCode::Down => self.message_scroll = self.message_scroll.saturating_add(1),
+                KeyCode::Up => self.message_scroll = self.message_scroll.saturating_sub(1),
+                KeyCode::PageDown => self.message_scroll = self.message_scroll.saturating_add(10),
+                KeyCode::PageUp => self.message_scroll = self.message_scroll.saturating_sub(10),
+                KeyCode::Home => self.message_scroll = 0,
+                KeyCode::End => self.message_scroll = usize::MAX,
+                _ => self.modal = None,
+            },
+            Modal::Help => self.modal = None,
             Modal::Input { ask, title, mut text } => match k.code {
                 KeyCode::Esc => self.modal = None,
                 KeyCode::Enter => {
@@ -1945,10 +2056,14 @@ impl App {
 
     /// Keeps files with a note (pg write --file --attach), one by one.
     pub fn attach(&mut self, note: &str, paths: &[String]) {
-        let name = self.project_name();
+        // A parked tab can belong to a project other than the active library.
+        let name = self.open.as_ref().map(|o| o.project.clone()).or_else(|| self.project_name());
         // a note open with changes: saved first, the card comes after
         if self.open.as_ref().is_some_and(|o| o.ed.dirty) {
             self.save_note(false);
+            if self.open.as_ref().is_some_and(|o| o.ed.dirty) {
+                return; // save rejected or a conflict must be resolved
+            }
         }
         let mut said = Vec::new();
         let mut ok = true;
@@ -1960,12 +2075,12 @@ impl App {
         self.say(said.join("; "), !ok);
         if let Some((rel, reading)) = self.open.as_ref().map(|o| (o.rel.clone(), o.reading)) {
             // read again with its new card
-            let text = self
-                .project
-                .as_ref()
-                .and_then(|p| crate::project::files::read_text(&p.dir.join(&rel)).ok())
-                .unwrap_or_default();
-            if let Some(o) = self.open.as_mut()
+            let text = name
+                .as_deref()
+                .and_then(|n| self.home.project(n))
+                .and_then(|p| crate::project::files::read_text(&p.dir.join(&rel)).ok());
+            if let Some(text) = text
+                && let Some(o) = self.open.as_mut()
                 && !o.ed.dirty
             {
                 o.ed = Editor::new(&crate::note::Note::parse(&text).body);
@@ -2033,7 +2148,8 @@ impl App {
                 if self.modal.is_some() {
                     self.modal_key(KeyEvent::new(if down { KeyCode::Down } else { KeyCode::Up }, KeyModifiers::NONE));
                 } else if let Some(o) = self.open.as_mut() {
-                    o.ed.scroll = if down { o.ed.scroll + 3 } else { o.ed.scroll.saturating_sub(3) };
+                    o.ed.manual_scroll = true;
+                    o.ed.scroll = if down { o.ed.scroll.saturating_add(3) } else { o.ed.scroll.saturating_sub(3) };
                 } else if matches!(hit, Some((_, Hit::Preview))) {
                     self.preview_scroll =
                         if down { self.preview_scroll + 3 } else { self.preview_scroll.saturating_sub(3) };
@@ -2060,6 +2176,23 @@ impl App {
                     }
                     Hit::Tab(i) if self.modal.is_none() => self.activate(i),
                     Hit::TabClose(i) if self.modal.is_none() => self.close_tab(i),
+                    Hit::Row(i) if self.modal.is_none() && self.open.is_some() && self.section == Section::Notes => {
+                        // The rail switches notes without discarding edits. Do
+                        // not send the click to the editor as a keystroke.
+                        let Some(row) = self.tree.get(i).cloned() else { return };
+                        self.set_cur(i);
+                        if row.folder {
+                            if !self.expanded.remove(&row.rel) {
+                                self.expanded.insert(row.rel);
+                            }
+                            self.reload_tree();
+                        } else if row.conflict {
+                            self.park();
+                            self.resolve(&row.rel);
+                        } else {
+                            self.open_note(&row.rel, self.open.as_ref().is_some_and(|o| o.reading));
+                        }
+                    }
                     Hit::Row(i) if self.modal.is_none() && self.open.is_none() => {
                         self.focus = Focus::Main;
                         if !self.acts(i) {
@@ -2198,6 +2331,12 @@ impl App {
     fn button(&mut self, b: &str) {
         let key = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
         match b {
+            "notebook-new" => self.new_in_library(false),
+            "notebook-folder" => self.new_in_library(true),
+            "notebook-open" => self.section_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            "notebook-read" => self.section_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+            "notebook-links" => self.section_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)),
+            "notebook-attach" => self.section_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
             "save" => self.save_note(false),
             "close" => self.close_note(false),
             "find" => self.editor_key(key('f')),
