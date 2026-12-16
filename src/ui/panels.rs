@@ -750,7 +750,7 @@ impl App {
             }
             (SetupRow::AutoKey { provider, .. }, '\n') => self.ask(
                 super::app::Ask::AutoKey,
-                &format!("The {provider} key (kept on this computer only; empty takes it out)"),
+                &format!("{provider} key: save locally and test (no project data); empty removes it"),
                 "",
             ),
             (SetupRow::AutoSource { name, on, .. }, '\n') => {

@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -144,6 +145,12 @@ def save(pg, out):
     index = []
     for i, entry in enumerate(CORPUS):
         name, where, args = entry[0], entry[1], list(entry[2])
+        if name == "steps-take":
+            # The following brief lists active folders by newest journal
+            # second, breaking ties by session ID. A fast run can put the
+            # latest named and anonymous events in the same second. Give
+            # the named claim its own tick; keep the comparison byte-exact.
+            time.sleep(1.05)
         args = [ids.get(a, a) for a in args]
         env = dict(env_base, PARAGMA_SESSION=entry[3] if len(entry) > 3 else f"golden-{i:02d}")
         p = subprocess.run([os.path.abspath(pg)] + args, cwd=code[where], env=env, capture_output=True, text=True,

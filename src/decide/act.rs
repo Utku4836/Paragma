@@ -138,6 +138,7 @@ pub fn applicable(project: &Project, a: &Value) -> std::result::Result<(), Strin
         "archive" | "mark" | "move" | "split" | "relink" if !exists(&s("rel")) => Err(format!("{} is gone", s("rel"))),
         "move" if exists(&s("to")) => Err(format!("{} exists", s("to"))),
         "file" if !exists(&s("inbox")) => Err(format!("{} is no longer in inbox/", s("inbox"))),
+        "file" if body_of(project, &s("inbox")).trim() != s("text").trim() => Err("the inbox text changed".into()),
         "record_note" if exists(&s("rel")) => Err(format!("{} exists", s("rel"))),
         _ => Ok(()),
     }
@@ -146,6 +147,7 @@ pub fn applicable(project: &Project, a: &Value) -> std::result::Result<(), Strin
 /// Applies an action; what it did, for the event log. Dry mode never
 /// calls this.
 pub fn apply(project: &Project, a: &Value) -> Result<Value> {
+    let state = State::open(project)?;
     let mut undo = apply_inner(project, a)?;
     // the verdict to mark when it is taken back (what pg learns from)
     for k in ["question", "fp"] {
@@ -153,8 +155,63 @@ pub fn apply(project: &Project, a: &Value) -> Result<Value> {
             undo[k] = Value::String(v.to_string());
         }
     }
-    State::open(project)?.record(Did::Auto { what: "model".into(), target: describe(a), detail: undo.to_string() })?;
+    if let Err(error) = state.record(Did::Auto { what: "model".into(), target: describe(a), detail: undo.to_string() })
+    {
+        return Err(rollback(project, &undo, error));
+    }
     Ok(undo)
+}
+
+#[derive(Debug)]
+pub(super) enum Recovery {
+    RolledBack,
+    Incomplete(String),
+}
+
+impl std::fmt::Display for Recovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RolledBack => write!(f, "pg rolled its change back"),
+            Self::Incomplete(e) => write!(f, "automatic rollback incomplete ({e}); inspect the project"),
+        }
+    }
+}
+
+// A compensating action is not a user correction: it must not teach the
+// model that the user rejected its judgement.
+fn rollback(project: &Project, undo: &Value, error: anyhow::Error) -> anyhow::Error {
+    match undo_inner(project, undo) {
+        Ok(_) => error.context(Recovery::RolledBack),
+        Err(undo_error) => error.context(Recovery::Incomplete(undo_error.to_string())),
+    }
+}
+
+// Create under the write lock. Testing a free path before the lock and
+// using the normal write operation would overwrite a concurrent edit.
+fn create_note(project: &Project, rel: &str, text: &str, owned: bool) -> Result<String> {
+    let state = State::open(project)?;
+    let (id, ()) = update_note(project, rel, |note, exists, _| {
+        if exists || project.note_file(rel).exists() {
+            bail!("{rel} exists");
+        }
+        note.props.set_text("type", crate::note::Kind::Note.as_str());
+        note.props.set_text("title", rel.trim_end_matches(".md").rsplit('/').next().unwrap_or(rel));
+        if owned {
+            note.props.set_text("by", "pg");
+        }
+        note.body = text.to_string();
+        Ok(())
+    })?;
+    if let Err(e) =
+        state.record(Did::Write { kind: project.rel(&project.note_file(rel)), id: id.clone(), what: "created".into() })
+    {
+        return Err(rollback(project, &json!({"op":"record_note","id":id}), e));
+    }
+    Ok(id)
+}
+
+fn digest(project: &Project, rel: &str) -> Result<String> {
+    Ok(super::gate::hash(&crate::project::files::read_text(&project.note_file(rel))?))
 }
 
 fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
@@ -163,41 +220,29 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
         // a text that waited in inbox/, recorded as what it is: the inbox
         // note goes to .archive (the record holds its words)
         "file" => {
+            let inbox = s("inbox");
+            let original = digest(project, &inbox)?;
             let record = json!({"op": format!("record_{}", s("kind")), "text": s("text")});
             let inner = apply_inner(project, &record)?;
-            let inbox = s("inbox");
-            if project.dir.join(&inbox).exists() {
-                crate::cli::rm::take_out(project, &inbox, false)?;
+            if digest(project, &inbox).ok().as_ref() != Some(&original) {
+                return Err(rollback(project, &inner, anyhow::anyhow!("the inbox text changed")));
             }
-            json!({"op": "file", "inner": inner, "inbox": inbox})
+            let kept = crate::cli::rm::take_out(project, &inbox, false).map_err(|e| rollback(project, &inner, e))?;
+            json!({"op": "file", "inner": inner, "inbox": inbox, "kept":kept, "original":original})
         }
         "record_rule" => {
             let text = record::rule_from(&s("text"), Some("user"));
-            let w = record::rule(project, &text, None)?;
-            if w.what != "created" {
-                bail!("already a rule: {}", w.id);
-            }
-            json!({"op": "record_rule", "id": w.id})
+            let w = record::add_rule(project, &text)?;
+            json!({"op":"record_rule","id":w.id,"created":super::gate::hash(&norm(&text))})
         }
         "record_decision" => {
             let text = s("text");
             let alternatives = a["alternatives"].as_str();
             let d = DecisionInput { text: &text, title: None, why: None, alternatives, supersedes: None, commit: None };
-            let w = record::decision(project, &d)?;
-            if w.what != "created" {
-                bail!("already a decision: {}", w.id);
-            }
-            if let Some(row) = Index::open(project)?.note_by_ref(&w.id)? {
-                update_note(project, &row.path, |n, _, _| {
-                    n.props.set_text("from", "the user");
-                    n.props.set_text("by", "pg");
-                    if a["rejected"].as_bool() == Some(true) {
-                        n.props.set_text("rejected", "true");
-                    }
-                    Ok(())
-                })?;
-            }
-            json!({"op": "record_decision", "id": w.id})
+            let w = record::add_decision(project, &d, a["rejected"] == true)?;
+            let created =
+                Index::open(project)?.note_by_ref(&w.id)?.map(|row| digest(project, &row.path)).transpose()?;
+            json!({"op": "record_decision", "id": w.id,"created":created})
         }
         "record_step" => {
             let text = s("text");
@@ -209,15 +254,8 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
         }
         "record_note" => {
             let rel = s("rel");
-            if project.note_file(&rel).exists() {
-                bail!("{rel} exists");
-            }
-            let (id, _) = crate::cli::write::write_note(project, &rel, &s("text"), false)?;
-            update_note(project, &rel, |n, _, _| {
-                n.props.set_text("by", "pg");
-                Ok(())
-            })?;
-            json!({"op": "record_note", "rel": rel, "id": id})
+            let id = create_note(project, &rel, &s("text"), true)?;
+            json!({"op": "record_note", "rel": rel, "id": id,"created":digest(project,&rel)?})
         }
         "retire" => {
             record::retire(project, &s("old"), &s("new"))?;
@@ -246,7 +284,9 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
             // moved first, then the line: stopped in between, the note is in
             // the archive without its line, never in place with it
             crate::cli::mv::move_note(project, &rel, &to)?;
-            in_archive(project, &to, |n| n.body = format!("{line}\n\n{}", n.body.trim_start()))?;
+            if let Err(e) = in_archive(project, &to, |n| n.body = format!("{line}\n\n{}", n.body.trim_start())) {
+                return Err(rollback(project, &json!({"op":"move","from":to,"to":rel}), e));
+            }
             json!({"op": "archive", "from": to, "to": rel})
         }
         "reopen_step" => {
@@ -276,7 +316,7 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
                 n.props.set_text(&key, value.clone());
                 Ok(())
             })?;
-            json!({"op": "mark", "rel": rel, "key": key, "before": before})
+            json!({"op": "mark", "rel": rel, "key": key, "before": before,"written":value})
         }
         // a note with separate subjects under its headings: a note for each,
         // in its words; the whole to the archive
@@ -292,34 +332,39 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
             }
             let folder = rel.rsplit_once('/').map_or(String::new(), |(f, _)| f.to_string());
             let mut parts = Vec::new();
-            for (i, sec) in sections.iter().enumerate() {
-                let heading = sec.lines().next().unwrap_or("").trim().to_string();
-                let rest = sec.split_once('\n').map_or("", |(_, r)| r).trim();
-                let mut text = format!("## {heading}\n\n{rest}");
-                if i == 0 && !head.is_empty() {
-                    text = format!("{head}\n\n{text}");
+            let mut created = json!({});
+            let result = (|| -> Result<Value> {
+                for (i, sec) in sections.iter().enumerate() {
+                    let heading = sec.lines().next().unwrap_or("").trim().to_string();
+                    let rest = sec.split_once('\n').map_or("", |(_, r)| r).trim();
+                    let mut text = format!("## {heading}\n\n{rest}");
+                    if i == 0 && !head.is_empty() {
+                        text = format!("{head}\n\n{text}");
+                    }
+                    let part = super::jobs::free_in(project, &folder, &heading);
+                    create_note(project, &part, &text, false)?;
+                    created[&part] = Value::String(digest(project, &part)?);
+                    parts.push(part);
                 }
-                let part = super::jobs::free_in(project, &folder, &heading);
-                crate::cli::write::write_note(project, &part, &text, false)?;
-                parts.push(part);
-            }
-            let into = parts.iter().map(|p| p.trim_end_matches(".md")).collect::<Vec<_>>().join(", ");
+                let into = parts.iter().map(|p| p.trim_end_matches(".md")).collect::<Vec<_>>().join(", ");
+                apply_inner(project, &json!({"op": "archive", "rel": rel, "reason": format!("split into {into}")}))
+            })();
             let archived =
-                apply_inner(project, &json!({"op": "archive", "rel": rel, "reason": format!("split into {into}")}))?;
-            json!({"op": "split", "parts": parts, "archived": archived})
+                result.map_err(|e| rollback(project, &json!({"op":"split","parts":parts,"created":created}), e))?;
+            json!({"op": "split", "parts": parts, "created":created,"archived": archived})
         }
         // a [[link]] to a note that was moved, pointed to its new place
         "relink" => {
             let (rel, from, to) = (s("rel"), s("from"), s("to"));
-            let (_, changed) = update_note(project, &rel, |n, _, _| {
-                let before = n.body.clone();
-                n.body = relinked(&n.body, &from, &to);
-                Ok(n.body != before)
+            let (_, (offsets, after)) = update_note(project, &rel, |n, _, _| {
+                let (body, offsets) = relinked(&n.body, &from, &to);
+                if offsets.is_empty() || from == to {
+                    bail!("no [[{from}]] in {rel}");
+                }
+                n.body = body;
+                Ok((offsets, super::gate::hash(n.body.trim_end())))
             })?;
-            if !changed {
-                bail!("no [[{from}]] in {rel}");
-            }
-            json!({"op": "relink", "rel": rel, "from": from, "to": to})
+            json!({"op":"relink","rel":rel,"from":from,"to":to,"offsets":offsets,"after":after})
         }
         // a plan or order decision whose steps are all done: in force no more
         "over" => {
@@ -341,6 +386,7 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
 /// Takes an action back from what `apply` logged.
 pub fn undo(project: &Project, detail: &str) -> Result<String> {
     let u: Value = serde_json::from_str(detail)?;
+    let result = undo_inner(project, &u)?;
     // what the user takes back teaches pg to be surer next time (mod.rs)
     if let Some(q) = u["question"].as_str()
         && let Ok(state) = State::open(project)
@@ -362,24 +408,38 @@ pub fn undo(project: &Project, detail: &str) -> Result<String> {
             let _ = super::store::mark_verdict(&state, fp, "undone", None);
         }
     }
-    undo_inner(project, &u)
+    Ok(result)
 }
 
 fn undo_inner(project: &Project, u: &Value) -> Result<String> {
     let s = |k: &str| u[k].as_str().unwrap_or("").to_string();
     Ok(match s("op").as_str() {
         "file" => {
-            let said = undo_inner(project, &u["inner"])?;
             let inbox = s("inbox");
-            let kept = format!("{}/{inbox}", crate::cli::rm::ARCHIVE);
-            if project.dir.join(&kept).exists() && !project.dir.join(&inbox).exists() {
-                crate::cli::mv::move_note(project, &kept, &inbox)?;
+            let kept =
+                u["kept"].as_str().map(str::to_owned).unwrap_or_else(|| format!("{}/{inbox}", crate::cli::rm::ARCHIVE));
+            if project.dir.join(&inbox).exists()
+                || !project.dir.join(&kept).exists()
+                || u["original"].as_str().is_some_and(|d| digest(project, &kept).as_deref().ok() != Some(d))
+            {
+                bail!("inbox or archive changed; inspect {kept} before undo");
             }
+            crate::cli::mv::move_note(project, &kept, &inbox)?;
+            let said = undo_inner(project, &u["inner"])
+                .map_err(|e| rollback(project, &json!({"op":"move","from":inbox,"to":kept}), e))?;
             format!("{said}; {} is back in inbox/", inbox.trim_end_matches(".md"))
         }
         "record_rule" => {
             let id = s("id");
             let (_, found) = update_note(project, record::RULES_FILE, |n, _, _| {
+                if let Some(original) = u["created"].as_str()
+                    && n.body
+                        .lines()
+                        .filter_map(rule_line)
+                        .any(|(rid, text)| rid == id && super::gate::hash(&norm(text)) != original)
+                {
+                    bail!("{id} was edited after creation");
+                }
                 let before = n.body.lines().count();
                 n.body =
                     n.body.lines().filter(|l| rule_line(l).is_none_or(|(r, _)| r != id)).collect::<Vec<_>>().join("\n");
@@ -391,6 +451,9 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
             let id = s("id");
             match Index::open(project)?.note_by_ref(&id)? {
                 Some(row) => {
+                    if u["created"].as_str().is_some_and(|d| digest(project, &row.path).as_deref().ok() != Some(d)) {
+                        bail!("{} was edited after creation", row.path);
+                    }
                     crate::cli::rm::take_out(project, &row.path, false)?;
                     format!("{id} moved to .archive")
                 }
@@ -416,6 +479,9 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
         }
         "archive" => {
             let (from, to) = (s("from"), s("to"));
+            if project.dir.join(&to).exists() {
+                bail!("{to} already exists");
+            }
             // the line out first, then back: stopped in between, the note
             // waits in the archive without its line
             in_archive(project, &from, |n| {
@@ -428,18 +494,39 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
             format!("{} is back", to.trim_end_matches(".md"))
         }
         "split" => {
-            for part in u["parts"].as_array().into_iter().flatten().filter_map(|p| p.as_str()) {
+            let parts: Vec<_> = u["parts"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
+            for &part in &parts {
+                if u["created"][part].as_str().is_some_and(|d| digest(project, part).as_deref().ok() != Some(d)) {
+                    bail!("{part} was edited after the split");
+                }
+            }
+            let back = if u["archived"].is_object() { undo_inner(project, &u["archived"])? } else { String::new() };
+            for part in parts {
                 if project.dir.join(part).exists() {
                     crate::cli::rm::take_out(project, part, false)?;
                 }
             }
-            let back = undo_inner(project, &u["archived"])?;
             format!("the parts are in .archive/; {back}")
         }
         "relink" => {
             let (rel, from, to) = (s("rel"), s("from"), s("to"));
             update_note(project, &rel, |n, _, _| {
-                n.body = relinked(&n.body, &to, &from);
+                if let Some(offsets) = u["offsets"].as_array() {
+                    if u["after"] != super::gate::hash(n.body.trim_end()) {
+                        bail!("{rel} was edited after relinking");
+                    }
+                    for offset in offsets.iter().rev() {
+                        let start = offset.as_u64().and_then(|v| usize::try_from(v).ok()).unwrap_or(usize::MAX);
+                        let span = start..start.saturating_add(to.len());
+                        if n.body.get(span.clone()) != Some(to.as_str()) {
+                            bail!("cannot identify the changed link");
+                        }
+                        n.body.replace_range(span, &from);
+                    }
+                } else {
+                    // Pre-0.8.9 journals didn't record the exact links.
+                    n.body = relinked(&n.body, &to, &from).0;
+                }
                 Ok(())
             })?;
             format!("[[{from}]] is back in {}", rel.trim_end_matches(".md"))
@@ -481,6 +568,9 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
         "mark" => {
             let (rel, key) = (s("rel"), s("key"));
             update_note(project, &rel, |n, _, _| {
+                if u["written"].as_str().is_some_and(|v| n.props.text(&key) != Some(v)) {
+                    bail!("the property changed after pg set it");
+                }
                 match u["before"].as_str() {
                     Some(b) => n.props.set_text(&key, b.to_string()),
                     None => n.props.remove(&key),
@@ -495,12 +585,23 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
 
 /// A text with its [[links]] to `from` pointed to `to` (with a | label, a
 /// # section or a ^ block kept).
-fn relinked(text: &str, from: &str, to: &str) -> String {
-    let mut out = text.to_string();
-    for end in ["]]", "|", "#", "^"] {
-        out = out.replace(&format!("[[{from}{end}"), &format!("[[{to}{end}"));
+fn relinked(text: &str, from: &str, to: &str) -> (String, Vec<usize>) {
+    let needle = format!("[[{from}");
+    let mut offsets = Vec::new();
+    let mut out = String::with_capacity(text.len());
+    let mut end = 0;
+    for (at, _) in text.match_indices(&needle) {
+        let after = at + needle.len();
+        if !["]]", "|", "#", "^"].iter().any(|s| text[after..].starts_with(s)) {
+            continue;
+        }
+        out.push_str(&text[end..at + 2]);
+        offsets.push(out.len());
+        out.push_str(to);
+        end = after;
     }
-    out
+    out.push_str(&text[end..]);
+    (out, offsets)
 }
 
 /// Changes a note in the archive (not indexed: search leaves it out).
@@ -515,4 +616,99 @@ fn in_archive(project: &Project, rel: &str, change: impl FnOnce(&mut Note)) -> R
 /// A note's text without its header, for the model.
 pub fn body_of(project: &Project, rel: &str) -> String {
     crate::project::files::read_text(&project.note_file(rel)).map(|t| Note::parse(&t).body).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::Home;
+
+    fn demo() -> (tempfile::TempDir, Project) {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = Home { root: tmp.path().to_path_buf() }.create_project("demo").unwrap();
+        (tmp, project)
+    }
+
+    fn inbox(project: &Project) -> Value {
+        let text = "Review daily sales";
+        let rel = super::super::jobs::keep_in_inbox(project, text).unwrap();
+        json!({"op":"file","kind":"step","text":text,"inbox":rel})
+    }
+
+    fn has_step(project: &Project) -> bool {
+        let text = std::fs::read_to_string(project.note_file(plan::FILE)).unwrap();
+        plan::steps(&Note::parse(&text)).iter().any(|step| step.pending())
+    }
+
+    #[test]
+    fn failed_journal_restores_exact_inbox_without_replacing_an_older_archive() {
+        let (_tmp, project) = demo();
+        let a = inbox(&project);
+        let rel = a["inbox"].as_str().unwrap();
+        let earlier = project.dir.join(".archive").join(rel);
+        std::fs::create_dir_all(earlier.parent().unwrap()).unwrap();
+        std::fs::write(&earlier, "older text").unwrap();
+        let original = std::fs::read(project.note_file(rel)).unwrap();
+        let state = State::open(&project).unwrap();
+        state
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_auto BEFORE INSERT ON events WHEN NEW.action = 'auto'
+            BEGIN SELECT RAISE(FAIL, 'journal unavailable'); END;",
+            )
+            .unwrap();
+        let error = apply(&project, &a).unwrap_err();
+        assert!(error.to_string().contains("rolled its change back"), "{error:#}");
+        assert_eq!(std::fs::read(project.note_file(rel)).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(earlier).unwrap(), "older text");
+        assert!(!has_step(&project));
+    }
+
+    #[test]
+    fn failed_inbox_move_retracts_only_the_new_step() {
+        let (_tmp, project) = demo();
+        let a = inbox(&project);
+        std::fs::write(project.dir.join(".archive"), "occupied").unwrap();
+        let error = apply(&project, &a).unwrap_err();
+        assert!(error.to_string().contains("rolled its change back"), "{error:#}");
+        assert!(!has_step(&project));
+        assert!(project.note_file(a["inbox"].as_str().unwrap()).is_file());
+    }
+
+    #[test]
+    fn undo_does_not_remove_an_edited_note_or_learn_a_false_rejection() {
+        let (_tmp, project) = demo();
+        let action = json!({"op":"record_note","text":"first version","rel":"facts.md","question":"kind","fp":"test"});
+        let u = apply(&project, &action).unwrap();
+        let state = State::open(&project).unwrap();
+        let v = crate::decide::store::Verdict { fp: "test".into(), status: "applied".into(), ..Default::default() };
+        crate::decide::store::set_verdict(&state, &v).unwrap();
+        crate::cli::write::write_note(&project, "facts.md", "important later edit", true).unwrap();
+        assert!(undo(&project, &u.to_string()).is_err());
+        assert!(body_of(&project, "facts.md").contains("important later edit"));
+        assert_eq!(crate::decide::store::verdict(&state, "test").unwrap().status, "applied");
+    }
+
+    #[test]
+    fn autonomous_duplicate_does_not_update_the_users_decision() {
+        let (_tmp, project) = demo();
+        let action = json!({"op":"record_decision","text":"Store inventory snapshots in SQLite.","alternatives":"CSV"});
+        let id = apply(&project, &action).unwrap()["id"].as_str().unwrap().to_string();
+        let file = project.dir.join(Index::open(&project).unwrap().note_by_ref(&id).unwrap().unwrap().path);
+        let before = std::fs::read(&file).unwrap();
+        let mut duplicate = action;
+        duplicate["alternatives"] = json!("new suggestion");
+        assert!(apply(&project, &duplicate).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+    }
+    #[test]
+    fn rollback_does_not_rewrite_other_links_to_the_same_target() {
+        let (_tmp, project) = demo();
+        let before = "See [[today]], [[dün|yesterday]], [[dün#tags]] and [[today|now]].";
+        crate::cli::write::write_note(&project, "facts.md", before, false).unwrap();
+        let u = apply(&project, &json!({"op":"relink","from":"dün","to":"today","rel":"facts.md"})).unwrap();
+        assert!(!body_of(&project, "facts.md").contains("dün"));
+        undo(&project, &u.to_string()).unwrap();
+        assert_eq!(body_of(&project, "facts.md").trim(), before);
+    }
 }

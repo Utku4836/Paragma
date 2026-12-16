@@ -73,6 +73,7 @@ or supply it on stdin. Never ask for a key in chat.
 
   pg setup --autonomy status
   pg setup --provider gemini
+  pg setup --model auto                      refresh; a specific ID pins it
   pg setup --autonomy-key -                  user supplies stdin in a terminal
   pg setup --allow none --allow writes       only writes (--allow adds sources)
   pg setup --autonomy dry                    sends data and logs decisions

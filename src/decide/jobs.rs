@@ -40,10 +40,11 @@ pub fn run_queue(t: &Tend) -> Result<()> {
             Ok(false) | Err(_) => {
                 // the model down or the key refused: the job waits, its
                 // tries kept for real failures
-                if !matches!(t.trouble.get(), Some(TroubleKind::Later | TroubleKind::Key)) {
-                    store::tried(&t.state, job.id)?;
+                if matches!(t.trouble.get(), Some(TroubleKind::Later | TroubleKind::Key)) {
+                    break;
                 }
-                break;
+                // A bad payload or local failure must not starve unrelated jobs.
+                store::tried(&t.state, job.id)?;
             }
         }
     }

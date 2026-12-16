@@ -170,6 +170,16 @@ pub fn rule_replacing(project: &Project, text: &str, group: Option<&str>, old: &
 }
 
 pub fn rule(project: &Project, text: &str, group: Option<&str>) -> Result<Written> {
+    write_rule(project, text, group, true)
+}
+
+// A proposal is allowed to add a rule, not rewrite the closest existing
+// one and then report a duplicate. Explicit writes still update in place.
+pub(crate) fn add_rule(project: &Project, text: &str) -> Result<Written> {
+    write_rule(project, text, None, false)
+}
+
+fn write_rule(project: &Project, text: &str, group: Option<&str>, update: bool) -> Result<Written> {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" "); // a rule is one line
     let near = nearest(&Index::open(project)?, Kind::Rule, &text)?;
     // never "the same" when one says no where the other does not
@@ -194,6 +204,9 @@ pub fn rule(project: &Project, text: &str, group: Option<&str>) -> Result<Writte
         ));
     }
     if let Some((piece, _)) = same {
+        if !update {
+            bail!("already a rule: {}", piece.id);
+        }
         update_note(project, &piece.path, |n, _, _| {
             let lines: Vec<String> = n
                 .body
@@ -224,6 +237,14 @@ pub fn rule(project: &Project, text: &str, group: Option<&str>) -> Result<Writte
 }
 
 pub fn decision(project: &Project, d: &DecisionInput) -> Result<Written> {
+    write_decision(project, d, None)
+}
+
+pub(crate) fn add_decision(project: &Project, d: &DecisionInput, rejected: bool) -> Result<Written> {
+    write_decision(project, d, Some(rejected))
+}
+
+fn write_decision(project: &Project, d: &DecisionInput, auto_rejected: Option<bool>) -> Result<Written> {
     let index = Index::open(project)?;
     // (id, path, whether it is in an archive: edited there, not indexed)
     let old = match d.supersedes {
@@ -265,6 +286,9 @@ pub fn decision(project: &Project, d: &DecisionInput) -> Result<Written> {
             && ((p.1 >= SAME_DECISION && !contradicts(&p.0.text, d.text))
                 || (p.1 >= SAME_TITLED_DECISION && same_title(&p.0.path)))
     }) {
+        if auto_rejected.is_some() {
+            bail!("already a decision: {}", piece.id);
+        }
         update_note(project, &piece.path, |n, _, _| {
             fill(n);
             if let Some((o, _, _)) = &old {
@@ -301,7 +325,17 @@ pub fn decision(project: &Project, d: &DecisionInput) -> Result<Written> {
         ));
     }
     let rel = free_path(project, "decisions", &title);
-    let (id, _) = update_note(project, &rel, |n, _, _| {
+    let (id, _) = update_note(project, &rel, |n, exists, _| {
+        if let Some(rejected) = auto_rejected {
+            if exists {
+                bail!("{rel} exists");
+            }
+            n.props.set_text("from", "the user");
+            n.props.set_text("by", "pg");
+            if rejected {
+                n.props.set_text("rejected", "true");
+            }
+        }
         n.props.set_text("type", Kind::Decision.as_str());
         n.props.set_text("title", title.clone());
         n.props.set_text("status", "active");

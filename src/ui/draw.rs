@@ -1230,9 +1230,12 @@ fn draw_setup(f: &mut Frame, app: &mut App, area: Rect) {
                 ),
                 Span::styled("   Enter: on, off", theme::faint()),
             ]),
-            SetupRow::AutoKey { set, provider } => Line::from(vec![
+            SetupRow::AutoKey { set, provider, model } => Line::from(vec![
                 Span::styled(format!("  {:<28}", format!("Key ({provider})")), bold),
-                Span::styled(if *set { "set (never shown)" } else { "none: Enter to give it" }, theme::dim()),
+                Span::styled(
+                    if *set { format!("set · {model}") } else { "none: Enter to give it".into() },
+                    theme::dim(),
+                ),
             ]),
             SetupRow::AutoSource { name, about, on } => Line::from(vec![
                 Span::styled(format!("  may see {:<20}", name), bold),

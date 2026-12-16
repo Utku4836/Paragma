@@ -16,6 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 pub struct State {
     db: Connection,
+    pub(crate) decision_tables_ready: std::cell::Cell<bool>,
 }
 
 /// Something a conversation did.
@@ -32,7 +33,7 @@ impl State {
         // set aside and a new one started
         crate::db::open_or_renew(&path, |mut db| {
             migrate::run(&mut db, &path)?;
-            Ok(State { db })
+            Ok(State { db, decision_tables_ready: Default::default() })
         })
     }
 

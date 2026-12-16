@@ -29,11 +29,14 @@
 //!    brief.
 
 use super::provider::Question;
-use super::settings::{Mode, Settings};
+use super::settings::Mode;
 use super::store::{self, Verdict};
 use super::{Outcome, Tend, act};
 use crate::output::now;
 use serde_json::Value;
+
+mod review;
+pub use review::Staged;
 
 /// Most actions the model takes by itself in a day, in a project.
 pub const DAY: i64 = 30;
@@ -184,15 +187,6 @@ impl Proposal {
     }
 }
 
-/// An action waiting for the reviewer.
-pub struct Staged {
-    verdict: Verdict,
-    action: Value,
-    conversation: String,
-    say: Option<String>,
-    input: String,
-}
-
 /// Questions about facts of the work (was it done, is it over): never asked
 /// of anyone; not sure, pg waits for evidence and looks again when the work
 /// says more. Only what is the user's choice is asked.
@@ -228,7 +222,7 @@ impl Tend<'_> {
         // 1. decided before
         if let Some(v) = &prior {
             let settled = match v.status.as_str() {
-                "left" | "expired" | "failed" | "moot" | "maybe" => v.seen == seen,
+                "left" | "expired" | "failed" | "rolled_back" | "moot" | "maybe" => v.seen == seen,
                 // what dry mode decided holds only while it is dry
                 "dry" => self.settings.mode == Mode::Dry,
                 // waiting for a second look on another day
@@ -356,16 +350,10 @@ impl Tend<'_> {
         match level {
             Level::Act if self.settings.layered => {
                 // 8. staged: the reviewer decides at the end of the run
-                v.status = "staged".into();
-                let _ = store::set_verdict(&self.state, &v);
-                self.logged(&p, &v, "staged");
-                self.staged.borrow_mut().push(Staged {
-                    verdict: v,
-                    action,
-                    conversation: p.conversation.clone(),
-                    say: p.say.clone(),
-                    input: p.input.clone(),
-                });
+                if self.stage(v, action, &p).is_err() {
+                    self.touched.borrow_mut().remove(&target);
+                    return Outcome::Later;
+                }
                 Outcome::Staged
             }
             Level::Act if self.burst(p.job, p.question) => {
@@ -398,8 +386,15 @@ impl Tend<'_> {
         say: Option<&str>,
         p: Option<&Proposal>,
     ) -> Outcome {
+        if act::applicable(self.project, action).is_err() {
+            v.status = "moot".into();
+            let _ = store::set_verdict(&self.state, &v);
+            return Outcome::Moot;
+        }
         v.status = "applying".into();
-        let _ = store::set_verdict(&self.state, &v);
+        if let Err(e) = store::set_verdict(&self.state, &v) {
+            return Outcome::Failed(format!("could not save action intent: {e}"));
+        }
         let outcome = match act::apply(self.project, action) {
             Ok(_) => {
                 v.status = "applied".into();
@@ -409,8 +404,15 @@ impl Tend<'_> {
                 Outcome::Done
             }
             Err(e) => {
-                v.status = "failed".into();
-                Outcome::Failed(e.to_string())
+                v.status = match e.downcast_ref::<act::Recovery>() {
+                    Some(act::Recovery::RolledBack) => "rolled_back",
+                    Some(act::Recovery::Incomplete(_)) => "interrupted",
+                    None => "failed",
+                }
+                .into();
+                let detail = self.clean(&crate::output::one_line(&format!("{e:#}"), 300));
+                v.reason.push_str(&format!("; {detail}"));
+                Outcome::Failed(detail)
             }
         };
         let _ = store::set_verdict(&self.state, &v);
@@ -446,8 +448,15 @@ impl Tend<'_> {
                 Outcome::Asked
             }
             Err(e) => {
-                v.status = "failed".into();
-                Outcome::Failed(e.to_string())
+                v.status = match e.downcast_ref::<act::Recovery>() {
+                    Some(act::Recovery::RolledBack) => "rolled_back",
+                    Some(act::Recovery::Incomplete(_)) => "interrupted",
+                    None => "failed",
+                }
+                .into();
+                let detail = self.clean(&crate::output::one_line(&format!("{e:#}"), 300));
+                v.reason.push_str(&format!("; {detail}"));
+                Outcome::Failed(detail)
             }
         };
         let _ = store::set_verdict(&self.state, &v);
@@ -466,7 +475,7 @@ impl Tend<'_> {
             &store::Logged {
                 job,
                 question: &v.question,
-                model: &self.settings.model,
+                model: self.worker_model(),
                 sure: v.sure,
                 answer: action["answer"].as_str().unwrap_or(""),
                 action: action["op"].as_str().unwrap_or(""),
@@ -521,69 +530,6 @@ impl Tend<'_> {
     /// The model failed its weekly test against the user's own answers.
     pub fn failed_test(&self) -> bool {
         failed_test(&self.state)
-    }
-
-    /// The action reviewer (layered orchestration): every action staged in
-    /// this run, each with its reason and what it was judged on, asked in
-    /// one request ("is it right to do this?"), of the other model when
-    /// there are two. Approved: done; not sure: asked; else left.
-    pub fn review(&self) -> anyhow::Result<()> {
-        let staged: Vec<Staged> = std::mem::take(&mut *self.staged.borrow_mut());
-        if staged.is_empty() {
-            return Ok(());
-        }
-        let other = self.settings.second(self.home);
-        let (settings, key): (&Settings, String) = match &other {
-            Some(s) => (s, super::settings::key(self.home, s.key_var()).unwrap_or_default()),
-            None => (&self.settings, self.key.clone()),
-        };
-        for chunk in staged.chunks(12) {
-            let mut input = String::from(
-                "Actions a memory tool means to take on a software project's memory, each with why and what it was judged on.\n\n",
-            );
-            for (i, s) in chunk.iter().enumerate() {
-                input.push_str(&format!(
-                    "Action {}: {}.\nWhy: {}\nJudged on:\n{}\n\n",
-                    i + 1,
-                    super::ask_text(&s.action).trim_end_matches('?'),
-                    s.verdict.reason,
-                    crate::output::clip(&s.input, 1500)
-                ));
-            }
-            let mut qs: Vec<Question> =
-                (1..=chunk.len()).map(|i| super::questions::action_right(&format!("a{i}"), i)).collect();
-            qs.extend((1..=chunk.len()).map(|i| super::questions::action_mistake(&format!("m{i}"), i)));
-            let input = self.clean(&input);
-            let answers = match super::provider::ask(settings, &key, &input, &qs) {
-                Ok(r) => r.answers,
-                // no answer: they stay staged, and are proposed again next time
-                Err(_) => return Ok(()),
-            };
-            for (i, s) in chunk.iter().enumerate() {
-                let right = answers.get(&format!("a{}", i + 1)).map_or(0.0, |a| a.yes());
-                let mistake = answers.get(&format!("m{}", i + 1)).map_or(1.0, |a| a.yes());
-                let y = right.min(1.0 - mistake);
-                let mut v = Verdict { second: y, ..s.verdict.clone() };
-                if y >= REVIEW && !self.burst(&v.job, &v.question) {
-                    self.apply_now(v, &s.action, &s.conversation, s.say.as_deref(), None);
-                } else if y >= REVIEW_ASK && FACTS.contains(&v.question.as_str()) {
-                    self.wait_for_evidence(v, &s.action, &s.verdict.job.clone());
-                } else if y >= REVIEW_ASK {
-                    let text = format!("{}?", super::ask_text(&s.action));
-                    if let Ok(id) = store::ask(&self.state, &s.conversation, &text, &s.action) {
-                        v.status = "asked".into();
-                        v.ask = Some(id);
-                    }
-                    let _ = store::set_verdict(&self.state, &v);
-                    self.log_verdict(&v.job.clone(), &v, &s.action, "asked by the reviewer");
-                } else {
-                    v.status = "left".into();
-                    let _ = store::set_verdict(&self.state, &v);
-                    self.log_verdict(&v.job.clone(), &v, &s.action, "stopped by the reviewer");
-                }
-            }
-        }
-        Ok(())
     }
 }
 

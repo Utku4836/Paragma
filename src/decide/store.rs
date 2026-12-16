@@ -16,6 +16,10 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
 pub fn ensure(state: &State) -> Result<()> {
+    // One schema check per connection, not per label, action or answer.
+    if state.decision_tables_ready.get() {
+        return Ok(());
+    }
     state.conn().execute_batch(
         "CREATE TABLE IF NOT EXISTS decide_jobs(
              id INTEGER PRIMARY KEY, job TEXT NOT NULL, payload TEXT NOT NULL,
@@ -48,6 +52,10 @@ pub fn ensure(state: &State) -> Result<()> {
     for col in ["reason TEXT NOT NULL DEFAULT ''", "second REAL NOT NULL DEFAULT -1"] {
         let _ = state.conn().execute(&format!("ALTER TABLE decide_ledger ADD COLUMN {col}"), []);
     }
+    // A simultaneous migration may have added a column in the meantime.
+    // An incomplete migration, though, must never enable application.
+    state.conn().prepare("SELECT reason, second FROM decide_ledger LIMIT 0")?;
+    state.decision_tables_ready.set(true);
     Ok(())
 }
 
@@ -63,15 +71,12 @@ pub struct Job {
 pub fn queue(state: &State, job: &str, payload: &serde_json::Value) -> Result<()> {
     ensure(state)?;
     let text = payload.to_string();
-    let there: Option<i64> = state
-        .conn()
-        .query_row("SELECT id FROM decide_jobs WHERE job = ?1 AND payload = ?2", params![job, text], |r| r.get(0))
-        .optional()?;
-    if there.is_none() {
-        state
-            .conn()
-            .execute("INSERT INTO decide_jobs(job, payload, at) VALUES (?1, ?2, ?3)", params![job, text, now()])?;
-    }
+    state.conn().execute(
+        "INSERT INTO decide_jobs(job, payload, at)
+         SELECT ?1, ?2, ?3 WHERE NOT EXISTS
+         (SELECT 1 FROM decide_jobs WHERE job = ?1 AND payload = ?2)",
+        params![job, text, now()],
+    )?;
     Ok(())
 }
 
@@ -95,6 +100,13 @@ pub fn count_waiting(state: &State) -> i64 {
         return 0;
     }
     state.conn().query_row("SELECT COUNT(*) FROM decide_jobs", [], |r| r.get(0)).unwrap_or(0)
+}
+
+pub fn count_staged(state: &State) -> i64 {
+    if ensure(state).is_err() {
+        return 0;
+    }
+    state.conn().query_row("SELECT COUNT(*) FROM decide_ledger WHERE status = 'staged'", [], |r| r.get(0)).unwrap_or(0)
 }
 
 pub fn done(state: &State, id: i64) -> Result<()> {
@@ -166,7 +178,7 @@ pub fn recent(state: &State, since: i64, limit: usize) -> Vec<(i64, String, Stri
         return Vec::new();
     }
     let Ok(mut st) = state.conn().prepare(
-        "SELECT at, action, target, sure, status FROM decide_log WHERE at >= ?1 AND status IN ('applied', 'dry', 'asked')
+        "SELECT at, action, target, sure, status FROM decide_log WHERE at >= ?1 AND status IN ('applied', 'dry', 'asked', 'asked by the reviewer', 'rolled_back', 'interrupted', 'failed')
          ORDER BY id DESC LIMIT ?2",
     ) else {
         return Vec::new();
@@ -273,7 +285,7 @@ pub struct Verdict {
     pub fp: String,
     pub job: String,
     pub question: String,
-    /// applying, applied, failed, interrupted, asked, refused, undone,
+    /// applying, applied, failed, rolled_back, interrupted, asked, refused, undone,
     /// left, dry, moot, expired
     pub status: String,
     /// model, or answer (a yes or no to a question pg asked)

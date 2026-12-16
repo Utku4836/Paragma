@@ -12,6 +12,7 @@
 //! ```
 
 use super::{Context, USAGE, fail};
+use crate::decide::discovery;
 use crate::decide::settings::{self, JOBS, Mode, PROVIDERS, SOURCES, Settings};
 use crate::output::{ago, now};
 use anyhow::Result;
@@ -21,6 +22,7 @@ pub struct Change<'a> {
     pub mode: Option<&'a str>,
     pub key: Option<&'a str>,
     pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
     pub allow: &'a [String],
     pub job_off: &'a [String],
     pub job_on: &'a [String],
@@ -38,8 +40,18 @@ pub fn run(cx: &Context, c: Change) -> Result<()> {
             let names: Vec<&str> = PROVIDERS.iter().map(|(n, _, _)| *n).collect();
             return Err(fail(USAGE, format!("providers: {}", names.join(", "))));
         };
-        s.provider = name.to_string();
-        s.model = model.to_string();
+        if s.provider != *name {
+            s.provider = name.to_string();
+            s.model = model.to_string();
+            s.review_model.clear();
+            changed = true;
+        }
+    }
+    if let Some(model) = c.model {
+        if !discovery::valid_id(model) {
+            return Err(fail(USAGE, "use --model auto or a model ID"));
+        }
+        s.model = model.into();
         changed = true;
     }
     if let Some(k) = c.key {
@@ -58,7 +70,10 @@ pub fn run(cx: &Context, c: Change) -> Result<()> {
             println!("ok the key of {} is out", s.provider);
         } else {
             println!("ok the key of {} is kept on this computer only (never synced, never shown)", s.provider);
-            println!("{}", test_key(&s, &value));
+            println!("{}", discovery::test_key(&cx.home, &s, &value).1);
+            if settings::key(&cx.home, s.key_var()).is_some_and(|k| k != value) {
+                println!("{} in the environment overrides this saved key", s.key_var());
+            }
         }
     }
     for a in c.allow {
@@ -139,25 +154,14 @@ pub fn run(cx: &Context, c: Change) -> Result<()> {
     if changed {
         s.save(&cx.home)?;
     }
+    if c.key.is_none()
+        && c.model.is_some()
+        && let Some(k) = settings::key(&cx.home, s.key_var())
+    {
+        println!("{}", discovery::test_key(&cx.home, &s, &k).1);
+    }
     status(cx, &Settings::load(&cx.home));
     Ok(())
-}
-
-/// One small request with the key: works, or why not.
-fn test_key(s: &Settings, key: &str) -> String {
-    let q = crate::decide::questions::only_ack("t");
-    // "--autonomy-key -AQ...": the dash went into the key
-    let dash = if key.starts_with('-') && key.len() > 1 {
-        " (it starts with \"-\", taken as part of the key: give the key without it, or \"-\" alone and paste it)"
-    } else {
-        ""
-    };
-    match crate::decide::provider::ask_within(s, key, "ok", &[q], 20) {
-        Ok(_) => format!("the key works ({} answered)", s.model),
-        Err(crate::decide::provider::Trouble::Key(e)) => format!("the key does not work{dash}: {e}"),
-        Err(crate::decide::provider::Trouble::Later(e)) => format!("could not test the key now: {e}"),
-        Err(crate::decide::provider::Trouble::Bad(e)) => format!("the provider refused the test{dash}: {e}"),
-    }
 }
 
 pub fn status(cx: &Context, s: &Settings) {
@@ -167,12 +171,12 @@ pub fn status(cx: &Context, s: &Settings) {
         Mode::On | Mode::Now => "on",
     };
     println!("autonomous mode: {mode}");
-    let key = settings::key(&cx.home, s.key_var()).is_some();
+    let key = settings::key(&cx.home, s.key_var());
     println!(
         "model: {} ({}), key: {}",
-        s.model,
+        discovery::status(&cx.home, s, key.as_deref()),
         s.provider,
-        if key { "set" } else { "none (pg setup --autonomy-key -)" }
+        if key.is_some() { "set" } else { "none (pg setup --autonomy-key -)" }
     );
     let allowed: Vec<String> = SOURCES
         .iter()
@@ -204,7 +208,10 @@ pub fn status(cx: &Context, s: &Settings) {
         if !s.layered {
             "one model decides and acts".to_string()
         } else if let Some(o) = s.second(&cx.home) {
-            format!("layered: the jobs stage, an action reviewer ({}) approves", o.model)
+            format!(
+                "layered: the jobs stage, an action reviewer ({}) approves",
+                discovery::status(&cx.home, &o, settings::key(&cx.home, o.key_var()).as_deref())
+            )
         } else {
             "layered: the jobs stage, an action reviewer approves (the same model; a second key makes it another)"
                 .to_string()
@@ -232,6 +239,9 @@ pub fn status(cx: &Context, s: &Settings) {
             let what = match st.as_str() {
                 "applied" => "did:",
                 "dry" => "would have (dry mode):",
+                "failed" => "failed:",
+                "rolled_back" => "rolled back:",
+                "interrupted" => "incomplete; check manually:",
                 _ => "asked, not done:",
             };
             println!("  {} {what} {target} ({:.0}% sure)", ago(at, now()), sure * 100.0);
@@ -250,6 +260,11 @@ pub fn status(cx: &Context, s: &Settings) {
                 println!("  {job}: {applied} / {undone} / {waiting} / {yes} / {no}{fused}");
             }
         }
+        println!(
+            "work pending: {} queued, {} awaiting review",
+            crate::decide::store::count_waiting(&state),
+            crate::decide::store::count_staged(&state)
+        );
         let asks = crate::decide::store::open_asks(&state);
         if !asks.is_empty() {
             println!("{} question(s) wait (pg write --answer p<n> yes|no):", asks.len());

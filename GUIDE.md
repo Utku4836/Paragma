@@ -161,6 +161,23 @@ For calls sent separately use a **fresh group name** per chain, in the same conv
 
 Optional: in `pg setup` select **Local facts**, or run `pg setup --local-facts on` in a linked project. This permits `pg doctor --maintenance --facts-from FILE` (repeat for more files) to count Codex command exits and Claude Code tool results in selected JSONL exports, or checkboxes in Markdown memory exports, up to 16 MiB each. No automatic collection, model calls or transcript storage. It is off by default per project and computer. Check or revoke with `pg setup --local-facts status` or `pg setup --local-facts off`.
 
+### Picking a Decision model
+
+Run `pg setup --provider gemini --autonomy-key -` (or choose `openrouter`) with the key on stdin, not in the command line. This saves the key locally and makes a small test request with the word `ok`, not your project. It does not turn autonomy on. A key in the environment takes priority over the saved key. The settings screen also checks a key in the background on save and shows the verified model. If you edit the local configuration directly, discovery happens on the next permitted model request; reading status alone sends nothing.
+
+- **Auto** ranks stable numeric versions in the selected family, newest first. For [Gemini Decisions](https://aistudio.google.com/docs/decisions-api) that is the Gemini Decision family; for [OpenRouter Decisions](https://openrouter.ai/docs/guides/features/decisions) it stays with TypeSafe Jev rather than changing vendors. Availability and a valid answer are verified, not a universal quality ranking. A newer denied model can fall back to an older accessible one. Rate limits and outages do not trigger a fan-out of calls.
+- **Inspect or refresh:** `pg setup --autonomy status` shows the last verified selection for this key and endpoint. Auto refreshes on use after 24 hours. `pg setup --model auto` explicitly refreshes a saved key. A numeric ID with the old generated default comment migrates to auto; a manual ID without that marker is kept.
+- **Pin:** `pg setup --model MODEL_ID` skips discovery. Use it if your provider does not expose a compatible model list or if you prefer a specific version. A pinned ID never falls back to another model.
+- **Check before acting:** `pg setup --autonomy dry --allow writes --orchestration on` logs decisions without applying them. Switch to `--autonomy on` only after checking what the configured provider may see.
+
+### Reviewing and recovering autonomous work
+
+With `--orchestration on`, a second pass checks up to 12 proposed actions together, asking both whether each is right and whether it is a mistake. By default it uses the other configured provider if both keys are available, otherwise the worker again. Set `review_model` in `[autonomy]` to pin a separate reviewer on the worker's **same provider**. The project token cap includes the provider's reported input usage for worker, reviewer and context hooks. It stops subsequent calls once reached, not a call already underway.
+
+Ordinary choices wait for the end of the batch in the brief. Pending work, questions and recent results remain visible in `pg setup --autonomy status`. Uncertain actions still require a decision; uncertainty is not consent. After a temporary interruption the next eligible run can recheck a staged proposal for up to 24 hours. The local ledger holds a clipped, masked review excerpt. Changes in permissions, keys, reviewer policy or affected notes invalidate stale work. A stopped operation that was already being applied is flagged for inspection, not blindly run again.
+
+If writing the action journal fails, pg tries to reverse its own change. The status distinguishes an application, a successful rollback, a failure and an incomplete operation. A rollback isn't counted as user feedback. `pg undo` still lists completed actions for manual review. If a later edit makes a safe reversal impossible, inspect the note instead of assuming it was restored.
+
 **Credentials.** Use `pg write --secret "Build key" -` with a trusted local source on stdin. The dash reads to end of input. This stores the value in the project's env file. A child started by `pg run` receives the project's secrets in its environment, so run only commands you trust. Refer to this example by `$BUILD_KEY`. Paragma masks known values in captured output. Keep secrets out of chats, notes, logs and shell history.
 
 Provider keys entered in the `[keys]` section of the configuration move to the machine's `paragma.env` on the next command. Project env files have a separate opt-in setting for sync. Keep local memory and its backups private.

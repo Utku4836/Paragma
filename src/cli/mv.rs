@@ -104,11 +104,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
 /// Moves a note inside its project (pg's autonomous mode, and its undo):
 /// links to it follow, the index catches up. `to` must be free.
 pub(crate) fn move_note(project: &Project, rel: &str, to: &str) -> Result<()> {
-    if project.dir.join(to).exists() {
-        anyhow::bail!("{to} already exists");
-    }
     {
         let _lock = files::WriteLock::take(&project.meta_dir())?;
+        if project.dir.join(to).exists() {
+            anyhow::bail!("{to} already exists");
+        }
         let before: Vec<String> = scan::notes(&project.dir).into_iter().map(|f| f.rel).collect();
         std::fs::create_dir_all(project.dir.join(to).parent().unwrap_or(&project.dir))?;
         rename(&project.dir.join(rel), &project.dir.join(to))?;

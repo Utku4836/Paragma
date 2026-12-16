@@ -1,6 +1,6 @@
 [package]
 name = "paragma"
-version = "0.8.8"
+version = "0.8.9"
 edition = "2024"
 description = "Agent-first memory: project notes as Markdown files, found by hybrid search"
 license = "MIT"
@@ -16,6 +16,7 @@ tempfile = "3"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 fst = "0.4"
+sha2 = "0.10"
 half = "2"
 regex = "1.13.1"
 rusqlite = { version = "0.41", features = ["bundled"] }

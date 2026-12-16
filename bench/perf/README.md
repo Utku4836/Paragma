@@ -7,7 +7,13 @@ Python 3, standard library only; run every script with `python -I`. All of it ru
 | `gen.py` | Makes a reproducible memory and code folders (fixed seed, same bytes every run). |
 | `run.py` | Times pg: p50 and p95 of each command, cold and warm, maintenance, change detection. |
 | `quality.py` | Search quality: top1, top5, MRR on labelled queries, and the fact checks of `bench/quality.py`. Short enough for CI (about a minute). |
-| `golden.py` | Behaviour check: about 65 commands, outputs saved and compared between two binaries. |
+| `golden.py` | Behaviour check: 65 commands, outputs saved and compared between two binaries. |
+| `protocol.py` | Negotiate two MCP versions and check existing tools, required fields and input properties. |
+| `autonomy.py` | Compare worker/reviewer outcomes and timings against a loopback server. |
+| `paired.py` | Interleave two Linux binaries and report foreground wall time and peak RSS. |
+| `gate.py` | Check retrieval, recovery and timing regressions against a same-runner baseline. |
+| `replay.py` | Offline ranking and context simulation only; see [replay](REPLAY.md). |
+| `evidence.py` | Related errors, exact repeat timings and drift labels; see [evidence](EVIDENCE.md). |
 | `baseline-0.8.0-linux-fx6300.json` | The numbers of v0.8.0 on the machine named in the file. |
 
 ## The generated memory (`gen.py`)
@@ -75,7 +81,7 @@ python -I bench/perf/golden.py <pg binary> <out dir>
 python -I bench/perf/golden.py --compare <dir A> <dir B>     # exit 1 if any output differs
 ```
 
-Runs the same ~65 commands (open, find, read, ls, steps, doctor, run of a passing and failing command, write, undo, finish) in the same order on a fresh generated memory with a fixed environment, and saves each command's exit code, stdout and stderr in `<out dir>/NN-name.txt`. Dates, times, durations and temporary paths are replaced by placeholders, so two runs of the same binary are byte-identical (checked). A speed change must give `0 differ`.
+Runs the same ~65 commands (open, find, read, ls, steps, doctor, run of a passing and failing command, write, undo, finish) in the same order on a fresh generated memory with a fixed environment, and saves each command's exit code, stdout and stderr in `<out dir>/NN-name.txt`. Dates, times, durations and temporary paths are replaced by placeholders, so two runs of the same binary are byte-identical (checked). There is a pause before the step claim so the last named and anonymous journal entries do not tie on second-resolution timestamps; their order is still compared. A speed change must give `0 differ`.
 
 ## Baseline: v0.8.0 on an AMD FX-6300 (Linux)
 

@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "paragma"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1236,6 +1236,7 @@ dependencies = [
  "regex",
  "rusqlite",
  "serde_json",
+ "sha2",
  "tempfile",
  "tree-sitter",
  "tree-sitter-bash",

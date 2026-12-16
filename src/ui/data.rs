@@ -791,6 +791,7 @@ pub enum SetupRow {
     AutoKey {
         set: bool,
         provider: String,
+        model: String,
     },
     /// What may be sent to the model.
     AutoSource {
@@ -860,7 +861,12 @@ pub fn setup_rows(home: &Home, project: Option<&Project>) -> Vec<SetupRow> {
     };
     out.push(SetupRow::AutoMode { mode });
     out.push(SetupRow::AutoLayered { on: s.layered });
-    out.push(SetupRow::AutoKey { set: settings::key(home, s.key_var()).is_some(), provider: s.provider.clone() });
+    let key = settings::key(home, s.key_var());
+    out.push(SetupRow::AutoKey {
+        set: key.is_some(),
+        provider: s.provider.clone(),
+        model: crate::decide::discovery::status(home, &s, key.as_deref()),
+    });
     for (name, about) in SOURCES {
         out.push(SetupRow::AutoSource { name, about, on: s.allowed.iter().any(|a| a == name) });
     }

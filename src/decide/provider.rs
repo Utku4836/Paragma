@@ -83,6 +83,8 @@ pub enum Trouble {
     Later(String),
     /// The request itself was wrong: drop it.
     Bad(String),
+    /// This model is not offered to this key. Try the next compatible ID.
+    Model(String),
 }
 
 pub struct Reply {
@@ -93,20 +95,39 @@ pub struct Reply {
 
 /// The URL and the headers for a provider; the key in a header.
 fn endpoint(provider: &str, key: &str) -> (String, Vec<String>) {
-    if let Ok(url) = std::env::var("PARAGMA_DECIDE_URL")
-        && !url.is_empty()
-    {
-        return (url, vec![format!("x-goog-api-key: {key}")]);
-    }
-    match provider {
+    let (default, headers) = match provider {
         "openrouter" => (
-            "https://openrouter.ai/api/alpha/decisions".into(),
+            "https://openrouter.ai/api/v1/decisions",
             vec![format!("Authorization: Bearer {key}"), "X-Title: Paragma".into()],
         ),
-        _ => (
-            "https://generativelanguage.googleapis.com/v1beta/decisions".into(),
-            vec![format!("x-goog-api-key: {key}")],
-        ),
+        _ => ("https://generativelanguage.googleapis.com/v1beta/decisions", vec![format!("x-goog-api-key: {key}")]),
+    };
+    let url = std::env::var("PARAGMA_DECIDE_URL").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| default.into());
+    (url, headers)
+}
+
+pub(super) fn catalogue(provider: &str, key: &str, page: &str, secs: u32) -> Result<Value, Trouble> {
+    let (url, headers) = endpoint(provider, key);
+    let Some(base) = url.strip_suffix("/decisions") else {
+        return Err(Trouble::Model("custom endpoint: set a model ID with pg setup --model".into()));
+    };
+    let mut url = if provider == "openrouter" {
+        format!("{base}/models?output_modalities=decisions")
+    } else {
+        format!("{base}/models?pageSize=1000")
+    };
+    if !page.is_empty() {
+        url.push_str("&pageToken=");
+        for b in page.bytes() {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    let (status, text) = request(&url, &headers, None, secs).map_err(|e| Trouble::Later(e.to_string()))?;
+    match status {
+        200 => serde_json::from_str(&text).map_err(|_| Trouble::Later("invalid model catalogue".into())),
+        401 | 403 => Err(Trouble::Key(format!("model list refused (HTTP {status})"))),
+        400 if text.contains("API_KEY_INVALID") => Err(Trouble::Key("invalid API key".into())),
+        _ => Err(Trouble::Later(format!("model list unavailable (HTTP {status}); pin an ID with pg setup --model"))),
     }
 }
 
@@ -128,11 +149,6 @@ pub fn body(model: &str, input: &str, questions: &[Question]) -> Value {
     json!({"model": model, "input": input, "questions": qs})
 }
 
-/// Asks; the answers by question key.
-pub fn ask(settings: &Settings, key: &str, input: &str, questions: &[Question]) -> Result<Reply, Trouble> {
-    ask_within(settings, key, input, questions, 60)
-}
-
 /// Asks, giving up after `secs` (a hook must not hold the agent up).
 pub fn ask_within(
     settings: &Settings,
@@ -144,33 +160,40 @@ pub fn ask_within(
     if questions.is_empty() {
         return Ok(Reply { answers: Default::default(), tokens: 0, ms: 0 });
     }
-    let body = body(&settings.model, input, questions);
+    let mut body = body(&settings.model, input, questions);
     if let Ok(rules) = std::env::var("PARAGMA_DECIDE_FAKE")
         && !rules.is_empty()
     {
         return fake(&rules, &body, questions);
     }
+    if settings.provider == "openrouter" {
+        let input = body.as_object_mut().unwrap().remove("input").unwrap();
+        body["state"] = input;
+    }
     let started = std::time::Instant::now();
     let (url, headers) = endpoint(&settings.provider, key);
-    let (code, text) = post(&url, &headers, &body, secs).map_err(|e| Trouble::Later(e.to_string()))?;
+    let (code, text) = request(&url, &headers, Some(&body), secs).map_err(|e| Trouble::Later(e.to_string()))?;
     let ms = started.elapsed().as_millis() as u64;
+    // Provider diagnostics can echo the key, input or configuration. Never
+    // copy response text into the journal, CLI output or the brief.
     match code {
         200 => {}
-        401 | 403 => return Err(Trouble::Key(short(&text))),
-        // Gemini says a wrong key with 400
-        400 if text.contains("API_KEY_INVALID") => return Err(Trouble::Key(short(&text))),
-        408 | 429 | 500..=599 | 0 => return Err(Trouble::Later(format!("{code}: {}", short(&text)))),
-        _ => return Err(Trouble::Bad(format!("{code}: {}", short(&text)))),
+        401 => return Err(Trouble::Key("HTTP 401".into())),
+        400 if text.contains("API_KEY_INVALID") => return Err(Trouble::Key("invalid API key".into())),
+        403 | 404 => return Err(Trouble::Model(format!("model unavailable (HTTP {code})"))),
+        400 | 422 if text.to_ascii_lowercase().contains("model") => {
+            return Err(Trouble::Model(format!("incompatible model (HTTP {code})")));
+        }
+        408 | 429 | 500..=599 | 0 => return Err(Trouble::Later(format!("HTTP {code}"))),
+        _ => return Err(Trouble::Bad(format!("HTTP {code}"))),
     }
-    let v: Value = serde_json::from_str(&text).map_err(|_| Trouble::Bad(format!("not JSON: {}", short(&text))))?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| Trouble::Later("invalid Decision JSON".into()))?;
     let mut reply = parse(&v, questions);
+    if reply.answers.len() != questions.len() {
+        return Err(Trouble::Later("incomplete or invalid Decision answer".into()));
+    }
     reply.ms = ms;
     Ok(reply)
-}
-
-fn short(t: &str) -> String {
-    let t: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
-    t.chars().take(200).collect()
 }
 
 /// The answers in a reply: `answers.<key>.noul` or `.probabilities`.
@@ -178,37 +201,58 @@ pub fn parse(v: &Value, questions: &[Question]) -> Reply {
     let mut answers = std::collections::HashMap::new();
     for q in questions {
         let a = &v["answers"][&q.key];
-        if let Some(p) = a["noul"].as_f64() {
-            answers.insert(q.key.clone(), Answer::Yes(p.clamp(0.0, 1.0)));
+        let probability = |v: &Value| v.as_f64().filter(|p| (0.0..=1.0).contains(p));
+        let known = |k: &str| q.criteria.iter().any(|(name, _)| name == k);
+        if q.kind == "noul" {
+            if let Some(p) = probability(&a["noul"]) {
+                answers.insert(q.key.clone(), Answer::Yes(p));
+            }
         } else if let Some(probs) = a["probabilities"].as_object() {
-            let mut all: Vec<(String, f64)> =
-                probs.iter().filter_map(|(k, p)| Some((k.clone(), p.as_f64()?))).collect();
+            let Some(mut all) = probs
+                .iter()
+                .map(|(k, p)| {
+                    if !known(k) {
+                        return None;
+                    }
+                    Some((k.clone(), probability(p)?))
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
             all.sort_by(|x, y| y.1.total_cmp(&x.1));
             if let Some((best, p)) = all.first().cloned() {
                 answers.insert(q.key.clone(), Answer::Choice { best, p, all });
             }
-        } else if let (Some(best), Some(p)) = (a["choice"].as_str(), a["confidence"].as_f64()) {
+        } else if let (Some(best), Some(p)) = (a["choice"].as_str().filter(|s| known(s)), probability(&a["confidence"]))
+        {
             answers
                 .insert(q.key.clone(), Answer::Choice { best: best.to_string(), p, all: vec![(best.to_string(), p)] });
         }
     }
-    let tokens = v["usage"]["total_input_tokens"].as_u64().unwrap_or(0);
+    let tokens = v["usage"]["total_input_tokens"].as_u64().or_else(|| v["usage"]["input_tokens"].as_u64()).unwrap_or(0);
     Reply { answers, tokens, ms: 0 }
 }
 
-/// POST with curl; (HTTP code, body). The key is in the config on stdin.
-fn post(url: &str, headers: &[String], body: &Value, secs: u32) -> Result<(u16, String)> {
+/// GET or POST with curl; (HTTP code, body). The key is in the config on stdin.
+fn request(url: &str, headers: &[String], body: Option<&Value>, secs: u32) -> Result<(u16, String)> {
+    if secs == 0 || url.chars().any(char::is_control) || headers.iter().any(|h| h.chars().any(char::is_control)) {
+        bail!("invalid provider request");
+    }
+    let method = if body.is_some() { "POST" } else { "GET" };
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let mut config = format!(
-        "url = \"{}\"\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\nsilent\nshow-error\nwrite-out = \"\\n%{{http_code}}\"\n",
+        "url = \"{}\"\nrequest = \"{method}\"\nheader = \"Content-Type: application/json\"\nsilent\nshow-error\nwrite-out = \"\\n%{{http_code}}\"\n",
         esc(url)
     );
     for h in headers {
         config.push_str(&format!("header = \"{}\"\n", esc(h)));
     }
-    config.push_str(&format!("data-binary = \"{}\"\n", esc(&body.to_string())));
+    if let Some(body) = body {
+        config.push_str(&format!("data-binary = \"{}\"\n", esc(&body.to_string())));
+    }
     let mut child = Command::new("curl")
-        .args(["--config", "-", "--max-time", &secs.to_string()])
+        .args(["--disable", "--globoff", "--max-filesize", "4194304", "--config", "-", "--max-time", &secs.to_string()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -220,10 +264,13 @@ fn post(url: &str, headers: &[String], body: &Value, secs: u32) -> Result<(u16, 
         input.write_all(config.as_bytes())?;
     }
     let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!("provider connection failed (curl exit {})", out.status.code().unwrap_or(-1));
+    }
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let (b, code) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
     let Ok(code) = code.trim().parse::<u16>() else {
-        bail!("no answer: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!("no provider status");
     };
     Ok((code, b.to_string()))
 }

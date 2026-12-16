@@ -96,9 +96,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
 
 /// Moves a note or folder to the project's archive (or deletes it), under
 /// the write lock, and drops it from the index.
-pub(crate) fn take_out(project: &Project, rel: &str, hard: bool) -> Result<()> {
+pub(crate) fn take_out(project: &Project, rel: &str, hard: bool) -> Result<Option<String>> {
     let _lock = files::WriteLock::take(&project.meta_dir())?;
     let from = project.dir.join(rel);
+    let mut archived = None;
     if hard {
         if from.is_dir() { std::fs::remove_dir_all(&from)? } else { std::fs::remove_file(&from)? }
     } else {
@@ -106,11 +107,12 @@ pub(crate) fn take_out(project: &Project, rel: &str, hard: bool) -> Result<()> {
         let to = if to.exists() { free(to.parent().unwrap_or(&project.dir), &name_of(&to)) } else { to };
         std::fs::create_dir_all(to.parent().unwrap_or(&project.dir))?;
         rename(&from, &to)?;
+        archived = Some(project.rel(&to));
     }
     prune_empty(&project.dir, rel);
     drop(_lock);
     Index::open(project)?; // brings the index up to date
-    Ok(())
+    Ok(archived)
 }
 
 /// The folders a note or folder leaves empty behind it, taken out (up to

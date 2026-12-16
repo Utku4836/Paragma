@@ -14,6 +14,7 @@
 
 pub mod act;
 pub mod context;
+pub mod discovery;
 pub mod gate;
 pub mod jobs;
 pub mod provider;
@@ -40,6 +41,8 @@ pub struct Tend<'a> {
     pub settings: Settings,
     pub key: String,
     pub state: State,
+    /// Last successfully used worker ID, for per-action diagnostics.
+    worker: std::cell::OnceCell<String>,
     /// The values that must never be sent.
     secrets: Vec<String>,
     /// What this run's actions are about (the gate: one thing at a time).
@@ -60,6 +63,13 @@ pub enum TroubleKind {
     Key,
     Later,
     Bad,
+}
+
+enum Request {
+    Work,
+    Fresh,
+    Hook(u32),
+    Review,
 }
 
 /// What came of a proposal (gate.rs).
@@ -105,6 +115,7 @@ impl<'a> Tend<'a> {
             settings,
             key,
             state,
+            worker: Default::default(),
             secrets,
             touched: Default::default(),
             trouble: Default::default(),
@@ -129,7 +140,7 @@ impl<'a> Tend<'a> {
         input: &str,
         questions: &[Question],
     ) -> Result<std::collections::HashMap<String, Answer>, Trouble> {
-        self.ask_kept(input, questions, true)
+        self.ask_as(&self.settings, &self.key, input, questions, Request::Work)
     }
 
     /// Asks the model anew, never from the answers kept (the weekly test).
@@ -138,26 +149,48 @@ impl<'a> Tend<'a> {
         input: &str,
         questions: &[Question],
     ) -> Result<std::collections::HashMap<String, Answer>, Trouble> {
-        self.ask_kept(input, questions, false)
+        self.ask_as(&self.settings, &self.key, input, questions, Request::Fresh)
     }
 
-    fn ask_kept(
+    fn worker_model(&self) -> &str {
+        self.worker.get().map(String::as_str).unwrap_or(&self.settings.model)
+    }
+
+    fn ask_as(
         &self,
+        settings: &Settings,
+        provider_key: &str,
         input: &str,
         questions: &[Question],
-        kept: bool,
+        request: Request,
     ) -> Result<std::collections::HashMap<String, Answer>, Trouble> {
+        if questions.is_empty() {
+            return Ok(Default::default());
+        }
         let input = self.clean(input);
-        // the same questions on the same input lately: the answers kept, no request
-        let key = gate::hash(&provider::body(&self.settings.model, &input, questions).to_string());
+        let cache_key = |model: &str| {
+            gate::hash(&format!(
+                "{}:{}:{}",
+                discovery::scope(&settings.provider, provider_key),
+                questions::VERSION,
+                provider::body(model, &input, questions)
+            ))
+        };
+        let kept = matches!(request, Request::Work | Request::Hook(_));
         if kept
-            && let Some(kept) = store::cached(&self.state, &key, crate::output::now() - 3 * 86_400)
+            && let Some(model) = discovery::known(self.home, settings, provider_key)
+            && let Some(kept) = store::cached(&self.state, &cache_key(&model), crate::output::now() - 3 * 86_400)
             && let Ok(v) = serde_json::from_str::<Value>(&kept)
         {
             let r = provider::parse(&v, questions);
             if r.answers.len() == questions.len() {
+                let _ = self.worker.set(model);
                 return Ok(r.answers);
             }
+        }
+        if paused(&self.state) {
+            self.trouble.set(Some(TroubleKind::Later));
+            return Err(Trouble::Later("provider paused".into()));
         }
         // the day's cap on tokens sent
         let day = format!("decide:tokens:{}", crate::output::date(crate::output::now()));
@@ -169,16 +202,33 @@ impl<'a> Tend<'a> {
             self.trouble.set(Some(TroubleKind::Later));
             return Err(Trouble::Later("the day's token cap is reached".into()));
         }
-        match provider::ask(&self.settings, &self.key, &input, questions) {
-            Ok(r) => {
-                let day = format!("decide:tokens:{}", crate::output::date(crate::output::now()));
-                let had = self.state.get(&day).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-                let _ = self.state.set(&day, &(had + r.tokens).to_string());
+        let (secs, kind) = match request {
+            Request::Hook(secs) => (secs, discovery::Use::Hook),
+            _ => (60, discovery::Use::Work),
+        };
+        match discovery::ask(self.home, settings, provider_key, &input, questions, secs, kind) {
+            Ok((model, r)) => {
+                // Hooks can run concurrently with a tend. Do not lose
+                // their tokens in a read/modify/write race.
+                self.state
+                    .conn()
+                    .execute(
+                        "INSERT INTO meta(key,value) VALUES (?1,?2)
+                     ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+?2",
+                        rusqlite::params![day, r.tokens.min(i64::MAX as u64) as i64],
+                    )
+                    .map_err(|_| Trouble::Later("cannot record decision usage".into()))?;
+                if !matches!(request, Request::Review) {
+                    let _ = self.worker.set(model.clone());
+                }
                 let _ = self.state.set("decide:trouble", "");
                 let _ = self.state.set("decide:last", &crate::output::now().to_string());
                 let _ = self.state.set(PAUSE, "");
                 self.trouble.set(None);
-                let _ = store::cache(&self.state, &key, &provider::answers_json(&r.answers).to_string());
+                if kept {
+                    let _ =
+                        store::cache(&self.state, &cache_key(&model), &provider::answers_json(&r.answers).to_string());
+                }
                 Ok(r.answers)
             }
             Err(t) => {
@@ -186,7 +236,7 @@ impl<'a> Tend<'a> {
                 // (tries are not used up meanwhile, jobs.rs)
                 let (kind, wait) = match &t {
                     Trouble::Key(_) => (TroubleKind::Key, 15 * 60),
-                    Trouble::Later(_) => (TroubleKind::Later, 5 * 60),
+                    Trouble::Later(_) | Trouble::Model(_) => (TroubleKind::Later, 5 * 60),
                     Trouble::Bad(_) => (TroubleKind::Bad, 0),
                 };
                 self.trouble.set(Some(kind));
@@ -197,6 +247,7 @@ impl<'a> Tend<'a> {
                     Trouble::Key(e) => format!("the key was refused ({e}): pg setup --autonomy-key <key>"),
                     Trouble::Later(e) => format!("the model did not answer, tried again later ({e})"),
                     Trouble::Bad(e) => format!("a request was refused ({e})"),
+                    Trouble::Model(e) => format!("model unavailable: {e}"),
                 };
                 let _ = self.state.set("decide:trouble", &said);
                 Err(t)
@@ -226,7 +277,7 @@ impl<'a> Tend<'a> {
     pub fn note(&self, job: &str, question: &str, sure: f64, answer: &str, target: &str, status: &str) {
         let _ = store::log(
             &self.state,
-            &store::Logged { job, question, model: &self.settings.model, sure, answer, action: "say", target, status },
+            &store::Logged { job, question, model: self.worker_model(), sure, answer, action: "say", target, status },
         );
     }
 }
@@ -273,18 +324,27 @@ pub fn tend(home: &Home, project: &Project) -> Result<()> {
     }
     keep_asks(project, &t.state);
     interrupted(&t.state);
+    t.resume_reviews()?;
+    t.review()?; // finish interrupted work before making any new proposals
+    if paused(&t.state) {
+        return Ok(());
+    }
     if t.may("listen", "conversations") {
         talk::listen(&t)?;
     }
-    jobs::run_queue(&t)?;
-    if t.may("code", "code") {
+    if !paused(&t.state) {
+        jobs::run_queue(&t)?;
+    }
+    if !paused(&t.state) && t.may("code", "code") {
         jobs::commits(&t)?;
     }
-    if jobs::tidy_due(&t) {
+    if !paused(&t.state) && jobs::tidy_due(&t) {
         jobs::tidy(&t)?;
     }
     // layered orchestration: what the jobs staged, approved or not
-    t.review()?;
+    if !paused(&t.state) {
+        t.review()?;
+    }
     Ok(())
 }
 
@@ -329,7 +389,7 @@ fn interrupted(state: &State) {
 /// last one was a while ago (`PARAGMA_AUTONOMY=now`: at once, here).
 pub fn start(home: &Home, project: &Project) {
     let settings = Settings::load(home);
-    if settings.mode == Mode::Off {
+    if settings.mode == Mode::Off || settings.projects_off.contains(&project.name) {
         return;
     }
     // at once, here: tests, and measuring dry mode (PARAGMA_TEND_INLINE)
@@ -364,7 +424,8 @@ pub fn start(home: &Home, project: &Project) {
 /// Work for the model, from a command (a write, a failing run): queued,
 /// done by the next tend. Nothing when the mode is off.
 pub fn queue(home: &Home, project: &Project, job: &str, payload: Value) {
-    if Settings::load(home).mode == Mode::Off {
+    let settings = Settings::load(home);
+    if settings.mode == Mode::Off || settings.projects_off.contains(&project.name) {
         return;
     }
     if let Ok(state) = State::open(project) {
@@ -439,7 +500,13 @@ pub fn brief_lines(home: &Home, project: &Project, state: &State) -> Vec<String>
         ));
     }
     let asks = store::open_asks(state);
-    if !asks.is_empty() {
+    let reviewing = store::count_staged(state);
+    let waiting = store::count_waiting(state);
+    if reviewing + waiting > 0 && !paused(state) && asks.len() < gate::ASKS {
+        // Choices remain available by number in status, but ordinary
+        // briefings don't interrupt a batch whose reviewer is still busy.
+        out.push(format!("autonomy: {waiting} queued, {reviewing} awaiting review (pg setup --autonomy status)"));
+    } else if !asks.is_empty() {
         let mut shown: Vec<String> = asks.iter().take(2).map(|a| format!("p{}. {}", a.id, a.text)).collect();
         if asks.len() > 2 {
             shown.push(format!("and {} more: pg setup --autonomy status lists them", asks.len() - 2));
@@ -459,7 +526,14 @@ pub fn brief_lines(home: &Home, project: &Project, state: &State) -> Vec<String>
         out.push(format!("upkeep: {text}"));
     }
     out.extend(weekly_line(state));
-    let did = store::applied_since(state, now - 86_400);
+    let did = state
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM decide_ledger WHERE status='applied' AND by='model' AND at >= ?1",
+            [now - 86_400],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or_default();
     if did > 0 {
         out.push(format!("pg did {did} thing(s) by itself in the last day (pg undo lists them, and takes any back)"));
     }

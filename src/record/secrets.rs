@@ -100,27 +100,29 @@ pub fn mask(text: &str) -> (String, Vec<&'static str>) {
         }
     }
     let mut assigned = false;
-    out = assignment()
-        .replace_all(&out, |c: &regex::Captures| {
-            let value = &c[3];
-            let placeholder = value.starts_with('<')
-                || value.starts_with("${")
-                || value.starts_with('$')
-                || value.contains(MASK)
-                || value.chars().all(|ch| ch == '*' || ch == 'x' || ch == 'X')
-                || value.contains('[');
-            if placeholder {
-                c[0].to_string()
-            } else {
-                assigned = true;
-                format!("{}{}{MASK}", &c[1], &c[2])
-            }
-        })
-        .into_owned();
+    if let std::borrow::Cow::Owned(redacted) = assignment().replace_all(&out, |c: &regex::Captures| {
+        let value = &c[3];
+        let placeholder = value.starts_with('<')
+            || value.starts_with("${")
+            || value.starts_with('$')
+            || value.contains(MASK)
+            || value.chars().all(|ch| ch == '*' || ch == 'x' || ch == 'X')
+            || value.contains('[');
+        if placeholder {
+            c[0].to_string()
+        } else {
+            assigned = true;
+            format!("{}{}{MASK}", &c[1], &c[2])
+        }
+    }) {
+        out = redacted;
+    }
     if assigned {
         found.push("a password or key");
     }
-    if out.len() >= 24 {
+    // The value capture is at least 24 non-space characters. A byte
+    // count is a conservative prefilter, including on multilingual text.
+    if out.as_bytes().split(u8::is_ascii_whitespace).any(|part| part.len() >= 24) {
         let mut opaque = false;
         if let std::borrow::Cow::Owned(redacted) = opaque_assignment().replace_all(&out, |c: &regex::Captures| {
             if opaque_value(&c[2]) {
@@ -158,16 +160,39 @@ pub fn warning(found: &[&str]) -> Option<String> {
 /// which masks them): their paths and what was found. The memory may go
 /// to GitHub with them.
 pub fn in_notes(project: &crate::project::Project) -> Vec<(String, Vec<&'static str>)> {
-    let mut out = Vec::new();
-    for f in crate::project::scan::notes(&project.dir) {
-        let Ok(text) = std::fs::read_to_string(project.dir.join(&f.rel)) else { continue };
-        let (_, mut found) = mask(&text);
-        if !found.is_empty() {
-            found.dedup();
-            out.push((f.rel, found));
+    let files = crate::project::scan::notes(&project.dir);
+    let scan = |part: &[crate::project::scan::FileState]| {
+        let mut out = Vec::new();
+        for f in part {
+            let Ok(text) = std::fs::read_to_string(project.dir.join(&f.rel)) else { continue };
+            let (_, mut found) = mask(&text);
+            if !found.is_empty() {
+                found.dedup();
+                out.push((f.rel.clone(), found));
+            }
         }
+        out
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    // The daily pass in finish and doctor scans every note. Work on
+    // contiguous slices and join in path order, so even the first five
+    // warnings are identical. Never multiply memory use for huge notes.
+    if workers == 1 || files.len() < 512 || files.iter().any(|f| f.size > 1024 * 1024) {
+        return scan(&files);
     }
-    out
+    std::thread::scope(|scope| {
+        let pending: Vec<_> = files
+            .chunks(files.len().div_ceil(workers))
+            .map(|part| (part, std::thread::Builder::new().spawn_scoped(scope, move || scan(part))))
+            .collect();
+        pending
+            .into_iter()
+            .flat_map(|(part, worker)| match worker {
+                Ok(handle) => handle.join().expect("note scan worker"),
+                Err(_) => scan(part),
+            })
+            .collect()
+    })
 }
 
 /// The lines that say it, for the brief's daily check and pg doctor.
@@ -192,6 +217,32 @@ mod tests;
 #[cfg(test)]
 mod opaque_tests {
     use super::*;
+
+    #[test]
+    fn daily_check_preserves_order_and_limits_only_displayed_warnings() {
+        let d = tempfile::tempdir().unwrap();
+        let project = crate::project::Project { name: "demo".into(), dir: d.path().to_owned() };
+        let mut expected = vec![];
+        for i in (0..520).rev() {
+            let path = format!("entry-{i:03}.md");
+            let text = if i % 73 == 0 {
+                expected.push(path.clone());
+                "örnek metin\nBearer aBcD0123_4567TestFixtureZYXwvu"
+            } else {
+                "örnek metin ve kısa kelimeler"
+            };
+            std::fs::write(project.dir.join(path), text).unwrap();
+        }
+        expected.reverse();
+        let flagged = in_notes(&project);
+        assert_eq!(flagged.iter().map(|x| &x.0).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+        assert!(flagged.iter().all(|x| x.1 == ["an opaque credential"]));
+        let lines = in_notes_lines(&project);
+        assert_eq!(lines.len(), 5);
+        for (line, path) in lines.iter().zip(expected) {
+            assert!(line.contains(&path));
+        }
+    }
 
     #[test]
     fn unknown_prefix_requires_context_and_entropy() {

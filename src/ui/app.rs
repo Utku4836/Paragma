@@ -2019,7 +2019,25 @@ impl App {
                 let s = crate::decide::settings::Settings::load(&self.home);
                 match crate::decide::settings::set_key(&self.home, s.key_var(), text.trim()) {
                     Ok(()) if text.trim().is_empty() => self.say("The key is out".to_string(), false),
-                    Ok(()) => self.say("The key is kept on this computer only; Status tests it".to_string(), false),
+                    Ok(()) => {
+                        // Save first. Probe only the selected provider, without
+                        // blocking redraws, logging the key or passing it as argv.
+                        let home = Home { root: self.home.root.clone() };
+                        let saved = text.trim().to_owned();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let (ok, out) = crate::decide::discovery::test_key(&home, &s, &saved);
+                            if crate::decide::settings::key(&home, s.key_var()).as_deref() != Some(&saved) {
+                                // A newer entry or an environment override wins.
+                                let out =
+                                    format!("The active {} differs from the saved key. Check Status.", s.key_var());
+                                let _ = tx.send(JobDone::Ran(data::Ran { ok: false, out }, Then::Setup));
+                            } else {
+                                let _ = tx.send(JobDone::Ran(data::Ran { ok, out }, Then::Setup));
+                            }
+                        });
+                        self.jobs.push(Job { what: "Checking Decision model…".into(), rx, started: Instant::now() });
+                    }
                     Err(e) => self.say(format!("The key could not be kept: {e}"), true),
                 }
                 self.refresh_setup();
