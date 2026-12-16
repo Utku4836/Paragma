@@ -381,7 +381,7 @@ impl<'a> Mirror<'a> {
         // a cloud program's copies of a file two computers changed at once
         for (copy, of) in client_copies(&there, &base) {
             let bytes = self.store.read(&copy)?;
-            let side = free_name(&conflict_name(&of), &there);
+            let side = free_name(&conflict_name(&of), &there, &projects, &busy)?;
             let s = self.store.write(&side, &bytes)?;
             self.store.remove(&copy)?;
             there.remove(&copy);
@@ -429,7 +429,7 @@ impl<'a> Mirror<'a> {
                 Some(WriteLock::take(&projects.join(&project).join(".pg"))?)
             };
             for rel in files {
-                self.one(&rel, &projects, &mut base, &mut there, &mut out)?;
+                self.one(&rel, &projects, &busy, &mut base, &mut there, &mut out)?;
                 done += 1;
                 super::progress::set(self.home, "syncing", done, total);
             }
@@ -464,6 +464,7 @@ impl<'a> Mirror<'a> {
         &self,
         rel: &str,
         projects: &Path,
+        busy: &BTreeSet<String>,
         base: &mut BTreeMap<String, Was>,
         there: &mut BTreeMap<String, String>,
         out: &mut Outcome,
@@ -497,9 +498,8 @@ impl<'a> Mirror<'a> {
             (false, false) => {}
             (true, false) => match &local {
                 Some(b) => {
-                    // written with the others at the end; its name taken now
-                    // (a conflict's copy must not pick it meanwhile)
-                    there.entry(rel.to_string()).or_default();
+                    // The local file reserves its name. Only real remote files
+                    // belong in there, since conflict recovery may read them.
                     self.sending.borrow_mut().push((rel.to_string(), b.clone()));
                     out.sent += 1;
                 }
@@ -576,7 +576,7 @@ impl<'a> Mirror<'a> {
                                 let (side, s) = match self.same_copy(rel, b, there)? {
                                     Some(c) => c,
                                     None => {
-                                        let side = free_name(&conflict_name(rel), there);
+                                        let side = free_name(&conflict_name(rel), there, projects, busy)?;
                                         let s = self.store.write(&side, b)?;
                                         (side, s)
                                     }
@@ -604,9 +604,17 @@ impl<'a> Mirror<'a> {
         let (stem, ext) = first.rsplit_once('.').unwrap_or((first.as_str(), ""));
         let mut name = first.clone();
         let mut i = 1;
-        while let Some(stamp) = there.get(&name) {
-            if self.store.read(&name)? == bytes {
-                return Ok(Some((name, stamp.clone())));
+        let projects = self.home.projects_dir();
+        loop {
+            let path = projects.join(&name);
+            if let Some(stamp) = there.get(&name) {
+                // A user may have edited this copy since the last sync.
+                // Never undo that edit, even if its upload is still queued.
+                if (!path.try_exists()? || std::fs::read(&path)? == bytes) && self.store.read(&name)? == bytes {
+                    return Ok(Some((name, stamp.clone())));
+                }
+            } else if !path.try_exists()? {
+                break;
             }
             i += 1;
             name = format!("{stem}-{i}.{ext}");
@@ -774,12 +782,16 @@ fn is_text(rel: &str) -> bool {
 }
 
 /// A conflict copy's name not taken yet.
-fn free_name(name: &str, there: &BTreeMap<String, String>) -> String {
-    if !there.contains_key(name) {
-        return name.to_string();
-    }
+fn free_name(name: &str, there: &BTreeMap<String, String>, projects: &Path, busy: &BTreeSet<String>) -> Result<String> {
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
-    (2..).map(|i| format!("{stem}-{i}.{ext}")).find(|n| !there.contains_key(n)).unwrap_or_default()
+    let mut candidate = name.to_owned();
+    for i in 2u64.. {
+        if !there.contains_key(&candidate) && !busy.contains(&candidate) && !projects.join(&candidate).try_exists()? {
+            return Ok(candidate);
+        }
+        candidate = format!("{stem}-{i}.{ext}");
+    }
+    bail!("no free conflict name for {name}")
 }
 
 /// The copies cloud programs make of a file two computers changed at once,

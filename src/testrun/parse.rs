@@ -7,6 +7,7 @@
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Parsed {
+    pub counts: Option<Counts>,
     pub failed: Vec<String>,
     pub passed: usize,
     /// The lines that say what went wrong, most telling first.
@@ -73,7 +74,7 @@ fn add(acc: &mut Option<Counts>, c: Counts) {
 /// ("Tests: 1 failed, 5 passed, 6 total"), vitest ("Tests  1 failed | 5
 /// passed (6)"), mocha ("5 passing", "1 failing", "2 pending"), dotnet
 /// ("Failed!  - Failed: 1, Passed: 5, Skipped: 0, Total: 6").
-pub fn counts(output: &str) -> Option<Counts> {
+fn counts(output: &str, unittest: Option<Counts>) -> Option<Counts> {
     let mut node: Vec<(String, usize)> = Vec::new();
     let (mut cargo, mut dotnet, mut mocha, mut pytest) = (None, None, None, None);
     let mut jest: Option<Counts> = None;
@@ -160,20 +161,29 @@ pub fn counts(output: &str) -> Option<Counts> {
             tool: "node",
         });
     }
-    cargo.or(dotnet).or(jest).or(pytest).or(mocha).or_else(|| unittest_counts(output))
+    cargo.or(dotnet).or(jest).or(pytest).or(mocha).or(unittest)
+}
+
+fn unittest_failure(line: &str) -> Option<&str> {
+    ["FAIL: ", "ERROR: ", "UNEXPECTED SUCCESS: "].iter().find_map(|s| line.strip_prefix(s))
 }
 
 /// A bare OK or FAILED could be anything. Require unittest's timing line
 /// followed by a summary, and keep its counters out of pytest's test names.
-fn unittest_counts(output: &str) -> Option<Counts> {
-    if !output.contains("Ran ") {
-        return None;
-    }
+fn unittest_counts(lines: &[&str]) -> Option<Counts> {
     let mut total = None;
     let mut result = None;
-    for raw in output.lines() {
-        let clean = plain(raw);
-        let line = clean.trim();
+    let mut parents = std::collections::HashSet::new();
+    let mut reports = 0;
+    for raw in lines {
+        let line = raw.trim();
+        // unittest reports one failure per subtest, but Ran counts methods.
+        // Keep the original subtest names for the individual diagnostics.
+        if let Some(name) = unittest_failure(line) {
+            reports += 1;
+            let method = name.split_once(" (").and_then(|(_, rest)| rest.split_once(')'));
+            parents.insert(method.map_or(name, |(id, _)| id));
+        }
         if line.is_empty() {
             continue;
         }
@@ -202,6 +212,11 @@ fn unittest_counts(output: &str) -> Option<Counts> {
         if status == "FAILED" && c.failed == 0 {
             c.failed = 1;
         }
+        if reports == c.failed && reports > 0 {
+            c.failed = parents.len();
+        }
+        parents.clear();
+        reports = 0;
         c.passed = n.saturating_sub(c.failed).saturating_sub(c.skipped);
         add(&mut result, c);
     }
@@ -212,9 +227,9 @@ fn unittest_counts(output: &str) -> Option<Counts> {
 /// go test's "ok  shop/payments 0.01s", cargo's "test result: ok.",
 /// pytest's "5 passed in 0.1s", jest's "Tests: 5 passed", dotnet's
 /// "Passed!".
-pub fn suite_passed(output: &str) -> bool {
-    if unittest_counts(output).is_some() {
-        return !suite_failed(output);
+pub fn suite_passed(output: &str, parsed: &Parsed) -> bool {
+    if parsed.counts.as_ref().is_some_and(|c| c.tool == "unittest") {
+        return !suite_failed(output, parsed);
     }
     output.lines().map(str::trim).any(|line| {
         let lower = line.to_lowercase();
@@ -238,8 +253,8 @@ pub fn suite_passed(output: &str) -> bool {
 /// FAILED" or "could not compile", pytest's "1 failed", jest's "Tests: 1
 /// failed", dotnet's "Failed!" or "Build FAILED". Error-like lines alone
 /// (a source file printed, a log) are not.
-pub fn suite_failed(output: &str) -> bool {
-    if unittest_counts(output).is_some_and(|c| c.failed > 0) {
+pub fn suite_failed(output: &str, parsed: &Parsed) -> bool {
+    if parsed.counts.as_ref().is_some_and(|c| c.tool == "unittest" && c.failed > 0) {
         return true;
     }
     output.lines().map(str::trim).any(|line| {
@@ -266,7 +281,7 @@ pub fn parse(output: &str) -> Parsed {
     let mut without = Vec::new();
     let cleaned: Vec<String> = output.lines().map(|l| plain(l).into_owned()).collect();
     let all: Vec<&str> = cleaned.iter().map(String::as_str).collect();
-    let unittest = unittest_counts(output);
+    let unittest = output.contains("Ran ").then(|| unittest_counts(&all)).flatten();
     let mut traceback_at = None;
     // a suite's own result line is not a test: node's spec opens one with
     // "▶ math" and ends it with "✔ math (2ms)"; in TAP it is the "ok" line
@@ -292,8 +307,7 @@ pub fn parse(output: &str) -> Parsed {
             continue;
         }
         if unittest.is_some() {
-            if let Some(name) = ["FAIL: ", "ERROR: ", "UNEXPECTED SUCCESS: "].iter().find_map(|s| line.strip_prefix(s))
-            {
+            if let Some(name) = unittest_failure(line) {
                 if !p.failed.iter().any(|s| s == name) {
                     p.failed.push(name.to_owned());
                 }
@@ -412,9 +426,10 @@ pub fn parse(output: &str) -> Parsed {
     // an error said twice (node lists the failing tests again with their
     // place): once, where it is
     without.retain(|w| !with_place.iter().any(|p| p.contains(w.as_str())));
-    if let Some(c) = unittest {
+    if let Some(c) = &unittest {
         p.passed = c.passed;
     }
+    p.counts = counts(output, unittest);
     p.errors = with_place.into_iter().chain(without).take(ERRORS).collect();
     p
 }

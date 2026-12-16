@@ -122,7 +122,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let command = crate::project::env::hide(&command, &secrets);
     let parsed = parse::parse(&output);
     // the numbers the test tool said itself; else the lines pg read
-    let counts = parse::counts(&output);
+    let counts = parsed.counts;
     crate::output::mark("run: command done");
     // the command may have made or removed files
     crate::code::files::forget();

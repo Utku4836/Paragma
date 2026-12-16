@@ -373,7 +373,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             | Command::Ls(_)
     );
     let tends = looks || matches!(cli.command, Command::Finish(_));
-    let result = run_command(&cx, cli.command);
+    let result = run_command(&cx, cli.command, cli.project.is_some());
     if looks && let Some(p) = &cx.project {
         look::start(&cx, p);
     }
@@ -418,7 +418,7 @@ fn usage_of(c: &Command, project: Option<&Project>) -> Option<String> {
     Some(name.to_string())
 }
 
-fn run_command(cx: &Context, command: Command) -> Result<()> {
+fn run_command(cx: &Context, command: Command, explicit_project: bool) -> Result<()> {
     match command {
         Command::Open(a) => open::run(cx, a),
         Command::Finish(a) => finish::run(cx, a),
@@ -441,7 +441,7 @@ fn run_command(cx: &Context, command: Command) -> Result<()> {
         Command::Tell(_) => Err(gone("tell")),
         Command::Batch(a) => batch::run(cx, a),
         Command::Undo(a) => undo::run(cx, a),
-        Command::Mcp(a) => mcp::run(cx, a),
+        Command::Mcp(a) => mcp::run(cx, a, explicit_project),
         Command::Doctor(a) => doctor::run(cx, a),
         Command::Setup(a) => setup::run(cx, a),
         Command::Skill(a) => skill::run(cx, a),

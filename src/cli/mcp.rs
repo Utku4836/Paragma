@@ -26,12 +26,12 @@ pub struct Args {
 /// The protocol versions this server speaks, newest first.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-pub fn run(cx: &Context, a: Args) -> Result<()> {
+pub fn run(cx: &Context, a: Args, explicit_project: bool) -> Result<()> {
     let hooked = a.client.as_deref().is_some_and(|c| crate::agents::mcp::hooks_give_the_brief(c, &cx.cwd));
-    // Children already inherit the directory and environment. Only pass a
-    // project flag when the server was explicitly pointed somewhere else.
-    let inherited = super::context(None, cx.budget).ok().and_then(|c| c.project);
-    let pinned = cx.project.as_ref().filter(|p| inherited.as_ref().is_none_or(|d| d.name != p.name));
+    // A flag pins even a project that happens to match the initial link.
+    // An environment override is already inherited by every child.
+    let pinned = cx.project.as_ref().filter(|_| explicit_project);
+    const MAX_CALLS: usize = 32;
     let stdin = std::io::stdin();
     let out = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
     let say = |out: &std::sync::Mutex<std::io::Stdout>, r: &Value| -> std::io::Result<()> {
@@ -63,17 +63,16 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         if !hooked
             && upkeep.is_none()
             && matches!(msg["method"].as_str(), Some("initialize" | "server/discover" | "tools/call"))
-            && let Some(project) = cx.project.clone()
         {
             // Dropping the sender on EOF also wakes a sleeping worker.
             let (stop, rx) = std::sync::mpsc::channel::<()>();
-            let home = crate::project::Home { root: cx.home.root.clone() };
+            let flag = pinned.map(|p| p.name.clone());
             std::thread::spawn(move || {
                 let period = std::time::Duration::from_secs(crate::decide::EVERY as u64);
                 while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(period) {
-                    if !project.dir.is_dir() {
-                        break;
-                    }
+                    let Ok(current) = super::context(flag.as_deref(), 0) else { continue };
+                    let Some(project) = current.project else { continue };
+                    let home = current.home;
                     let settings = crate::decide::settings::Settings::load(&home);
                     if settings.mode != crate::decide::settings::Mode::Off
                         && !settings.projects_off.contains(&project.name)
@@ -99,18 +98,34 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 && !(params["name"] == "pg"
                     && list(&params["arguments"], "args")
                         .iter()
-                        .any(|s| s == "--project" || s.starts_with("--project=") || s.starts_with("-p")))
+                        .any(|s| matches!(super::batch::global(s), Some(("project", _)))))
                 && !(params["name"] == "pg_open" && params["arguments"]["name"].is_string())
             {
                 params["arguments"]["project"] = json!(project.name);
             }
             running.retain(|t: &std::thread::JoinHandle<()>| !t.is_finished());
+            // Never block input on a waiting stage. Its predecessor may be
+            // the next request on this very connection.
+            if running.len() >= MAX_CALLS {
+                say(&out, &error(id, -32000, "Too many active tool calls. Retry shortly."))?;
+                continue;
+            }
             running.push(std::thread::spawn(move || {
                 let result = call(&cwd, id, &params);
                 let _ = say(&out, &protocol::format(result, "tools/call", modern, legacy));
             }));
             continue;
         }
+        // A child pg_open can link this folder while the server is running.
+        let current;
+        let cx = if pinned.is_none()
+            && matches!(msg["method"].as_str(), Some("prompts/list" | "prompts/get" | "initialize"))
+        {
+            current = super::context(None, cx.budget)?;
+            &current
+        } else {
+            cx
+        };
         if let Some(r) = answer(cx, &msg, hooked) {
             say(&out, &protocol::format(r, msg["method"].as_str().unwrap_or(""), modern, legacy))?;
         }

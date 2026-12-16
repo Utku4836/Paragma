@@ -115,7 +115,54 @@ pub(super) fn dispatch(cli: Cli) -> Result<()> {
     result
 }
 
+struct Stage {
+    id: i64,
+    step: u32,
+    width: u32,
+    started: u32,
+    done: u32,
+    failed: bool,
+    age: i64,
+}
+
+enum Transition {
+    Start,
+    Join(i64),
+    Wait(Duration),
+}
+
 impl Order {
+    fn transition(&self, previous: Option<Stage>) -> Result<Transition> {
+        let missing = Transition::Wait(Duration::from_secs(10));
+        let Some(stage) = previous else {
+            return Ok(if self.step == 1 { Transition::Start } else { missing });
+        };
+        let step = stage.step;
+        let running = stage.started > stage.done;
+        if self.step == step && stage.started < stage.width {
+            if stage.width != self.width.unwrap_or(1) || stage.failed {
+                bail!("order {step} failed or has a different member count");
+            }
+            return Ok(Transition::Join(stage.id));
+        }
+        if self.step == 1 && self.group.is_empty() && !running && (stage.done == stage.width || stage.failed) {
+            return Ok(Transition::Start);
+        }
+        if self.step <= step {
+            bail!("order {} already started; use a fresh group name", self.step);
+        }
+        if stage.failed {
+            bail!("order {step} failed; order {} not started", self.step);
+        }
+        if running {
+            return Ok(Transition::Wait(Duration::from_secs(600)));
+        }
+        if stage.age > 60 {
+            bail!("stale order group; use a fresh group name");
+        }
+        Ok(if self.step == step + 1 && stage.done == stage.width { Transition::Start } else { missing })
+    }
+
     fn enter(&self, db: &mut Connection, resolve: impl Fn() -> Result<String>) -> Result<i64> {
         let start = Instant::now();
         let width = self.width.unwrap_or(1);
@@ -128,55 +175,39 @@ impl Order {
                     "SELECT id,step,width,started,done,failed,unixepoch()-at FROM stages WHERE scope=?1",
                     [&scope],
                     |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, u32>(1)?,
-                            r.get::<_, u32>(2)?,
-                            r.get::<_, u32>(3)?,
-                            r.get::<_, u32>(4)?,
-                            r.get::<_, bool>(5)?,
-                            r.get::<_, i64>(6)?,
-                        ))
+                        Ok(Stage {
+                            id: r.get(0)?,
+                            step: r.get(1)?,
+                            width: r.get(2)?,
+                            started: r.get(3)?,
+                            done: r.get(4)?,
+                            failed: r.get(5)?,
+                            age: r.get(6)?,
+                        })
                     },
                 )
                 .optional()?;
-            let mut advance = self.step == 1 && prev.is_none();
-            let mut running = false;
-            if let Some((id, step, expected, started, done, failed, age)) = prev {
-                running = started > done;
-                if self.step == step && started < expected {
-                    if expected != width || failed {
-                        bail!("order {step} failed or has a different member count");
-                    }
+            let timeout = match self.transition(prev)? {
+                Transition::Wait(timeout) => timeout,
+                Transition::Join(id) => {
                     tx.execute("UPDATE stages SET started=started+1, at=unixepoch() WHERE id=?1", [id])?;
                     tx.commit()?;
                     return Ok(id);
                 }
-                if self.step == 1 && self.group.is_empty() && !running && (done == expected || failed) {
-                    advance = true;
-                } else if self.step <= step {
-                    bail!("order {} already started; use a fresh group name", self.step);
-                } else if failed {
-                    bail!("order {step} failed; order {} not started", self.step);
-                } else if !running && age > 60 {
-                    bail!("stale order group; use a fresh group name");
-                } else if self.step == step + 1 && done == expected {
-                    advance = true;
+                Transition::Start => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO stages(scope,step,width,started,at) VALUES (?1,?2,?3,1,unixepoch())",
+                        params![scope, self.step, width],
+                    )?;
+                    let id = tx.last_insert_rowid();
+                    tx.commit()?;
+                    return Ok(id);
                 }
-            }
-            if advance {
-                tx.execute(
-                    "INSERT OR REPLACE INTO stages(scope,step,width,started,at) VALUES (?1,?2,?3,1,unixepoch())",
-                    params![scope, self.step, width],
-                )?;
-                let id = tx.last_insert_rowid();
-                tx.commit()?;
-                return Ok(id);
-            }
+            };
             drop(tx);
             // Never sleep with a write lock. A late predecessor may not
             // exist at all. Give an already running command more time.
-            if start.elapsed() >= Duration::from_secs(if running { 600 } else { 10 }) {
+            if start.elapsed() >= timeout {
                 bail!("order {} timed out waiting for earlier commands", self.step);
             }
             std::thread::sleep(Duration::from_millis(60));

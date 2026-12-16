@@ -74,8 +74,9 @@ fn files(home: &crate::project::Home, project: &Project, state: &State) -> Vec<(
         }
     }
     for (conv, path, cwd) in claude_files(since).into_iter().chain(codex_files(since)) {
-        let here = folders.iter().any(|f| key(&cwd).starts_with(f.as_str()));
-        if (here || ids.contains(&conv)) && !out.iter().any(|(_, p, _)| *p == path) {
+        let cwd = key(&cwd);
+        let here = folders.iter().any(|f| cwd.starts_with(f.as_str()));
+        if (here || ids.binary_search(&conv).is_ok()) && !out.iter().any(|(_, p, _)| *p == path) {
             out.push((conv, path, !here));
         }
     }
@@ -211,13 +212,20 @@ fn codex_files(since: i64) -> Vec<(String, PathBuf, PathBuf)> {
     let mut stack = vec![root];
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let p = e.path();
             // Appending to an old session does not change any ancestor's
             // timestamp. Follow real directories only, never symlink cycles.
             let Ok(kind) = e.file_type() else { continue };
             if kind.is_dir() {
-                stack.push(p);
-            } else if kind.is_file() && p.extension().is_some_and(|x| x == "jsonl") && modified(&p) >= since {
+                stack.push(e.path());
+            } else if kind.is_file()
+                && Path::new(&e.file_name()).extension().is_some_and(|x| x == "jsonl")
+                && e.metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .is_some_and(|t| t.as_secs() as i64 >= since)
+            {
+                let p = e.path();
                 let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 // rollout-2026-12-02T10-00-00-<uuid>: the id is the last 5 dashed parts
                 let parts: Vec<&str> = stem.split('-').collect();

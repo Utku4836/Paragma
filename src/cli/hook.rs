@@ -236,7 +236,11 @@ fn edit_key(event: &Value) -> String {
 /// The notes found, most binding first (rules, decisions, what names the
 /// changed function, then the newest), notes saying the same in one line,
 /// at most JUST_IN_TIME lines.
-fn listing(project: &crate::project::Project, index: &Index, mut found: Vec<(&Linked, bool)>) -> Result<Vec<String>> {
+fn listing(
+    project: &crate::project::Project,
+    index: &Index,
+    mut found: Vec<(&Linked, bool)>,
+) -> Result<(Vec<String>, Vec<String>)> {
     let rank = |(l, by_symbol): &(&Linked, bool)| {
         let kind = match l.kind {
             Kind::Rule => 0,
@@ -259,10 +263,12 @@ fn listing(project: &crate::project::Project, index: &Index, mut found: Vec<(&Li
         }
     }
     let more = lines.len().saturating_sub(JUST_IN_TIME);
+    let mut shown = Vec::new();
     let mut out: Vec<String> = lines
         .into_iter()
         .take(JUST_IN_TIME)
         .map(|(ids, said)| {
+            shown.extend(ids.iter().cloned());
             let first = &ids[0];
             let line = format!("{}{}", ids.join(", "), said.trim_end());
             if line.contains("(pg read") || !said.contains(": ") || ids.len() == 1 && said.starts_with(" rule") {
@@ -276,13 +282,13 @@ fn listing(project: &crate::project::Project, index: &Index, mut found: Vec<(&Li
     if more > 0 {
         out.push(format!("+{more} more about this code: pg ls <file>"));
     }
-    Ok(out)
+    Ok((out, shown))
 }
 
 /// After an edit: the rules and notes found before it, now that it is made.
-fn after_edit(project: &crate::project::Project, files: &str, ids: &[String]) -> Result<Option<String>> {
+fn after_edit(project: &crate::project::Project, files: &str, ids: &[String]) -> Result<(Option<String>, Vec<String>)> {
     if ids.is_empty() {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
     let index = Index::open(project)?;
     let notes = CodeNotes::load(&index)?;
@@ -294,12 +300,16 @@ fn after_edit(project: &crate::project::Project, files: &str, ids: &[String]) ->
         })
         .collect();
     if found.is_empty() {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
-    Ok(Some(format!(
-        "Paragma: memory about the code just changed ({files}); where the change does not fit it, put the change right:\n{}",
-        listing(project, &index, found)?.join("\n")
-    )))
+    let (lines, shown) = listing(project, &index, found)?;
+    Ok((
+        Some(format!(
+            "Paragma: memory about the code just changed ({files}); where the change does not fit it, put the change right:\n{}",
+            lines.join("\n")
+        )),
+        shown,
+    ))
 }
 
 /// Another conversation still at work changed one of these files: said once.
@@ -530,19 +540,24 @@ fn after_tool(cx: &Context, project: &crate::project::Project, event: &Value) ->
     if !edited.is_empty() {
         let state = State::open(project)?;
         let success = event["hook_event_name"] != "PostToolUseFailure";
-        let ids = state.take_after_edit(&edit_key(event), success)?;
-        if !success {
-            return Ok(None);
-        }
+
         let linked = crate::state::links::Links::load(&cx.home).folders_of(&project.name);
         let mut here = Vec::new();
         for f in &edited {
             // as the code folder has it ("payments/refund.go"), not where it is on this disk
             let file = relative(&linked, &cx.cwd.join(f)).map(|(_, p)| p).unwrap_or_else(|| f.to_string());
-            state.record(Did::Edit { file: file.clone() })?;
+
             here.push(file);
         }
-        let mut text: Vec<String> = after_edit(project, &here.join(" "), &ids)?.into_iter().collect();
+        let message =
+            state.take_after_edit(&edit_key(event), success, |ids| after_edit(project, &here.join(" "), ids))?;
+        if !success {
+            return Ok(None);
+        }
+        for file in &here {
+            state.record(Did::Edit { file: file.clone() })?;
+        }
+        let mut text: Vec<String> = message.into_iter().collect();
         text.extend(others_there(&state, &here)?);
         // the edit changed a function's shape and left its callers as they were
         if let Some(code) = crate::code::notes::open(&cx.home, project)? {
@@ -575,8 +590,8 @@ fn after_tool(cx: &Context, project: &crate::project::Project, event: &Value) ->
     }
     let (output, exit) = tool_output(event);
     let parsed = parse::parse(&output);
-    let failed = !parsed.failed.is_empty() || parse::suite_failed(&output);
-    let tests = failed || parsed.passed > 0 || parse::suite_passed(&output);
+    let failed = !parsed.failed.is_empty() || parse::suite_failed(&output, &parsed);
+    let tests = failed || parsed.passed > 0 || parse::suite_passed(&output, &parsed);
     let exit = match exit {
         Some(code) => code,
         // no exit code given: only a test or build tool's own words count,
@@ -597,7 +612,7 @@ fn after_tool(cx: &Context, project: &crate::project::Project, event: &Value) ->
         exit,
         seconds: event["duration_ms"].as_f64().unwrap_or(0.0) / 1000.0,
         failing: parsed.failed.clone(),
-        passed: parse::counts(&output).map(|c| c.passed).unwrap_or(parsed.passed),
+        passed: parsed.counts.as_ref().map(|c| c.passed).unwrap_or(parsed.passed),
         errors: parsed.errors.clone(),
         changed: code.as_ref().map(super::run::changed_files).unwrap_or_default(),
         symbols: code.as_ref().map(super::run::changed_symbols).unwrap_or_default(),
