@@ -2,6 +2,7 @@
 //! and fresh reports. No network, user settings or installed test runner.
 use serde_json::Value;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -80,6 +81,10 @@ impl Checkout {
     }
 
     fn pg(&self, session: &str, args: &[&str], ok: bool) -> String {
+        self.pg_at(&self.0.path().join("code"), session, args, ok)
+    }
+
+    fn pg_at(&self, cwd: &Path, session: &str, args: &[&str], ok: bool) -> String {
         let out = self
             .child(env!("CARGO_BIN_EXE_pg"))
             .env("PARAGMA_HOME", self.0.path().join("memory"))
@@ -90,6 +95,7 @@ impl Checkout {
             .env("PARAGMA_LOOK", "off")
             .env("PARAGMA_AUTONOMY", "off")
             .env("PG_DEPTH_FIXTURE", "non-secret-test-marker")
+            .current_dir(cwd)
             .args(args)
             .output()
             .unwrap();
@@ -224,7 +230,37 @@ fn an_after_only_fingerprint_cannot_authorize_a_checked_handoff() {
     // Simulate what a post-tool observation records: the exact same
     // checkout fingerprint, but without before-and-after provenance.
     let db = rusqlite::Connection::open(c.0.path().join("memory/projects/shop/.pg/state.db")).unwrap();
-    assert_eq!(db.execute("UPDATE runs SET code = substr(code, length('checkout-v2:') + 1)", []).unwrap(), 1);
+    assert_eq!(db.execute("UPDATE runs SET code = substr(code, length('checkout-v3:') + 1)", []).unwrap(), 1);
     let check = ["finish", "verified", "--done", "2", "--check"];
     assert!(c.pg("a", &check, false).contains("no verified Git snapshot"));
+}
+
+#[test]
+fn project_selection_cannot_certify_a_different_checkout_even_of_the_same_commit() {
+    let c = Checkout::new();
+    let other = c.0.path().join("unrelated");
+    let cloned = c
+        .child("git")
+        .args(["clone", "--quiet", "--no-local"])
+        .arg(c.0.path().join("code"))
+        .arg(&other)
+        .output()
+        .unwrap();
+    assert!(cloned.status.success(), "{}", String::from_utf8_lossy(&cloned.stderr));
+    fs::write(other.join("cases.xml"), PASS).unwrap();
+    let copy = if cfg!(windows) { "type cases.xml > result.xml" } else { "cat cases.xml > result.xml" };
+    let args = ["-p", "shop", "run", "--json", "--report", "result.xml", "--", copy];
+    let said = c.pg_at(&other, "a", &args, true);
+    let result: Value = serde_json::from_str(&said).unwrap();
+    assert_eq!(result["tests"]["passed"], 1);
+    let handoff = ["-p", "shop", "finish", "verified", "--done", "3", "--check"];
+    assert!(c.pg("a", &handoff, false).contains("no verified Git snapshot"));
+
+    let subdir = c.0.path().join("code/sub");
+    fs::create_dir(&subdir).unwrap();
+    fs::write(subdir.join("cases.xml"), PASS).unwrap();
+    let result: Value = serde_json::from_str(&c.pg_at(&subdir, "a", &args, true)).unwrap();
+    assert_eq!(result["tests"]["passed"], 1);
+    assert!(c.pg_at(&other, "a", &handoff, false).contains("no verified Git snapshot"));
+    assert!(c.pg("a", &handoff, true).contains("1 step closed"));
 }

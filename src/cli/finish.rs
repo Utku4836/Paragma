@@ -202,17 +202,14 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
         // update_note writes only on success; invalid or mixed-branch
         // selections must not close a subset of the requested steps.
         if let Some(tested) = tested {
-            if super::run::checkout_state(cx).as_deref() != Some(tested) {
-                return Err(unverified_code());
-            }
-            let branch = crate::code::git::branch(&cx.cwd);
+            let checked = super::run::checkout_state(cx).filter(|s| s.code == tested).ok_or_else(unverified_code)?;
             if closed == 0 || !missed.is_empty() {
                 return Err(fail(USAGE, "could not identify every open step: see pg steps --all"));
             }
             for (i, step) in steps.iter().enumerate() {
                 if step.done
                     && done_before.get(i) == Some(&false)
-                    && !super::steps::on_branch(&step.text, branch.as_deref())
+                    && !super::steps::on_branch(&step.text, checked.branch.as_deref())
                 {
                     return Err(fail(USAGE, format!("step {} is tagged for a different branch", i + 1)));
                 }
@@ -324,7 +321,7 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
 }
 
 fn unverified_code() -> anyhow::Error {
-    fail(USAGE, "code changed or no verified Git snapshot is available: rerun pg run -- <tests>")
+    fail(USAGE, "code changed or no verified Git snapshot is available: rerun pg run -- <tests> in the linked checkout")
 }
 
 fn list(code: &CodeIndex, changes: &[work::Change]) -> String {

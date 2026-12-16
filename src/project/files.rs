@@ -81,6 +81,37 @@ impl NoteStamp {
     }
 }
 
+/// Bytes observed for a target (including verified absence). Used by
+/// reviewed note edits; the caller verifies it under the mutation lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileEvidence {
+    pub rel: String,
+    pub digest: Option<String>,
+}
+
+impl FileEvidence {
+    pub fn read(project: &super::Project, rel: &str) -> Result<Self> {
+        let data = regular_note_bytes(&project.note_file(rel))?;
+        Ok(Self { rel: rel.into(), digest: data.as_ref().map(|bytes| digest(bytes)) })
+    }
+
+    pub fn verify(&self, project: &super::Project, rel: &str) -> Result<()> {
+        if self.rel != rel || Self::read(project, rel)? != *self {
+            bail!("{rel} changed since review");
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn regular_note_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(std::fs::read(path)?)),
+        Ok(_) => bail!("{} is not a regular note", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub(crate) fn digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(bytes))

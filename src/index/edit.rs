@@ -43,6 +43,50 @@ fn update<T>(
 ) -> Result<(String, T, String)> {
     let _lock = files::WriteLock::take(&project.meta_dir())?;
     let mut index = Index::open(project)?;
+    update_locked(project, &mut index, rel, before, change)
+}
+
+pub(crate) enum NoteGuard {
+    /// The caller validates any selected line in the parsed note.
+    Any,
+    /// The path must still be empty when read, including no dangling link.
+    Missing,
+    /// This is the on-disk text on which the selection was based.
+    Text(String),
+}
+
+/// Choose the note from the refreshed index and edit it while holding the
+/// same project lock. The selector's evidence belongs to this write only.
+pub(crate) fn update_note_selected<T, R>(
+    project: &Project,
+    select: impl FnOnce(&Index) -> Result<(String, NoteGuard, T)>,
+    change: impl FnOnce(&mut Note, bool, &Index, T) -> Result<R>,
+) -> Result<(String, String, R, String)> {
+    let _lock = files::WriteLock::take(&project.meta_dir())?;
+    let mut index = Index::open(project)?;
+    let (rel, guard, selected) = select(&index)?;
+    let before = match &guard {
+        NoteGuard::Any => Before::Unchecked,
+        NoteGuard::Missing => {
+            if project.note_file(&rel).symlink_metadata().is_ok() {
+                bail!("another note took the chosen path; try again");
+            }
+            Before::Expected(None)
+        }
+        NoteGuard::Text(expected) => Before::Expected(Some(expected)),
+    };
+    let (id, result, saved) =
+        update_locked(project, &mut index, &rel, before, |n, exists, index| change(n, exists, index, selected))?;
+    Ok((rel, id, result, saved))
+}
+
+fn update_locked<T>(
+    project: &Project,
+    index: &mut Index,
+    rel: &str,
+    before: Before<'_>,
+    change: impl FnOnce(&mut Note, bool, &Index) -> Result<T>,
+) -> Result<(String, T, String)> {
     let file = project.note_file(rel);
     let rel = project.rel(&file);
     // what a writer killed here before left behind
@@ -60,7 +104,7 @@ fn update<T>(
         bail!("the note changed while waiting to save; save again to review it");
     }
     let mut note = old.as_deref().map(Note::parse).unwrap_or_default();
-    let result = change(&mut note, old.is_some(), &index)?;
+    let result = change(&mut note, old.is_some(), index)?;
     let id = match note.id() {
         Some(id) => id.to_string(),
         None if note.kind() == Kind::Rule => String::new(), // a rules note: its rules have the ids

@@ -8,7 +8,6 @@ use crate::decide::{
     Request, ask_text, discovery, questions,
     settings::{self, Settings},
 };
-use crate::project::Project;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
@@ -35,7 +34,7 @@ fn policy(s: &Settings, key: &str, worker: &str, reviewer: &Settings, other_key:
     hash(&format!(
         "{:?}",
         (
-            "review-v2",
+            "review-v3",
             (discovery::scope(&s.provider, key), &s.model, worker),
             (discovery::scope(&reviewer.provider, other_key), &reviewer.model),
             &s.allowed,
@@ -65,20 +64,13 @@ fn durable_action(action: &Value, review: &Value) -> String {
     durable.to_string()
 }
 
-// The action's subject, not the whole project. For steps we check the
-// named step in applicable(), so ticking one doesn't invalidate its peers.
-fn snapshot(project: &Project, a: &Value) -> Option<String> {
-    let digest = |rel: &str| crate::project::files::read_text(&project.note_file(rel)).ok().map(|s| hash(&s));
-    match a["op"].as_str()? {
-        "file" => digest(a["inbox"].as_str()?),
-        "move" | "archive" | "split" | "relink" | "mark" => digest(a["rel"].as_str()?),
-        "retire" | "over" => {
-            let index = crate::index::Index::open(project).ok()?;
-            let record = |k: &str| digest(&index.note_by_ref(a[k].as_str()?).ok()??.path);
-            if a["op"] == "over" { record("id") } else { Some(format!("{}:{}", record("old")?, record("new")?)) }
-        }
-        _ => Some(String::new()),
-    }
+// Pass the original evidence, never a fresh substitute, through both
+// automatic execution and questions answered much later. The receiving
+// writer checks it inside the same lock as the mutation.
+fn reviewed_action(action: &Value, review: &Value) -> Result<Value> {
+    let mut action = action.clone();
+    action["_review_subject"] = review.get("subject").ok_or_else(|| anyhow::anyhow!("missing review subject"))?.clone();
+    Ok(action)
 }
 
 impl Tend<'_> {
@@ -106,7 +98,7 @@ impl Tend<'_> {
 
     pub(super) fn stage(&self, mut v: Verdict, action: Value, p: &Proposal) -> Result<()> {
         let (reviewer, key) = self.reviewer(&self.settings);
-        let evidence = snapshot(self.project, &action);
+        let evidence = act::review_subject(self.project, &action);
         ensure!(evidence.is_some(), "action subject is unavailable");
         ensure!(
             !key.is_empty() && !v.calibration.is_empty() && discovery::concrete(&v.worker_model),
@@ -167,7 +159,9 @@ impl Tend<'_> {
     fn eligible(&self, s: &Staged, policy: Option<&Policy>, bound: bool) -> bool {
         let a = &s.action;
         policy.is_some_and(|current| matches_policy(&s.review, current, bound))
-            && s.review["subject"].as_str().is_some_and(|digest| snapshot(self.project, a).as_deref() == Some(digest))
+            && s.review
+                .get("subject")
+                .is_some_and(|subject| act::review_subject(self.project, a).as_ref() == Some(subject))
             && act::applicable(self.project, a).is_ok()
             && !self.waiting_targets().contains(&act::target(a))
             && !self.fused(&s.verdict.job)
@@ -267,13 +261,14 @@ impl Tend<'_> {
                 let right = answers.get(&format!("a{}", i + 1)).map_or(0.0, |a| a.yes());
                 let mistake = answers.get(&format!("m{}", i + 1)).map_or(1.0, |a| a.yes());
                 let y = right.min(1.0 - mistake);
-                let mut v = Verdict { second: y, ..s.verdict.clone() };
+                let action = reviewed_action(&s.action, &s.review)?;
+                let mut v = Verdict { second: y, action: action.to_string(), ..s.verdict.clone() };
                 let conversation = s.review["conversation"].as_str().unwrap_or_default();
                 if y >= REVIEW && !self.burst(&v.job, &v.question) {
                     if store::applied_since(&self.state, now() - 86_400) >= DAY {
                         return Ok(());
                     }
-                    self.apply_now(v, &s.action, conversation, s.review["say"].as_str(), None);
+                    self.apply_now(v, &action, conversation, s.review["say"].as_str(), None);
                 } else if y >= REVIEW_ASK && FACTS.contains(&v.question.as_str()) {
                     self.wait_for_evidence(v, &s.action, &s.verdict.job);
                 } else if y >= REVIEW_ASK && s.review["quiet"] != true {
@@ -281,7 +276,7 @@ impl Tend<'_> {
                         continue;
                     }
                     let text = format!("{}?", ask_text(&s.action));
-                    let id = store::ask(&self.state, conversation, &text, &s.action)?;
+                    let id = store::ask(&self.state, conversation, &text, &action)?;
                     v.status = "asked".into();
                     v.ask = Some(id);
                     store::set_verdict(&self.state, &v)?;
@@ -302,6 +297,40 @@ mod tests {
     use super::*;
     use crate::project::Home;
     use crate::state::State;
+
+    #[test]
+    fn approved_subject_survives_the_gap_before_apply_and_a_deferred_answer() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = Home { root: tmp.path().to_owned() };
+        let project = home.create_project("subject-fixture")?;
+        let state = State::open(&project)?;
+        let rel = "reviewed.md";
+        let file = project.note_file(rel);
+        crate::cli::write::write_note(&project, rel, "Reviewed first draft", false)?;
+        let action = json!({"op":"move","rel":rel,"to":"moved.md"});
+        let review = json!({"subject":act::review_subject(&project,&action).expect("review fixture")});
+        let approved = reviewed_action(&action, &review)?;
+        assert!(reviewed_action(&action, &json!({})).is_err());
+        assert_eq!(act::review_subject(&project, &action).as_ref(), review.get("subject"));
+        let id = store::ask(&state, "fixture", "Move reviewed draft?", &approved)?;
+        assert_eq!(store::open_asks(&state)[0].action, approved);
+        // Another pg writer saves immediately after final review.
+        crate::cli::write::write_note(&project, rel, "A later edit", true)?;
+        let changed = std::fs::read(&file)?;
+        assert!(act::apply(&project, &approved).is_err());
+        assert_eq!(std::fs::read(&file)?, changed);
+        assert!(!project.note_file("moved.md").exists());
+        assert!(crate::decide::answer(&home, &project, id, true, None)?.contains("nothing left to do"));
+        assert!(store::open_asks(&state).is_empty());
+        assert_eq!(std::fs::read(&file)?, changed);
+        // A newly reviewed exact revision can still be moved and undone.
+        let review = json!({"subject":act::review_subject(&project, &action).unwrap()});
+        let undo = act::apply(&project, &reviewed_action(&action, &review)?)?;
+        assert!(!file.exists());
+        act::undo(&project, &undo.to_string())?;
+        assert_eq!(std::fs::read(&file)?, changed);
+        Ok(())
+    }
 
     #[test]
     fn durable_review_cannot_follow_a_changed_worker_or_reviewer() -> Result<()> {

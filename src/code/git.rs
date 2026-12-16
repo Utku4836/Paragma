@@ -199,10 +199,27 @@ fn find_changed(dir: &Path) -> Changed {
     out
 }
 
+/// A canonical worktree root, including when the command runs in a
+/// subdirectory. A nested repository has its own root.
+pub fn worktree_root(dir: &Path) -> Option<std::path::PathBuf> {
+    let root = git(dir, &["rev-parse", "--show-toplevel"])?;
+    let root = root.strip_suffix('\n')?;
+    if root.contains(char::REPLACEMENT_CHARACTER) || !Path::new(root).is_absolute() {
+        return None;
+    }
+    Path::new(root).canonicalize().ok()
+}
+
+pub struct CheckoutStatus {
+    pub identity: Vec<String>,
+    pub paths: Vec<String>,
+    pub branch: Option<String>,
+}
+
 /// A fresh, fail-closed sample for test evidence, not the cached line diff.
 /// Status v2 gives us the full commit, branch, index state and every changed
 /// path in one call. Ignored build artifacts are outside this sample.
-pub fn checkout_status(dir: &Path) -> Option<(Vec<String>, Vec<String>)> {
+pub fn checkout_status(dir: &Path) -> Option<CheckoutStatus> {
     if !is_repo(dir) {
         return None;
     }
@@ -222,7 +239,7 @@ pub fn checkout_status(dir: &Path) -> Option<(Vec<String>, Vec<String>)> {
     )?;
     let mut identity = Vec::new();
     let mut paths = Vec::new();
-    let (mut head, mut branch) = (false, false);
+    let (mut head, mut branch) = (false, None);
     for entry in status.split_terminator('\0') {
         if let Some(oid) = entry.strip_prefix("# branch.oid ") {
             if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -233,7 +250,7 @@ pub fn checkout_status(dir: &Path) -> Option<(Vec<String>, Vec<String>)> {
             if name.is_empty() || name.contains(char::REPLACEMENT_CHARACTER) {
                 return None;
             }
-            branch = true;
+            branch = Some((name != "(detached)").then(|| name.to_owned()));
         } else if entry.starts_with("# ") {
             continue; // upstream counters do not describe the checkout
         } else {
@@ -251,7 +268,7 @@ pub fn checkout_status(dir: &Path) -> Option<(Vec<String>, Vec<String>)> {
     }
     identity.sort_unstable();
     paths.sort_unstable();
-    (head && branch).then_some((identity, paths))
+    head.then_some(CheckoutStatus { identity, paths, branch: branch? })
 }
 
 /// A path in a diff's ---/+++ line: after its "a/" or "b/", without the

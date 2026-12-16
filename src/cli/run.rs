@@ -197,7 +197,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         code: if exit == 0 && counts.as_ref().is_some_and(|c| c.failed > 0) {
             String::new()
         } else {
-            tested.unwrap_or_default()
+            tested.map(|s| s.code).unwrap_or_default()
         },
     };
     crate::output::mark("run: code index and changes");
@@ -639,23 +639,41 @@ pub(super) fn changed_files(code: &CodeIndex) -> Vec<String> {
 /// Hooks observe only the result after a shell command. Keep
 /// their snapshots useful for history without treating them as a check.
 pub(super) fn code_state(code: &CodeIndex) -> String {
-    fingerprint(code.folders.iter().map(|f| f.key.clone()).collect()).unwrap_or_default()
+    fingerprint(code.folders.iter().map(|f| f.key.clone()).collect(), None).map(|s| s.code).unwrap_or_default()
 }
 
 /// Checked handoffs use only samples taken on both sides of a command.
 /// Don't reuse a post-tool hook's hash or one from an older version.
-pub(super) const CHECKED: &str = "checkout-v2:";
+pub(super) const CHECKED: &str = "checkout-v3:";
 
-pub(super) fn checkout_state(cx: &Context) -> Option<String> {
+#[derive(PartialEq, Eq)]
+pub(super) struct Checkout {
+    pub code: String,
+    pub branch: Option<String>,
+}
+
+pub(super) fn checkout_state(cx: &Context) -> Option<Checkout> {
+    use std::path::Path;
     let project = cx.project.as_ref()?;
     let folders = Links::load(&cx.home).folders_of(&project.name);
-    fingerprint(folders).map(|s| format!("{CHECKED}{s}"))
+    let cwd = cx.cwd.canonicalize().ok()?;
+    let root = git::worktree_root(&cwd)?;
+    if !cwd.starts_with(&root) {
+        return None;
+    }
+    // -p selects the plan, not where tests run. Do not certify tests
+    // started in an unrelated or nested checkout just because the plan's
+    // linked folders themselves happened to be clean.
+    let link = folders.iter().find(|key| Path::new(key).canonicalize().ok().as_ref() == Some(&root))?.clone();
+    let mut state = fingerprint(folders, Some((&link, &root)))?;
+    state.code.insert_str(0, CHECKED);
+    Some(state)
 }
 
 /// Sample checkout identities and exact bytes of Git-visible edits.
 /// Missing repos, unresolved conflicts, and unsupported or unreadable
 /// changed paths mean there is no usable evidence.
-fn fingerprint(mut folders: Vec<String>) -> Option<String> {
+fn fingerprint(mut folders: Vec<String>, current: Option<(&str, &std::path::Path)>) -> Option<Checkout> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::io::Read;
     use std::path::Path;
@@ -664,12 +682,17 @@ fn fingerprint(mut folders: Vec<String>) -> Option<String> {
     }
     folders.sort_unstable();
     let mut hash = DefaultHasher::new();
+    current.hash(&mut hash);
+    let mut branch = None;
     let mut block = [0u8; 16 * 1024];
     for key in folders {
         let dir = Path::new(&key);
-        let (identity, paths) = git::checkout_status(dir)?;
-        (key.as_str(), identity).hash(&mut hash);
-        for p in paths {
+        let status = git::checkout_status(dir)?;
+        (key.as_str(), status.identity).hash(&mut hash);
+        if current.is_some_and(|(linked, _)| linked == key) {
+            branch = status.branch;
+        }
+        for p in status.paths {
             let relative = Path::new(&p);
             if !relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
                 return None;
@@ -705,7 +728,7 @@ fn fingerprint(mut folders: Vec<String>) -> Option<String> {
             }
         }
     }
-    Some(format!("{:x}", hash.finish()))
+    Some(Checkout { code: format!("{:x}", hash.finish()), branch })
 }
 
 /// The functions changed (by git) now, each with the hash of its body:

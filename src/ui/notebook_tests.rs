@@ -376,7 +376,7 @@ fn saved_snapshot_remains_the_editor_base_after_the_next_completed_write() {
     press(&mut app, KeyCode::Char('Y'));
     let mine = app.open.as_ref().unwrap().ed.text();
     ctrl(&mut app, 's');
-    assert!(matches!(&app.modal, Some(Modal::Changed { theirs }) if theirs == &later));
+    assert!(matches!(&app.modal, Some(Modal::Changed { theirs: Some(theirs) }) if theirs == &later));
     let open = app.open.as_ref().unwrap();
     assert!(open.ed.dirty);
     assert_eq!(open.ed.text(), mine);
@@ -425,4 +425,67 @@ fn only_not_found_is_treated_as_a_new_note() {
     assert!(crate::index::update_note(&p, "not-a-note.md", change).is_err());
     assert!(crate::index::update_note_checked(&p, "not-a-note.md", None, change).is_err());
     assert!(path.is_dir());
+}
+
+#[test]
+fn keep_mine_only_overwrites_the_revision_checked_in_the_conflict() {
+    let (_tmp, mut app, p) = library();
+    let path = p.dir.join("first.md");
+    let original = std::fs::read_to_string(&path).unwrap();
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('X'));
+    let draft = app.open.as_ref().unwrap().ed.text();
+    let second = "External revision one.\n";
+    std::fs::write(&path, second).unwrap();
+    ctrl(&mut app, 's');
+    assert!(matches!(&app.modal, Some(Modal::Changed { theirs: Some(text) }) if text == second));
+
+    let third = "---\ntitle: Confirmed title\n---\nExternal revision two.\n";
+    std::fs::write(&path, third).unwrap();
+    press(&mut app, KeyCode::Char('k'));
+    assert!(matches!(&app.modal, Some(Modal::Changed { theirs: Some(text) }) if text == third));
+    let open = app.open.as_ref().unwrap();
+    assert!(open.ed.dirty);
+    assert_eq!(open.ed.text(), draft);
+    assert_eq!(open.base, original);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), third);
+
+    // A fresh confirmation may replace exactly the reviewed revision.
+    press(&mut app, KeyCode::Char('k'));
+    assert!(app.modal.is_none());
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let note = crate::note::Note::parse(&saved);
+    assert_eq!(note.body, draft);
+    assert_eq!(note.props.text("title"), Some("Confirmed title"));
+    assert!(!app.unsaved());
+    assert_eq!(app.open.as_ref().unwrap().base, saved);
+}
+
+#[test]
+fn keep_mine_distinguishes_a_missing_note_from_a_new_empty_revision() {
+    let (_tmp, mut app, p) = library();
+    let path = p.dir.join("first.md");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('X'));
+    let draft = app.open.as_ref().unwrap().ed.text();
+    std::fs::remove_file(&path).unwrap();
+    ctrl(&mut app, 's');
+    assert!(matches!(&app.modal, Some(Modal::Changed { theirs: None })));
+
+    std::fs::write(&path, "").unwrap();
+    press(&mut app, KeyCode::Char('k'));
+    assert!(matches!(&app.modal, Some(Modal::Changed { theirs: Some(text) }) if text.is_empty()));
+    assert!(app.unsaved());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+
+    std::fs::remove_file(&path).unwrap();
+    press(&mut app, KeyCode::Char('k'));
+    assert!(matches!(&app.modal, Some(Modal::Changed { theirs: None })));
+    assert!(app.unsaved());
+    assert!(!path.exists());
+
+    press(&mut app, KeyCode::Char('k'));
+    assert!(app.modal.is_none());
+    assert_eq!(crate::note::Note::parse(&std::fs::read_to_string(&path).unwrap()).body, draft);
+    assert!(!app.unsaved());
 }

@@ -101,35 +101,72 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     Ok(())
 }
 
-/// Moves a note inside its project (pg's autonomous mode, and its undo):
-/// links to it follow, the index catches up. Never move a stale or
-/// unidentifiable source or replace an occupied destination. Capture the
-/// resulting note after link updates, before releasing the same lock.
-pub(crate) fn move_note_checked(
-    project: &Project,
-    rel: &str,
-    to: &str,
-    expected: &files::NoteStamp,
-) -> Result<files::NoteStamp> {
+/// The rename crossed its commit point, but the final evidence could not
+/// be recovered. Callers must not treat this as a failure before mutation.
+#[derive(Debug)]
+pub(crate) struct IncompleteMove {
+    pub detail: String,
+}
+
+impl std::fmt::Display for IncompleteMove {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.detail.fmt(f)
+    }
+}
+
+impl std::error::Error for IncompleteMove {}
+
+pub(crate) struct Motion {
+    pub stamp: files::NoteStamp,
+    pub warning: Option<String>,
+}
+
+impl Motion {
+    pub fn note(&self) -> String {
+        self.warning.as_ref().map(|warning| format!(" ({warning})")).unwrap_or_default()
+    }
+}
+
+/// Move and verify evidence under the project lock. Once rename succeeds,
+/// derivative bookkeeping failures cannot erase the committed move or undo.
+pub(crate) fn move_note_checked(project: &Project, rel: &str, to: &str, expected: &files::NoteStamp) -> Result<Motion> {
+    let state = State::open(project)?;
+    let mut warnings = Vec::new();
     let moved = {
         let _lock = files::WriteLock::take(&project.meta_dir())?;
-        if project.dir.join(to).exists() {
-            anyhow::bail!("{to} already exists");
+        match std::fs::symlink_metadata(project.dir.join(to)) {
+            Ok(_) => anyhow::bail!("{to} already exists"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         let before: Vec<String> = scan::notes(&project.dir).into_iter().map(|f| f.rel).collect();
-        std::fs::create_dir_all(project.dir.join(to).parent().unwrap_or(&project.dir))?;
         let from = project.dir.join(rel);
         let dest = project.dir.join(to);
         expected.verify(&from)?;
+        std::fs::create_dir_all(dest.parent().unwrap_or(&project.dir))?;
         rename(&from, &dest)?;
-        follow_links(project, &before, &[(rel.to_string(), to.to_string())])?;
+        if let Err(error) = follow_links(project, &before, &[(rel.to_string(), to.to_string())]) {
+            warnings.push(format!("link updates were incomplete: {error}"));
+        }
         super::rm::prune_empty(&project.dir, rel);
-        let (_, stamp) = files::NoteStamp::read(&dest)?;
+        let (_, stamp) = files::NoteStamp::read(&dest).map_err(|error| IncompleteMove {
+            detail: format!("moved {rel} to {to}, but could not verify the destination: {error}"),
+        })?;
+        if stamp.id != expected.id {
+            return Err(
+                IncompleteMove { detail: format!("moved {rel} to {to}, but the destination id changed") }.into()
+            );
+        }
         stamp
     };
-    Index::open(project)?;
-    State::open(project)?.record(crate::state::journal::Did::Mv { from: rel.to_string(), to: to.to_string() })?;
-    Ok(moved)
+    if let Err(error) = Index::open(project) {
+        warnings.push(format!("search index refresh failed: {error}"));
+    }
+    if let Err(error) = state.record(crate::state::journal::Did::Mv { from: rel.to_string(), to: to.to_string() }) {
+        warnings.push(format!("move breadcrumb was not written: {error}"));
+    }
+    let warning = (!warnings.is_empty()).then(|| format!("moved {rel} to {to}; {}", warnings.join("; ")));
+    Ok(Motion { stamp: moved, warning })
 }
 
 /// The project and path a destination names: "billing/notes/x" is in the

@@ -232,9 +232,10 @@ pub enum Modal {
         options: Vec<(String, Act)>,
         cur: usize,
     },
-    /// The note changed outside the editor (an agent): what to do.
+    /// The note changed outside the editor. Keep the exact conflicting
+    /// snapshot, distinguishing a removed note from an empty one.
     Changed {
-        theirs: String,
+        theirs: Option<String>,
     },
     /// Where the memory goes: folders gone through, one chosen.
     Folders(Box<super::folders::Picker>),
@@ -258,6 +259,13 @@ pub enum Modal {
         note: String,
     },
     Help,
+}
+
+/// What the save may replace: the editor's base, or the particular
+/// revision the user agreed to replace in the conflict dialog.
+enum SaveBase<'a> {
+    Opened,
+    Reviewed(Option<&'a str>),
 }
 
 /// A note open in the editor.
@@ -1539,7 +1547,7 @@ impl App {
                 return;
             }
             KeyCode::Char('s') if ctrl => {
-                self.save_note(false);
+                self.save_note(SaveBase::Opened);
                 return;
             }
             KeyCode::Char('z') if ctrl && shift => {
@@ -1678,23 +1686,31 @@ impl App {
     }
 
     /// Saves the open note; when it changed outside meanwhile, asks first.
-    pub fn save_note(&mut self, force: bool) {
-        let Some(o) = self.open.as_mut() else { return };
+    fn save_note(&mut self, base: SaveBase<'_>) {
+        let Some(o) = self.open.as_ref() else { return };
         let Some(p) = self.home.project(&o.project) else { return };
         let path = p.dir.join(&o.rel);
-        let now = match crate::project::files::read_text(&path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        let read = || match crate::project::files::read_text(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        };
+        let expected = match base {
+            SaveBase::Opened => Some(o.base.as_str()),
+            SaveBase::Reviewed(theirs) => theirs,
+        };
+        let now = match read() {
+            Ok(text) => text,
             Err(e) => return self.say(format!("Cannot verify the current note: {e}. Draft kept."), true),
         };
-        if !force && now.as_ref() != Some(&o.base) {
-            self.modal = Some(Modal::Changed { theirs: now.unwrap_or_default() });
+        if now.as_deref() != expected {
+            self.modal = Some(Modal::Changed { theirs: now });
             return;
         }
         let body = o.ed.text();
         let rel = o.rel.clone();
         let resolving = o.resolving.clone();
-        let result = crate::index::update_note_checked(&p, &rel, now.as_deref(), |n, _, _| {
+        let result = crate::index::update_note_checked(&p, &rel, expected, |n, _, _| {
             n.body = body;
             Ok(())
         });
@@ -1730,7 +1746,17 @@ impl App {
                 }
                 self.reload();
             }
-            Err(e) => self.say(format!("not saved: {e}"), true),
+            Err(e) => {
+                // The change may have arrived while waiting for the lock.
+                // Review the fresh snapshot rather than applying the old
+                // approval to it, and never clear this draft on error.
+                if let Ok(latest) = read()
+                    && latest != now
+                {
+                    self.modal = Some(Modal::Changed { theirs: latest });
+                }
+                self.say(format!("not saved: {e}. Draft kept."), true);
+            }
         }
     }
 
@@ -1872,11 +1898,12 @@ impl App {
             Modal::Changed { theirs } => match k.code {
                 KeyCode::Char('m') => {
                     self.modal = None;
-                    self.merge(&theirs);
+                    self.merge(theirs.as_deref().unwrap_or_default());
                 }
                 KeyCode::Char('r') => {
                     self.modal = None;
                     if let Some(o) = self.open.as_mut() {
+                        let theirs = theirs.unwrap_or_default();
                         let note = crate::note::Note::parse(&theirs);
                         o.ed = Editor::new(&note.body);
                         o.base = theirs;
@@ -1886,7 +1913,7 @@ impl App {
                 }
                 KeyCode::Char('k') => {
                     self.modal = None;
-                    self.save_note(true);
+                    self.save_note(SaveBase::Reviewed(theirs.as_deref()));
                 }
                 KeyCode::Esc => self.modal = None,
                 _ => {}
@@ -2066,7 +2093,7 @@ impl App {
         let name = self.open.as_ref().map(|o| o.project.clone()).or_else(|| self.project_name());
         // a note open with changes: saved first, the card comes after
         if self.open.as_ref().is_some_and(|o| o.ed.dirty) {
-            self.save_note(false);
+            self.save_note(SaveBase::Opened);
             if self.open.as_ref().is_some_and(|o| o.ed.dirty) {
                 return; // save rejected or a conflict must be resolved
             }
@@ -2343,7 +2370,7 @@ impl App {
             "notebook-read" => self.section_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
             "notebook-links" => self.section_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)),
             "notebook-attach" => self.section_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
-            "save" => self.save_note(false),
+            "save" => self.save_note(SaveBase::Opened),
             "close" => self.close_note(false),
             "find" => self.editor_key(key('f')),
             "date" => self.editor_key(key('d')),

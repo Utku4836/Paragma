@@ -5,6 +5,7 @@
 mod edit;
 mod sync;
 
+pub(crate) use edit::{NoteGuard, update_note_selected};
 pub use edit::{update_note, update_note_checked};
 
 use crate::note::Kind;

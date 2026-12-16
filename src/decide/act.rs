@@ -12,7 +12,7 @@ use crate::note::{Note, rule_line};
 use crate::output::{date, now, one_line};
 use crate::project::{
     Project,
-    files::{self, NoteStamp},
+    files::{self, FileEvidence, NoteStamp},
     plan,
 };
 use crate::record::{self, DecisionInput};
@@ -184,6 +184,9 @@ impl std::fmt::Display for Recovery {
 // A compensating action is not a user correction: it must not teach the
 // model that the user rejected its judgement.
 fn rollback(project: &Project, undo: &Value, error: anyhow::Error) -> anyhow::Error {
+    if matches!(error.downcast_ref::<Recovery>(), Some(Recovery::Incomplete(_))) {
+        return error;
+    }
     match undo_inner(project, undo) {
         Ok(_) => error.context(Recovery::RolledBack),
         Err(undo_error) => error.context(Recovery::Incomplete(undo_error.to_string())),
@@ -225,6 +228,125 @@ fn stamp(value: &Value) -> Result<NoteStamp> {
     }
 }
 
+const REVIEW_SUBJECT: &str = "_review_subject";
+
+fn evidence_value(e: &FileEvidence) -> Value {
+    json!({"rel":e.rel,"digest":e.digest})
+}
+
+fn evidence(value: &Value) -> Result<FileEvidence> {
+    let rel = value["rel"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("review evidence has no target path"))?;
+    let digest = match value.get("digest") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) => Some(s.clone()),
+        _ => bail!("review evidence has no valid digest"),
+    };
+    Ok(FileEvidence { rel: rel.into(), digest })
+}
+
+fn plan_action(a: &Value) -> bool {
+    matches!(a["op"].as_str(), Some("record_step" | "close_step" | "reopen_step"))
+}
+
+fn plan_subject(project: &Project, a: &Value) -> Result<Value> {
+    let step = a["text"].as_str().ok_or_else(|| anyhow::anyhow!("reviewed step has no text"))?.trim();
+    let Some(bytes) = files::regular_note_bytes(&project.note_file(plan::FILE))? else {
+        anyhow::ensure!(a["op"] == "record_step", "the plan is gone");
+        return Ok(json!({"rel":plan::FILE,"missing":true,"step":step}));
+    };
+    let mut note = Note::parse(std::str::from_utf8(&bytes)?);
+    let states: Vec<_> =
+        plan::steps(&note).into_iter().filter(|s| s.text == step).map(|s| [s.done, s.deferred, s.dropped]).collect();
+    // Preserve plan identity and all non-step context, plus the exact
+    // named step and its state. Two independent steps can complete during
+    // one review; a change to this one or to the plan's context is stale.
+    note.remove_section("Steps");
+    Ok(json!({"rel":plan::FILE,"context":files::digest(note.render().as_bytes()),"step":step,"states":states}))
+}
+
+/// Capture the exact subject at staging. The reviewer compares this value
+/// but the mutation must still verify it under the write lock. Null means
+/// an operation with no existing file target (e.g. adding a new rule).
+pub fn review_subject(project: &Project, a: &Value) -> Option<Value> {
+    let direct = |rel: &str| {
+        let e = FileEvidence::read(project, rel).ok()?;
+        e.digest.is_some().then(|| evidence_value(&e))
+    };
+    let record_path = |index: &Index, id: &str| index.note_by_ref(id).ok()?.map(|r| r.path);
+    match a["op"].as_str()? {
+        op @ ("file" | "move" | "archive" | "split") => {
+            let rel = a[if op == "file" { "inbox" } else { "rel" }].as_str()?;
+            let (_, stamp) = NoteStamp::read(&project.dir.join(rel)).ok()?;
+            Some(json!({"rel":rel,"stamp":stamp_value(&stamp)}))
+        }
+        "mark" | "relink" => direct(a["rel"].as_str()?),
+        "close_step" | "reopen_step" | "record_step" => plan_subject(project, a).ok(),
+        "over" => {
+            let index = Index::open(project).ok()?;
+            direct(&record_path(&index, a["id"].as_str()?)?)
+        }
+        "retire" => {
+            let index = Index::open(project).ok()?;
+            let old_path = record_path(&index, a["old"].as_str()?)?;
+            let next_path = record_path(&index, a["new"].as_str()?)?;
+            let old = direct(&old_path)?;
+            let new = if old_path == next_path { old.clone() } else { direct(&next_path)? };
+            Some(json!({"old":old,"new":new}))
+        }
+        _ => Some(Value::Null),
+    }
+}
+
+fn action_stamp(project: &Project, a: &Value, rel: &str) -> Result<NoteStamp> {
+    match a.get(REVIEW_SUBJECT) {
+        Some(subject) => {
+            anyhow::ensure!(subject["rel"] == rel, "reviewed note path changed");
+            stamp(&subject["stamp"])
+        }
+        None => Ok(NoteStamp::read(&project.dir.join(rel))?.1),
+    }
+}
+
+fn edit_reviewed<T>(
+    project: &Project,
+    a: &Value,
+    rel: &str,
+    can_create: bool,
+    change: impl FnOnce(&mut Note) -> Result<T>,
+) -> Result<(String, T)> {
+    let expected = a.get(REVIEW_SUBJECT);
+    update_note(project, rel, |n, exists, _| {
+        if let Some(expected) = expected {
+            if plan_action(a) {
+                anyhow::ensure!(
+                    rel == plan::FILE && &plan_subject(project, a)? == expected,
+                    "the step or plan changed since review"
+                );
+            } else {
+                evidence(expected)?.verify(project, rel)?;
+            }
+        }
+        if !exists && !can_create {
+            bail!("{rel} is gone");
+        }
+        change(n)
+    })
+}
+
+fn move_checked(project: &Project, from: &str, to: &str, expected: &NoteStamp) -> Result<crate::cli::mv::Motion> {
+    crate::cli::mv::move_note_checked(project, from, to, expected).map_err(|error| {
+        if let Some(incomplete) = error.downcast_ref::<crate::cli::mv::IncompleteMove>() {
+            let detail = incomplete.detail.clone();
+            error.context(Recovery::Incomplete(detail))
+        } else {
+            error
+        }
+    })
+}
+
 fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
     let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
     let undo = match s("op").as_str() {
@@ -232,7 +354,8 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
         // note goes to .archive (the record holds its words)
         "file" => {
             let inbox = s("inbox");
-            let (note, original) = NoteStamp::read(&project.dir.join(&inbox))?;
+            let original = action_stamp(project, a, &inbox)?;
+            let note = original.verify(&project.dir.join(&inbox))?;
             if note.body.trim() != s("text").trim() {
                 bail!("the inbox text changed");
             }
@@ -258,7 +381,7 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
         }
         "record_step" => {
             let text = s("text");
-            let (_, added) = update_note(project, plan::FILE, |n, _, _| Ok(plan::add_step(n, &text)))?;
+            let (_, added) = edit_reviewed(project, a, plan::FILE, true, |n| Ok(plan::add_step(n, &text)))?;
             if !added {
                 bail!("the step is in the plan already");
             }
@@ -270,43 +393,51 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
             json!({"op":"record_note","rel":rel,"id":created.id,"created":stamp_value(&created)})
         }
         "retire" => {
-            record::retire(project, &s("old"), &s("new"))?;
+            let expected = a
+                .get(REVIEW_SUBJECT)
+                .map(|v| Ok::<_, anyhow::Error>((evidence(&v["old"])?, evidence(&v["new"])?)))
+                .transpose()?;
+            record::retire(project, &s("old"), &s("new"), expected.as_ref()).map_err(|error| {
+                if let Some(incomplete) = error.downcast_ref::<record::RetireIncomplete>() {
+                    let detail = incomplete.0.clone();
+                    error.context(Recovery::Incomplete(detail))
+                } else {
+                    error
+                }
+            })?;
             json!({"op": "retire", "old": s("old")})
         }
         "move" => {
             let (from, to) = (s("rel"), s("to"));
-            let (_, original) = NoteStamp::read(&project.dir.join(&from))?;
-            let moved = crate::cli::mv::move_note_checked(project, &from, &to, &original)?;
-            json!({"op":"move","from":to,"to":from,"moved":stamp_value(&moved)})
+            let original = action_stamp(project, a, &from)?;
+            let moved = move_checked(project, &from, &to, &original)?;
+            json!({"op":"move","from":to,"to":from,"moved":stamp_value(&moved.stamp),"recovery":moved.warning})
         }
         "archive" => {
             let rel = s("rel");
-            let (_, original) = NoteStamp::read(&project.dir.join(&rel))?;
+            let original = action_stamp(project, a, &rel)?;
             archive(project, &rel, &s("reason"), &original)?
         }
         "reopen_step" => {
             let text = s("text");
-            let (_, n) = update_note(project, plan::FILE, |n, _, _| {
+            edit_reviewed(project, a, plan::FILE, false, |n| {
                 let i = plan::steps(n).iter().position(|st| st.done && st.text == text);
-                Ok(i.and_then(|i| plan::reopen_number(n, i + 1)))
+                i.and_then(|i| plan::reopen_number(n, i + 1)).ok_or_else(|| anyhow::anyhow!("no such ticked step"))
             })?;
-            if n.is_none() {
-                bail!("no such ticked step");
-            }
             json!({"op": "reopen_step", "text": text})
         }
         "close_step" => {
             let text = s("text");
-            let (_, closed) = update_note(project, plan::FILE, |n, _, _| Ok(plan::close_step(n, &text)))?;
-            if !closed {
-                bail!("no such open step");
-            }
+            edit_reviewed(project, a, plan::FILE, false, |n| {
+                anyhow::ensure!(plan::close_step(n, &text), "no such open step");
+                Ok(())
+            })?;
             json!({"op": "close_step", "text": text})
         }
         "mark" => {
             let (rel, key, value) = (s("rel"), s("key"), s("value"));
             let mut before = None;
-            update_note(project, &rel, |n, _, _| {
+            edit_reviewed(project, a, &rel, false, |n| {
                 before = n.props.text(&key).map(str::to_string);
                 n.props.set_text(&key, value.clone());
                 Ok(())
@@ -317,8 +448,8 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
         // in its words; the whole to the archive
         "split" => {
             let rel = s("rel");
-            let (note, original) = NoteStamp::read(&project.dir.join(&rel))?;
-            let body = note.body;
+            let original = action_stamp(project, a, &rel)?;
+            let body = original.verify(&project.dir.join(&rel))?.body;
             let (head, sections) = match body.split_once("\n## ") {
                 Some((h, rest)) => (h.trim().to_string(), rest.split("\n## ").map(str::to_string).collect::<Vec<_>>()),
                 None => bail!("{rel} has no headings to split at"),
@@ -337,7 +468,7 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
                     if i == 0 && !head.is_empty() {
                         text = format!("{head}\n\n{text}");
                     }
-                    let part = super::jobs::free_in(project, &folder, &heading);
+                    let part = super::jobs::free_in(project, &folder, &heading).trim_start_matches('/').to_string();
                     let stamp = create_note(project, &part, &text, false)?;
                     created[&part] = stamp_value(&stamp);
                     parts.push(part);
@@ -347,12 +478,12 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
             })();
             let archived =
                 result.map_err(|e| rollback(project, &json!({"op":"split","parts":parts,"created":created}), e))?;
-            json!({"op": "split", "parts": parts, "created":created,"archived": archived})
+            json!({"op": "split", "parts": parts, "created":created,"archived": archived,"recovery":archived["recovery"]})
         }
         // a [[link]] to a note that was moved, pointed to its new place
         "relink" => {
             let (rel, from, to) = (s("rel"), s("from"), s("to"));
-            let (_, (offsets, after)) = update_note(project, &rel, |n, _, _| {
+            let (_, (offsets, after)) = edit_reviewed(project, a, &rel, false, |n| {
                 let (body, offsets) = relinked(&n.body, &from, &to);
                 if offsets.is_empty() || from == to {
                     bail!("no [[{from}]] in {rel}");
@@ -366,7 +497,8 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
         "over" => {
             let id = s("id");
             let Some(row) = Index::open(project)?.note_by_ref(&id)? else { bail!("no record {id:?}") };
-            update_note(project, &row.path, |n, _, _| {
+            edit_reviewed(project, a, &row.path, false, |n| {
+                anyhow::ensure!(n.id() == Some(id.as_str()), "reviewed record id changed");
                 n.props.set_text("status", "superseded");
                 n.props.set_text("over", s("reason"));
                 n.props.set_text("until", date(now()));
@@ -393,10 +525,12 @@ fn archive(project: &Project, rel: &str, reason: &str, original: &NoteStamp) -> 
         to.trim_end_matches(".md"),
         rel.trim_end_matches(".md")
     );
-    let moved = crate::cli::mv::move_note_checked(project, rel, &to, original)?;
-    match in_archive(project, &to, &moved, |n| n.body = format!("{line}\n\n{}", n.body.trim_start())) {
-        Ok(marked) => Ok(json!({"op":"archive","from":to,"to":rel,"moved":stamp_value(&marked)})),
-        Err(e) => Err(rollback(project, &json!({"op":"move","from":to,"to":rel,"moved":stamp_value(&moved)}), e)),
+    let moved = move_checked(project, rel, &to, original)?;
+    match in_archive(project, &to, &moved.stamp, |n| n.body = format!("{line}\n\n{}", n.body.trim_start())) {
+        Ok(marked) => {
+            Ok(json!({"op":"archive","from":to,"to":rel,"moved":stamp_value(&marked),"recovery":moved.warning}))
+        }
+        Err(e) => Err(rollback(project, &json!({"op":"move","from":to,"to":rel,"moved":stamp_value(&moved.stamp)}), e)),
     }
 }
 
@@ -450,11 +584,11 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
             let kept =
                 u["kept"].as_str().ok_or_else(|| anyhow::anyhow!("archive path unknown; inspect before undo"))?;
             let original = stamp(&u["original"])?;
-            let restored = crate::cli::mv::move_note_checked(project, kept, &inbox, &original)?;
+            let restored = move_checked(project, kept, &inbox, &original)?;
             let said = undo_inner(project, &u["inner"]).map_err(|e| {
-                rollback(project, &json!({"op":"move","from":inbox,"to":kept,"moved":stamp_value(&restored)}), e)
+                rollback(project, &json!({"op":"move","from":inbox,"to":kept,"moved":stamp_value(&restored.stamp)}), e)
             })?;
-            format!("{said}; {} is back in inbox/", inbox.trim_end_matches(".md"))
+            format!("{said}; {} is back in inbox/{}", inbox.trim_end_matches(".md"), restored.note())
         }
         "record_rule" => {
             let id = s("id");
@@ -508,8 +642,8 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
         "retire" => record::unretire(project, &s("old"))?,
         "move" => {
             let (from, to) = (s("from"), s("to"));
-            crate::cli::mv::move_note_checked(project, &from, &to, &stamp(&u["moved"])?)?;
-            format!("{} is back at {}", from.trim_end_matches(".md"), to.trim_end_matches(".md"))
+            let moved = move_checked(project, &from, &to, &stamp(&u["moved"])?)?;
+            format!("{} is back at {}{}", from.trim_end_matches(".md"), to.trim_end_matches(".md"), moved.note())
         }
         "archive" => {
             let (from, to) = (s("from"), s("to"));
@@ -523,8 +657,8 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
                     n.body = rest.trim_start().to_string();
                 }
             })?;
-            crate::cli::mv::move_note_checked(project, &from, &to, &unmarked)?;
-            format!("{} is back", to.trim_end_matches(".md"))
+            let moved = move_checked(project, &from, &to, &unmarked)?;
+            format!("{} is back{}", to.trim_end_matches(".md"), moved.note())
         }
         "split" => {
             let parts: Vec<_> = u["parts"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
@@ -899,5 +1033,146 @@ mod tests {
             assert!(undo(&project, &action.to_string()).is_err(), "{action}");
             assert!(!project.note_file(rel).exists(), "{rel}");
         }
+    }
+    fn reviewed(project: &Project, mut action: Value) -> Value {
+        action[REVIEW_SUBJECT] = review_subject(project, &action).expect("available subject");
+        action
+    }
+
+    fn edit_under_lock(project: &Project, action: &Value, rel: &str, edit: impl FnOnce(&mut Note)) {
+        let held = files::WriteLock::take(&project.meta_dir()).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let attempt = scope.spawn(|| {
+                barrier.wait();
+                apply(project, action)
+            });
+            barrier.wait();
+            let path = project.note_file(rel);
+            let mut note = Note::parse(&std::fs::read_to_string(&path).unwrap());
+            edit(&mut note);
+            files::write_atomic(&path, note.render().as_bytes()).unwrap();
+            drop(held);
+            assert!(attempt.join().unwrap().is_err(), "{action}");
+        });
+    }
+
+    #[test]
+    fn reviewed_move_does_not_recapture_a_changed_source() {
+        let (_tmp, project) = demo();
+        create_note(&project, "weekly.md", "Plan prior review", true).unwrap();
+        let action = reviewed(&project, json!({"op":"move","rel":"weekly.md","to":"plans/weekly.md"}));
+        edit_under_lock(&project, &action, "weekly.md", |note| note.body.push_str("A new agenda."));
+        assert!(body_of(&project, "weekly.md").contains("A new agenda."));
+        assert!(!project.note_file("plans/weekly.md").exists());
+    }
+
+    #[test]
+    fn reviewed_mark_relink_and_plan_change_check_current_state_under_lock() {
+        let (_tmp, project) = demo();
+        create_note(&project, "weekly.md", "Plan [[last-week]].", true).unwrap();
+        for action in [
+            json!({"op":"mark","rel":"weekly.md","key":"from","value":"pg"}),
+            json!({"op":"relink","rel":"weekly.md","from":"last-week","to":"this-week"}),
+        ] {
+            let action = reviewed(&project, action);
+            edit_under_lock(&project, &action, "weekly.md", |note| note.body.push_str("Other work.\n"));
+            let note = Note::parse(&std::fs::read_to_string(project.note_file("weekly.md")).unwrap());
+            assert!(note.props.text("from").is_none());
+            assert!(note.body.contains("[[last-week]]"));
+        }
+        apply(&project, &json!({"op":"record_step","text":"Check the tests"})).unwrap();
+        let closed = reviewed(&project, json!({"op":"close_step","text":"Check the tests"}));
+        edit_under_lock(&project, &closed, plan::FILE, |n| n.set_section("Goal", "A changed target"));
+        assert!(has_step(&project));
+    }
+
+    #[test]
+    fn reviewed_inbox_and_split_keep_sources_when_evidence_changes() {
+        let (_tmp, project) = demo();
+        let plain = inbox(&project);
+        let action = reviewed(&project, plain);
+        let rel = action["inbox"].as_str().unwrap();
+        edit_under_lock(&project, &action, rel, |note| note.props.set_text("title", "Updated note"));
+        assert!(project.note_file(rel).exists());
+
+        create_note(
+            &project,
+            "weekly.md",
+            "# Handbook\n\n## Refunds\n\nUse receipts.\n\n## Orders\n\nUse order ids.",
+            true,
+        )
+        .unwrap();
+        let action = reviewed(&project, json!({"op":"split","rel":"weekly.md"}));
+        edit_under_lock(&project, &action, "weekly.md", |note| note.body.push_str("New instruction."));
+        assert!(project.note_file("weekly.md").exists());
+        assert!(!project.note_file("refunds.md").exists());
+        assert!(!project.note_file("orders.md").exists());
+    }
+
+    #[test]
+    fn reviewed_retirement_checks_both_records_before_changing_either() {
+        let (_tmp, project) = demo();
+        let a =
+            apply(&project, &json!({"op":"record_decision","text":"Keep weekly invoice samples in SQLite."})).unwrap();
+        let b =
+            apply(&project, &json!({"op":"record_decision","text":"Render refunds in a report every day."})).unwrap();
+        let action = reviewed(&project, json!({"op":"retire","old":a["id"],"new":b["id"]}));
+        let old = a["rel"].as_str().unwrap();
+        let before = std::fs::read(project.note_file(old)).unwrap();
+        edit_under_lock(&project, &action, b["rel"].as_str().unwrap(), |n| {
+            n.set_section("Why", "Changed justification")
+        });
+        assert_eq!(std::fs::read(project.note_file(old)).unwrap(), before);
+        let refreshed = reviewed(&project, json!({"op":"retire","old":a["id"],"new":b["id"]}));
+        assert!(apply(&project, &refreshed).is_ok());
+    }
+
+    #[test]
+    fn committed_move_has_undo_record_even_if_move_breadcrumb_fails() {
+        let (_tmp, project) = demo();
+        create_note(&project, "weekly.md", "Notes for the meeting.", true).unwrap();
+        let state = State::open(&project).unwrap();
+        state
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER no_mv BEFORE INSERT ON events WHEN NEW.action='mv'
+             BEGIN SELECT RAISE(FAIL,'no move breadcrumb'); END;",
+            )
+            .unwrap();
+        let action = reviewed(&project, json!({"op":"move","rel":"weekly.md","to":"plans/weekly.md"}));
+        let journal = apply(&project, &action).unwrap();
+        assert!(journal["recovery"].as_str().unwrap().contains("breadcrumb"));
+        assert!(!project.note_file("weekly.md").exists());
+        assert!(project.note_file("plans/weekly.md").exists());
+        assert_eq!(state.journal_of("auto", 0).unwrap().len(), 1);
+        assert!(undo(&project, &journal.to_string()).unwrap().contains("back at weekly"));
+        assert!(project.note_file("weekly.md").exists());
+        assert!(!project.note_file("plans/weekly.md").exists());
+    }
+    #[test]
+    fn independent_reviewed_steps_can_finish_in_the_same_batch() {
+        let (_tmp, project) = demo();
+        for text in ["Check the tests", "Update the guide"] {
+            apply(&project, &json!({"op":"record_step","text":text})).unwrap();
+        }
+        let first = reviewed(&project, json!({"op":"close_step","text":"Check the tests"}));
+        let second = reviewed(&project, json!({"op":"close_step","text":"Update the guide"}));
+        apply(&project, &first).unwrap();
+        apply(&project, &second).unwrap();
+        assert!(!has_step(&project));
+    }
+
+    #[test]
+    fn checked_move_updates_wiki_links_and_undo_restores_them() {
+        let (_tmp, project) = demo();
+        create_note(&project, "weekly.md", "Notes for the meeting.", true).unwrap();
+        create_note(&project, "agenda.md", "See [[weekly|last week]].", true).unwrap();
+        let action = reviewed(&project, json!({"op":"move","rel":"weekly.md","to":"plans/weekly-review.md"}));
+        let journal = apply(&project, &action).unwrap();
+        assert!(journal["recovery"].is_null());
+        assert!(body_of(&project, "agenda.md").contains("[[weekly-review|last week]]"));
+        undo(&project, &journal.to_string()).unwrap();
+        assert!(body_of(&project, "agenda.md").contains("[[weekly|last week]]"));
     }
 }
