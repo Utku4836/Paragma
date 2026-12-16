@@ -123,6 +123,8 @@ class Bench:
             if before:
                 before(i)
             ms, code, out = self.pg_run(args, cwd, home, **more)
+            if code != (1 if name in ("run-fail", "find-none-big", "find-none-small") else 0):
+                raise RuntimeError(f"{name}: unexpected status {code}, not a timing sample")
             self.record(name, ms)
         return code, out
 
@@ -427,12 +429,17 @@ def main():
     ap.add_argument("--gen", help="a folder gen.py made (default: made in the scratch folder)")
     ap.add_argument("--only", help="comma list of: commands,writes,maintenance,cold,detect")
     a = ap.parse_args()
+    if a.runs < 1 or a.heavy < 1:
+        ap.error("--runs and --heavy must be positive")
+    only = {name.strip() for name in a.only.split(",")} if a.only is not None else None
+    if only and only - {"commands", "writes", "maintenance", "cold", "detect"}:
+        ap.error("--only accepts: commands,writes,maintenance,cold,detect")
     keep = a.work is not None
     work = a.work or tempfile.mkdtemp(prefix="pg-perf-")
     os.makedirs(work, exist_ok=True)
     b = Bench(a.pg, work, a.runs, a.heavy, a.gen)
     try:
-        b.run_all(set(a.only.split(",")) if a.only else None)
+        b.run_all(only)
         res = b.report()
     finally:
         if not keep:

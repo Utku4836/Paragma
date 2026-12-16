@@ -1,6 +1,6 @@
 [package]
 name = "paragma"
-version = "0.8.7"
+version = "0.8.8"
 edition = "2024"
 description = "Agent-first memory: project notes as Markdown files, found by hybrid search"
 license = "MIT"
@@ -12,6 +12,7 @@ name = "pg"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = "3"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 fst = "0.4"
@@ -55,7 +56,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 
 [dev-dependencies]
 proptest = "1"
-tempfile = "3"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(paragma_local)"] }
@@ -63,6 +63,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(paragma_local)"] }
 [profile.release]
 lto = "thin"
 codegen-units = 4
+strip = "symbols"
 
 [workspace]
 members = [".", "tools/build-model"]

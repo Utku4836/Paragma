@@ -4,13 +4,40 @@
 use anyhow::{Context, Result};
 use std::path::Path;
 
+/// A merge may temporarily contain env values. Restrict access before
+/// creating any files; TempDir removes them on both success and error.
+pub fn merge_scratch(parent: &Path) -> Result<tempfile::TempDir> {
+    let mut b = tempfile::Builder::new();
+    b.prefix("paragma-join-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        b.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    b.tempdir_in(parent).context("prepare a private merge folder")
+}
+
 pub fn read(p: impl AsRef<Path>) -> Result<Vec<u8>> {
     let p = p.as_ref();
     std::fs::read(p).with_context(|| format!("read {}", p.display()))
 }
 
+/// Absence is meaningful to sync (it can delete the other copy). A read
+/// error is not absence: abort the pass rather than propagating it.
+pub fn read_optional(p: impl AsRef<Path>) -> Result<Option<Vec<u8>>> {
+    let p = p.as_ref();
+    match std::fs::read(p) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
+    }
+}
+
 pub fn write(p: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<()> {
     let p = p.as_ref();
+    if p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(".env")) {
+        return crate::project::files::write_atomic(p, bytes.as_ref());
+    }
     std::fs::write(p, bytes).with_context(|| format!("write {}", p.display()))
 }
 

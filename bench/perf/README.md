@@ -105,3 +105,27 @@ Runs the same ~65 commands (open, find, read, ls, steps, doctor, run of a passin
 Brief size: 660 tokens (big), 920 tokens (small). All change-detection checks pass; with autonomy off nothing is archived; `pg doctor` flags exactly the 125 labelled outdated records and none of the 125 current ones.
 
 Search quality (1000 notes, 195 labelled queries): top1 163, top5 167, MRR 0.848; the weak spot is a query in the other language than the note (top1 1 of 30). Facts: 151/168, held-out 29/35, nothing found for 8 of 9 absent questions.
+
+## Linux PR gate
+
+After both versions have been built, run the candidate's harness for *both*
+executables on the same machine, isolation and number of runs. For example:
+
+```sh
+python -I bench/perf/run.py /path/to/base/pg --runs 3 --heavy 2 --out /tmp/base.json
+python -I bench/perf/run.py target/release/pg --runs 3 --heavy 2 --out /tmp/new.json
+python -I bench/perf/quality.py target/release/pg --json /tmp/quality.json
+python -I bench/perf/gate.py /tmp/base.json /tmp/new.json /tmp/quality.json
+```
+
+This small PR smoke test is a **regression alarm**, not a statistical
+performance claim. The allowances are 1.5× + 35 ms for p50 and 2.5× +
+100 ms for p95 to absorb clock noise on shared hosts. Inspect full runs
+before tuning. It also enforces the 0.8.1 retrieval and fact floors,
+brief size, unchanged-code detection, stale labels, cold recovery and
+no archiving in off mode. A crashed operation is not a fast timing.
+
+`python -I bench/perf/paired.py /path/to/base/pg target/release/pg` reports
+interleaved wall time and peak resident memory on Linux. Its repeated write
+updates a single warm note. The main harness instead times creation from a
+fresh copy and includes more scenarios. Do not mix the two sets of numbers.

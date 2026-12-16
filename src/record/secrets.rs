@@ -43,6 +43,48 @@ fn assignment() -> &'static Regex {
     })
 }
 
+/// Don't flag arbitrary hashes, revision IDs, long paths or code. Use a
+/// high-entropy value only with independent evidence of credential context.
+fn opaque_assignment() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(\bbearer[ \t]+|\b[a-z][a-z0-9_-]*(?:key|secret|token|credential|password|passphrase|authorization)["']?[ \t]*[:=][ \t]*["']?)([a-z0-9_.+/=-]{24,})"#,
+        )
+        .expect("opaque credential pattern")
+    })
+}
+
+fn opaque_value(value: &str) -> bool {
+    let mut freq = [0u32; 128];
+    let mut classes = 0u8;
+    for b in value.bytes().take(256) {
+        if !b.is_ascii() {
+            return false;
+        }
+        freq[b as usize] += 1;
+        classes |= match b {
+            b'A'..=b'Z' => 1,
+            b'a'..=b'z' => 2,
+            b'0'..=b'9' => 4,
+            _ => 0,
+        };
+    }
+    if classes != 7 || value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let len = value.len().min(256) as f64;
+    let entropy: f64 = freq
+        .iter()
+        .filter(|n| **n > 0)
+        .map(|&n| {
+            let p = f64::from(n) / len;
+            -p * p.log2()
+        })
+        .sum();
+    entropy >= 3.5
+}
+
 /// The text with its secrets masked, and what kinds were found.
 pub fn mask(text: &str) -> (String, Vec<&'static str>) {
     let mut out = text.to_string();
@@ -77,6 +119,22 @@ pub fn mask(text: &str) -> (String, Vec<&'static str>) {
         .into_owned();
     if assigned {
         found.push("a password or key");
+    }
+    if out.len() >= 24 {
+        let mut opaque = false;
+        if let std::borrow::Cow::Owned(redacted) = opaque_assignment().replace_all(&out, |c: &regex::Captures| {
+            if opaque_value(&c[2]) {
+                opaque = true;
+                format!("{}{MASK}", &c[1])
+            } else {
+                c[0].to_owned()
+            }
+        }) {
+            out = redacted;
+        }
+        if opaque {
+            found.push("an opaque credential");
+        }
     }
     (out, found)
 }
@@ -130,3 +188,29 @@ pub fn in_notes_lines(project: &crate::project::Project) -> Vec<String> {
 #[rustfmt::skip]
 #[path = "../../unit/src/record/secrets.rs"]
 mod tests;
+
+#[cfg(test)]
+mod opaque_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_prefix_requires_context_and_entropy() {
+        let sample = "aBcD0123_4567TestFixtureZYXwvu";
+        for label in ["SAMPLE_SERVICE_TOKEN=", "Authorization: Bearer ", "\"ExampleCredential\":\""] {
+            let (text, found) = mask(&format!("{label}{sample}"));
+            assert_eq!(text, format!("{label}{MASK}"));
+            assert!(!found.is_empty());
+            assert_eq!(mask(&text), (text, vec![]));
+        }
+        for plain in [
+            sample,
+            "build_id=aBcD0123_4567TestFixtureZYXwvu",
+            "SERVICE_TOKEN=aaaaa11111ZZZZZaaaaa11111",
+            "usage: SAMPLE_KEY=$YOUR_KEY",
+            "Bearer 0123456789ABCDEFabcdef0123456789",
+            "note: şifre değil",
+        ] {
+            assert_eq!(mask(plain), (plain.to_owned(), vec![]));
+        }
+    }
+}

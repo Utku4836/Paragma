@@ -87,7 +87,7 @@ impl Store for Folder {
         let now = std::time::SystemTime::now();
         let mut out = Vec::with_capacity(files.len());
         for rel in files {
-            let Ok(m) = std::fs::metadata(self.root.join(&rel)) else { continue };
+            let m = crate::sync::fsx::metadata(self.root.join(&rel))?;
             let at = m.modified().unwrap_or(std::time::UNIX_EPOCH);
             let settled = now.duration_since(at).unwrap_or_default() >= self.settle;
             out.push(Listed { rel, stamp: stamp(&m), settled });
@@ -111,13 +111,12 @@ impl Store for Folder {
         let to = self.root.join(rel);
         let dir = to.parent().context("a file's folder")?;
         crate::sync::fsx::create_dir_all(dir)?;
-        let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let tmp = dir.join(format!("{TEMP}{}-{name}", std::process::id()));
-        std::fs::write(&tmp, bytes).with_context(|| format!("write {rel} in {}", self.root.display()))?;
-        if let Err(e) = std::fs::rename(&tmp, &to) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("put {rel} in place in {}", self.root.display()));
-        }
+        // A private file from creation. The unique, ignored name also
+        // keeps concurrent writes from sharing a temporary copy.
+        let mut tmp = tempfile::Builder::new().prefix(TEMP).tempfile_in(dir)?;
+        std::io::Write::write_all(&mut tmp, bytes)
+            .with_context(|| format!("write {rel} in {}", self.root.display()))?;
+        tmp.persist(&to).with_context(|| format!("put {rel} in place in {}", self.root.display()))?;
         if std::fs::read(&to).ok().as_deref() != Some(bytes) {
             bail!("{rel} in {} reads back other than written", self.root.display());
         }
@@ -245,7 +244,7 @@ impl<'a> Mirror<'a> {
                 if let Some(d) = p.parent() {
                     let _ = std::fs::create_dir_all(d);
                 }
-                let _ = std::fs::write(&p, b);
+                let _ = crate::sync::fsx::write(&p, b);
             }
             _ => {
                 let _ = std::fs::remove_file(&p);
@@ -628,8 +627,9 @@ impl<'a> Mirror<'a> {
     fn join(&self, rel: &str, here: &[u8], there: &[u8]) -> Result<Option<Vec<u8>>> {
         let scratch = super::dir(self.home);
         let Some(base) = self.base_text(rel) else { return union(here, there, &scratch).map(Some) };
-        let dir = scratch.join("join");
-        crate::sync::fsx::create_dir_all(&dir)?;
+        crate::sync::fsx::create_dir_all(&scratch)?;
+        let temp = super::fsx::merge_scratch(&scratch)?;
+        let dir = temp.path();
         let (a, o, b) = (dir.join("here"), dir.join("base"), dir.join("there"));
         crate::sync::fsx::write(&a, here)?;
         crate::sync::fsx::write(&o, &base)?;
@@ -639,8 +639,11 @@ impl<'a> Mirror<'a> {
             .args([&a, &o, &b])
             .output()
             .context("run git merge-file (is git installed?)")?;
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok((run.status.code() == Some(0)).then_some(run.stdout))
+        match run.status.code() {
+            Some(0) => Ok(Some(run.stdout)),
+            Some(1..=127) => Ok(None), // positive conflict count
+            _ => bail!("git merge-file failed ({}); not a content conflict", run.status),
+        }
     }
 
     /// Joining a place that already holds a memory: the first sync with
@@ -773,12 +776,12 @@ impl<'a> Mirror<'a> {
 
 /// A project's keys.
 fn is_env(rel: &str) -> bool {
-    rel.rsplit('/').next().is_some_and(|n| n.ends_with(".env"))
+    super::repo::is_env(rel)
 }
 
 /// Notes and other text: their lines can be joined.
 fn is_text(rel: &str) -> bool {
-    rel.ends_with(".md") || rel.ends_with(".env") || rel.ends_with(".txt")
+    rel.ends_with(".md") || is_env(rel) || rel.ends_with(".txt")
 }
 
 /// A conflict copy's name not taken yet.
