@@ -150,12 +150,12 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
       # The 0.8.3–0.8.9 review train is release-only unless an owner explicitly
-      # opts this exact tag into npm publication before triggering the release.
+      # opts this exact tag into npm and manually reruns the tagged workflow.
       # Every other version follows the existing tag-based publishing policy.
       - name: npm
         if: >-
-          !contains(fromJSON('["v0.8.3","v0.8.4","v0.8.5","v0.8.6","v0.8.7","v0.8.8","v0.8.9"]'), github.ref_name)
-          || vars.PARAGMA_NPM_APPROVED_TAG == github.ref_name
+          contains(fromJSON('["v0.8.3","v0.8.4","v0.8.5","v0.8.6","v0.8.7","v0.8.8","v0.8.9"]'), github.ref_name) == false
+          || (github.event_name == 'workflow_dispatch' && vars.PARAGMA_NPM_APPROVED_TAG == github.ref_name)
         run: |
           npm install -g npm@latest # trusted publishing needs npm 11.5.1 or later
           v="${GITHUB_REF_NAME#v}"
