@@ -76,7 +76,7 @@ The project brief lists skills. `pg find` searches them with other notes, and `p
 
 ## Commands
 
-Run `pg <command> --help` for every option. The built-in guides `pg skill coding`, `pg skill projects` and `pg skill knowledge` are also available under `~/.paragma/skills/`.
+Run `pg <command> --help` for every option. The built-in guides `pg skill coding`, `pg skill projects`, `pg skill knowledge` and `pg skill maintenance` are also available under `~/.paragma/skills/`.
 
 ### Start and hand off work
 
@@ -141,6 +141,10 @@ For calls sent separately use a **fresh group name** per chain, in the same conv
 **Autonomy and import.** Review `pg setup autonomy` and `pg setup import`. Check the configured provider, allowed data and whether decisions are logged or applied. Import can send source text to the chosen model. Inspect proposed entries before accepting them. `pg setup --autonomy status` shows the current mode. `pg doctor` reports invalid settings in `~/.paragma/config.toml`.
 
 **Automatic records.** Paragma can reconstruct a missing handoff from logged actions, draft a fix when a test starts passing, or flag a test that both passed and failed on unchanged code. A repeated fix can become a draft rule for review. Inspect `pg undo` and `pg doctor --experts`. The latter shows what each expert reported and how often agents acted on its suggestions.
+
+**Local maintenance.** Run `pg doctor --maintenance` to review failed and recovered runs, repeated error signatures, unread notes, code drift, likely duplicates and conflicts. The scores prioritise review; they do not change retrieval. The first interval covers 30 days. After reviewing, add `--checkpoint` to start a new interval and track folder growth. Neither command edits notes. `pg skill maintenance` explains the checks.
+
+Optional: in `pg setup` select **Local facts**, or run `pg setup --local-facts on` in a linked project. This permits `pg doctor --maintenance --facts-from FILE` (repeat for more files) to count Codex command exits and Claude Code tool results in selected JSONL exports, or checkboxes in Markdown memory exports, up to 16 MiB each. No automatic collection, model calls or transcript storage. It is off by default per project and computer. Check or revoke with `pg setup --local-facts status` or `pg setup --local-facts off`.
 
 **Credentials.** Use `pg write --secret "Build key" -` with a trusted local source on stdin. The dash reads to end of input. This stores the value in the project's env file. A child started by `pg run` receives the project's secrets in its environment, so run only commands you trust. Refer to this example by `$BUILD_KEY`. Paragma masks known values in captured output. Keep secrets out of chats, notes, logs and shell history.
 

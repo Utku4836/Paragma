@@ -266,7 +266,11 @@ fn sort_plain(
     match t.propose(p) {
         // written before and recorded then: this copy is not needed
         Outcome::Known(s) if s == "applied" => {
-            crate::cli::rm::take_out(t.project, inbox, false)?;
+            let (note, expected) = crate::project::files::NoteStamp::read(&t.project.dir.join(inbox))?;
+            if note.body.trim() != text.trim() {
+                return Ok(());
+            }
+            crate::cli::rm::archive_note(t.project, inbox, &expected)?;
             let _ = crate::cli::look::say_later(
                 &t.state,
                 conv,

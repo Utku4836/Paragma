@@ -292,6 +292,18 @@ fn paused(state: &State) -> bool {
     state.get(PAUSE).and_then(|v| v.parse::<i64>().ok()).is_some_and(|until| until > crate::output::now())
 }
 
+// A deferred answer is not approval to modify a different note revision.
+// An existing question with no stamp keeps its original applicability rules.
+fn ask_applies(project: &Project, action: &Value) -> std::result::Result<(), String> {
+    act::applicable(project, action)?;
+    if let Some(expected) = action.get("_review_subject")
+        && act::review_subject(project, action).as_ref() != Some(expected)
+    {
+        return Err("the reviewed subject changed".into());
+    }
+    Ok(())
+}
+
 /// The questions kept right: one whose action can no longer be done goes
 /// (the step was closed meanwhile), one unanswered for `gate::ASK_DAYS`
 /// is let go (decided again only on new evidence).
@@ -300,7 +312,7 @@ pub fn keep_asks(project: &Project, state: &State) {
     let old: Vec<i64> =
         store::asks_before(state, now - gate::ASK_DAYS * 86_400).into_iter().map(|(id, _)| id).collect();
     for a in store::open_asks(state) {
-        let status = if act::applicable(project, &a.action).is_err() {
+        let status = if ask_applies(project, &a.action).is_err() {
             "moot"
         } else if old.contains(&a.id) {
             "expired"
@@ -483,7 +495,7 @@ pub fn answer(home: &Home, project: &Project, id: i64, yes: bool, why: Option<&s
         }
     };
     // asked a while ago: the step may have been closed meanwhile
-    if let Err(why) = act::applicable(project, &ask.action) {
+    if let Err(why) = ask_applies(project, &ask.action) {
         store::close_ask(&state, id, "moot")?;
         if let Some(fp) = &fp {
             let _ = store::mark_verdict(&state, fp, "moot", None);
@@ -511,12 +523,25 @@ pub fn answer(home: &Home, project: &Project, id: i64, yes: bool, why: Option<&s
         logged("refused");
         return Ok(format!("ok p{id}: left as it is, and not asked again"));
     }
-    // done first, the question closed after: a failure leaves it open
-    act::apply(project, &ask.action)?;
+    // A failure before mutation leaves the question open. A known
+    // partial mutation must not be blindly attempted a second time.
+    let undo = match act::apply(project, &ask.action) {
+        Err(e) if matches!(e.downcast_ref::<act::Recovery>(), Some(act::Recovery::Incomplete(_))) => {
+            mark("interrupted");
+            logged("interrupted");
+            store::close_ask(&state, id, "interrupted")?;
+            return Err(e);
+        }
+        result => result?,
+    };
     store::answer(&state, id, true)?;
     mark("applied");
     logged("applied");
-    Ok(format!("ok p{id}: {}", act::describe(&ask.action)))
+    let mut result = format!("ok p{id}: {}", act::describe(&ask.action));
+    if let Some(recovery) = undo["recovery"].as_str() {
+        result.push_str(&format!("; recovery: {}", crate::output::one_line(recovery, 300)));
+    }
+    Ok(result)
 }
 
 /// What an agent did by hand that pg had a verdict on (a step ticked or

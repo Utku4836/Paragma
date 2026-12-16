@@ -356,6 +356,11 @@ impl Tend<'_> {
         match level {
             Level::Act if self.settings.layered => {
                 // 8. staged: the reviewer decides at the end of the run
+                let Some(subject) = act::review_subject(self.project, &action) else {
+                    return Outcome::Moot;
+                };
+                action["_review_subject"] = subject;
+                v.action = action.to_string();
                 v.status = "staged".into();
                 let _ = store::set_verdict(&self.state, &v);
                 self.logged(&p, &v, "staged");
@@ -398,19 +403,41 @@ impl Tend<'_> {
         say: Option<&str>,
         p: Option<&Proposal>,
     ) -> Outcome {
+        if act::applicable(self.project, action).is_err() {
+            v.status = "moot".into();
+            let _ = store::set_verdict(&self.state, &v);
+            return Outcome::Moot;
+        }
         v.status = "applying".into();
-        let _ = store::set_verdict(&self.state, &v);
+        if let Err(e) = store::set_verdict(&self.state, &v) {
+            return Outcome::Failed(format!("could not save action intent: {e}"));
+        }
         let outcome = match act::apply(self.project, action) {
-            Ok(_) => {
+            Ok(undo) => {
                 v.status = "applied".into();
+                if let Some(recovery) = undo["recovery"].as_str() {
+                    // The motion is committed and its undo was recorded.
+                    // Keep normal accounting, but surface any failed follow-up.
+                    let warning = self.clean(&crate::output::one_line(recovery, 300));
+                    v.reason.push_str(&format!("; recovery: {warning}"));
+                    v.target.push_str(&format!("; recovery: {warning}"));
+                    let _ = crate::cli::look::say_later(&self.state, conversation, &format!("pg: {warning}"));
+                }
                 if let Some(line) = say {
                     let _ = crate::cli::look::say_later(&self.state, conversation, line);
                 }
                 Outcome::Done
             }
             Err(e) => {
-                v.status = "failed".into();
-                Outcome::Failed(e.to_string())
+                v.status = match e.downcast_ref::<act::Recovery>() {
+                    Some(act::Recovery::RolledBack) => "rolled_back",
+                    Some(act::Recovery::Incomplete(_)) => "interrupted",
+                    None => "failed",
+                }
+                .into();
+                let detail = self.clean(&crate::output::one_line(&format!("{e:#}"), 300));
+                v.reason.push_str(&format!("; {detail}"));
+                Outcome::Failed(detail)
             }
         };
         let _ = store::set_verdict(&self.state, &v);
@@ -439,15 +466,26 @@ impl Tend<'_> {
 
     fn ask_now(&self, mut v: Verdict, action: &Value, conversation: &str, p: &Proposal) -> Outcome {
         let text = format!("{}?", super::ask_text(action));
-        let outcome = match store::ask(&self.state, conversation, &text, action) {
+        let Some(subject) = act::review_subject(self.project, action) else { return Outcome::Moot };
+        let mut guarded = action.clone();
+        guarded["_review_subject"] = subject;
+        v.action = guarded.to_string();
+        let outcome = match store::ask(&self.state, conversation, &text, &guarded) {
             Ok(id) => {
                 v.status = "asked".into();
                 v.ask = Some(id);
                 Outcome::Asked
             }
             Err(e) => {
-                v.status = "failed".into();
-                Outcome::Failed(e.to_string())
+                v.status = match e.downcast_ref::<act::Recovery>() {
+                    Some(act::Recovery::RolledBack) => "rolled_back",
+                    Some(act::Recovery::Incomplete(_)) => "interrupted",
+                    None => "failed",
+                }
+                .into();
+                let detail = self.clean(&crate::output::one_line(&format!("{e:#}"), 300));
+                v.reason.push_str(&format!("; {detail}"));
+                Outcome::Failed(detail)
             }
         };
         let _ = store::set_verdict(&self.state, &v);

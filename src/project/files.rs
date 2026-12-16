@@ -46,6 +46,77 @@ impl WriteLock {
     }
 }
 
+/// Identity and exact on-disk bytes of a note before an autonomous move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NoteStamp {
+    pub id: String,
+    pub digest: String,
+}
+
+impl NoteStamp {
+    /// Use the actual rendered buffer, not a later read of the file.
+    pub fn rendered(id: &str, bytes: &[u8]) -> Self {
+        Self { id: id.into(), digest: digest(bytes) }
+    }
+
+    pub fn read(path: &Path) -> Result<(crate::note::Note, Self)> {
+        // Do not normalize invalid UTF-8 or follow a non-note replacement.
+        if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+            bail!("{} is not a regular note", path.display());
+        }
+        let bytes = std::fs::read(path)?;
+        let note = crate::note::Note::parse(std::str::from_utf8(&bytes)?);
+        let id = note.id().filter(|v| !v.is_empty()).context("note has no id")?;
+        let stamp = Self::rendered(id, &bytes);
+        Ok((note, stamp))
+    }
+
+    /// Caller must hold the same write lock as the subsequent edit/rename.
+    pub fn verify(&self, path: &Path) -> Result<crate::note::Note> {
+        let (note, found) = Self::read(path)?;
+        if &found != self {
+            bail!("{} changed; inspect it before undoing or moving it", path.display());
+        }
+        Ok(note)
+    }
+}
+
+/// Bytes observed for a target (including verified absence). Used by
+/// reviewed note edits; the caller verifies it under the mutation lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileEvidence {
+    pub rel: String,
+    pub digest: Option<String>,
+}
+
+impl FileEvidence {
+    pub fn read(project: &super::Project, rel: &str) -> Result<Self> {
+        let data = regular_note_bytes(&project.note_file(rel))?;
+        Ok(Self { rel: rel.into(), digest: data.as_ref().map(|bytes| digest(bytes)) })
+    }
+
+    pub fn verify(&self, project: &super::Project, rel: &str) -> Result<()> {
+        if self.rel != rel || Self::read(project, rel)? != *self {
+            bail!("{rel} changed since review");
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn regular_note_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(std::fs::read(path)?)),
+        Ok(_) => bail!("{} is not a regular note", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 /// Replaces `path` with `data` in one step, creating missing folders.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().context("file has no folder")?;

@@ -2,6 +2,8 @@
 
 Python 3, standard library only; run every script with `python -I`. All of it runs on generated data, with `PARAGMA_HOME` set to a temporary folder, never on a real memory.
 
+Benchmark children run without provider credentials, use isolated home and Git settings, and restrict provider routing to loopback. `--gen` is only for generated fixture data. Test with `python -I bench/perf/test_isolation.py`.
+
 | Script | What it does |
 | --- | --- |
 | `gen.py` | Makes a reproducible memory and code folders (fixed seed, same bytes every run). |

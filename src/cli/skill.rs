@@ -1,6 +1,6 @@
 //! pg skill: the instructions for agents. Without a name, Paragma's core
 //! (what pg setup writes), its skills and the project's own skills; with a
-//! name, that skill: Paragma's (coding, projects, knowledge) or one of the
+//! name, that skill: Paragma's (coding, projects, knowledge, maintenance) or one of the
 //! project's (`<project>-skills/`, by its name or path).
 
 use super::{Context, NOT_FOUND, fail};
@@ -9,7 +9,7 @@ use anyhow::Result;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// coding, projects or knowledge; or one of the project's own skills (its name or path)
+    /// coding, projects, knowledge or maintenance; or one of the project's own skills (its name or path)
     name: Option<String>,
 }
 
