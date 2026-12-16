@@ -139,14 +139,36 @@ pub fn parse(text: &str) -> Result<Vec<Vec<String>>, String> {
     Ok(out)
 }
 
+/// Match the CLI's global options without parsing a child command or its
+/// payload. Return the canonical long name and number of argv slots used.
+pub(super) fn global(arg: &str) -> Option<(&'static str, usize)> {
+    use clap::CommandFactory;
+    static CLI: std::sync::LazyLock<clap::Command> = std::sync::LazyLock::new(super::Cli::command);
+    if !arg.starts_with('-') || arg == "--" {
+        return None;
+    }
+    CLI.get_arguments().filter(|a| a.is_global_set()).find_map(|a| {
+        let name = a.get_long()?;
+        let attached = if let Some(long) = arg.strip_prefix("--") {
+            let (flag, value) = long.split_once('=').map_or((long, false), |(f, _)| (f, true));
+            if flag != name {
+                return None;
+            }
+            value
+        } else {
+            !arg[1..].strip_prefix(a.get_short()?)?.is_empty()
+        };
+        Some((name, if attached || !a.get_action().takes_values() { 1 } else { 2 }))
+    })
+}
+
 /// The global flags the batch was given, for a command that has none of its own.
 fn with_globals(mut c: Vec<String>, globals: &[String]) -> Vec<String> {
     // what follows `--` is the command's own (pg run -- tool --budget 3)
     let own = c.iter().position(|a| a == "--").unwrap_or(c.len());
-    let has = |flag: &str| c[..own].iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")));
     let mut add = Vec::new();
     for pair in globals.chunks(2) {
-        let own = has(&pair[0]) || (pair[0] == "--project" && c[..own].iter().any(|a| a.starts_with("-p")));
+        let own = c[..own].iter().any(|a| global(a).is_some_and(|(name, _)| pair[0].strip_prefix("--") == Some(name)));
         if !own {
             add.extend(pair.iter().cloned());
         }
@@ -160,18 +182,8 @@ fn with_globals(mut c: Vec<String>, globals: &[String]) -> Vec<String> {
 /// Both batch and MCP put global flags before the command. Stop at the
 /// command itself: a program run by pg may use the same flags.
 pub(super) fn command_args(mut args: &[String]) -> &[String] {
-    while let Some(a) = args.first() {
-        match a.as_str() {
-            "--project" | "-p" | "--budget" | "--order" => args = args.get(2..).unwrap_or_default(),
-            s if s.starts_with("--project=")
-                || s.starts_with("--budget=")
-                || s.starts_with("--order=")
-                || s.starts_with("-p") =>
-            {
-                args = &args[1..];
-            }
-            _ => break,
-        }
+    while let Some((_, n)) = args.first().and_then(|a| global(a)) {
+        args = args.get(n..).unwrap_or_default();
     }
     args
 }
@@ -199,13 +211,12 @@ pub fn only_looks(args: &[String]) -> bool {
 
 /// Whether the arguments are only these flags and the global ones.
 fn only(rest: &[String], allowed: &[&str]) -> bool {
-    let mut it = rest.iter();
-    while let Some(a) = it.next() {
-        if ["-p", "--project", "--budget"].contains(&a.as_str()) {
-            it.next(); // its value
-        } else if !(a.starts_with("--project=") || a.starts_with("--budget=") || allowed.contains(&a.as_str())) {
+    let mut args = command_args(rest);
+    while let Some(a) = args.first() {
+        if !allowed.contains(&a.as_str()) {
             return false;
         }
+        args = command_args(&args[1..]);
     }
     true
 }

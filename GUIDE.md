@@ -126,7 +126,7 @@ pg ls --todo
 
 ### Ordered calls
 
-On the development branch, add `--order` to each dependent command in a batch. Steps start at 1 with no gaps. All members of a step run together. The next step starts only after every member succeeds. Results stay in input order. A failed step stops its chain. A search with no matches counts as a completed lookup. Unnumbered commands retain their usual batch behavior.
+Add `--order` to each dependent command in a batch. Steps start at 1 with no gaps. All members of a step run together. The next step starts only after every member succeeds. Results stay in input order. A failed step stops its chain. A search with no matches counts as a completed lookup. Unnumbered commands retain their usual batch behavior.
 
 ```sh
 pg batch '[["write","plan/check","Verified","--order","1"],["read","plan/check","--order","2"]]'

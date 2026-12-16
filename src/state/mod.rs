@@ -331,7 +331,12 @@ impl State {
 
     /// Consume only the matching tool's pending notes. Serialize the claim
     /// and the once-per-conversation check across concurrent hook processes.
-    pub fn take_after_edit(&self, target: &str, success: bool) -> Result<Vec<String>> {
+    pub fn take_after_edit<T>(
+        &self,
+        target: &str,
+        success: bool,
+        render: impl FnOnce(&[String]) -> Result<(T, Vec<String>)>,
+    ) -> Result<T> {
         let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
         let rows: Vec<(i64, String)> = tx.prepare(
             "SELECT rowid, detail FROM events e WHERE conversation = ?1 AND action = 'after-edit' AND target = ?2 AND NOT EXISTS \
@@ -353,11 +358,14 @@ impl State {
                 }
             }
         }
-        if !ids.is_empty() {
-            self.shown(&ids.iter().map(|id| id.trim_end_matches(journal::BY_SYMBOL).to_string()).collect::<Vec<_>>())?;
+        // Selection and deduplication can hide some candidates. Claim only
+        // the rendered IDs, in the same transaction as the pending event.
+        let (output, shown) = render(&ids)?;
+        if !shown.is_empty() {
+            self.shown(&shown)?;
         }
         tx.commit()?;
-        Ok(ids)
+        Ok(output)
     }
 
     /// When the last `pg finish` of any conversation was.
