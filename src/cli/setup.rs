@@ -79,6 +79,10 @@ struct Options {
     #[arg(long, conflicts_with_all = ["list", "hooks", "no_hooks", "mcp", "no_mcp", "global", "dir"])]
     update: bool,
 
+    /// Allow explicit local maintenance facts for this project: on, off or status (default: off)
+    #[arg(long, value_parser = ["on", "off", "status"])]
+    local_facts: Option<String>,
+
     /// The autonomous mode: on, off, dry (decides and logs, changes nothing) or status
     #[arg(long, value_name = "MODE")]
     autonomy: Option<String>,
@@ -152,7 +156,14 @@ pub(super) fn show_guide(a: &Args) -> Result<bool> {
 }
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
-    let Args { agent, options: a } = a;
+    let Args { agent, options: mut a } = a;
+    if let Some(mode) = a.local_facts.take() {
+        if agent.is_some() || a != Options::default() {
+            return Err(fail(USAGE, "run pg setup --local-facts separately"));
+        }
+        println!("{}", super::doctor::configure_facts(cx.need_project()?, &mode)?);
+        return Ok(());
+    }
     if a.autonomy.is_some()
         || a.autonomy_key.is_some()
         || a.provider.is_some()

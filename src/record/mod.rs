@@ -818,7 +818,7 @@ fn what_it_says(kind: Kind, text: &str) -> String {
 }
 
 /// A text's words: lower case, accents off (kuruş = kurus).
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     use unicode_normalization::UnicodeNormalization;
     let folded: String = text
         .to_lowercase()
@@ -842,7 +842,7 @@ fn overlap(a: &[String], b: &[String]) -> f32 {
 
 /// Two texts on the same subject that seem to say different things: other
 /// numbers, or one says no where the other does not.
-fn contradicts(a: &str, b: &str) -> bool {
+pub(crate) fn contradicts(a: &str, b: &str) -> bool {
     let numbers = |s: &str| -> Vec<String> {
         let mut n: Vec<String> =
             s.split(|c: char| !c.is_ascii_digit()).filter(|w| !w.is_empty()).map(str::to_string).collect();
@@ -850,13 +850,32 @@ fn contradicts(a: &str, b: &str) -> bool {
         n.dedup();
         n
     };
+    let (na, nb) = (numbers(a), numbers(b));
+    if !na.is_empty() && !nb.is_empty() && na != nb {
+        return true;
+    }
     let negative = |s: &str| {
         const NO: &[&str] =
             &["not", "never", "no", "don't", "dont", "without", "değil", "asla", "yok", "hiçbir", "olmadan"];
-        s.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '\'').any(|w| NO.contains(&w))
+        s.split(|c: char| !c.is_alphanumeric() && c != '\'').any(|w| NO.contains(&w))
     };
-    let (na, nb) = (numbers(a), numbers(b));
-    (!na.is_empty() && !nb.is_empty() && na != nb) || negative(a) != negative(b)
+    // A pair of opposite settings is stronger evidence than just
+    // a different word. Don't infer a direction for text naming both.
+    let directions = |text: &str| {
+        let words: Vec<_> = text.split(|c: char| !c.is_alphanumeric()).collect();
+        [
+            ("enable", "disable"),
+            ("enabled", "disabled"),
+            ("allow", "deny"),
+            ("allowed", "forbidden"),
+            ("true", "false"),
+            ("açık", "kapalı"),
+            ("zorunlu", "yasak"),
+        ]
+        .map(|(yes, no)| i8::from(words.contains(&yes)) - i8::from(words.contains(&no)))
+    };
+    let (left, right) = (a.to_lowercase(), b.to_lowercase());
+    negative(&left) != negative(&right) || directions(&left).into_iter().zip(directions(&right)).any(|(x, y)| x * y < 0)
 }
 
 /// A short title: the first sentence, cut at a word near 60 characters.

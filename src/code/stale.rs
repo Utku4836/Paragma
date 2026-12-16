@@ -22,6 +22,7 @@ pub struct Staleness<'a> {
     home: &'a Home,
     project: &'a Project,
     code: Option<Option<CodeIndex>>,
+    preview: bool,
     /// Files as they were at a commit, parsed once: (commit, folder, path).
     then: HashMap<(String, String, String), Option<Vec<parse::Symbol>>>,
 }
@@ -70,7 +71,7 @@ fn short(h: u64) -> String {
 
 impl<'a> Staleness<'a> {
     pub fn new(home: &'a Home, project: &'a Project) -> Staleness<'a> {
-        Staleness { home, project, code: None, then: HashMap::new() }
+        Staleness { home, project, code: None, preview: false, then: HashMap::new() }
     }
 
     /// The note's drift as a line, or None when its code is all there.
@@ -158,9 +159,18 @@ impl<'a> Staleness<'a> {
         Ok(found)
     }
 
-    fn code(&mut self) -> Result<Option<&CodeIndex>> {
+    /// Inspect current code without following renames in the user's notes.
+    pub fn preview(home: &'a Home, project: &'a Project) -> Staleness<'a> {
+        Staleness { preview: true, ..Self::new(home, project) }
+    }
+
+    pub(crate) fn code(&mut self) -> Result<Option<&CodeIndex>> {
         if self.code.is_none() {
-            self.code = Some(super::notes::open(self.home, self.project)?);
+            self.code = Some(if self.preview {
+                CodeIndex::open_for(self.home, self.project, true)?.map(|(code, _)| code)
+            } else {
+                super::notes::open(self.home, self.project)?
+            });
         }
         Ok(self.code.as_ref().and_then(|c| c.as_ref()))
     }

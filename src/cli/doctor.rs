@@ -1,5 +1,8 @@
 //! pg doctor: the state of a project's notes, its code and their indexes.
 
+mod maintenance;
+pub(super) use maintenance::configure_facts;
+
 use super::Context;
 use crate::index::Index;
 use crate::output::count;
@@ -18,6 +21,18 @@ pub struct Args {
     /// Which commands were used on this computer, how often (the last 30 days; never sent anywhere)
     #[arg(long, conflicts_with_all = ["rebuild", "experts"])]
     usage: bool,
+
+    /// Show a local review since the last checkpoint (first time: last 30 days)
+    #[arg(long, conflicts_with_all = ["rebuild", "experts", "usage"])]
+    maintenance: bool,
+
+    /// With --maintenance: save this review's baseline, without changing notes
+    #[arg(long, requires = "maintenance")]
+    checkpoint: bool,
+
+    /// Count structured facts in an explicitly chosen agent export (.jsonl or .md); local opt-in only
+    #[arg(long, value_name = "FILE", requires = "maintenance")]
+    facts_from: Vec<std::path::PathBuf>,
 }
 
 /// The commands used on this computer in the last 30 days, the most used
@@ -192,6 +207,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         return usage(cx);
     }
     let project = cx.need_project()?;
+    if a.maintenance {
+        return maintenance::run(cx, project, a.checkpoint, &a.facts_from);
+    }
     if a.experts {
         return experts(project);
     }
@@ -328,7 +346,12 @@ fn not_notes(dir: &std::path::Path) -> (usize, Vec<String>) {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let path = e.path();
-            if path.is_dir() {
+            // Follow neither links out of memory nor loops back into it.
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
                 if !name.starts_with('.') {
                     stack.push((path, if top.is_empty() { format!("{name}/") } else { top.clone() }));
                 }
@@ -359,4 +382,17 @@ fn leftovers(dir: &std::path::Path) -> usize {
         }
     }
     n
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn non_notes_do_not_traverse_links() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let memory = dir.path().join("memory");
+    std::fs::create_dir(&memory)?;
+    std::fs::write(memory.join("local.txt"), "here")?;
+    std::fs::write(dir.path().join("outside.txt"), "not in memory")?;
+    std::os::unix::fs::symlink(dir.path(), memory.join("up"))?;
+    assert_eq!(not_notes(&memory), (1, vec!["./".to_string()]));
+    Ok(())
 }

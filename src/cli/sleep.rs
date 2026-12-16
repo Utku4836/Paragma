@@ -7,6 +7,7 @@
 //! `PARAGMA_SLEEP=off` not at all.
 
 use super::Context;
+use crate::code::stale::Staleness;
 use crate::index::Index;
 use crate::kernel::tidy::{self, NoteFacts};
 use crate::note::Kind;
@@ -50,7 +51,11 @@ pub fn run(cx: &Context, _a: Args) -> Result<()> {
 /// Looks over the whole memory now.
 pub fn look(cx: &Context, project: &Project) -> Result<Found> {
     let index = Index::open(project)?;
-    Ok(Found { at: now(), outdated: outdated(cx, project, &index)?, tidy: tidiness(project, &index)? })
+    Ok(Found {
+        at: now(),
+        outdated: outdated(project, &index, Staleness::new(&cx.home, project))?,
+        tidy: tidiness(project, &index)?,
+    })
 }
 
 /// What the last sleep found (none yet: empty).
@@ -113,12 +118,12 @@ pub fn code_named(text: &str) -> Vec<(String, String)> {
 }
 
 /// The project's skills that name code no longer there, with why.
-fn outdated_skills(cx: &Context, project: &Project) -> Result<Vec<(String, String)>> {
+fn outdated_skills(stale: &mut Staleness<'_>, project: &Project) -> Result<Vec<(String, String)>> {
     let skills = crate::project::skills::list(project);
     if skills.is_empty() {
         return Ok(Vec::new());
     }
-    let Some(code) = crate::code::notes::open(&cx.home, project)? else { return Ok(Vec::new()) };
+    let Some(code) = stale.code()? else { return Ok(Vec::new()) };
     let mut out = Vec::new();
     for s in skills {
         let text = crate::project::files::read_text(&project.dir.join(format!("{}.md", s.path))).unwrap_or_default();
@@ -143,9 +148,8 @@ fn outdated_skills(cx: &Context, project: &Project) -> Result<Vec<(String, Strin
 
 /// Every note that names its code and may be outdated, with why; and the
 /// skills naming code that is gone.
-fn outdated(cx: &Context, project: &Project, index: &Index) -> Result<Vec<(String, String)>> {
-    let mut out = outdated_skills(cx, project)?;
-    let mut stale = crate::code::stale::Staleness::new(&cx.home, project);
+pub(super) fn outdated(project: &Project, index: &Index, mut stale: Staleness<'_>) -> Result<Vec<(String, String)>> {
+    let mut out = outdated_skills(&mut stale, project)?;
     for row in index.notes()? {
         let props = index.props_at(&row.path);
         let names_code = props["code_state"].is_string()

@@ -108,6 +108,10 @@ impl CodeIndex {
     /// folder is linked to the project. Renamed symbols found on the way
     /// are returned so notes can follow them.
     pub fn open(home: &Home, project: &Project) -> Result<Option<(CodeIndex, Vec<Rename>)>> {
+        Self::open_for(home, project, false)
+    }
+
+    fn open_for(home: &Home, project: &Project, preview: bool) -> Result<Option<(CodeIndex, Vec<Rename>)>> {
         let folders: Vec<Folder> = Links::load(home)
             .folders_of(&project.name)
             .into_iter()
@@ -124,7 +128,7 @@ impl CodeIndex {
         crate::db::open_or_renew(&project.meta_dir().join("code.db"), |db| {
             let mut index = CodeIndex { db, folders: folders.clone() };
             index.ensure_schema()?;
-            let renames = index.sync()?;
+            let renames = index.sync(preview)?;
             Ok(Some((index, renames)))
         })
     }
@@ -175,7 +179,7 @@ impl CodeIndex {
     }
 
     /// Reads again the files that changed since the last look.
-    fn sync(&mut self) -> Result<Vec<Rename>> {
+    fn sync(&mut self, preview: bool) -> Result<Vec<Rename>> {
         let mut changed: Vec<Stale> = Vec::new(); // folder, path, now (None: gone)
         for f in &self.folders {
             let mut known: HashMap<String, (i64, u64)> = HashMap::new();
@@ -211,7 +215,7 @@ impl CodeIndex {
         }
         crate::output::mark("code: changed found");
         let parsed = parse_all(&self.folders, &changed);
-        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut removed: Vec<(String, String, String, i64)> = Vec::new(); // folder, path, qualified, hash
         for (folder, path, _) in &changed {
             let mut st =
@@ -253,8 +257,20 @@ impl CodeIndex {
                 added.push((folder.clone(), path.clone(), s.qualified, s.body_hash as i64));
             }
         }
-        tx.commit()?;
-        Ok(renames(&removed, &added))
+        if !preview {
+            tx.commit()?;
+            return Ok(renames(&removed, &added));
+        }
+        let found = renames(&removed, &added);
+        if !found.is_empty() {
+            // A maintenance report must not rewrite notes OR consume the
+            // renames needed by the next normal open. Only this connection
+            // sees the changes. Closing it rolls back SQLite's transaction.
+            tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
+        } else {
+            tx.commit()?;
+        }
+        Ok(found)
     }
 
     /// How a file is called in output: its path, after its folder's name

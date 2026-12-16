@@ -27,6 +27,9 @@ pub(super) const OVERVIEW: &str = "Paragma setup · pg setup guide
    pg setup autonomy   pg setup --autonomy status
    pg setup sync       pg sync
    pg setup import     pg setup --import notes.md  (sends text to the model)
+   Ask whether local maintenance may count facts in explicitly chosen
+   Claude/Codex exports for this project. Off by default, no model:
+   pg setup --local-facts on    (or off; pg skill maintenance)
    Basic setup needs no API key or sync. Keep keys out of chat.
 
 3. Check the result and start a new conversation to load the instructions.

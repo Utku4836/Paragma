@@ -71,7 +71,7 @@ Set up and keep:
   setup   Connect Paragma to your coding agents
   sync    Keep the memory on GitHub, a git host, a cloud folder or WebDAV; backups
   link    The folders a project's code is in
-  doctor  Check the project's notes, code and indexes (--experts: what the three experts said and did; --usage)
+  doctor  Check the project's notes, code and indexes (--maintenance; --experts: what the three experts said and did; --usage)
   skill   Paragma's instructions for agents, and the project's own skills
   batch   Several pg commands in one call, as JSON
   mcp     Paragma as an MCP server over stdio
@@ -153,7 +153,7 @@ enum Command {
     Doctor(doctor::Args),
     /// Connect Paragma to your coding agents (Claude Code, Codex, Antigravity, OpenCode)
     Setup(setup::Args),
-    /// Paragma's instructions for agents: the core, or a skill (coding, projects, knowledge)
+    /// Paragma's instructions for agents: the core, or a skill (coding, projects, knowledge, maintenance)
     Skill(skill::Args),
     /// Keep the memory in one place, the same on every computer (GitHub, any git host, a cloud folder, WebDAV);
     /// backups of the whole memory, and their restore

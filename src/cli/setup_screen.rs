@@ -17,7 +17,7 @@ use std::path::PathBuf;
 const SCOPES: [&str; 4] = ["Every conversation", "One conversation", "This folder", "Back"];
 
 /// The choices on the first screen: (name, what it does).
-const MODES: [(&str, &str); 3] = [
+const MODES: [(&str, &str); 4] = [
     ("Instructions", "a short section in the agent's instructions file; the agent calls pg when it needs it"),
     (
         "Hooks",
@@ -27,6 +27,7 @@ const MODES: [(&str, &str); 3] = [
         "MCP",
         "the app starts Paragma as a server: the brief at the start, pg's commands as tools; for apps without a shell or hooks",
     ),
+    ("Local facts", "allow local counts from chosen Claude/Codex exports for this project's maintenance"),
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -35,6 +36,7 @@ enum Screen {
     Agents,
     Scope,
     Conversations,
+    LocalFacts,
     Confirm,
 }
 
@@ -42,6 +44,7 @@ struct Setup<'a> {
     home: &'a crate::project::Home,
     style: &'a Style,
     cwd: PathBuf,
+    project: Option<&'a crate::project::Project>,
     /// The agents listed: the ones found, and with hooks only those that have them.
     agents: Vec<Agent>,
     /// Hooks chosen on the first screen.
@@ -77,6 +80,7 @@ pub fn run(cx: &Context, style: &Style) -> Result<bool> {
         home: &cx.home,
         style,
         cwd: cx.cwd.clone(),
+        project: cx.project.as_ref(),
         agents: Vec::new(),
         hooks: false,
         mcp: false,
@@ -143,6 +147,20 @@ impl Setup<'_> {
                     self.row(&mut out, i == self.cur, &line);
                 }
                 "↑↓ move   enter choose   q quit"
+            }
+            Screen::LocalFacts => {
+                if let Some(p) = self.project {
+                    out.push_str(&format!(
+                        "  {}\n\n",
+                        st.bold(&format!("Allow local maintenance facts in {}?", p.name))
+                    ));
+                    out.push_str("  Only transcript or memory exports you name with --facts-from.\n");
+                    out.push_str("  Counts only. No model, no automatic collection, no imported text.\n");
+                    "y allow   n turn off   esc back"
+                } else {
+                    out.push_str("  First link this folder with pg open <project>.\n");
+                    "esc back"
+                }
             }
             Screen::Agents if self.mcp => {
                 out.push_str(&format!("  {}\n\n", st.bold("Paragma as an MCP server, in an app")));
@@ -359,7 +377,7 @@ impl Setup<'_> {
             Screen::Agents => self.agents.len(),
             Screen::Scope => SCOPES.len(),
             Screen::Conversations => self.matching().len(),
-            Screen::Confirm => 0,
+            Screen::Confirm | Screen::LocalFacts => 0,
         }
     }
 
@@ -395,6 +413,9 @@ impl Setup<'_> {
             Screen::Mode => {
                 if matches!(k, Key::Esc | Key::Char('q')) {
                     self.quit = true;
+                } else if enter && self.cur == 3 {
+                    self.message = None;
+                    self.go(Screen::LocalFacts, 0);
                 } else if enter && self.cur == 2 {
                     self.mcp = true;
                     self.hooks = false;
@@ -455,6 +476,19 @@ impl Setup<'_> {
                         self.go(Screen::Confirm, 0);
                     }
                     _ => {}
+                }
+            }
+            Screen::LocalFacts => {
+                if back {
+                    self.go(Screen::Mode, 3);
+                } else if let Some(project) = self.project
+                    && let Key::Char(choice @ ('y' | 'Y' | 'n' | 'N')) = k
+                {
+                    let mode = if choice.eq_ignore_ascii_case(&'y') { "on" } else { "off" };
+                    let line = super::doctor::configure_facts(project, mode)?;
+                    self.done.push(line.clone());
+                    self.message = Some(line);
+                    self.go(Screen::Mode, 3);
                 }
             }
             Screen::Conversations => match k {
