@@ -67,8 +67,7 @@ impl App {
         if more > 0 {
             out.push(HomeRow::Line(format!("and {more} more in Plan")));
         }
-        let due: Vec<(String, String, i64)> =
-            data::due(&p, &mut self.cache).into_iter().filter(|d| d.2 <= 14).collect();
+        let due: Vec<(String, String, i64)> = self.catalog.due.iter().take_while(|d| d.2 <= 14).cloned().collect();
         if !due.is_empty() {
             out.push(HomeRow::Blank);
             out.push(HomeRow::Title("Due soon".into()));
@@ -1233,10 +1232,7 @@ impl App {
             ("Quit", "q", "quit"),
         ];
         let mut all: Vec<PItem> = Vec::new();
-        let notes = match self.project.clone() {
-            Some(p) => data::all_notes(&p, &mut self.cache),
-            None => Vec::new(),
-        };
+        let notes = &self.catalog.notes;
         let note_item = |rel: &str, title: &str| PItem {
             label: rel.to_string(),
             hint: if rel.rsplit('/').next() == Some(title) { "note".into() } else { title.to_string() },
@@ -1245,7 +1241,8 @@ impl App {
         if text.is_empty() {
             for r in self.recent.iter().take(6) {
                 let rel = r.trim_end_matches(".md");
-                if let Some((_, t)) = notes.iter().find(|(n, _)| n == rel) {
+                if let Some(note) = notes.iter().find(|note| note.rel == rel) {
+                    let t = &note.title;
                     all.push(PItem { hint: format!("recent · {t}"), ..note_item(rel, t) });
                 }
             }
@@ -1278,9 +1275,12 @@ impl App {
         all.extend(first.into_iter().map(|(_, i)| i).take(4));
         all.extend(recent_notes);
         if !text.is_empty() {
-            for (rel, title) in &notes {
-                let s = fuzzy(text, rel).max(fuzzy(text, title));
-                scored.push((s, note_item(rel, title)));
+            let query = text.to_lowercase();
+            for note in notes {
+                let score = note.terms.iter().map(|term| fuzzy_lower(&query, term)).max().unwrap_or(0);
+                if score > 0 {
+                    scored.push((score, note_item(&note.rel, &note.title)));
+                }
             }
         }
         scored.retain(|(s, _)| text.is_empty() || *s > 0);
@@ -1300,6 +1300,7 @@ impl App {
 
     /// Opens the search, with words typed already or none.
     pub fn search(&mut self, text: &str) {
+        self.search_due = None;
         self.modal = Some(Modal::Search {
             text: text.to_string(),
             results: Vec::new(),
@@ -1404,10 +1405,18 @@ impl App {
                 }
             },
             Some(Modal::Search { text, results, cur, note }) => match k.code {
-                KeyCode::Esc => self.modal = None,
+                KeyCode::Esc => {
+                    self.search_due = None;
+                    self.modal = None;
+                }
                 KeyCode::Up => *cur = cur.saturating_sub(1),
                 KeyCode::Down => *cur = (*cur + 1).min(results.len().saturating_sub(1)),
                 KeyCode::Enter => {
+                    // An impatient Enter must not open a hit from the previous query.
+                    if self.search_due.take().is_some() {
+                        self.run_search();
+                        return;
+                    }
                     if let Some(f) = results.get(*cur).cloned() {
                         self.modal = None;
                         let rel = format!("{}.md", f.path);
@@ -1604,9 +1613,11 @@ pub fn fuzzy(typed: &str, item: &str) -> i64 {
     if typed.is_empty() {
         return 1;
     }
-    let t = typed.to_lowercase();
-    let i = item.to_lowercase();
-    if let Some(at) = i.find(&t) {
+    fuzzy_lower(&typed.to_lowercase(), &item.to_lowercase())
+}
+
+fn fuzzy_lower(t: &str, i: &str) -> i64 {
+    if let Some(at) = i.find(t) {
         let start = at == 0 || !i[..at].chars().last().is_some_and(char::is_alphanumeric);
         return 1000 - at.min(900) as i64 + if start { 200 } else { 0 };
     }

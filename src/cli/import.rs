@@ -19,6 +19,7 @@ use crate::note::Kind;
 use crate::output::one_line;
 use anyhow::Result;
 use serde_json::json;
+use std::collections::HashSet;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
@@ -46,13 +47,9 @@ pub fn run(cx: &Context, from: &str, yes: bool) -> Result<()> {
         return Err(fail(USAGE, "the import needs writes allowed: pg setup --allow writes"));
     }
     let sources = sources(cx, from)?;
-    let mut lines: Vec<(String, String)> = Vec::new(); // (from, line)
-    for (name, text) in &sources {
-        for l in items(text) {
-            if !lines.iter().any(|(_, x)| *x == l) {
-                lines.push((name.clone(), l));
-            }
-        }
+    let (lines, duplicates) = candidates(&sources);
+    if duplicates > 0 {
+        println!("{duplicates} repeated line(s) left out");
     }
     if lines.is_empty() {
         println!("nothing to bring in from {}", sources.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", "));
@@ -65,6 +62,7 @@ pub fn run(cx: &Context, from: &str, yes: bool) -> Result<()> {
     );
     let index = Index::open(project)?;
     let mut plan: Vec<(String, f64, String)> = Vec::new(); // (kind, sure, line)
+    let (mut remembered, mut ignored, mut unanswered) = (0usize, 0usize, 0usize);
     for chunk in lines.chunks(BATCH) {
         let input =
             chunk.iter().enumerate().map(|(i, (_, l))| format!("[line {}] {l}", i + 1)).collect::<Vec<_>>().join("\n");
@@ -78,12 +76,16 @@ pub fn run(cx: &Context, from: &str, yes: bool) -> Result<()> {
         let answers = t
             .ask(&input, &qs)
             .map_err(|_| fail(USAGE, "the model did not answer: try again later (pg setup --autonomy status)"))?;
-        for (i, (_, l)) in chunk.iter().enumerate() {
-            let (kind, sure) = answers
-                .get(&format!("l{}", i + 1))
-                .and_then(|a| a.choice().map(|(b, s)| (b.to_string(), s)))
-                .unwrap_or(("none".into(), 0.0));
+        for (i, (source, l)) in chunk.iter().enumerate() {
+            let Some((kind, sure)) =
+                answers.get(&format!("l{}", i + 1)).and_then(|a| a.choice().map(|(b, s)| (b.to_string(), s)))
+            else {
+                eprintln!("import: no answer for a line from {source}; left out, try this source again");
+                unanswered += 1;
+                continue;
+            };
             if kind == "none" {
+                ignored += 1;
                 continue;
             }
             // already in memory
@@ -95,8 +97,17 @@ pub fn run(cx: &Context, from: &str, yes: bool) -> Result<()> {
             let known = crate::record::near(&index, k, l, 1)?.into_iter().next().is_some_and(|(_, s)| s >= 0.8);
             if !known {
                 plan.push((kind, sure, l.clone()));
+            } else {
+                remembered += 1;
             }
         }
+    }
+    println!(
+        "coverage: {} candidate(s), {remembered} already in memory, {ignored} not selected, {unanswered} unanswered",
+        plan.len()
+    );
+    if plan.is_empty() && unanswered > 0 {
+        return Err(fail(USAGE, "no import: some lines were not classified; retry the source"));
     }
     if plan.is_empty() {
         println!("nothing new for the project: what these files say is in memory already, or is not about the project");
@@ -129,6 +140,7 @@ pub fn run(cx: &Context, from: &str, yes: bool) -> Result<()> {
         println!("nothing taken yet: show this list to the user; with their yes: {again} (takes the sure ones)");
         return Ok(());
     };
+    let selected = take.len();
     let mut done = 0;
     for (kind, _, l) in take {
         let action = match kind.as_str() {
@@ -141,8 +153,29 @@ pub fn run(cx: &Context, from: &str, yes: bool) -> Result<()> {
             Err(e) => println!("  skipped \"{}\": {e}", one_line(l, 60)),
         }
     }
+    if selected < plan.len() || done < selected {
+        println!("{} not selected for import; {} could not be saved", plan.len() - selected, selected - done);
+    }
     println!("ok {done} brought in (pg undo lists them, one by one)");
     Ok(())
+}
+
+/// Preserve source order for the confirmation screen. Avoid comparing each
+/// candidate against the entire batch when importing a large notebook.
+fn candidates(sources: &[(String, String)]) -> (Vec<(&str, String)>, usize) {
+    let mut lines = Vec::new();
+    let mut duplicates = 0;
+    let mut seen = HashSet::new();
+    for (name, text) in sources {
+        for line in items(text) {
+            if seen.insert(line.clone()) {
+                lines.push((name.as_str(), line));
+            } else {
+                duplicates += 1;
+            }
+        }
+    }
+    (lines, duplicates)
 }
 
 /// The texts to bring in: (where from, text).
@@ -181,10 +214,18 @@ fn sources(cx: &Context, from: &str) -> Result<Vec<(String, String)>> {
             return Err(fail(USAGE, format!("no file {from}")));
         }
     }
-    Ok(files
-        .into_iter()
-        .filter_map(|f| Some((f.file_name()?.to_string_lossy().into_owned(), std::fs::read_to_string(&f).ok()?)))
-        .collect())
+    let mut read = Vec::new();
+    for path in files {
+        let Some(name) = path.file_name() else { continue };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => read.push((name.to_string_lossy().into_owned(), text)),
+            Err(e) => eprintln!("import: skipped {}: {e}", name.to_string_lossy()),
+        }
+    }
+    if read.is_empty() {
+        return Err(fail(USAGE, "no readable sources: give a Markdown file or a folder of .md files"));
+    }
+    Ok(read)
 }
 
 fn md_files(dir: &Path) -> Vec<PathBuf> {
@@ -203,10 +244,11 @@ fn md_files(dir: &Path) -> Vec<PathBuf> {
 /// front matter, or Paragma's own section.
 pub fn items(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut code = false;
+    let mut fence = None;
+    let mut comment = false;
     let mut front = false;
     let mut ours = false;
-    for (i, raw) in text.lines().enumerate() {
+    for (i, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let l = raw.trim();
         if i == 0 && l == "---" {
             front = true;
@@ -218,18 +260,34 @@ pub fn items(text: &str) -> Vec<String> {
             }
             continue;
         }
-        if l.starts_with("```") {
-            code = !code;
+        if let Some((marker, n)) = fence {
+            if l.len() >= n && l.trim_start_matches(marker).is_empty() {
+                fence = None;
+            }
             continue;
         }
-        if code {
+        if comment || l.contains("<!--") {
+            // Do not send hidden instructions, including multi-line comments,
+            // to the model. Ignore mixed text/comment lines conservatively.
+            let mut rest = l;
+            while let Some((_, tail)) = rest.split_once(if comment { "-->" } else { "<!--" }) {
+                comment = !comment;
+                rest = tail;
+            }
             continue;
+        }
+        if let Some(marker @ ('`' | '~')) = l.chars().next() {
+            let n = l.len() - l.trim_start_matches(marker).len();
+            if n >= 3 {
+                fence = Some((marker, n));
+                continue;
+            }
         }
         if l.starts_with('#') {
             ours = crate::skills::ours(l);
             continue;
         }
-        if ours || crate::skills::ours(l) || l.starts_with("<!--") {
+        if ours || crate::skills::ours(l) {
             continue;
         }
         let l = l.trim_start_matches(['-', '*', '+', '>']).trim();
@@ -242,4 +300,33 @@ pub fn items(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod import_coverage {
+    use super::*;
+
+    #[test]
+    fn skip_hidden_text_and_code_even_with_bom_and_nested_fence() {
+        let markdown = "\u{feff}---\ninternal: ignore this\n---\n<!-- hidden\nHidden instruction\n-->\n~~~~md\n~~~\nCode example only\n~~~~\n- Keep the visible rule";
+        assert_eq!(items(markdown), ["Keep the visible rule"]);
+    }
+
+    #[test]
+    fn stable_first_source_wins_across_documents() {
+        let sources = [
+            ("first.md".to_string(), "A short sentence.\nAnother sentence.".into()),
+            ("next.md".to_string(), "A short sentence.\nA final sentence.".into()),
+        ];
+        let (found, repeated) = candidates(&sources);
+        assert_eq!(repeated, 1);
+        assert_eq!(
+            found,
+            [
+                ("first.md", "A short sentence.".into()),
+                ("first.md", "Another sentence.".into()),
+                ("next.md", "A final sentence.".into())
+            ]
+        );
+    }
 }

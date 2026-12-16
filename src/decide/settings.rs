@@ -187,7 +187,7 @@ fn from_json(v: &Value) -> Settings {
         token_cap: v["token_cap"].as_u64().filter(|c| *c > 0),
         theme: "auto".into(),
         icons: "auto".into(),
-        notes_split: 48,
+        notes_split: 34,
         home_split: 55,
         problems: Vec::new(),
     }
@@ -334,7 +334,7 @@ impl Settings {
                 }
             },
         };
-        let notes_split = split("screen.notes_split", 48, &mut bad);
+        let notes_split = split("screen.notes_split", 34, &mut bad);
         let home_split = split("screen.home_split", 55, &mut bad);
         let s = Settings {
             mode,

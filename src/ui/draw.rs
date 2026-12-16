@@ -15,24 +15,27 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
 
+mod notebook;
+
 /// The spinner of work going on in the background.
 const SPIN: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
+    if !matches!(app.modal, Some(Modal::Message { .. })) {
+        app.message_scroll = 0;
+    }
     let area = f.area();
     app.split_areas.clear();
     app.split_edges.clear();
     theme::set_section(super::app::index(app.section));
     // the sections as tabs across the top, the keys at the bottom; what a
     // section shows between them, the whole width
-    let [tabs, main, footer] = {
-        let c = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(2), Constraint::Min(1), Constraint::Length(1)])
-            .split(area);
-        [c[0], c[1], c[2]]
-    };
+    let header = area.height.saturating_sub(1).min(2);
+    let bottom = u16::from(area.height >= 4);
+    let tabs = Rect { height: header, ..area };
+    let main = Rect { y: tabs.bottom(), height: area.height - header - bottom, ..area };
+    let footer = Rect { y: main.bottom(), height: bottom, ..area };
     draw_section_tabs(f, app, tabs);
     // work going on: a band at the top, moving while it runs
     let main = if app.jobs.is_empty() || main.height < 6 {
@@ -48,13 +51,17 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_tabs(f, app, Rect { height: 1, ..main });
         Rect { y: main.y + 1, height: main.height - 1, ..main }
     };
-    if app.open.is_some() {
-        draw_editor(f, app, main);
+    if let Some(open) = &app.open {
+        if app.section == Section::Notes && app.project.as_ref().is_some_and(|p| p.name == open.project) {
+            notebook::workspace(f, app, main);
+        } else {
+            draw_editor(f, app, main);
+        }
     } else {
         match app.section {
             Section::Home => draw_home(f, app, main),
             Section::Projects => draw_projects(f, app, main),
-            Section::Notes => draw_notes(f, app, main),
+            Section::Notes => notebook::workspace(f, app, main),
             Section::Plan => draw_plan(f, app, main),
             Section::Files => draw_files(f, app, main),
             Section::Agents => draw_agents(f, app, main),
@@ -76,6 +83,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     app.hits.extend(edges.into_iter().map(|(w, r)| (r, Hit::Split(w))));
     if app.modal.is_some() {
+        // A modal owns the whole input layer; never activate a control behind it.
+        app.hits.clear();
         draw_modal(f, app, area);
     }
 }
@@ -173,12 +182,22 @@ fn draw_section_tabs(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Sidebar && app.open.is_none() && app.modal.is_none();
     let full: usize = SECTIONS.iter().map(|(_, _, l)| l.chars().count() + 6).sum();
     let short = full > area.width as usize;
+    let named = SECTIONS.iter().map(|(_, _, label)| label.len() + 3).sum::<usize>() <= area.width as usize;
     let mut x = area.x + 1;
     let end = area.x + area.width;
     for (i, (s, _, label)) in SECTIONS.iter().enumerate() {
-        let chosen = *s == app.section && app.open.is_none();
-        let text =
-            if short { format!(" {} {} ", theme::icon(i), i + 1) } else { format!(" {}  {} ", theme::icon(i), label) };
+        let chosen = if app.open.is_some() { *s == Section::Notes } else { *s == app.section };
+        let text = if !short {
+            format!(" {}  {} ", theme::icon(i), label)
+        } else if named {
+            format!(" {label} ")
+        } else if area.width >= 54 {
+            format!(" {} {} ", theme::icon(i), i + 1)
+        } else if area.width >= 36 {
+            format!(" {} ", i + 1)
+        } else {
+            format!("{}", i + 1)
+        };
         let w = text.chars().count() as u16;
         if x + w > end {
             break;
@@ -190,6 +209,8 @@ fn draw_section_tabs(f: &mut Frame, app: &mut App, area: Rect) {
             // the one shown: a tab of colour, underlined when the tabs have the keys
             let st = theme::key().add_modifier(if focused { Modifier::UNDERLINED } else { Modifier::empty() });
             Line::from(Span::styled(text, st))
+        } else if short && (named || area.width < 54) {
+            Line::from(Span::styled(text, if hovered { theme::hovered() } else { theme::dim() }))
         } else {
             let (icon_part, rest) = text.split_at(text.char_indices().nth(2).map(|(b, _)| b).unwrap_or(0));
             Line::from(vec![
@@ -197,22 +218,22 @@ fn draw_section_tabs(f: &mut Frame, app: &mut App, area: Rect) {
                 Span::styled(rest.to_string(), if hovered { theme::hovered() } else { theme::dim() }),
             ])
         };
-        f.render_widget(Paragraph::new(line), r);
+        f.render_widget(line, r);
         app.hits.push((r, Hit::Section(i)));
-        x += w + 1;
+        x += w + u16::from(area.width >= 18);
     }
     // at the right: the sync, when the memory is kept somewhere
     if let Some(chip) = sync_chip(app) {
         let w = chip.content.chars().count() as u16 + 1;
         if x + w + 2 <= end {
             let r = Rect { x: end - w, y: area.y, width: w, height: 1 };
-            f.render_widget(Paragraph::new(chip), r);
+            f.render_widget(chip, r);
             app.hits.push((r, Hit::Button("sync".into())));
         }
     }
     if area.height > 1 {
         f.render_widget(
-            Paragraph::new(Span::styled("─".repeat(area.width as usize), Style::default().fg(theme::frame()))),
+            Span::styled("─".repeat(area.width as usize), Style::default().fg(theme::frame())),
             Rect { y: area.y + 1, height: 1, ..area },
         );
     }
@@ -223,9 +244,12 @@ fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
     let active = app.active_tab();
     let mut x = area.x;
     let end = area.x + area.width;
-    let order = app.tab_order.clone();
     let here = app.project_name().unwrap_or_default();
-    for (i, (project, rel)) in order.iter().enumerate() {
+    // Keep the focused tab and its close target on screen, even when
+    // switching with the keyboard beyond the initially visible set.
+    let capacity = (area.width as usize / 29).max(1);
+    let start = active.unwrap_or(0).saturating_add(1).saturating_sub(capacity);
+    for (i, (project, rel)) in app.tab_order.iter().enumerate().skip(start) {
         let name = app
             .titles
             .get(&(project.clone(), rel.clone()))
@@ -237,29 +261,24 @@ fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
         } else {
             app.tabs.iter().any(|t| t.project == *project && t.rel == *rel && t.ed.dirty)
         };
-        let label = format!(" {}{} ", fit(&name, 22).trim_end(), if dirty { " ●" } else { "" });
-        let w = label.chars().count() as u16;
-        if x + w + 3 > end {
-            f.render_widget(
-                Paragraph::new(Span::styled("…", theme::faint())),
-                Rect { x, y: area.y, width: 1, height: 1 },
-            );
+        let room = area.width.saturating_sub(7).min(22) as usize;
+        let label = format!(" {}{} ", ellipsis(&name, room), if dirty { " ●" } else { "" });
+        let w = Span::raw(label.as_str()).width() as u16;
+        if x.saturating_add(w + 3) > end {
+            f.render_widget(Span::styled("…", theme::faint()), Rect { x, y: area.y, width: 1, height: 1 });
             break;
         }
         let style = if active == Some(i) { theme::button_main() } else { theme::button() };
         let r = Rect { x, y: area.y, width: w, height: 1 };
-        f.render_widget(Paragraph::new(Span::styled(label, style)), r);
+        f.render_widget(Span::styled(label, style), r);
         app.hits.push((r, Hit::Tab(i)));
         let c = Rect { x: x + w, y: area.y, width: 2, height: 1 };
-        f.render_widget(Paragraph::new(Span::styled("× ", style)), c);
+        f.render_widget(Span::styled("× ", style), c);
         app.hits.push((c, Hit::TabClose(i)));
         x += w + 3;
     }
 }
 
-/// A list of rows that scrolls with its chosen one; each row clickable,
-/// the chosen one lit with › before it, the one under the mouse shaded, a
-/// scrollbar when it is longer than the room.
 /// How far a version is: a bar of `cells`, done ones lit.
 fn progress(done: usize, all: usize, cells: usize) -> [Span<'static>; 2] {
     let lit = (done * cells + all / 2).checked_div(all).unwrap_or(0).min(cells);
@@ -271,8 +290,24 @@ fn progress(done: usize, all: usize, cells: usize) -> [Span<'static>; 2] {
 const SCROLL_MARGIN: usize = 3;
 
 fn draw_list(f: &mut Frame, app: &mut App, area: Rect, section: Section, lines: Vec<Line<'static>>, empty: &str) {
+    let total = lines.len();
+    let mut lines = lines;
+    draw_window(f, app, area, section, total, empty, |_, i| std::mem::take(&mut lines[i]));
+}
+
+/// Format only the rows on screen. Keep the active row, hover, drag targets
+/// and hit rectangles in the same coordinate system on every terminal size.
+fn draw_window(
+    f: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    section: Section,
+    total: usize,
+    empty: &str,
+    mut line_at: impl FnMut(&App, usize) -> Line<'static>,
+) {
     let k = super::app::index(section);
-    if lines.is_empty() {
+    if total == 0 {
         f.render_widget(
             Paragraph::new(Span::styled(format!(" {empty}"), theme::dim())).wrap(Wrap { trim: false }),
             area,
@@ -282,7 +317,6 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, section: Section, lines: 
     if area.height == 0 || area.width == 0 {
         return;
     }
-    let total = lines.len();
     let long = total > area.height as usize;
     let width = if long { area.width.saturating_sub(1) } else { area.width };
     let height = area.height as usize;
@@ -300,13 +334,12 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, section: Section, lines: 
     app.top[k] = app.top[k].min(total.saturating_sub(height));
     let focused = app.focus == Focus::Main && app.modal.is_none() && app.open.is_none();
     let dragging = app.drag_over.is_some() && section == Section::Notes;
-    for (row, line) in lines.into_iter().enumerate().skip(app.top[k]).take(height) {
+    for row in app.top[k]..(app.top[k] + height).min(total) {
+        let line = line_at(app, row);
         let y = area.y + (row - app.top[k]) as u16;
         let r = Rect { x: area.x, y, width, height: 1 };
         let hovered = app.hover.is_some_and(|(hx, hy)| hy == y && hx >= r.x && hx < r.x + r.width);
         let target = dragging && app.drag_over == Some(row);
-        // no box behind a row: the chosen one and the one the mouse is
-        // over are lit by their letters
         let style = if target {
             Some(theme::chosen().add_modifier(Modifier::UNDERLINED))
         } else if row == cur && focused {
@@ -333,7 +366,10 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, section: Section, lines: 
             // the chosen row in one colour, so it reads at once
             line = Line::from(line.spans.into_iter().map(|sp| sp.style(st)).collect::<Vec<_>>());
         }
-        f.render_widget(Paragraph::new(line), r);
+        if section == Section::Notes && (row == cur || hovered) {
+            f.buffer_mut().set_style(r, Style::default().bg(theme::hover_bg()));
+        }
+        f.render_widget(line, r);
         app.hits.push((r, Hit::Row(row)));
     }
     if long && area.height > 1 && area.width > 1 {
@@ -696,7 +732,7 @@ fn draw_card(
         } else if hovered && app.home_list.get(row).is_some_and(HomeRow::acts) {
             line = Line::from(line.spans.into_iter().map(|sp| sp.style(theme::hovered())).collect::<Vec<_>>());
         }
-        f.render_widget(Paragraph::new(line), r);
+        f.render_widget(line, r);
         app.hits.push((r, Hit::Row(row)));
     }
 }
@@ -735,175 +771,6 @@ fn no_project(f: &mut Frame, area: Rect, title: &str) {
     let inner = b.inner(area);
     f.render_widget(b, area);
     f.render_widget(Paragraph::new(Span::styled("Choose a project first (2: Projects).", theme::dim())), inner);
-}
-
-fn draw_notes(f: &mut Frame, app: &mut App, area: Rect) {
-    if app.project.is_none() {
-        return no_project(f, area, "Notes");
-    }
-    let c = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(app.notes_split), Constraint::Percentage(100 - app.notes_split)])
-        .split(area);
-    split_edge(app, super::app::Split::Notes, area, c[1].x);
-    let t = titled("Notes", app, Section::Notes);
-    let b = block(&t, app.focus == Focus::Main);
-    let inner = b.inner(c[0]);
-    f.render_widget(b, c[0]);
-    let lines: Vec<Line<'static>> = app
-        .tree
-        .iter()
-        .map(|r| {
-            let pad = "  ".repeat(r.depth);
-            let marks = |r: &super::data::TreeRow| -> Vec<Span<'static>> {
-                let mut out = Vec::new();
-                if r.conflict {
-                    out.push(Span::styled(format!("  {} two computers", mark::WARN), theme::bad()));
-                } else if r.unsent {
-                    out.push(Span::styled(format!("  {}", mark::UNSENT), theme::warn()));
-                }
-                out
-            };
-            if r.folder {
-                let open = app.expanded.contains(&r.rel);
-                let mut spans = vec![
-                    Span::raw(pad),
-                    Span::styled(format!("{} ", if open { mark::FOLDER_OPEN } else { mark::FOLDER }), theme::accent()),
-                    Span::styled(r.title.clone(), theme::text().add_modifier(Modifier::BOLD)),
-                    Span::styled(format!("  {}", r.count), theme::faint()),
-                ];
-                spans.extend(marks(r));
-                Line::from(spans)
-            } else {
-                // the id only: the folder already says what kind it is
-                let id = r.tag.split_whitespace().next().filter(|i| *i != "-").unwrap_or("");
-                let mut spans = vec![
-                    Span::styled(format!("{pad}{} ", mark::NOTE), theme::accent()),
-                    Span::styled(r.title.clone(), theme::text()),
-                    Span::styled(if id.is_empty() { String::new() } else { format!("  {id}") }, theme::faint()),
-                ];
-                spans.extend(marks(r));
-                Line::from(spans)
-            }
-        })
-        .collect();
-    draw_list(f, app, inner, Section::Notes, lines, "No notes yet. Press n for a new note, N for a folder.");
-    // the chosen note, as it reads
-    let pb = block("Preview  (wheel scrolls it)", false);
-    let pin = pb.inner(c[1]);
-    f.render_widget(pb, c[1]);
-    let Some(row) = app.tree.get(app.cur()).cloned() else { return };
-    if row.folder {
-        // what is in it, as a list to look over
-        if app.folder_preview.as_ref().is_none_or(|(r, _)| *r != row.rel)
-            && let Some(p) = app.project.clone()
-        {
-            let notes = super::data::folder_notes(&p, &mut app.cache, &row.rel);
-            app.folder_preview = Some((row.rel.clone(), notes));
-        }
-        let notes = app.folder_preview.as_ref().map(|(_, n)| n.clone()).unwrap_or_default();
-        let mut lines = vec![
-            Line::from(vec![
-                Span::styled(row.rel.trim_end_matches('/').to_string(), theme::heading()),
-                Span::styled(format!("   {}", crate::output::count(row.count as i64, "note")), theme::faint()),
-            ]),
-            Line::from(""),
-        ];
-        let room = pin.height.saturating_sub(5) as usize;
-        let w = pin.width as usize;
-        for (title, id) in notes.iter().take(room) {
-            let id = if id == "-" { "" } else { id.as_str() };
-            let title_w = w.saturating_sub(id.chars().count() + 5);
-            lines.push(Line::from(vec![
-                Span::styled(format!("{} ", mark::NOTE), theme::accent()),
-                Span::styled(ellipsis(title, title_w), theme::text()),
-                Span::styled(format!("  {id}"), theme::faint()),
-            ]));
-        }
-        if notes.len() > room {
-            lines.push(Line::from(Span::styled(format!("  and {} more", notes.len() - room), theme::faint())));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Enter opens the folder · n a note in it · drag a note here to move it",
-            theme::faint(),
-        )));
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), pin);
-        return;
-    }
-    let Some(p) = app.project.clone() else { return };
-    let text = crate::project::files::read_text(&p.dir.join(&row.rel)).unwrap_or_default();
-    let note = crate::note::Note::parse(&text);
-    let mut lines = vec![Line::from(vec![
-        Span::styled(row.title.clone(), theme::heading()),
-        Span::styled(format!("   {}", row.tag), theme::faint()),
-    ])];
-    if row.conflict {
-        lines.push(Line::from(Span::styled(
-            "The other computer's version of a note both changed: Enter chooses what to keep.",
-            theme::bad(),
-        )));
-    }
-    if let Some(d) = note.props.text("due") {
-        let when = crate::project::items::days_left(d).map(crate::project::items::when).unwrap_or_default();
-        lines.push(Line::from(Span::styled(format!("due {d} ({when})"), theme::warn())));
-    }
-    lines.push(Line::from(""));
-    lines.extend(markdown::render(&note.body));
-    // what links here, and where it links
-    // read again when another note is shown or the notes changed
-    if app.links_for.as_ref().is_none_or(|(r, _, _)| *r != row.rel) {
-        let (from, to) = super::data::links_of(&p, &mut app.cache, &row.rel);
-        app.links_for = Some((row.rel.clone(), from, to));
-    }
-    let (from, to) = app.links_for.as_ref().map(|(_, a, b)| (a.clone(), b.clone())).unwrap_or_default();
-    if !from.is_empty() || !to.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "─".repeat(pin.width.saturating_sub(1) as usize),
-            Style::default().fg(theme::frame()),
-        )));
-        if !from.is_empty() {
-            let mut s = vec![Span::styled("Linked from  ", theme::heading())];
-            for (i, n) in from.iter().take(12).enumerate() {
-                if i > 0 {
-                    s.push(Span::styled(" · ", theme::faint()));
-                }
-                s.push(Span::styled(n.clone(), theme::link()));
-            }
-            lines.push(Line::from(s));
-        }
-        if !to.is_empty() {
-            let mut s = vec![Span::styled("Links to     ", theme::heading())];
-            for (i, n) in to.iter().take(12).enumerate() {
-                if i > 0 {
-                    s.push(Span::styled(" · ", theme::faint()));
-                }
-                s.push(Span::styled(n.clone(), theme::link()));
-            }
-            lines.push(Line::from(s));
-        }
-    }
-    if app.preview_of != row.rel {
-        app.preview_of = row.rel.clone();
-        app.preview_scroll = 0;
-    }
-    let total = lines.len();
-    app.preview_scroll = app.preview_scroll.min(total.saturating_sub(1));
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((app.preview_scroll as u16, 0)), pin);
-    app.hits.push((pin, Hit::Preview));
-    if total > pin.height as usize && c[1].height > 2 {
-        let mut state = ScrollbarState::new(total).position(app.preview_scroll);
-        f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .thumb_style(theme::accent())
-                .track_style(Style::default().fg(theme::frame())),
-            c[1],
-            &mut state,
-        );
-    }
 }
 
 fn draw_plan(f: &mut Frame, app: &mut App, area: Rect) {
@@ -983,45 +850,83 @@ fn draw_plan(f: &mut Frame, app: &mut App, area: Rect) {
     draw_list(f, app, inner, Section::Plan, lines, "");
 }
 
+/// Metadata only: opening the file remains an explicit Enter. Never run a
+/// PDF/image decoder or read the original source path while browsing.
+fn file_kind(rel: &str) -> &'static str {
+    let ext = std::path::Path::new(rel).extension().and_then(|s| s.to_str()).unwrap_or("");
+    match ext.to_ascii_lowercase().as_str() {
+        "pdf" => "PDF",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "tif" | "tiff" | "bmp" | "svg" | "heic" => "Image",
+        _ => "File",
+    }
+}
+
 fn draw_files(f: &mut Frame, app: &mut App, area: Rect) {
+    use crate::project::attach::size;
     if app.project.is_none() {
         return no_project(f, area, "Files");
     }
+    let mut list = area;
+    if area.width >= 76
+        && area.height >= 12
+        && let Some(file) = app.files.get(app.cur())
+    {
+        let width = (area.width / 3).clamp(31, 54);
+        list.width -= width;
+        let card = Rect { x: list.right(), width, ..area };
+        let frame = block(file_kind(&file.rel), false);
+        let body = frame.inner(card);
+        f.render_widget(frame, card);
+        let mut details = vec![
+            Line::from(Span::styled(file.rel.as_str(), theme::heading())),
+            Line::from(Span::styled(
+                format!("{}  ·  {}  ·  v{}", size(file.size), file.date, file.versions + 1),
+                theme::dim(),
+            )),
+            Line::from(""),
+            Line::from(Span::styled("With note", theme::faint())),
+            Line::from(Span::styled(file.note.as_str(), theme::link())),
+        ];
+        if !file.source.is_empty() {
+            details.push(Line::from(""));
+            details.push(Line::from(Span::styled("Original path", theme::faint())));
+            details.push(Line::from(Span::styled(file.source.as_str(), theme::dim())));
+        }
+        f.render_widget(Paragraph::new(details).wrap(Wrap { trim: false }), body);
+    }
     let t = titled("Files kept with notes", app, Section::Files);
     let b = block(&t, app.focus == Focus::Main);
-    let inner = b.inner(area);
-    f.render_widget(b, area);
-    let lines: Vec<Line<'static>> = app
-        .files
-        .iter()
-        .map(|r| {
+    let inner = b.inner(list);
+    f.render_widget(b, list);
+    draw_window(
+        f,
+        app,
+        inner,
+        Section::Files,
+        app.files.len(),
+        "No files kept with notes. Press a, or drop a file on the window (a workbook, a contract, a deck...).",
+        |app, i| {
+            let file = &app.files[i];
+            let w = inner.width.saturating_sub(19).clamp(8, 40) as usize;
             Line::from(vec![
-                Span::styled(format!("{} ", mark::FILES), theme::accent()),
-                Span::styled(format!("{:<40}", fit(&r.rel, 40)), theme::text()),
-                Span::styled(format!("{:>9}  ", crate::project::attach::size(r.size)), theme::dim()),
-                Span::styled(format!("{}  ", r.date), theme::faint()),
-                Span::styled(format!("with {}", r.note), theme::dim()),
+                Span::styled(format!("{:<6}", file_kind(&file.rel)), theme::accent()),
+                Span::styled(format!("{:<w$}", ellipsis(&file.rel, w)), theme::text()),
+                Span::styled(format!("{:>9}  ", size(file.size)), theme::dim()),
+                Span::styled(format!("{}  ", file.date), theme::faint()),
+                Span::styled(format!("with {}", file.note), theme::dim()),
                 Span::styled(
-                    if r.versions > 0 { format!("  v{}", r.versions + 1) } else { String::new() },
+                    if file.versions > 0 { format!("  v{}", file.versions + 1) } else { String::new() },
                     theme::accent(),
                 ),
                 Span::styled(
-                    std::path::Path::new(&r.source)
+                    std::path::Path::new(&file.source)
                         .parent()
                         .map(|d| format!("   from {}", d.display()))
                         .unwrap_or_default(),
                     theme::faint(),
                 ),
             ])
-        })
-        .collect();
-    draw_list(
-        f,
-        app,
-        inner,
-        Section::Files,
-        lines,
-        "No files kept with notes. Press a, or drop a file on the window (a workbook, a contract, a deck...).",
+        },
     );
 }
 
@@ -1371,7 +1276,14 @@ fn button(f: &mut Frame, app: &mut App, x: &mut u16, y: u16, end: u16, label: &s
         return;
     }
     let r = Rect { x: *x, y, width: w, height: 1 };
-    f.render_widget(Paragraph::new(Span::styled(text, theme::button())), r);
+    let style = if app.hover.is_some_and(|(a, b)| r.contains((a, b).into())) {
+        theme::key()
+    } else if matches!(name, "save" | "notebook-new" | "notebook-open" | "edit") {
+        theme::button_main()
+    } else {
+        theme::button()
+    };
+    f.render_widget(Span::styled(text, style), r);
     app.hits.push((r, Hit::Button(name.into())));
     *x += w + 1;
 }
@@ -1379,15 +1291,20 @@ fn button(f: &mut Frame, app: &mut App, x: &mut u16, y: u16, end: u16, label: &s
 fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(o) = app.open.as_ref() else { return };
     let title = format!(
-        "{} {}{}{}{}",
+        "{}{}{}{}   {} / {}",
         if o.reading { "Reading" } else { "Editing" },
-        o.rel.trim_end_matches(".md"),
         if o.ed.dirty { "  ● unsaved" } else { "" },
         if o.outside { format!("  {} changed outside", mark::WARN) } else { String::new() },
-        if o.resolving.is_some() { "  · merging the other computer's version" } else { "" }
+        if o.resolving.is_some() { "  · merging the other computer's version" } else { "" },
+        o.project,
+        o.rel.trim_end_matches(".md")
     );
     let reading = o.reading;
-    let b = block(&title, true);
+    let mut b = block(&title, true);
+    if !reading && area.width >= 28 {
+        let status = format!(" Ln {}  Col {} ", o.ed.cur.row + 1, o.ed.cur.col + 1);
+        b = b.title_bottom(Line::from(Span::styled(status, theme::dim())).right_aligned());
+    }
     let inner = b.inner(area);
     f.render_widget(b, area);
     // the toolbar
@@ -1402,12 +1319,12 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
         button(f, app, &mut x, y, end, "Close  Esc", "close");
     } else {
         button(f, app, &mut x, y, end, "Save ^S", "save");
+        button(f, app, &mut x, y, end, "Read ^P", "read");
         button(f, app, &mut x, y, end, "Find ^F", "find");
         button(f, app, &mut x, y, end, "Date ^D", "date");
         button(f, app, &mut x, y, end, "Table ^T", "table");
         button(f, app, &mut x, y, end, "To-do ^⏎", "todo");
         button(f, app, &mut x, y, end, "Attach ^O", "attach");
-        button(f, app, &mut x, y, end, "Read ^P", "read");
     }
     let Some(o) = app.open.as_mut() else { return };
     let finding = o.find.is_some();
@@ -1429,10 +1346,14 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
     app.hits.push((text_area, Hit::Editor));
     let Some(o) = app.open.as_mut() else { return };
     if reading {
-        let lines = markdown::render(&o.ed.text());
-        let max = lines.len().saturating_sub(1);
-        o.ed.scroll = o.ed.scroll.min(max);
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((o.ed.scroll as u16, 0)), text_area);
+        let width = text_area.width.saturating_sub(1);
+        if o.ed.page.as_ref().is_none_or(|page| page.width != width) {
+            let body = o.ed.text();
+            o.ed.page = Some(markdown::Page::new(width, &body, markdown::render(&body)));
+        }
+        if let Some(page) = &o.ed.page {
+            page.paint(f, text_area, &mut o.ed.scroll);
+        }
         return;
     }
     let width = text_area.width as usize;
@@ -1466,40 +1387,40 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
                 " ".repeat(gutter as usize - 1)
             };
             let style = if *r == cur_row { theme::accent().bg(theme::hover_bg()) } else { theme::faint() };
-            f.render_widget(
-                Paragraph::new(Span::styled(n, style)),
-                Rect { x: gutter_area.x, y, width: gutter, height: 1 },
-            );
+            f.render_widget(Span::styled(n, style), Rect { x: gutter_area.x, y, width: gutter, height: 1 });
         }
         let line = &o.ed.lines[*r];
-        let chars: Vec<char> = line.chars().collect();
-        let part: String = chars[*a..*b].iter().collect();
+        // Borrow each slice of a wrapped line. A very long logical line
+        // must not allocate a full character array per visible row.
+        let positions = |col| super::editor::byte(line, col);
+        let left = positions(*a);
+        let right = positions(*b);
         let base = markdown::edit_style(line, fence_at[*r]);
         let spans: Vec<Span> = match sel {
             Some((s, e)) if *r >= s.row && *r <= e.row => {
                 let from = if *r == s.row { s.col.max(*a).min(*b) } else { *a };
                 let to = if *r == e.row { e.col.max(*a).min(*b) } else { *b };
-                let pre: String = chars[*a..from].iter().collect();
-                let mid: String = chars[from..to].iter().collect();
-                let post: String = chars[to..*b].iter().collect();
+                let (from, to) = (positions(from), positions(to));
+                let pre = &line[left..from];
+                let mid = &line[from..to];
+                let post = &line[to..right];
                 // a selected line end shows as one cell
-                let mid = if mid.is_empty() && *r != e.row && *b == chars.len() { " ".to_string() } else { mid };
+                let mid = if mid.is_empty() && *r != e.row && right == line.len() { " " } else { mid };
                 vec![Span::styled(pre, base), Span::styled(mid, theme::selected()), Span::styled(post, base)]
             }
-            _ => vec![Span::styled(part, base)],
+            _ => vec![Span::styled(&line[left..right], base)],
         };
-        let mut line = Line::from(spans);
-        if *r == cur_row {
-            line = line.patch_style(Style::default().bg(theme::hover_bg()));
-        }
-        f.render_widget(Paragraph::new(line), Rect { x: text_area.x, y, width: text_area.width, height: 1 });
+        let line = Line::from(spans);
+        f.render_widget(line, Rect { x: text_area.x, y, width: text_area.width, height: 1 });
     }
     let (cr, cc) = o.ed.cursor_row(&rows);
-    if !finding && cr >= o.ed.scroll && cr < o.ed.scroll + height {
+    if !finding && width > 0 && cr >= o.ed.scroll && cr < o.ed.scroll + height {
+        let cc = cc.min(width - 1);
         f.set_cursor_position((text_area.x + cc as u16, text_area.y + (cr - o.ed.scroll) as u16));
         // the notes a [[link]] can go to
         if !o.links.is_empty() {
-            let w = o.links.iter().map(|l| l.chars().count()).max().unwrap_or(10).min(50) as u16 + 4;
+            let w =
+                (o.links.iter().map(|l| l.chars().count()).max().unwrap_or(10).min(50) as u16 + 4).min(text_area.width);
             let x = (text_area.x + cc as u16).min(text_area.x + text_area.width.saturating_sub(w));
             let y = text_area.y + (cr - o.ed.scroll) as u16 + 1;
             let h = (o.links.len() as u16 + 2).min(text_area.height.saturating_sub(y - text_area.y));
@@ -1525,7 +1446,10 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
             Span::styled("   Enter next · Shift+Enter before · Esc close", theme::faint()),
         ]);
         f.render_widget(Paragraph::new(line), r);
-        f.set_cursor_position((inner.x + 7 + q.chars().count() as u16, y));
+        if inner.width > 0 {
+            let w = 7 + Span::raw(q.as_str()).width();
+            f.set_cursor_position((inner.x + w.min(usize::from(inner.width - 1)) as u16, y));
+        }
     }
 }
 
@@ -1544,6 +1468,9 @@ fn keys<'a>(pairs: &[(&'a str, &'a str)]) -> Vec<Span<'a>> {
 }
 
 fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     if let (Some(from), Some(over)) = (app.drag_from, app.drag_over)
         && let (Some(a), Some(b)) = (app.tree.get(from), app.tree.get(over))
     {
@@ -1564,16 +1491,19 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
     let hint: Vec<(&str, &str)> = if app.open.as_ref().is_some_and(|o| o.reading) {
-        vec![("e", "edit"), ("↑↓", "scroll"), ("Ctrl+PgDn", "next tab"), ("Esc", "close")]
+        vec![("e", "edit"), ("↑↓", "scroll"), ("^G", "library"), ("Esc", "close"), ("Ctrl+PgDn", "next tab")]
     } else if app.open.is_some() {
         vec![
             ("^S", "save"),
+            ("^G", "library"),
+            ("^B", "focus"),
+            ("^N", "new"),
+            ("Esc", "close"),
             ("^Z", "undo"),
             ("^C ^X ^V", "copy cut paste"),
             ("Tab", "next cell"),
             ("[[", "link"),
             ("^K", "commands"),
-            ("Esc", "close"),
         ]
     } else {
         match app.section {
@@ -1586,6 +1516,7 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
             Section::Notes => vec![
                 ("Enter", "edit"),
                 ("→", "read"),
+                ("l", "links"),
                 ("n", "new note"),
                 ("N", "folder"),
                 ("r", "rename/move"),
@@ -1605,7 +1536,13 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
                 vec![("Enter", "open"), ("a", "keep a file"), ("g", "go to its note"), ("drop", "a file")]
             }
             Section::Agents => vec![("Enter", "what it did"), ("t", "tell them all"), ("F5", "refresh")],
-            Section::Activity => vec![("Enter", "in full"), ("u", "undo what pg did"), ("F5", "refresh")],
+            Section::Activity => vec![
+                ("w", "agent writes"),
+                ("r", "release draft"),
+                ("Enter", "in full"),
+                ("u", "undo what pg did"),
+                ("F5", "refresh"),
+            ],
             Section::Sync if matches!(app.sync_view, SyncView::Repos { .. }) => {
                 vec![("type", "narrow"), ("Enter", "choose"), ("Esc", "back")]
             }
@@ -1613,11 +1550,25 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
             Section::Setup => vec![("Enter", "set up / update"), ("h", "hooks on/off"), ("m", "MCP on/off")],
         }
     };
-    f.render_widget(Paragraph::new(Line::from(keys(&hint))), area);
+    // Keep entire shortcuts visible instead of cutting a key off in the
+    // middle. Leave room for the always-available help button.
+    let mut used = 1usize;
+    let room = area.width as usize - if area.width >= 34 { 10 } else { 0 };
+    let mut count = 0;
+    for (k, what) in &hint {
+        let next = used + if count == 0 { 0 } else { 5 } + Span::raw(*k).width() + 1 + Span::raw(*what).width();
+        if next > room {
+            break;
+        }
+        used = next;
+        count += 1;
+    }
+    let hint = &hint[..count];
+    f.render_widget(Line::from(keys(hint)), area);
     // at the right: what works everywhere, each a button
     let global: [(&str, &str, &str); 3] =
         [("Ctrl+K", "commands", "palette"), ("/", "search", "search"), ("?", "keys", "help")];
-    let used: u16 = keys(&hint).iter().map(|s| s.content.chars().count() as u16).sum();
+    let used = used as u16;
     let mut x = area.x + area.width;
     for (k, what, button) in global.iter().rev().filter(|(k, _, _)| !hint.iter().any(|(h, _)| h == k)) {
         let spans = vec![
@@ -1630,7 +1581,7 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
         }
         x -= w;
         let r = Rect { x, y: area.y, width: w, height: 1 };
-        f.render_widget(Paragraph::new(Line::from(spans)), r);
+        f.render_widget(Line::from(spans), r);
         app.hits.push((r, Hit::Button(button.to_string())));
     }
 }
@@ -1791,19 +1742,30 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
             // as wide as the window lets it be, the text broken between words
             let w = area.width.saturating_sub(4).min(110);
             let room = (w as usize).saturating_sub(4).max(10);
-            let mut body: Vec<Line> = lines
+            let body: Vec<Line> = lines
                 .iter()
                 .flat_map(|l| wrap_words(l, room))
                 .map(|l| Line::from(Span::styled(format!(" {l}"), theme::text())))
                 .collect();
-            body.push(Line::from(""));
-            body.push(Line::from(Span::styled(" c copies the text · any key closes", theme::faint())));
-            let r = centered(area, w, body.len() as u16 + 2);
+            let r = centered(area, w, body.len().saturating_add(4).min(u16::MAX as usize) as u16);
             f.render_widget(Clear, r);
             let b = block(&title, true);
-            let inner = b.inner(r);
+            let mut inner = b.inner(r);
             f.render_widget(b, r);
-            f.render_widget(Paragraph::new(body), inner);
+            if inner.height >= 2 {
+                inner.height -= 1;
+                let footer = Rect { y: inner.bottom(), height: 1, ..inner };
+                let hint = if body.len() > inner.height as usize {
+                    " ↑↓ scroll · c copy all · Esc close"
+                } else {
+                    " c copy · Esc close"
+                };
+                f.render_widget(Line::from(Span::styled(hint, theme::faint())), footer);
+            }
+            app.message_scroll = app.message_scroll.min(body.len().saturating_sub(inner.height as usize));
+            for (i, line) in body.iter().skip(app.message_scroll).take(inner.height as usize).enumerate() {
+                f.render_widget(line, Rect { y: inner.y + i as u16, height: 1, ..inner });
+            }
         }
         Modal::Help => {
             let rows: Vec<(&str, &str)> = vec![
@@ -1816,6 +1778,9 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
                 ("drag, drop", "a note onto a folder moves it; a file dropped on the window is kept with a note"),
                 ("", ""),
                 ("Notes open", ""),
+                ("Ctrl+G, Ctrl+B", "browse without closing; hide / show library on wide screens"),
+                ("Ctrl+N, l", "create a note; in Notes, follow a link or backlink"),
+                ("Activity: w, r", "review agent writes; copy a release draft from completed steps"),
                 ("Ctrl+PgDn / PgUp", "the next / last tab;  Ctrl+W closes one;  a section shown keeps them open"),
                 ("Ctrl+S", "save (when an agent changed the note meanwhile: merge, reload or keep yours)"),
                 ("Ctrl+Z / Ctrl+Y", "undo / redo"),
@@ -1977,13 +1942,24 @@ fn folders(f: &mut Frame, app: &mut App, area: Rect, p: &super::folders::Picker)
     );
 }
 
-/// A text cut to a width, with "…".
-/// A text cut to `w` characters, an ellipsis at its end when it was cut.
+/// Fit the label into terminal cells, without splitting a grapheme.
 fn ellipsis(s: &str, w: usize) -> String {
-    if s.chars().count() <= w {
+    if w == 0 {
+        return String::new();
+    }
+    let span = Span::raw(s);
+    if span.width() <= w {
         return s.to_string();
     }
-    let mut out: String = s.chars().take(w.saturating_sub(1)).collect();
+    let mut out = String::new();
+    let mut cells = 0;
+    for g in span.styled_graphemes(Style::default()) {
+        cells += Span::raw(g.symbol).width();
+        if cells >= w {
+            break;
+        }
+        out.push_str(g.symbol);
+    }
     out.push('…');
     out
 }

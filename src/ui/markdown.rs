@@ -59,7 +59,9 @@ pub fn inline(text: &str) -> Vec<Span<'static>> {
             && let Some(e) = find(i + 2, &[']', ']'])
         {
             flush(&mut buf, &mut out);
-            out.push(Span::styled(chars[i + 2..e].iter().collect::<String>(), theme::link()));
+            let link = chars[i + 2..e].iter().collect::<String>();
+            let label = link.split_once('|').map(|(_, title)| title).filter(|t| !t.is_empty()).unwrap_or(&link);
+            out.push(Span::styled(label.to_string(), theme::link()));
             i = e + 2;
             continue;
         }
@@ -194,3 +196,83 @@ pub fn edit_style(line: &str, fenced: bool) -> Style {
 #[rustfmt::skip]
 #[path = "../../unit/src/ui/markdown.rs"]
 mod tests;
+
+/// Wrap once per note/width, then paint only the visible rows. Counting
+/// logical lines instead makes the end of long, wrapped notes unreachable.
+#[derive(Clone, Debug)]
+pub struct Page {
+    pub width: u16,
+    pub words: usize,
+    rows: Vec<Line<'static>>,
+}
+
+impl Page {
+    pub fn new(width: u16, body: &str, lines: Vec<Line<'static>>) -> Self {
+        let mut rows = Vec::with_capacity(lines.len());
+        let max = width.max(1) as usize;
+        for line in lines {
+            if line.width() <= max {
+                rows.push(line);
+                continue;
+            }
+            let text: Vec<_> = line.styled_graphemes(Style::default()).collect();
+            let mut start = 0;
+            while start < text.len() {
+                let mut end = start;
+                let mut cells = 0;
+                let mut split = None;
+                while let Some(g) = text.get(end) {
+                    let w = Span::raw(g.symbol).width();
+                    if cells + w > max && end > start {
+                        // Prefer a word boundary. Very long paths and code
+                        // still wrap, but never in the middle of a grapheme.
+                        end = split.unwrap_or(end);
+                        break;
+                    }
+                    cells += w;
+                    end += 1;
+                    if g.symbol == " " && end > start + 1 {
+                        split = Some(end);
+                    }
+                }
+                let mut spans: Vec<Span<'static>> = Vec::new();
+                for g in &text[start..end] {
+                    if let Some(s) = spans.last_mut().filter(|s| s.style == g.style) {
+                        s.content.to_mut().push_str(g.symbol);
+                    } else {
+                        spans.push(Span::styled(g.symbol.to_owned(), g.style));
+                    }
+                }
+                rows.push(Line::from(spans));
+                start = end;
+            }
+        }
+        Self { width, words: body.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count(), rows }
+    }
+
+    pub fn paint(&self, f: &mut ratatui::Frame, area: ratatui::layout::Rect, scroll: &mut usize) {
+        use ratatui::layout::Rect;
+        use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+        let height = area.height as usize;
+        if height == 0 || area.width == 0 {
+            return;
+        }
+        let last = self.rows.len().saturating_sub(height);
+        *scroll = (*scroll).min(last);
+        for (i, line) in self.rows.iter().skip(*scroll).take(height).enumerate() {
+            f.render_widget(line, Rect { y: area.y + i as u16, height: 1, ..area });
+        }
+        if last > 0 {
+            let mut state = ScrollbarState::new(last + 1).position(*scroll);
+            f.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .thumb_style(theme::accent())
+                    .track_style(theme::faint()),
+                area,
+                &mut state,
+            );
+        }
+    }
+}
