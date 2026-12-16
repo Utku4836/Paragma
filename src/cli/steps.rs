@@ -21,6 +21,9 @@ pub struct Args {
     /// The done and deferred steps too
     #[arg(long)]
     all: bool,
+    /// Show steps for this Git branch or NAME, plus untagged steps. Tag a step with [branch:NAME].
+    #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "@", conflicts_with_all = ["take", "drop", "defer", "resume", "reopen", "done", "edit"])]
+    branch: Option<String>,
     /// Leave steps for later on purpose, by number (4,7): out of the brief's open steps until --resume
     #[arg(long, value_delimiter = ',', value_name = "NUMBERS")]
     defer: Vec<String>,
@@ -55,6 +58,13 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     if !a.text.is_empty() && a.edit.is_none() {
         return Err(fail(USAGE, "a text is for --edit: pg steps --edit <number> \"new text\""));
     }
+    let branch = match a.branch.as_deref() {
+        Some("@") => Some(
+            crate::code::git::branch(&cx.cwd)
+                .ok_or_else(|| fail(USAGE, "no current Git branch here: pg steps --branch <name>"))?,
+        ),
+        other => other.map(str::to_string),
+    };
     let state = crate::state::State::open(project)?;
     if let Some(number) = a.take {
         take(project, &state, number, a.force, &cx.cwd.to_string_lossy())?;
@@ -148,17 +158,24 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         }
         return Ok(());
     }
-    let open = steps.iter().filter(|s| s.open()).count();
-    let deferred = steps.iter().filter(|s| s.deferred).count();
+    // Filter after numbering: a branch view never renumbers another step.
+    let visible: Vec<_> = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.dropped && branch.as_ref().is_none_or(|b| on_branch(&s.text, Some(b))))
+        .collect();
+    let open = visible.iter().filter(|(_, s)| s.open()).count();
+    let deferred = visible.iter().filter(|(_, s)| s.deferred).count();
     let facts = super::perceive::facts(project, &state, false)?;
     let claims = crate::kernel::conversations::claims(&facts);
     println!(
-        "steps of {}: {open} open, {} done{}",
+        "steps of {}{}: {open} open, {} done{}",
         project.name,
-        steps.iter().filter(|s| s.done).count(),
+        branch.map(|b| format!(" on {b}")).unwrap_or_default(),
+        visible.iter().filter(|(_, s)| s.done).count(),
         if deferred > 0 { format!(", {deferred} deferred") } else { String::new() }
     );
-    for (i, s) in steps.iter().enumerate().filter(|(_, s)| !s.dropped && (a.all || s.open())) {
+    for (i, s) in visible.into_iter().filter(|(_, s)| a.all || s.open()) {
         let mark = if s.done {
             "x"
         } else if s.deferred {
@@ -183,6 +200,16 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         println!("{line}");
     }
     Ok(())
+}
+
+/// Plain Markdown tags work across machines, without changing the plan
+/// format or requiring a database migration. Untagged steps are shared.
+pub(super) fn on_branch(text: &str, branch: Option<&str>) -> bool {
+    let mut tags = text
+        .split_whitespace()
+        .filter_map(|token| token.strip_prefix("[branch:")?.strip_suffix(']').filter(|name| !name.is_empty()))
+        .peekable();
+    tags.peek().is_none() || tags.any(|name| Some(name) == branch)
 }
 
 /// Takes a step for this conversation, unless another one working now has

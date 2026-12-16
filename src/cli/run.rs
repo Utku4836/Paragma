@@ -23,6 +23,7 @@ use crate::project::files;
 use crate::record;
 use crate::state::State;
 use crate::state::journal::Did;
+use crate::state::links::Links;
 use crate::testrun::{self, Run, parse};
 use anyhow::{Context as _, Result};
 use std::io::{BufRead, BufReader, Write};
@@ -40,6 +41,12 @@ pub struct Args {
     /// what pg says as lines
     #[arg(long)]
     json: bool,
+
+    /// Require a fresh JUnit XML or SARIF 2.1 report written by the command
+    /// below this folder. Use a Git-ignored path for checked handoffs.
+    /// Fail the check on missing, invalid or failing reports.
+    #[arg(long, value_name = "PATH")]
+    report: Option<std::path::PathBuf>,
 
     /// The command, after --: pg run -- go test ./...
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, value_name = "COMMAND")]
@@ -112,22 +119,64 @@ fn stamp() -> String {
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
     let command = join(&a.command);
-    let started = Instant::now();
+    let pending = a.report.as_ref().map(|path| testrun::report::Pending::new(&cx.cwd, path)).transpose()?;
     let secrets = cx.project.as_ref().map(crate::project::env::load).unwrap_or_default();
     let line = crate::project::env::substitute(&command, &secrets);
     crate::output::mark("run: secrets");
-    let (exit, output, timed_out) = execute(&line, &cx.cwd, &secrets, a.timeout)?;
+    let before = checkout_state(cx);
+    let started = Instant::now();
+    let (mut exit, output, timed_out) = execute(&line, &cx.cwd, &secrets, a.timeout)?;
+    let seconds = started.elapsed().as_secs_f64();
+    // A successful command says nothing about source first observed after
+    // it ran. Neither absent nor changed snapshots qualify for a handoff.
+    let after = checkout_state(cx);
+    let tested = before.filter(|s| after.as_ref() == Some(s));
     let output = crate::project::env::hide(&output, &secrets);
     // as shown and kept in the history of runs: without any value typed in it
     let command = crate::project::env::hide(&command, &secrets);
-    let parsed = parse::parse(&output);
+    let mut parsed = parse::parse(&output);
+    let mut report_note = None;
+    if let Some(report) = pending {
+        match report.read(&cx.cwd, &secrets) {
+            Ok(mut result) if result.counts.is_some() => {
+                if exit == 0 && !result.failed.is_empty() {
+                    exit = 1;
+                    report_note = Some("JUnit reported test failures although the command exited 0".to_string());
+                }
+                if exit != 0 && result.errors.is_empty() {
+                    result.errors = parsed.errors;
+                }
+                parsed = result;
+            }
+            Ok(result) => {
+                report_note = Some(if result.errors.is_empty() {
+                    "SARIF: no active errors".to_string()
+                } else {
+                    if exit == 0 {
+                        exit = 1;
+                    }
+                    parsed.errors = result.errors;
+                    "SARIF: active errors".to_string()
+                });
+            }
+            Err(e) => {
+                if exit == 0 {
+                    exit = 1;
+                }
+                // Do not infer fixed tests from partial stdout when the
+                // requested source of test evidence could not be read.
+                parsed = parse::Parsed::default();
+                report_note = Some(format!("report check failed: {e}"));
+            }
+        }
+    }
     // the numbers the test tool said itself; else the lines pg read
     let counts = parsed.counts;
     crate::output::mark("run: command done");
     // the command may have made or removed files
     crate::code::files::forget();
     if let Some(p) = &cx.project {
-        crate::code::git::changed_ahead(crate::state::links::Links::load(&cx.home).folders_of(&p.name));
+        crate::code::git::changed_ahead(Links::load(&cx.home).folders_of(&p.name));
     }
     let code = match &cx.project {
         Some(p) => notes::open(&cx.home, p)?,
@@ -137,13 +186,19 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         at: now(),
         command: command.clone(),
         exit,
-        seconds: started.elapsed().as_secs_f64(),
+        seconds,
         failing: parsed.failed.clone(),
         passed: counts.as_ref().map(|c| c.passed).unwrap_or(parsed.passed),
         errors: parsed.errors.clone(),
         changed: code.as_ref().map(changed_files).unwrap_or_default(),
         symbols: code.as_ref().map(changed_symbols).unwrap_or_default(),
-        code: code.as_ref().map(code_state).unwrap_or_default(),
+        // A shell pipeline may have swallowed the test runner's exit
+        // status without naming the failed tests. It is not proof of a pass.
+        code: if exit == 0 && counts.as_ref().is_some_and(|c| c.failed > 0) {
+            String::new()
+        } else {
+            tested.map(|s| s.code).unwrap_or_default()
+        },
     };
     crate::output::mark("run: code index and changes");
 
@@ -158,7 +213,15 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         b.add(&format!("fail {command} (exit {exit}, {:.1} s){tests}", run.seconds));
     }
 
+    if let Some(note) = report_note {
+        b.add(&note);
+    }
     let Some(project) = &cx.project else {
+        if a.report.is_some() {
+            for line in run.errors.iter().take(EXPLAINED) {
+                b.add(line);
+            }
+        }
         tail(&mut b, &output, if exit == 0 { 3 } else { 40 }, &mut log);
         b.add("(no project here: pg open keeps the history of runs and finds known fixes)");
         if a.json {
@@ -167,9 +230,18 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         }
         finish(&b, exit);
     };
+    if exit == 0 && run.passed > 0 && run.code.is_empty() && counts.as_ref().is_none_or(|c| c.failed == 0) {
+        b.add("checkout changed during the command or could not be verified; rerun the tests before pg finish --check");
+    }
     let state = State::open(project)?;
     let history = state.runs(Some(&command), HISTORY)?;
     let verdict = testrun::judge(&run, &history);
+    if let Some((median, n)) = testrun::slower_than_usual(&run, &history) {
+        b.add(&format!(
+            "slower than usual: {:.1} s vs median {median:.1} s across {n} passing runs with the same test count",
+            run.seconds
+        ));
+    }
     let list = |v: &[String]| v.join(", ");
     if !verdict.new.is_empty() {
         b.add(&format!("new: {}", list(&verdict.new)));
@@ -564,31 +636,99 @@ pub(super) fn changed_files(code: &CodeIndex) -> Vec<String> {
     code.folders.iter().flat_map(|f| git::changed(&f.dir).into_iter().map(|(p, _)| code.display(&f.key, &p))).collect()
 }
 
-/// The code as it is now, as one hash: each folder's commit and the text
-/// of each file changed on it. "" when a folder is not in git (nothing
-/// tells two runs' code apart).
+/// Hooks observe only the result after a shell command. Keep
+/// their snapshots useful for history without treating them as a check.
 pub(super) fn code_state(code: &CodeIndex) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for f in &code.folders {
-        let Some(head) = git::head(&f.dir) else { return String::new() };
-        parts.push(format!("{}@{head}", f.key));
-        let mut changed: Vec<String> = git::changed(&f.dir).into_iter().map(|(p, _)| p).collect();
-        changed.sort();
-        for p in changed {
-            let text = std::fs::read(f.dir.join(&p)).unwrap_or_default();
-            parts.push(format!("{p}={:x}", crate::code::parse::hash(&String::from_utf8_lossy(&text))));
+    fingerprint(code.folders.iter().map(|f| f.key.clone()).collect(), None).map(|s| s.code).unwrap_or_default()
+}
+
+/// Checked handoffs use only samples taken on both sides of a command.
+/// Don't reuse a post-tool hook's hash or one from an older version.
+pub(super) const CHECKED: &str = "checkout-v3:";
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Checkout {
+    pub code: String,
+    pub branch: Option<String>,
+}
+
+pub(super) fn checkout_state(cx: &Context) -> Option<Checkout> {
+    use std::path::Path;
+    let project = cx.project.as_ref()?;
+    let folders = Links::load(&cx.home).folders_of(&project.name);
+    let cwd = cx.cwd.canonicalize().ok()?;
+    let root = git::worktree_root(&cwd)?;
+    if !cwd.starts_with(&root) {
+        return None;
+    }
+    // -p selects the plan, not where tests run. Do not certify tests
+    // started in an unrelated or nested checkout just because the plan's
+    // linked folders themselves happened to be clean.
+    let link = folders.iter().find(|key| Path::new(key).canonicalize().ok().as_ref() == Some(&root))?.clone();
+    let mut state = fingerprint(folders, Some((&link, &root)))?;
+    state.code.insert_str(0, CHECKED);
+    Some(state)
+}
+
+/// Sample checkout identities and exact bytes of Git-visible edits.
+/// Missing repos, unresolved conflicts, and unsupported or unreadable
+/// changed paths mean there is no usable evidence.
+fn fingerprint(mut folders: Vec<String>, current: Option<(&str, &std::path::Path)>) -> Option<Checkout> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::io::Read;
+    use std::path::Path;
+    if folders.is_empty() {
+        return None;
+    }
+    folders.sort_unstable();
+    let mut hash = DefaultHasher::new();
+    current.hash(&mut hash);
+    let mut branch = None;
+    let mut block = [0u8; 16 * 1024];
+    for key in folders {
+        let dir = Path::new(&key);
+        let status = git::checkout_status(dir)?;
+        (key.as_str(), status.identity).hash(&mut hash);
+        if current.is_some_and(|(linked, _)| linked == key) {
+            branch = status.branch;
+        }
+        for p in status.paths {
+            let relative = Path::new(&p);
+            if !relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                return None;
+            }
+            p.hash(&mut hash);
+            let path = dir.join(relative);
+            let meta = match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    "deleted".hash(&mut hash);
+                    continue;
+                }
+                Ok(m) if m.is_file() => m,
+                _ => return None,
+            };
+            let modified = meta.modified().ok()?;
+            meta.len().hash(&mut hash);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode().hash(&mut hash);
+            }
+            let mut file = std::fs::File::open(path).ok()?;
+            loop {
+                let n = file.read(&mut block).ok()?;
+                if n == 0 {
+                    break;
+                }
+                hash.write(&block[..n]);
+            }
+            let end = file.metadata().ok()?;
+            if end.len() != meta.len() || end.modified().ok()? != modified {
+                return None;
+            }
         }
     }
-    if parts.is_empty() {
-        return String::new();
-    }
-    format!(
-        "{:x}",
-        crate::code::parse::hash(&parts.join(
-            "
-"
-        ))
-    )
+    Some(Checkout { code: format!("{:x}", hash.finish()), branch })
 }
 
 /// The functions changed (by git) now, each with the hash of its body:

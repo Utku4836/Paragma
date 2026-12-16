@@ -35,6 +35,11 @@ pub struct Args {
     #[arg(long, value_delimiter = ',', value_name = "STEPS")]
     done: Vec<String>,
 
+    /// Before closing steps, require a passing test run on this checkout in
+    /// this conversation; reject stale results and steps tagged for other branches.
+    #[arg(long, requires = "done")]
+    check: bool,
+
     /// A step left for later (repeat for more)
     #[arg(long = "left", value_name = "STEP", allow_hyphen_values = true)]
     left: Vec<String>,
@@ -84,6 +89,20 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
         None => Vec::new(),
     };
     let last_run = state.my_last_run()?;
+    let tested = if a.check {
+        let run = last_run.as_ref().ok_or_else(|| {
+            fail(USAGE, "no test result in this conversation since the last handoff: pg run -- <tests>")
+        })?;
+        if run.exit != 0 || run.passed == 0 || !run.failing.is_empty() {
+            return Err(fail(USAGE, "the last run did not show passing tests: pg run -- <tests>"));
+        }
+        if !run.code.starts_with(super::run::CHECKED) {
+            return Err(unverified_code());
+        }
+        Some(run.code.as_str())
+    } else {
+        None
+    };
     // a change that left callers as they were: in the handoff too
     let ripples = code.as_ref().map(|c| super::ripple::warnings(project, c, None, true)).unwrap_or_default();
     let work = super::open::work_folder(cx, &project.name);
@@ -180,6 +199,22 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
             .filter(|(i, s)| s.done && !done_before.get(*i).copied().unwrap_or(false))
             .map(|(i, s)| format!("{}. {}", i + 1, one_line(&s.text, 70)))
             .collect();
+        // update_note writes only on success; invalid or mixed-branch
+        // selections must not close a subset of the requested steps.
+        if let Some(tested) = tested {
+            let checked = super::run::checkout_state(cx).filter(|s| s.code == tested).ok_or_else(unverified_code)?;
+            if closed == 0 || !missed.is_empty() {
+                return Err(fail(USAGE, "could not identify every open step: see pg steps --all"));
+            }
+            for (i, step) in steps.iter().enumerate() {
+                if step.done
+                    && done_before.get(i) == Some(&false)
+                    && !super::steps::on_branch(&step.text, checked.branch.as_deref())
+                {
+                    return Err(fail(USAGE, format!("step {} is tagged for a different branch", i + 1)));
+                }
+            }
+        }
         Ok((closed, left, open, missed, named, worked))
     })?;
     crate::decide::observe_plan(project, &steps_before);
@@ -283,6 +318,10 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
     super::sleep::start(cx, project);
     Ok(())
+}
+
+fn unverified_code() -> anyhow::Error {
+    fail(USAGE, "code changed or no verified Git snapshot is available: rerun pg run -- <tests> in the linked checkout")
 }
 
 fn list(code: &CodeIndex, changes: &[work::Change]) -> String {

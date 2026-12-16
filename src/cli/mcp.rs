@@ -349,11 +349,13 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
         }
         "pg_run" => {
             v.push("run".into());
+            flag(&mut v, "--report", s(a, "report"));
             v.push("--".into());
             v.push(s(a, "command")?);
         }
         "pg_steps" => {
             v.push("steps".into());
+            flag(&mut v, "--branch", s(a, "branch"));
             flag(&mut v, "--take", s(a, "take"));
             for (key, f) in [("drop", "--drop"), ("defer", "--defer"), ("resume", "--resume"), ("reopen", "--reopen")] {
                 flag(&mut v, f, numbers(key));
@@ -370,6 +372,9 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
             v.push("finish".into());
             v.push(s(a, "summary")?);
             flag(&mut v, "--done", numbers("done"));
+            if a["check"].as_bool() == Some(true) {
+                v.push("--check".into());
+            }
             for l in list(a, "left") {
                 flag(&mut v, "--left", Some(l));
             }
@@ -547,7 +552,7 @@ fn tools() -> Value {
             "pg_run",
             "Run command",
             "Run tests or builds. Use $NAME for stored keys. Returns failures and known fixes.",
-            json!({"command":text}),
+            json!({"command":text,"report":{"type":"string","description":"Fresh JUnit XML or SARIF 2.1 file produced by this command (relative path)."}}),
             &["command"]
         ),
         tool(
@@ -555,14 +560,14 @@ fn tools() -> Value {
             "Project steps",
             "List, take or update numbered steps. Edit with text. All includes done and deferred.",
             json!({"take":{"type":"integer"},"drop":steps,"defer":steps,"resume":steps,"reopen":steps,
-                "edit":{"type":"integer"},"text":text,"all":flag}),
+                "edit":{"type":"integer"},"text":text,"all":flag,"branch":{"type":"string","description":"List only: Git branch name, or @ for current."}}),
             &[]
         ),
         tool(
             "pg_finish",
             "Finish work",
             "Record what was done and what is next. Give completed step numbers and any work left.",
-            json!({"summary":text,"done":steps,"left":texts}),
+            json!({"summary":text,"done":steps,"left":texts,"check":{"type":"boolean","description":"Require passing tests on unchanged code and matching [branch:NAME] tags before closing."}}),
             &["summary"]
         ),
         tool(
@@ -600,3 +605,21 @@ fn tools() -> Value {
 #[rustfmt::skip]
 #[path = "../../unit/src/cli/mcp.rs"]
 mod tests;
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn check_options_stay_outside_the_shell_command() {
+        assert_eq!(
+            command("pg_run", &json!({"report":"test results.xml", "command":"run tests"})).unwrap(),
+            ["run", "--report", "test results.xml", "--", "run tests"]
+        );
+        assert_eq!(command("pg_steps", &json!({"branch":"@"})).unwrap(), ["steps", "--branch", "@"]);
+        assert_eq!(
+            command("pg_finish", &json!({"summary":"ok", "done":[1, 2], "check":true})).unwrap(),
+            ["finish", "ok", "--done", "1,2", "--check"]
+        );
+    }
+}

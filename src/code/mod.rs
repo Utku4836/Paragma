@@ -539,15 +539,55 @@ fn parse_all(folders: &[Folder], changed: &[Stale]) -> Vec<Vec<(parse::Symbol, V
 /// Symbols gone from one place whose body showed up under another name or
 /// in another file.
 fn renames(removed: &[(String, String, String, i64)], added: &[(String, String, String, i64)]) -> Vec<Rename> {
+    // The index refreshes whole files. A namesake that was already
+    // there, a symbol in another checkout, or a many-to-one match must
+    // never silently retarget a user's note.
+    use std::collections::HashSet;
+    if removed.is_empty() || added.is_empty() {
+        return Vec::new();
+    }
+    let old: HashSet<_> = removed.iter().map(|(f, p, q, _)| (f, p, q)).collect();
+    let new: HashSet<_> = added.iter().map(|(f, p, q, _)| (f, p, q)).collect();
+    let mut destinations = HashMap::new();
+    for (f, p, q, h) in added {
+        if !old.contains(&(f, p, q)) {
+            destinations.entry((f, h)).and_modify(|v| *v = None).or_insert(Some((p, q)));
+        }
+    }
+    let mut origins = HashMap::new();
+    for (f, p, q, h) in removed {
+        if !new.contains(&(f, p, q)) {
+            *origins.entry((f, h)).or_insert(0usize) += 1;
+        }
+    }
     let mut out = Vec::new();
     for (f, p, q, h) in removed {
-        if added.iter().any(|(f2, p2, q2, _)| f2 == f && p2 == p && q2 == q) {
-            continue; // still there
-        }
-        let same: Vec<_> = added.iter().filter(|(_, _, _, h2)| h2 == h).collect();
-        if let [(_, p2, q2, _)] = same.as_slice() {
+        if !new.contains(&(f, p, q))
+            && origins.get(&(f, h)) == Some(&1)
+            && let Some(&Some((p2, q2))) = destinations.get(&(f, h))
+        {
             out.push(Rename { old_path: p.clone(), old: q.clone(), new_path: p2.clone(), new: q2.clone() });
         }
     }
     out
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn note_follows_only_an_unambiguous_new_definition_in_the_same_checkout() {
+        let symbol = |folder: &str, path: &str, name: &str| (folder.to_owned(), path.to_owned(), name.to_owned(), 42);
+        let old = symbol("a", "gone.rs", "pay");
+        let other = symbol("b", "other.rs", "refund");
+        let existing = symbol("a", "here.rs", "refund");
+        let new = symbol("a", "moved.rs", "pay");
+        assert!(renames(std::slice::from_ref(&old), &[other]).is_empty());
+        assert!(renames(&[old.clone(), existing.clone()], std::slice::from_ref(&existing)).is_empty());
+        assert!(renames(&[old.clone(), existing.clone()], std::slice::from_ref(&new)).is_empty());
+        let found = renames(&[old, existing.clone()], &[existing, new]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].new_path, "moved.rs");
+    }
 }
