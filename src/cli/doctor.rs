@@ -114,9 +114,11 @@ fn unread(project: &crate::project::Project) -> Result<()> {
     Ok(())
 }
 
+mod evidence;
+
 /// What each expert said, how often the conversations acted on it and how
 /// that weighs it now (kernel/adapt.rs), and what pg did by itself.
-fn experts(project: &crate::project::Project) -> Result<()> {
+fn experts(cx: &Context, project: &crate::project::Project) -> Result<()> {
     let state = crate::state::State::open(project)?;
     let facts = super::perceive::facts(project, &state, false)?;
     let usage = crate::kernel::adapt::usage(&facts, &facts.said_log);
@@ -157,7 +159,7 @@ fn experts(project: &crate::project::Project) -> Result<()> {
         for (kind, n) in kinds {
             let learned = match usage.get(kind) {
                 Some(&(s, acted)) if s >= crate::kernel::adapt::LEARN_AFTER => {
-                    let rate = (acted as f64 + 1.0) / (s as f64 + 2.0);
+                    let rate = crate::kernel::adapt::beta(acted, s);
                     format!("acted on {acted} of {s}; weighs ×{:.2} now", 0.5 + rate)
                 }
                 Some(&(s, acted)) => {
@@ -170,7 +172,8 @@ fn experts(project: &crate::project::Project) -> Result<()> {
     }
     let auto = super::undo::undoable(&state)?;
     let all_auto = state.journal_of("auto", crate::output::now() - 30 * 86_400)?;
-    let undone = all_auto.len() - auto.len();
+    // The two reads can straddle the 30-day boundary.
+    let undone = all_auto.len().saturating_sub(auto.len());
     let count_of = |what: &str| {
         all_auto
             .iter()
@@ -199,6 +202,9 @@ fn experts(project: &crate::project::Project) -> Result<()> {
     if !off.is_empty() {
         println!("turned off: {}", off.join(", "));
     }
+    if std::env::var_os("PG_EXPLAIN").is_some() {
+        evidence::report(cx, project, &state, facts.now, &usage)?;
+    }
     Ok(())
 }
 
@@ -211,7 +217,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         return maintenance::run(cx, project, a.checkpoint, &a.facts_from);
     }
     if a.experts {
-        return experts(project);
+        return experts(cx, project);
     }
     let t = std::time::Instant::now();
     // damage deep inside a file shows only when that part is read: looked
