@@ -223,6 +223,14 @@ fn write_rule(project: &Project, text: &str, group: Option<&str>, update: bool) 
     }
     let group = group.unwrap_or(DEFAULT_GROUP);
     let (_, id) = update_note(project, RULES_FILE, |n, exists, index| {
+        // The earlier search supplies useful comparisons, but another
+        // writer may have inserted the same rule before we took the lock.
+        if !update
+            && let Some((same, _)) =
+                nearest(index, Kind::Rule, &text)?.filter(|p| p.1 >= SAME_RULE && !contradicts(&p.0.text, &text))
+        {
+            bail!("already a rule: {}", same.id);
+        }
         if !exists {
             n.props.set_text("type", Kind::Rule.as_str());
             n.props.set_text("title", "Rules");
@@ -237,14 +245,26 @@ fn write_rule(project: &Project, text: &str, group: Option<&str>, update: bool) 
 }
 
 pub fn decision(project: &Project, d: &DecisionInput) -> Result<Written> {
-    write_decision(project, d, None)
+    Ok(write_decision(project, d, None)?.0)
 }
 
-pub(crate) fn add_decision(project: &Project, d: &DecisionInput, rejected: bool) -> Result<Written> {
-    write_decision(project, d, Some(rejected))
+pub(crate) fn add_decision(
+    project: &Project,
+    d: &DecisionInput,
+    rejected: bool,
+) -> Result<(Written, String, crate::project::files::NoteStamp)> {
+    let (written, created) = write_decision(project, d, Some(rejected))?;
+    let (rel, stamp) = created.ok_or_else(|| anyhow::anyhow!("missing created decision evidence"))?;
+    Ok((written, rel, stamp))
 }
 
-fn write_decision(project: &Project, d: &DecisionInput, auto_rejected: Option<bool>) -> Result<Written> {
+type CreatedDecision = (String, crate::project::files::NoteStamp);
+
+fn write_decision(
+    project: &Project,
+    d: &DecisionInput,
+    auto_rejected: Option<bool>,
+) -> Result<(Written, Option<CreatedDecision>)> {
     let index = Index::open(project)?;
     // (id, path, whether it is in an archive: edited there, not indexed)
     let old = match d.supersedes {
@@ -301,7 +321,10 @@ fn write_decision(project: &Project, d: &DecisionInput, auto_rejected: Option<bo
             supersede(project, path, *archived, &piece.id)?;
             notes.push(format!("{o} is now superseded by {}", piece.id));
         }
-        return Ok(Written { id: piece.id.clone(), what: "updated: the same decision as before".into(), notes });
+        return Ok((
+            Written { id: piece.id.clone(), what: "updated: the same decision as before".into(), notes },
+            None,
+        ));
     }
     let mut notes = Vec::new();
     if old.is_none()
@@ -325,10 +348,13 @@ fn write_decision(project: &Project, d: &DecisionInput, auto_rejected: Option<bo
         ));
     }
     let rel = free_path(project, "decisions", &title);
-    let (id, _) = update_note(project, &rel, |n, exists, _| {
+    let new_note = |n: &mut Note, _exists: bool, index: &Index| {
         if let Some(rejected) = auto_rejected {
-            if exists {
-                bail!("{rel} exists");
+            if let Some((same, _)) = nearest(index, Kind::Decision, d.text)?.filter(|p| {
+                (p.1 >= SAME_DECISION && !contradicts(&p.0.text, d.text))
+                    || (p.1 >= SAME_TITLED_DECISION && same_title(&p.0.path))
+            }) {
+                bail!("already a decision: {}", same.id);
             }
             n.props.set_text("from", "the user");
             n.props.set_text("by", "pg");
@@ -345,7 +371,14 @@ fn write_decision(project: &Project, d: &DecisionInput, auto_rejected: Option<bo
         }
         fill(n);
         Ok(())
-    })?;
+    };
+    let (id, created) = if auto_rejected.is_some() {
+        let (id, (), rendered) = crate::index::update_note_checked(project, &rel, None, new_note)?;
+        let stamp = crate::project::files::NoteStamp::rendered(&id, rendered.as_bytes());
+        (id, Some((rel, stamp)))
+    } else {
+        (update_note(project, &rel, new_note)?.0, None)
+    };
     if let Some((old, path, archived)) = old {
         supersede(project, &path, archived, &id)?;
         crate::decide::observe_superseded(project, &old);
@@ -355,7 +388,7 @@ fn write_decision(project: &Project, d: &DecisionInput, auto_rejected: Option<bo
             format!("{old} is now superseded by {id}")
         });
     }
-    Ok(Written { id, what: "created".into(), notes })
+    Ok((Written { id, what: "created".into(), notes }, created))
 }
 
 /// A decision marked superseded by another; one in an archive is changed
@@ -773,7 +806,10 @@ pub fn unretire(project: &Project, old: &str) -> Result<String> {
     if let Some(row) = index.note_by_ref(old)?
         && row.kind == Kind::Decision
     {
-        update_note(project, &row.path, |n, _, _| {
+        update_note(project, &row.path, |n, exists, _| {
+            if !exists || n.id() != Some(old) {
+                bail!("{old} is no longer at {}", row.path);
+            }
             n.props.set_text("status", "active");
             n.props.remove("superseded_by");
             n.props.remove("until");
@@ -782,7 +818,10 @@ pub fn unretire(project: &Project, old: &str) -> Result<String> {
         return Ok(format!("{old} is in force again"));
     }
     let mut text = String::new();
-    update_note(project, RULES_REPLACED_FILE, |n, _, _| {
+    update_note(project, RULES_REPLACED_FILE, |n, exists, _| {
+        if !exists {
+            bail!("{old} is not among the replaced rules");
+        }
         let lines: Vec<String> = n
             .body
             .lines()
@@ -795,15 +834,12 @@ pub fn unretire(project: &Project, old: &str) -> Result<String> {
             })
             .map(str::to_string)
             .collect();
-        n.body = lines.join(
-            "
-",
-        );
+        if text.is_empty() {
+            bail!("{old} is not among the replaced rules");
+        }
+        n.body = lines.join("\n");
         Ok(())
     })?;
-    if text.is_empty() {
-        bail!("{old} is not among the replaced rules");
-    }
     update_note(project, RULES_FILE, |n, _, _| {
         let section = n.section(DEFAULT_GROUP).unwrap_or_default();
         let line = format!("- {old}: {text}");

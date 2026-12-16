@@ -3,7 +3,7 @@
 use super::Index;
 use crate::note::{Kind, Note, Value};
 use crate::project::{Project, files};
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 
 /// Changes a note under the project's write lock and indexes it at once,
 /// so the next command (or a parallel one) sees it. `change` gets the note
@@ -14,6 +14,33 @@ pub fn update_note<T>(
     rel: &str,
     change: impl FnOnce(&mut Note, bool, &Index) -> Result<T>,
 ) -> Result<(String, T)> {
+    update(project, rel, Before::Unchecked, change).map(|(id, result, _)| (id, result))
+}
+
+/// Updates only if the full on-disk text still matches the caller's
+/// expectation. `None` expects no file. Returns the very text written
+/// under the lock, including any assigned id and final newline; a later
+/// write can't become the caller's saved base by mistake.
+pub fn update_note_checked<T>(
+    project: &Project,
+    rel: &str,
+    expected: Option<&str>,
+    change: impl FnOnce(&mut Note, bool, &Index) -> Result<T>,
+) -> Result<(String, T, String)> {
+    update(project, rel, Before::Expected(expected), change)
+}
+
+enum Before<'a> {
+    Unchecked,
+    Expected(Option<&'a str>),
+}
+
+fn update<T>(
+    project: &Project,
+    rel: &str,
+    before: Before<'_>,
+    change: impl FnOnce(&mut Note, bool, &Index) -> Result<T>,
+) -> Result<(String, T, String)> {
     let _lock = files::WriteLock::take(&project.meta_dir())?;
     let mut index = Index::open(project)?;
     let file = project.note_file(rel);
@@ -22,11 +49,18 @@ pub fn update_note<T>(
     if let Some(dir) = file.parent() {
         files::clear_leftovers(dir);
     }
-    let (mut note, exists) = match files::read_text(&file) {
-        Ok(old) => (Note::parse(&old), true),
-        Err(_) => (Note::default(), false),
+    let old = match files::read_text(&file) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
     };
-    let result = change(&mut note, exists, &index)?;
+    if let Before::Expected(expected) = before
+        && old.as_deref() != expected
+    {
+        bail!("the note changed while waiting to save; save again to review it");
+    }
+    let mut note = old.as_deref().map(Note::parse).unwrap_or_default();
+    let result = change(&mut note, old.is_some(), &index)?;
     let id = match note.id() {
         Some(id) => id.to_string(),
         None if note.kind() == Kind::Rule => String::new(), // a rules note: its rules have the ids
@@ -40,7 +74,8 @@ pub fn update_note<T>(
     if !note.body.is_empty() && !note.body.ends_with('\n') {
         note.body.push('\n');
     }
-    files::write_atomic(&file, note.render().as_bytes())?;
+    let saved = note.render();
+    files::write_atomic(&file, saved.as_bytes())?;
     index.refresh(project, &rel)?;
-    Ok((id, result))
+    Ok((id, result, saved))
 }

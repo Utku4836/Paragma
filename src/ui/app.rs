@@ -1682,13 +1682,9 @@ impl App {
         let Some(o) = self.open.as_mut() else { return };
         let Some(p) = self.home.project(&o.project) else { return };
         let path = p.dir.join(&o.rel);
-        let read = || match crate::project::files::read_text(&path) {
-            Ok(text) => Ok(Some(text)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        };
-        let now = match read() {
-            Ok(text) => text,
+        let now = match crate::project::files::read_text(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return self.say(format!("Cannot verify the current note: {e}. Draft kept."), true),
         };
         if !force && now.as_ref() != Some(&o.base) {
@@ -1698,20 +1694,12 @@ impl App {
         let body = o.ed.text();
         let rel = o.rel.clone();
         let resolving = o.resolving.clone();
-        let result = crate::index::update_note(&p, &rel, |n, exists, _| {
-            // Another pg writer may have saved while we waited for the
-            // project write lock. Never replace a change we did not see.
-            if exists != now.is_some() || read()? != now {
-                anyhow::bail!("the note changed while waiting to save; save again to review it");
-            }
-            n.body = if body.ends_with('\n') { body.clone() } else { format!("{body}\n") };
+        let result = crate::index::update_note_checked(&p, &rel, now.as_deref(), |n, _, _| {
+            n.body = body;
             Ok(())
         });
         match result {
-            Ok((id, ())) => {
-                let Ok(saved) = crate::project::files::read_text(&path) else {
-                    return self.say("Written, but could not verify the saved copy. Draft kept.", true);
-                };
+            Ok((id, (), saved)) => {
                 if let Some(o) = self.open.as_mut() {
                     o.base = saved;
                     o.ed.dirty = false;

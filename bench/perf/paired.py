@@ -18,13 +18,12 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gen import Gen
+from isolation import child_env
 from run import FIND, stats
 
 
 def command(binary, folder, args, session):
-    env = dict(os.environ, PARAGMA_HOME=str(folder / "home"), PARAGMA_AUTONOMY="off", PARAGMA_NO_SYNC="1",
-               PARAGMA_SLEEP="off", PARAGMA_LOOK="off", PARAGMA_SESSION=str(session), TZ="UTC", LC_ALL="C.UTF-8")
-    env.pop("PARAGMA_PROJECT", None)
+    env = child_env(folder / "home", PARAGMA_SLEEP="off", PARAGMA_LOOK="off", PARAGMA_SESSION=str(session))
     start = time.perf_counter()
     with subprocess.Popen([binary, *args], cwd=folder / "code-big", env=env, stdout=subprocess.DEVNULL) as p:
         _, status, usage = os.wait4(p.pid, 0)
@@ -43,7 +42,7 @@ def bench(paths, runs, root):
         fixtures.append(fixture.manifest["digest"])
     if len(set(fixtures)) != 1:
         raise ValueError("different input fixtures")
-    out = {"digest": fixtures[0], "versions": {k: subprocess.check_output([p, "--version"], text=True).strip()
+    out = {"digest": fixtures[0], "versions": {k: subprocess.check_output([p, "--version"], env=child_env(root), text=True).strip()
                                                for k, p in paths.items()}}
     for name, args in (("open", ["open"]), ("find", ["find", FIND["en1"]]), ("read", ["read", "n1"]),
                        ("write", ["write", "bench/paired", "Measure a small note before committing the handoff."])):

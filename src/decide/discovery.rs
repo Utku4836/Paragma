@@ -19,6 +19,15 @@ pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 180 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._:/~".contains(&b))
 }
 
+/// The configured sentinel is not an ID and cannot own evidence.
+pub(super) fn concrete(id: &str) -> bool {
+    id != "auto" && valid_id(id)
+}
+
+pub(super) fn resolved(home: &Home, settings: &Settings, key: &str) -> Option<String> {
+    known(home, settings, key).filter(|id| concrete(id))
+}
+
 // Keep OpenRouter's existing vendor family; a newer unrelated vendor isn't
 // consent to send project data there. Skip preview, aliases and text models.
 fn version(provider: &str, id: &str) -> Option<Vec<u32>> {

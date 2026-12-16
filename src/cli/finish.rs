@@ -89,17 +89,17 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
         None => Vec::new(),
     };
     let last_run = state.my_last_run()?;
-    let branch = if a.check {
+    let tested = if a.check {
         let run = last_run.as_ref().ok_or_else(|| {
             fail(USAGE, "no test result in this conversation since the last handoff: pg run -- <tests>")
         })?;
         if run.exit != 0 || run.passed == 0 || !run.failing.is_empty() {
             return Err(fail(USAGE, "the last run did not show passing tests: pg run -- <tests>"));
         }
-        if run.code.is_empty() || code.as_ref().is_none_or(|c| super::run::code_state(c) != run.code) {
-            return Err(fail(USAGE, "code changed or no Git snapshot is available: rerun pg run -- <tests>"));
+        if !run.code.starts_with(super::run::CHECKED) {
+            return Err(unverified_code());
         }
-        crate::code::git::branch(&cx.cwd)
+        Some(run.code.as_str())
     } else {
         None
     };
@@ -201,7 +201,11 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
             .collect();
         // update_note writes only on success; invalid or mixed-branch
         // selections must not close a subset of the requested steps.
-        if a.check {
+        if let Some(tested) = tested {
+            if super::run::checkout_state(cx).as_deref() != Some(tested) {
+                return Err(unverified_code());
+            }
+            let branch = crate::code::git::branch(&cx.cwd);
             if closed == 0 || !missed.is_empty() {
                 return Err(fail(USAGE, "could not identify every open step: see pg steps --all"));
             }
@@ -317,6 +321,10 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
     super::sleep::start(cx, project);
     Ok(())
+}
+
+fn unverified_code() -> anyhow::Error {
+    fail(USAGE, "code changed or no verified Git snapshot is available: rerun pg run -- <tests>")
 }
 
 fn list(code: &CodeIndex, changes: &[work::Change]) -> String {

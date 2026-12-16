@@ -10,7 +10,11 @@
 use crate::index::{Index, update_note};
 use crate::note::{Note, rule_line};
 use crate::output::{date, now, one_line};
-use crate::project::{Project, plan};
+use crate::project::{
+    Project,
+    files::{self, NoteStamp},
+    plan,
+};
 use crate::record::{self, DecisionInput};
 use crate::state::State;
 use crate::state::journal::Did;
@@ -188,12 +192,9 @@ fn rollback(project: &Project, undo: &Value, error: anyhow::Error) -> anyhow::Er
 
 // Create under the write lock. Testing a free path before the lock and
 // using the normal write operation would overwrite a concurrent edit.
-fn create_note(project: &Project, rel: &str, text: &str, owned: bool) -> Result<String> {
+fn create_note(project: &Project, rel: &str, text: &str, owned: bool) -> Result<NoteStamp> {
     let state = State::open(project)?;
-    let (id, ()) = update_note(project, rel, |note, exists, _| {
-        if exists || project.note_file(rel).exists() {
-            bail!("{rel} exists");
-        }
+    let (id, (), rendered) = crate::index::update_note_checked(project, rel, None, |note, _, _| {
         note.props.set_text("type", crate::note::Kind::Note.as_str());
         note.props.set_text("title", rel.trim_end_matches(".md").rsplit('/').next().unwrap_or(rel));
         if owned {
@@ -202,16 +203,26 @@ fn create_note(project: &Project, rel: &str, text: &str, owned: bool) -> Result<
         note.body = text.to_string();
         Ok(())
     })?;
+    let stamp = NoteStamp::rendered(&id, rendered.as_bytes());
     if let Err(e) =
         state.record(Did::Write { kind: project.rel(&project.note_file(rel)), id: id.clone(), what: "created".into() })
     {
-        return Err(rollback(project, &json!({"op":"record_note","id":id}), e));
+        return Err(rollback(project, &json!({"op":"record_note","rel":rel,"id":id,"created":stamp_value(&stamp)}), e));
     }
-    Ok(id)
+    Ok(stamp)
 }
 
-fn digest(project: &Project, rel: &str) -> Result<String> {
-    Ok(super::gate::hash(&crate::project::files::read_text(&project.note_file(rel))?))
+fn stamp_value(stamp: &NoteStamp) -> Value {
+    json!({"id":stamp.id,"digest":stamp.digest})
+}
+
+fn stamp(value: &Value) -> Result<NoteStamp> {
+    let id = value["id"].as_str().filter(|s| !s.is_empty());
+    let digest = value["digest"].as_str().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    match (id, digest) {
+        (Some(id), Some(digest)) => Ok(NoteStamp { id: id.into(), digest: digest.into() }),
+        _ => bail!("no exact note evidence for this action; inspect it and take it back manually"),
+    }
 }
 
 fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
@@ -221,28 +232,29 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
         // note goes to .archive (the record holds its words)
         "file" => {
             let inbox = s("inbox");
-            let original = digest(project, &inbox)?;
+            let (note, original) = NoteStamp::read(&project.dir.join(&inbox))?;
+            if note.body.trim() != s("text").trim() {
+                bail!("the inbox text changed");
+            }
             let record = json!({"op": format!("record_{}", s("kind")), "text": s("text")});
             let inner = apply_inner(project, &record)?;
-            if digest(project, &inbox).ok().as_ref() != Some(&original) {
-                return Err(rollback(project, &inner, anyhow::anyhow!("the inbox text changed")));
-            }
-            let kept = crate::cli::rm::take_out(project, &inbox, false).map_err(|e| rollback(project, &inner, e))?;
-            json!({"op": "file", "inner": inner, "inbox": inbox, "kept":kept, "original":original})
+            let kept =
+                crate::cli::rm::archive_note(project, &inbox, &original).map_err(|e| rollback(project, &inner, e))?;
+            json!({"op":"file","inner":inner,"inbox":inbox,"kept":kept,"original":stamp_value(&original)})
         }
         "record_rule" => {
             let text = record::rule_from(&s("text"), Some("user"));
             let w = record::add_rule(project, &text)?;
-            json!({"op":"record_rule","id":w.id,"created":super::gate::hash(&norm(&text))})
+            // write_rule normalizes whitespace, but not punctuation or case.
+            let stored = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            json!({"op":"record_rule","id":w.id,"created":files::digest(stored.as_bytes())})
         }
         "record_decision" => {
             let text = s("text");
             let alternatives = a["alternatives"].as_str();
             let d = DecisionInput { text: &text, title: None, why: None, alternatives, supersedes: None, commit: None };
-            let w = record::add_decision(project, &d, a["rejected"] == true)?;
-            let created =
-                Index::open(project)?.note_by_ref(&w.id)?.map(|row| digest(project, &row.path)).transpose()?;
-            json!({"op": "record_decision", "id": w.id,"created":created})
+            let (w, rel, created) = record::add_decision(project, &d, a["rejected"] == true)?;
+            json!({"op":"record_decision","id":w.id,"rel":rel,"created":stamp_value(&created)})
         }
         "record_step" => {
             let text = s("text");
@@ -254,40 +266,23 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
         }
         "record_note" => {
             let rel = s("rel");
-            let id = create_note(project, &rel, &s("text"), true)?;
-            json!({"op": "record_note", "rel": rel, "id": id,"created":digest(project,&rel)?})
+            let created = create_note(project, &rel, &s("text"), true)?;
+            json!({"op":"record_note","rel":rel,"id":created.id,"created":stamp_value(&created)})
         }
         "retire" => {
             record::retire(project, &s("old"), &s("new"))?;
             json!({"op": "retire", "old": s("old")})
         }
         "move" => {
-            crate::cli::mv::move_note(project, &s("rel"), &s("to"))?;
-            json!({"op": "move", "from": s("to"), "to": s("rel")})
+            let (from, to) = (s("rel"), s("to"));
+            let (_, original) = NoteStamp::read(&project.dir.join(&from))?;
+            let moved = crate::cli::mv::move_note_checked(project, &from, &to, &original)?;
+            json!({"op":"move","from":to,"to":from,"moved":stamp_value(&moved)})
         }
         "archive" => {
             let rel = s("rel");
-            ensure_archive(project);
-            let mut to = format!("{}/{rel}", archive_dir(project));
-            let mut n = 2;
-            while project.dir.join(&to).exists() {
-                to = format!("{}/{}-{n}.md", archive_dir(project), rel.trim_end_matches(".md"));
-                n += 1;
-            }
-            let line = format!(
-                "{ARCHIVED} {} by pg: {}. Back: pg mv {} {}",
-                date(now()),
-                s("reason"),
-                to.trim_end_matches(".md"),
-                rel.trim_end_matches(".md")
-            );
-            // moved first, then the line: stopped in between, the note is in
-            // the archive without its line, never in place with it
-            crate::cli::mv::move_note(project, &rel, &to)?;
-            if let Err(e) = in_archive(project, &to, |n| n.body = format!("{line}\n\n{}", n.body.trim_start())) {
-                return Err(rollback(project, &json!({"op":"move","from":to,"to":rel}), e));
-            }
-            json!({"op": "archive", "from": to, "to": rel})
+            let (_, original) = NoteStamp::read(&project.dir.join(&rel))?;
+            archive(project, &rel, &s("reason"), &original)?
         }
         "reopen_step" => {
             let text = s("text");
@@ -322,7 +317,8 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
         // in its words; the whole to the archive
         "split" => {
             let rel = s("rel");
-            let body = body_of(project, &rel);
+            let (note, original) = NoteStamp::read(&project.dir.join(&rel))?;
+            let body = note.body;
             let (head, sections) = match body.split_once("\n## ") {
                 Some((h, rest)) => (h.trim().to_string(), rest.split("\n## ").map(str::to_string).collect::<Vec<_>>()),
                 None => bail!("{rel} has no headings to split at"),
@@ -342,12 +338,12 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
                         text = format!("{head}\n\n{text}");
                     }
                     let part = super::jobs::free_in(project, &folder, &heading);
-                    create_note(project, &part, &text, false)?;
-                    created[&part] = Value::String(digest(project, &part)?);
+                    let stamp = create_note(project, &part, &text, false)?;
+                    created[&part] = stamp_value(&stamp);
                     parts.push(part);
                 }
                 let into = parts.iter().map(|p| p.trim_end_matches(".md")).collect::<Vec<_>>().join(", ");
-                apply_inner(project, &json!({"op": "archive", "rel": rel, "reason": format!("split into {into}")}))
+                archive(project, &rel, &format!("split into {into}"), &original)
             })();
             let archived =
                 result.map_err(|e| rollback(project, &json!({"op":"split","parts":parts,"created":created}), e))?;
@@ -383,6 +379,27 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
     Ok(undo)
 }
 
+fn archive(project: &Project, rel: &str, reason: &str, original: &NoteStamp) -> Result<Value> {
+    ensure_archive(project);
+    let mut to = format!("{}/{rel}", archive_dir(project));
+    let mut n = 2;
+    while project.dir.join(&to).exists() {
+        to = format!("{}/{}-{n}.md", archive_dir(project), rel.trim_end_matches(".md"));
+        n += 1;
+    }
+    let line = format!(
+        "{ARCHIVED} {} by pg: {reason}. Back: pg mv {} {}",
+        date(now()),
+        to.trim_end_matches(".md"),
+        rel.trim_end_matches(".md")
+    );
+    let moved = crate::cli::mv::move_note_checked(project, rel, &to, original)?;
+    match in_archive(project, &to, &moved, |n| n.body = format!("{line}\n\n{}", n.body.trim_start())) {
+        Ok(marked) => Ok(json!({"op":"archive","from":to,"to":rel,"moved":stamp_value(&marked)})),
+        Err(e) => Err(rollback(project, &json!({"op":"move","from":to,"to":rel,"moved":stamp_value(&moved)}), e)),
+    }
+}
+
 /// Takes an action back from what `apply` logged.
 pub fn undo(project: &Project, detail: &str) -> Result<String> {
     let u: Value = serde_json::from_str(detail)?;
@@ -411,32 +428,45 @@ pub fn undo(project: &Project, detail: &str) -> Result<String> {
     Ok(result)
 }
 
+/// Undo edits apply only to a note still present under the mutation lock.
+fn update_existing<T>(
+    project: &Project,
+    rel: &str,
+    change: impl FnOnce(&mut Note) -> Result<T>,
+) -> Result<(String, T)> {
+    update_note(project, rel, |note, exists, _| {
+        if !exists {
+            bail!("{rel} is gone; there is no existing note to undo");
+        }
+        change(note)
+    })
+}
+
 fn undo_inner(project: &Project, u: &Value) -> Result<String> {
     let s = |k: &str| u[k].as_str().unwrap_or("").to_string();
     Ok(match s("op").as_str() {
         "file" => {
             let inbox = s("inbox");
             let kept =
-                u["kept"].as_str().map(str::to_owned).unwrap_or_else(|| format!("{}/{inbox}", crate::cli::rm::ARCHIVE));
-            if project.dir.join(&inbox).exists()
-                || !project.dir.join(&kept).exists()
-                || u["original"].as_str().is_some_and(|d| digest(project, &kept).as_deref().ok() != Some(d))
-            {
-                bail!("inbox or archive changed; inspect {kept} before undo");
-            }
-            crate::cli::mv::move_note(project, &kept, &inbox)?;
-            let said = undo_inner(project, &u["inner"])
-                .map_err(|e| rollback(project, &json!({"op":"move","from":inbox,"to":kept}), e))?;
+                u["kept"].as_str().ok_or_else(|| anyhow::anyhow!("archive path unknown; inspect before undo"))?;
+            let original = stamp(&u["original"])?;
+            let restored = crate::cli::mv::move_note_checked(project, kept, &inbox, &original)?;
+            let said = undo_inner(project, &u["inner"]).map_err(|e| {
+                rollback(project, &json!({"op":"move","from":inbox,"to":kept,"moved":stamp_value(&restored)}), e)
+            })?;
             format!("{said}; {} is back in inbox/", inbox.trim_end_matches(".md"))
         }
         "record_rule" => {
             let id = s("id");
-            let (_, found) = update_note(project, record::RULES_FILE, |n, _, _| {
-                if let Some(original) = u["created"].as_str()
-                    && n.body
-                        .lines()
-                        .filter_map(rule_line)
-                        .any(|(rid, text)| rid == id && super::gate::hash(&norm(text)) != original)
+            let original = u["created"]
+                .as_str()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| anyhow::anyhow!("no exact rule evidence; inspect {id} and take it back manually"))?;
+            let (_, found) = update_existing(project, record::RULES_FILE, |n| {
+                if n.body
+                    .lines()
+                    .filter_map(rule_line)
+                    .any(|(rid, text)| rid == id && files::digest(text.as_bytes()) != original)
                 {
                     bail!("{id} was edited after creation");
                 }
@@ -449,20 +479,23 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
         }
         "record_decision" | "record_note" => {
             let id = s("id");
-            match Index::open(project)?.note_by_ref(&id)? {
-                Some(row) => {
-                    if u["created"].as_str().is_some_and(|d| digest(project, &row.path).as_deref().ok() != Some(d)) {
-                        bail!("{} was edited after creation", row.path);
-                    }
-                    crate::cli::rm::take_out(project, &row.path, false)?;
-                    format!("{id} moved to .archive")
-                }
-                None => format!("{id} was already gone"),
+            let created = stamp(&u["created"])?;
+            anyhow::ensure!(id == created.id, "note id in journal does not match its evidence");
+            // Follow a deliberate move by id, but not a replacement.
+            // Revalidate the path under the archive lock.
+            let rel = match Index::open(project)?.note_by_ref(&id)? {
+                Some(row) => row.path,
+                None => s("rel"),
+            };
+            if rel.is_empty() {
+                bail!("no note path to undo for {id}");
             }
+            crate::cli::rm::archive_note(project, &rel, &created)?;
+            format!("{id} moved to .archive")
         }
         "record_step" => {
             let text = s("text");
-            let (_, n) = update_note(project, plan::FILE, |n, _, _| {
+            let (_, n) = update_existing(project, plan::FILE, |n| {
                 let i = plan::steps(n).iter().position(|st| st.pending() && st.text == text);
                 Ok(i.and_then(|i| plan::drop_number(n, i + 1)))
             })?;
@@ -474,58 +507,55 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
         }
         "retire" => record::unretire(project, &s("old"))?,
         "move" => {
-            crate::cli::mv::move_note(project, &s("from"), &s("to"))?;
-            format!("{} is back at {}", s("from").trim_end_matches(".md"), s("to").trim_end_matches(".md"))
+            let (from, to) = (s("from"), s("to"));
+            crate::cli::mv::move_note_checked(project, &from, &to, &stamp(&u["moved"])?)?;
+            format!("{} is back at {}", from.trim_end_matches(".md"), to.trim_end_matches(".md"))
         }
         "archive" => {
             let (from, to) = (s("from"), s("to"));
             if project.dir.join(&to).exists() {
                 bail!("{to} already exists");
             }
-            // the line out first, then back: stopped in between, the note
-            // waits in the archive without its line
-            in_archive(project, &from, |n| {
+            let marked = stamp(&u["moved"])?;
+            let unmarked = in_archive(project, &from, &marked, |n| {
                 if n.body.trim_start().starts_with(ARCHIVED) {
                     let rest = n.body.trim_start().split_once('\n').map(|x| x.1).unwrap_or("");
                     n.body = rest.trim_start().to_string();
                 }
             })?;
-            crate::cli::mv::move_note(project, &from, &to)?;
+            crate::cli::mv::move_note_checked(project, &from, &to, &unmarked)?;
             format!("{} is back", to.trim_end_matches(".md"))
         }
         "split" => {
             let parts: Vec<_> = u["parts"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
-            for &part in &parts {
-                if u["created"][part].as_str().is_some_and(|d| digest(project, part).as_deref().ok() != Some(d)) {
-                    bail!("{part} was edited after the split");
-                }
+            let expected = parts.into_iter().map(|p| Ok((p, stamp(&u["created"][p])?))).collect::<Result<Vec<_>>>()?;
+            // Preflight before restoring the source; archive_note repeats
+            // each identity check under its lock immediately before rename.
+            for (part, stamp) in &expected {
+                stamp.verify(&project.dir.join(part))?;
             }
             let back = if u["archived"].is_object() { undo_inner(project, &u["archived"])? } else { String::new() };
-            for part in parts {
-                if project.dir.join(part).exists() {
-                    crate::cli::rm::take_out(project, part, false)?;
-                }
+            for (part, stamp) in expected {
+                crate::cli::rm::archive_note(project, part, &stamp)?;
             }
             format!("the parts are in .archive/; {back}")
         }
         "relink" => {
             let (rel, from, to) = (s("rel"), s("from"), s("to"));
-            update_note(project, &rel, |n, _, _| {
-                if let Some(offsets) = u["offsets"].as_array() {
-                    if u["after"] != super::gate::hash(n.body.trim_end()) {
-                        bail!("{rel} was edited after relinking");
+            let offsets = u["offsets"].as_array().filter(|values| !values.is_empty()).ok_or_else(|| {
+                anyhow::anyhow!("no exact links recorded; inspect {rel} and take the change back manually")
+            })?;
+            update_existing(project, &rel, |n| {
+                if u["after"] != super::gate::hash(n.body.trim_end()) {
+                    bail!("{rel} was edited after relinking");
+                }
+                for offset in offsets.iter().rev() {
+                    let start = offset.as_u64().and_then(|v| usize::try_from(v).ok()).unwrap_or(usize::MAX);
+                    let span = start..start.saturating_add(to.len());
+                    if n.body.get(span.clone()) != Some(to.as_str()) {
+                        bail!("cannot identify the changed link");
                     }
-                    for offset in offsets.iter().rev() {
-                        let start = offset.as_u64().and_then(|v| usize::try_from(v).ok()).unwrap_or(usize::MAX);
-                        let span = start..start.saturating_add(to.len());
-                        if n.body.get(span.clone()) != Some(to.as_str()) {
-                            bail!("cannot identify the changed link");
-                        }
-                        n.body.replace_range(span, &from);
-                    }
-                } else {
-                    // Pre-0.8.9 journals didn't record the exact links.
-                    n.body = relinked(&n.body, &to, &from).0;
+                    n.body.replace_range(span, &from);
                 }
                 Ok(())
             })?;
@@ -536,7 +566,10 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
             let Some(row) = Index::open(project)?.note_by_ref(&id)? else {
                 return Ok(format!("{id} was already gone"));
             };
-            update_note(project, &row.path, |n, _, _| {
+            update_existing(project, &row.path, |n| {
+                if n.id() != Some(id.as_str()) {
+                    bail!("{id} is no longer at {}", row.path);
+                }
                 n.props.set_text("status", "active");
                 n.props.remove("over");
                 n.props.remove("until");
@@ -546,7 +579,7 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
         }
         "reopen_step" => {
             let text = s("text");
-            let (_, closed) = update_note(project, plan::FILE, |n, _, _| Ok(plan::close_step(n, &text)))?;
+            let (_, closed) = update_existing(project, plan::FILE, |n| Ok(plan::close_step(n, &text)))?;
             if closed {
                 format!("the step \"{}\" is ticked again", one_line(&text, 60))
             } else {
@@ -555,7 +588,7 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
         }
         "close_step" => {
             let text = s("text");
-            let (_, n) = update_note(project, plan::FILE, |n, _, _| {
+            let (_, n) = update_existing(project, plan::FILE, |n| {
                 let i = plan::steps(n).iter().position(|st| st.done && st.text == text);
                 Ok(i.and_then(|i| plan::reopen_number(n, i + 1)))
             })?;
@@ -567,7 +600,7 @@ fn undo_inner(project: &Project, u: &Value) -> Result<String> {
         }
         "mark" => {
             let (rel, key) = (s("rel"), s("key"));
-            update_note(project, &rel, |n, _, _| {
+            update_existing(project, &rel, |n| {
                 if u["written"].as_str().is_some_and(|v| n.props.text(&key) != Some(v)) {
                     bail!("the property changed after pg set it");
                 }
@@ -605,12 +638,14 @@ fn relinked(text: &str, from: &str, to: &str) -> (String, Vec<usize>) {
 }
 
 /// Changes a note in the archive (not indexed: search leaves it out).
-fn in_archive(project: &Project, rel: &str, change: impl FnOnce(&mut Note)) -> Result<()> {
-    let _lock = crate::project::files::WriteLock::take(&project.meta_dir())?;
+fn in_archive(project: &Project, rel: &str, expected: &NoteStamp, change: impl FnOnce(&mut Note)) -> Result<NoteStamp> {
+    let _lock = files::WriteLock::take(&project.meta_dir())?;
     let file = project.dir.join(rel);
-    let mut n = Note::parse(&crate::project::files::read_text(&file)?);
+    let mut n = expected.verify(&file)?;
     change(&mut n);
-    crate::project::files::write_atomic(&file, n.render().as_bytes())
+    let rendered = n.render();
+    files::write_atomic(&file, rendered.as_bytes())?;
+    Ok(NoteStamp::rendered(&expected.id, rendered.as_bytes()))
 }
 
 /// A note's text without its header, for the model.
@@ -710,5 +745,159 @@ mod tests {
         assert!(!body_of(&project, "facts.md").contains("dün"));
         undo(&project, &u.to_string()).unwrap();
         assert_eq!(body_of(&project, "facts.md").trim(), before);
+    }
+    #[test]
+    fn stale_or_missing_note_evidence_cannot_archive_a_note() {
+        let (_tmp, project) = demo();
+        let rel = "weekly.md";
+        let action = json!({"op":"record_note","text":"Plan the review","rel":rel});
+        let journal = apply(&project, &action).unwrap();
+        let path = project.note_file(rel);
+        let (mut note, stamp) = NoteStamp::read(&path).unwrap();
+        assert_eq!(journal["created"], stamp_value(&stamp));
+
+        let mut legacy = journal;
+        legacy["created"] = Value::Null;
+        assert!(undo(&project, &legacy.to_string()).is_err());
+        assert!(path.exists());
+
+        let held = files::WriteLock::take(&project.meta_dir()).unwrap();
+        let start = std::sync::Barrier::new(2);
+        note.body.push_str("A new weekly item.\n");
+        std::thread::scope(|s| {
+            let attempt = s.spawn(|| {
+                start.wait();
+                crate::cli::rm::archive_note(&project, rel, &stamp)
+            });
+            start.wait();
+            files::write_atomic(&path, note.render().as_bytes()).unwrap();
+            drop(held);
+            assert!(attempt.join().unwrap().is_err());
+        });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), note.render());
+        assert!(!project.dir.join(".archive").join(rel).exists());
+    }
+
+    #[test]
+    fn guard_checks_exact_bytes_and_note_id() {
+        let (_tmp, project) = demo();
+        let rel = "weekly.md";
+        let stamp = create_note(&project, rel, "Plan the review", true).unwrap();
+        let file = project.note_file(rel);
+        let original = std::fs::read(&file).unwrap();
+        let wrong_id = NoteStamp { id: "n99".into(), ..stamp.clone() };
+        assert!(crate::cli::rm::archive_note(&project, rel, &wrong_id).is_err());
+        // Valid post-edit Markdown, same ID/content after parsing, different bytes.
+        std::fs::write(&file, [b"\xef\xbb\xbf".as_slice(), &original].concat()).unwrap();
+        assert!(crate::cli::rm::archive_note(&project, rel, &stamp).is_err());
+        assert!(file.exists());
+        std::fs::write(&file, original).unwrap();
+        let saved = crate::cli::rm::archive_note(&project, rel, &stamp).unwrap();
+        assert!(project.dir.join(saved).exists());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn parallel_autonomous_recorders_add_one_rule() {
+        let (_tmp, project) = demo();
+        let start = std::sync::Barrier::new(2);
+        let p = &project;
+        let add = || {
+            start.wait();
+            record::add_rule(p, "Date invoices in UTC.")
+        };
+        std::thread::scope(|s| {
+            let first = s.spawn(add);
+            let second = add();
+            assert_ne!(first.join().unwrap().is_ok(), second.is_ok());
+        });
+        assert_eq!(body_of(&project, record::RULES_FILE).matches("Date invoices in UTC.").count(), 1);
+    }
+
+    #[test]
+    fn split_refuses_undo_if_a_part_has_changed() {
+        let (_tmp, project) = demo();
+        crate::cli::write::write_note(
+            &project,
+            "handbook.md",
+            "# Handbook\n\n## Refunds\n\nUse receipts.\n\n## Orders\n\nUse order ids.",
+            false,
+        )
+        .unwrap();
+        let journal = apply(&project, &json!({"op":"split","rel":"handbook.md"})).unwrap();
+        let archived = journal["archived"]["from"].as_str().unwrap();
+        let part = journal["parts"][0].as_str().unwrap();
+        crate::cli::write::write_note(&project, part, "User's extra tip.", true).unwrap();
+        assert!(undo(&project, &journal.to_string()).is_err());
+        assert!(body_of(&project, part).contains("User's extra tip."));
+        assert!(project.dir.join(archived).is_file());
+        assert!(!project.note_file("handbook.md").exists());
+    }
+    #[test]
+    fn undo_keeps_an_edited_rule_with_the_same_words() {
+        let (_tmp, project) = demo();
+        let action = json!({"op":"record_rule","text":"Use UTC for invoices."});
+        let journal = apply(&project, &action).unwrap();
+        update_note(&project, record::RULES_FILE, |note, _, _| {
+            note.body = note.body.replace("Use UTC", "Use utc");
+            Ok(())
+        })
+        .unwrap();
+        assert!(undo(&project, &journal.to_string()).is_err());
+        assert!(body_of(&project, record::RULES_FILE).contains("Use utc"));
+    }
+
+    #[test]
+    fn unedited_note_and_decision_can_still_be_undone() {
+        let (_tmp, project) = demo();
+        for action in [
+            json!({"op":"record_note","rel":"weekly.md","text":"Plan the review"}),
+            json!({"op":"record_decision","text":"Store inventory snapshots in SQLite."}),
+        ] {
+            let journal = apply(&project, &action).unwrap();
+            let rel = journal["rel"].as_str().unwrap();
+            let path = project.note_file(rel);
+            let before = std::fs::read(&path).unwrap();
+            undo(&project, &journal.to_string()).unwrap();
+            assert!(!path.exists());
+            assert_eq!(std::fs::read(project.dir.join(".archive").join(rel)).unwrap(), before);
+        }
+    }
+    #[test]
+    fn legacy_rule_and_relink_without_exact_evidence_require_manual_undo() {
+        let (_tmp, project) = demo();
+        let rule = record::add_rule(&project, "Date invoices in UTC.").unwrap();
+        let text = "Leave [[today]] and [[today#notes]] unchanged.";
+        crate::cli::write::write_note(&project, "links.md", text, false).unwrap();
+        let legacy = [
+            json!({"op":"record_rule","id":rule.id}),
+            json!({"op":"relink","rel":"links.md","from":"yesterday","to":"today"}),
+        ];
+        for action in legacy {
+            assert!(undo(&project, &action.to_string()).unwrap_err().to_string().contains("manually"));
+        }
+        assert!(body_of(&project, record::RULES_FILE).contains("Date invoices in UTC."));
+        assert_eq!(body_of(&project, "links.md").trim(), text);
+    }
+
+    #[test]
+    fn undo_does_not_recreate_missing_notes() {
+        let (_tmp, project) = demo();
+        let undo_cases = [
+            (plan::FILE, json!({"op":"record_step","text":"task"})),
+            (plan::FILE, json!({"op":"close_step","text":"task"})),
+            (plan::FILE, json!({"op":"reopen_step","text":"task"})),
+            ("labels.md", json!({"op":"mark","rel":"labels.md","key":"from","written":"pg"})),
+            ("links.md", json!({"op":"relink","rel":"links.md","from":"then","to":"now","offsets":[2],"after":""})),
+            (
+                record::RULES_FILE,
+                json!({"op":"record_rule","id":"r1","created":files::digest(b"Date invoices in UTC.")}),
+            ),
+            (record::RULES_REPLACED_FILE, json!({"op":"retire","old":"r1"})),
+        ];
+        for (rel, action) in undo_cases {
+            assert!(undo(&project, &action.to_string()).is_err(), "{action}");
+            assert!(!project.note_file(rel).exists(), "{rel}");
+        }
     }
 }

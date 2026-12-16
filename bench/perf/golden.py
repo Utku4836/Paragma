@@ -30,6 +30,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+from isolation import child_env
 
 # (name, project folder: big | small, args); {NOTE} {ERR} {DEC} are ids from the manifest
 CORPUS = [
@@ -138,10 +139,7 @@ def save(pg, out):
     ids = {"{NOTE}": m["sample_notes"][3]["id"], "{NOTE2}": m["sample_notes"][11]["id"],
            "{ERR}": m["sample_errors"][2], "{DEC}": "d7"}
     roots = [(os.path.realpath(work), "<WORK>"), (work, "<WORK>")]
-    env_base = dict(os.environ, PARAGMA_HOME=home, PARAGMA_AUTONOMY="off", PARAGMA_NO_SYNC="1", PARAGMA_SLEEP="off",
-                    PARAGMA_LOOK="off", TZ="UTC", LC_ALL="C", PARAGMA_NO_USAGE="1")
-    for k in ("PARAGMA_PROJECT", "PARAGMA_DECIDE_FAKE"):
-        env_base.pop(k, None)
+    env_base = child_env(home, PARAGMA_SLEEP="off", PARAGMA_LOOK="off", LC_ALL="C", PARAGMA_NO_USAGE="1")
     index = []
     for i, entry in enumerate(CORPUS):
         name, where, args = entry[0], entry[1], list(entry[2])

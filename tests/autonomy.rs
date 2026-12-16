@@ -29,6 +29,8 @@ fn serve(steps: Vec<(&'static str, u16, Value)>) -> (Harness, std::thread::JoinH
                 assert!(start.elapsed() < Duration::from_secs(10), "missing {prefix}");
                 std::thread::sleep(Duration::from_millis(5));
             };
+            // Windows may inherit the listener's nonblocking mode on accept.
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut input = BufReader::new(&stream);
             let mut header = String::new();
@@ -54,7 +56,17 @@ fn serve(steps: Vec<(&'static str, u16, Value)>) -> (Harness, std::thread::JoinH
 impl Harness {
     fn pg(&self, args: &[&str]) -> String {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pg"));
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR", "PATHEXT", "COMSPEC"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
         cmd.current_dir(self.tmp.path())
+            .env("PARAGMA_NO_SYNC", "1")
+            .env("USERPROFILE", self.tmp.path())
+            .env("TEMP", self.tmp.path())
+            .env("TMP", self.tmp.path())
             .env("PARAGMA_HOME", self.tmp.path())
             .env("PARAGMA_LOOK", "off")
             .env("PARAGMA_TEND_INLINE", "1")
@@ -62,11 +74,6 @@ impl Harness {
             .env("HOME", self.tmp.path())
             .env("NO_PROXY", "127.0.0.1")
             .env("no_proxy", "127.0.0.1");
-        for key in
-            ["GEMINI_API_KEY", "OPENROUTER_API_KEY", "PARAGMA_DECIDE_FAKE", "PARAGMA_AUTONOMY", "PARAGMA_PROJECT"]
-        {
-            cmd.env_remove(key);
-        }
         let mut child =
             cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         if args.contains(&"--autonomy-key") {

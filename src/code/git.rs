@@ -86,14 +86,9 @@ pub type Lines = Option<Vec<(usize, usize)>>;
 /// What changed in a folder: files with their changed lines.
 pub type Changed = Vec<(String, Lines)>;
 
-/// Finding what changed, started early for a `changed` later in this run
-/// of pg: git runs while the code index is brought up to date.
-#[derive(Clone, Default)]
-struct Detected {
-    files: Changed,
-    complete: bool,
-}
-static AHEAD: std::sync::Mutex<Vec<(std::path::PathBuf, std::thread::JoinHandle<Detected>)>> =
+/// Finding what changed, started early for a Changed result later in this
+/// run: git runs while the code index is brought up to date.
+static AHEAD: std::sync::Mutex<Vec<(std::path::PathBuf, std::thread::JoinHandle<Changed>)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Starts finding what changed in these folders. Only where `changed` is
@@ -112,21 +107,10 @@ pub fn changed_ahead<P: AsRef<Path>>(dirs: impl IntoIterator<Item = P>) {
 
 /// What `changed` found in this run of pg: asked again (the brief, then
 /// the code expert's warnings), git is not run again.
-static FOUND: std::sync::Mutex<Vec<(std::path::PathBuf, Detected)>> = std::sync::Mutex::new(Vec::new());
+static FOUND: std::sync::Mutex<Vec<(std::path::PathBuf, Changed)>> = std::sync::Mutex::new(Vec::new());
 
 /// Files changed since the last commit, with their changed lines.
 pub fn changed(dir: &Path) -> Changed {
-    detected(dir).files
-}
-
-/// A partial git result may still help display edits, but cannot prove
-/// which code a test ran on.
-pub fn checked_changes(dir: &Path) -> Option<Changed> {
-    let changes = detected(dir);
-    changes.complete.then_some(changes.files)
-}
-
-fn detected(dir: &Path) -> Detected {
     if let Some(known) = FOUND.lock().ok().and_then(|f| f.iter().find(|(d, _)| d == dir).map(|(_, c)| c.clone())) {
         return known;
     }
@@ -141,9 +125,9 @@ fn detected(dir: &Path) -> Detected {
     found
 }
 
-fn find_changed(dir: &Path) -> Detected {
+fn find_changed(dir: &Path) -> Changed {
     if !is_repo(dir) {
-        return Detected::default();
+        return Vec::new();
     }
     // the two run side by side
     let (diff, untracked) = std::thread::scope(|s| {
@@ -168,7 +152,6 @@ fn find_changed(dir: &Path) -> Detected {
         );
         (diff, untracked.join().ok().flatten())
     });
-    let complete = diff.is_some() && untracked.is_some();
     let mut out: Vec<(String, Lines)> = Vec::new();
     if let Some(diff) = diff {
         let (raw, diff) = diff.split_once("\0\0").unwrap_or(("", &diff));
@@ -213,8 +196,62 @@ fn find_changed(dir: &Path) -> Detected {
     if let Some(untracked) = untracked {
         out.extend(untracked.split_terminator('\0').map(|l| (l.to_string(), None)));
     }
-    let complete = complete && !out.iter().any(|(name, _)| name.contains(char::REPLACEMENT_CHARACTER));
-    Detected { files: out, complete }
+    out
+}
+
+/// A fresh, fail-closed sample for test evidence, not the cached line diff.
+/// Status v2 gives us the full commit, branch, index state and every changed
+/// path in one call. Ignored build artifacts are outside this sample.
+pub fn checkout_status(dir: &Path) -> Option<(Vec<String>, Vec<String>)> {
+    if !is_repo(dir) {
+        return None;
+    }
+    let status = git(
+        dir,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--no-ahead-behind",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--untracked-files=all",
+            "-z",
+        ],
+    )?;
+    let mut identity = Vec::new();
+    let mut paths = Vec::new();
+    let (mut head, mut branch) = (false, false);
+    for entry in status.split_terminator('\0') {
+        if let Some(oid) = entry.strip_prefix("# branch.oid ") {
+            if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            head = true;
+        } else if let Some(name) = entry.strip_prefix("# branch.head ") {
+            if name.is_empty() || name.contains(char::REPLACEMENT_CHARACTER) {
+                return None;
+            }
+            branch = true;
+        } else if entry.starts_with("# ") {
+            continue; // upstream counters do not describe the checkout
+        } else {
+            let path = if entry.starts_with("1 ") {
+                entry.splitn(9, ' ').nth(8)?
+            } else {
+                entry.strip_prefix("? ")? // unmerged/unrecognised status: not evidence
+            };
+            if path.is_empty() || path.contains(char::REPLACEMENT_CHARACTER) {
+                return None;
+            }
+            paths.push(path.to_owned());
+        }
+        identity.push(entry.to_owned());
+    }
+    identity.sort_unstable();
+    paths.sort_unstable();
+    (head && branch).then_some((identity, paths))
 }
 
 /// A path in a diff's ---/+++ line: after its "a/" or "b/", without the

@@ -21,8 +21,10 @@ async function check(root) {
   const checksum = createHash("sha256").update(binary).digest("hex");
   fs.writeFileSync(path.join(stage, "SHA256SUMS"), checksum + "  " + name + "\n");
   const version = require(path.join(stage, "package.json")).version;
+  const env = { PATH: process.env.PATH, HOME: root, PARAGMA_HOME: path.join(root, "home"),
+    PARAGMA_AUTONOMY: "off", PARAGMA_NO_SYNC: "1", PARAGMA_LOOK: "off" };
   const npm = (cwd, args) => execFileSync("npm", [...args, "--offline", "--ignore-scripts", "--no-audit", "--no-fund"],
-    { cwd, encoding: "utf8", env: { ...process.env, npm_config_cache: path.join(root, ".npm") } });
+    { cwd, encoding: "utf8", env: { ...env, npm_config_cache: path.join(root, ".npm") } });
   const [packed] = JSON.parse(npm(stage, ["pack", "--json"]));
   assert.equal(packed.version, version);
   assert.ok(packed.files.some(f => f.path === "SHA256SUMS"));
@@ -59,7 +61,7 @@ async function check(root) {
     body = gzipSync(binary, { level: 1 });
     assert.equal(await install({ quiet: true }), binaryPath());
     const result = execFileSync(path.join(root, "node_modules", ".bin", "pg"), ["--version"],
-      { cwd: root, encoding: "utf8", env: { ...process.env, PARAGMA_HOME: path.join(root, "home") } });
+      { cwd: root, encoding: "utf8", env });
     assert.equal(result.trim(), "pg " + version);
     console.log(packed.filename, packed.size, "bytes; offline install, checksum, truncated input, launcher:", result.trim());
   } finally {

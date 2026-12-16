@@ -5,7 +5,7 @@
 mod edit;
 mod sync;
 
-pub use edit::update_note;
+pub use edit::{update_note, update_note_checked};
 
 use crate::note::Kind;
 use crate::project::Project;
@@ -227,8 +227,23 @@ impl Index {
     /// Every note of a kind that has an id, with its properties.
     pub fn notes_of(&self, kind: Kind) -> Result<Vec<NoteProps>> {
         let mut st = self.db.prepare("SELECT id, path, props, mtime FROM notes WHERE kind = ?1 AND id IS NOT NULL")?;
+        Self::decode_notes(&mut st, [kind.as_str()])
+    }
+
+    /// Only properties that could contain the given string as a key or a
+    /// value. Escaped JSON could spell it differently, so keep any row with
+    /// a backslash. The caller still parses and checks the actual property.
+    pub fn notes_with_literal(&self, kind: Kind, literal: &str) -> Result<Vec<NoteProps>> {
+        let mut st = self.db.prepare(
+            "SELECT id, path, props, mtime FROM notes WHERE kind = ?1 AND id IS NOT NULL
+             AND (instr(props, ?2) > 0 OR instr(props, char(92)) > 0)",
+        )?;
+        Self::decode_notes(&mut st, params![kind.as_str(), serde_json::to_string(literal)?])
+    }
+
+    fn decode_notes(st: &mut rusqlite::Statement<'_>, args: impl rusqlite::Params) -> Result<Vec<NoteProps>> {
         let rows = st
-            .query_map([kind.as_str()], |r| {
+            .query_map(args, |r| {
                 Ok(NoteProps {
                     id: r.get(0)?,
                     path: r.get(1)?,
@@ -301,4 +316,47 @@ fn row_to_note(r: &rusqlite::Row) -> rusqlite::Result<NoteRow> {
         id: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
         kind: Kind::parse(&r.get::<_, String>(2)?),
     })
+}
+
+#[cfg(test)]
+mod literal_filter {
+    use super::*;
+
+    #[test]
+    fn escaped_keys_and_values_are_not_lost() -> Result<()> {
+        let index = Index { db: Connection::open_in_memory()? };
+        index.db.execute_batch(SCHEMA)?;
+        for (i, props) in [
+            r#"{"status":"active","title":"nothing due"}"#,
+            r#"{"status":"draft","due":"2026-12-01"}"#,
+            r#"{"status":"dr\u0061ft","d\u0075e":"2026-12-02"}"#,
+            r#"{"title":"context: \"due\""}"#,
+            r#"{"status":"archived","due":null}"#,
+            "invalid JSON",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("e{i}");
+            index.db.execute(
+                "INSERT INTO notes(path,id,kind,props,mtime) VALUES (?1,?2,'error',?3,10)",
+                params![format!("{id}.md"), id, props],
+            )?;
+        }
+        for (literal, key) in [("due", "due"), ("draft", "status")] {
+            let select = |notes: Vec<NoteProps>| {
+                notes
+                    .into_iter()
+                    .filter_map(|n| {
+                        let text = n.props[key].as_str()?;
+                        (key == "due" || text == "draft").then(|| (n.id, n.path, text.to_owned(), n.changed))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let expected = select(index.notes_of(Kind::Error)?);
+            assert_eq!(expected.len(), 2);
+            assert_eq!(select(index.notes_with_literal(Kind::Error, literal)?), expected);
+        }
+        Ok(())
+    }
 }

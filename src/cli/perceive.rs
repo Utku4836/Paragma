@@ -95,7 +95,7 @@ pub fn facts(project: &Project, state: &State, compacted: bool) -> Result<Facts>
     let (drafts, archived) = match crate::index::Index::open(project) {
         Ok(index) => {
             for kind in [crate::note::Kind::Note, crate::note::Kind::Decision, crate::note::Kind::Error] {
-                for n in index.notes_of(kind).unwrap_or_default() {
+                for n in index.notes_with_literal(kind, "due").unwrap_or_default() {
                     if let Some(d) = n.props.get("due").and_then(|v| v.as_str()) {
                         let title = n.props.get("title").and_then(|v| v.as_str()).unwrap_or(&n.path).to_string();
                         dues.push((n.id.clone(), title, d.to_string()));
@@ -103,7 +103,7 @@ pub fn facts(project: &Project, state: &State, compacted: bool) -> Result<Facts>
                 }
             }
             let drafts = index
-                .notes_of(crate::note::Kind::Error)
+                .notes_with_literal(crate::note::Kind::Error, "draft")
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|n| n.props.get("status").and_then(|s| s.as_str()) == Some("draft"))

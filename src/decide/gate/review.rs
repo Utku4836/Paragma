@@ -19,18 +19,25 @@ pub struct Staged {
     verdict: Verdict,
     action: Value,
     review: Value,
+    durable: String,
+}
+
+struct Policy {
+    signature: String,
+    reviewer: Settings,
+    key: String,
+    model: Option<String>,
 }
 
 // Changes in the worker, reviewer, data permissions, thresholds or keys
 // invalidate old evidence. Neither key is stored in the row.
-fn policy(s: &Settings, key: &str, reviewer: &Settings, other_key: &str) -> String {
+fn policy(s: &Settings, key: &str, worker: &str, reviewer: &Settings, other_key: &str) -> String {
     hash(&format!(
         "{:?}",
         (
-            discovery::scope(&s.provider, key),
-            &s.model,
-            discovery::scope(&reviewer.provider, other_key),
-            &reviewer.model,
+            "review-v2",
+            (discovery::scope(&s.provider, key), &s.model, worker),
+            (discovery::scope(&reviewer.provider, other_key), &reviewer.model),
             &s.allowed,
             &s.jobs_off,
             &s.projects_off,
@@ -41,6 +48,21 @@ fn policy(s: &Settings, key: &str, reviewer: &Settings, other_key: &str) -> Stri
             questions::VERSION,
         )
     ))
+}
+
+fn matches_policy(review: &Value, current: &Policy, bound: bool) -> bool {
+    review["policy"].as_str() == Some(&current.signature)
+        && match review.get("reviewer") {
+            Some(Value::Null) => !bound,
+            Some(Value::String(id)) => current.model.as_ref() == Some(id) && discovery::concrete(id),
+            _ => false,
+        }
+}
+
+fn durable_action(action: &Value, review: &Value) -> String {
+    let mut durable = action.clone();
+    durable["_review"] = review.clone();
+    durable.to_string()
 }
 
 // The action's subject, not the whole project. For steps we check the
@@ -66,22 +88,33 @@ impl Tend<'_> {
         (reviewer, key)
     }
 
-    fn current_policy(&self) -> Option<String> {
+    fn current_policy(&self) -> Option<Policy> {
         let s = Settings::load(self.home);
         if !s.layered || !matches!(s.mode, Mode::On | Mode::Now) || s.projects_off.contains(&self.project.name) {
             return None;
         }
         let (reviewer, key) = self.reviewer(&s);
-        let worker = settings::key(self.home, s.key_var())?;
-        Some(policy(&s, &worker, &reviewer, &key))
+        if key.is_empty() {
+            return None;
+        }
+        let worker_key = settings::key(self.home, s.key_var())?;
+        let worker = discovery::resolved(self.home, &s, &worker_key)?;
+        let signature = policy(&s, &worker_key, &worker, &reviewer, &key);
+        let model = discovery::resolved(self.home, &reviewer, &key);
+        Some(Policy { signature, reviewer, key, model })
     }
 
     pub(super) fn stage(&self, mut v: Verdict, action: Value, p: &Proposal) -> Result<()> {
         let (reviewer, key) = self.reviewer(&self.settings);
         let evidence = snapshot(self.project, &action);
         ensure!(evidence.is_some(), "action subject is unavailable");
+        ensure!(
+            !key.is_empty() && !v.calibration.is_empty() && discovery::concrete(&v.worker_model),
+            "cannot certify the worker or reviewer for this proposal"
+        );
         let review = json!({
-            "policy":policy(&self.settings,&self.key,&reviewer,&key),
+            "policy":policy(&self.settings,&self.key,&v.worker_model,&reviewer,&key),
+            "reviewer":discovery::resolved(self.home,&reviewer,&key),
             "subject":evidence,
             "conversation":p.conversation,
             "say":p.say.as_deref().map(|s|self.clean(s)),
@@ -89,13 +122,12 @@ impl Tend<'_> {
             "instructions":self.clean(&v.instructions),
             "quiet":p.quiet,
         });
-        let mut durable = action.clone();
-        durable["_review"] = review.clone();
+        let durable = durable_action(&action, &review);
         v.status = "staged".into();
         v.at = now();
-        store::set_verdict(&self.state, &Verdict { action: durable.to_string(), ..v.clone() })?;
+        store::set_verdict(&self.state, &Verdict { action: durable.clone(), ..v.clone() })?;
         self.logged(p, &v, "staged");
-        self.staged.borrow_mut().push(Staged { verdict: v, action, review });
+        self.staged.borrow_mut().push(Staged { verdict: v, action, review, durable });
         Ok(())
     }
 
@@ -121,7 +153,7 @@ impl Tend<'_> {
                 self.discard(verdict)?;
                 continue;
             }
-            self.staged.borrow_mut().push(Staged { verdict, action, review });
+            self.staged.borrow_mut().push(Staged { verdict, action, review, durable: text });
         }
         Ok(())
     }
@@ -132,10 +164,9 @@ impl Tend<'_> {
         store::set_verdict(&self.state, &v)
     }
 
-    fn eligible(&self, s: &Staged, policy: Option<&str>) -> bool {
+    fn eligible(&self, s: &Staged, policy: Option<&Policy>, bound: bool) -> bool {
         let a = &s.action;
-        policy.is_some()
-            && s.review["policy"].as_str() == policy
+        policy.is_some_and(|current| matches_policy(&s.review, current, bound))
             && s.review["subject"].as_str().is_some_and(|digest| snapshot(self.project, a).as_deref() == Some(digest))
             && act::applicable(self.project, a).is_ok()
             && !self.waiting_targets().contains(&act::target(a))
@@ -150,31 +181,63 @@ impl Tend<'_> {
     /// Ask both ways in a single request; a missing answer never grants
     /// permission. Resume after backoff, without repeating the worker.
     pub fn review(&self) -> Result<()> {
-        let staged = std::mem::take(&mut *self.staged.borrow_mut());
-        if staged.is_empty() {
-            return Ok(());
-        }
-        let (settings, key) = self.reviewer(&self.settings);
-        if key.is_empty() {
-            return Ok(());
-        }
-        let expected = policy(&self.settings, &self.key, &settings, &key);
-        for batch in staged.chunks(BATCH) {
-            let current = self.current_policy();
-            let mut chunk = Vec::new();
+        let mut staged = std::mem::take(&mut *self.staged.borrow_mut());
+        for batch in staged.chunks_mut(BATCH) {
+            let mut current = self.current_policy();
+            let mut eligible = Vec::new();
             for s in batch {
-                if current.as_deref() == Some(&expected) && self.eligible(s, current.as_deref()) {
-                    chunk.push(s);
+                if self.eligible(s, current.as_ref(), false) {
+                    eligible.push(s);
                 } else {
                     self.discard(s.verdict.clone())?;
                 }
             }
-            if chunk.is_empty() {
+            if eligible.is_empty() {
                 continue;
             }
             if store::applied_since(&self.state, now() - 86_400) >= DAY {
                 break;
             }
+            if let Some(p) = &current
+                && p.model.is_none()
+            {
+                // An independent auto reviewer may never have been used.
+                // Establish its identity without any project material. This
+                // obeys the same pause and token cap as an actual review.
+                let q = questions::only_ack("reviewer");
+                if self.ask_as(&p.reviewer, &p.key, "ok", &[q], Request::Review).is_err() {
+                    break; // the unbound rows remain durable
+                }
+                current = self.current_policy();
+            }
+            let Some(p) = current.as_ref() else {
+                for s in eligible {
+                    self.discard(s.verdict.clone())?;
+                }
+                continue;
+            };
+            let Some(model) = &p.model else { break };
+            let mut chunk = Vec::new();
+            for s in eligible {
+                if !self.eligible(s, Some(p), false) {
+                    self.discard(s.verdict.clone())?;
+                    continue;
+                }
+                if s.review["reviewer"].is_null() {
+                    s.review["reviewer"] = Value::String(model.clone());
+                    let updated = durable_action(&s.action, &s.review);
+                    if !store::bind_reviewer(&self.state, &s.verdict.fp, &s.durable, &updated)? {
+                        continue;
+                    }
+                    s.durable = updated;
+                }
+                chunk.push(s);
+            }
+            if chunk.is_empty() {
+                continue;
+            }
+            // Never follow a different fallback with this batch's evidence.
+            let settings = Settings { model: model.clone(), ..p.reviewer.clone() };
             let mut input = String::from(
                 "Actions a memory tool means to take on a software project's memory, each with why and what it was judged on.\n\n",
             );
@@ -189,7 +252,7 @@ impl Tend<'_> {
             }
             let mut qs: Vec<_> = (1..=chunk.len()).map(|i| questions::action_right(&format!("a{i}"), i)).collect();
             qs.extend((1..=chunk.len()).map(|i| questions::action_mistake(&format!("m{i}"), i)));
-            let Ok(answers) = self.ask_as(&settings, &key, &input, &qs, Request::Review) else {
+            let Ok(answers) = self.ask_as(&settings, &p.key, &input, &qs, Request::Review) else {
                 break;
             };
             // A person or another session may have edited the note, taken
@@ -197,7 +260,7 @@ impl Tend<'_> {
             self.taken.borrow_mut().take();
             let current = self.current_policy();
             for (i, s) in chunk.iter().enumerate() {
-                if !self.eligible(s, current.as_deref()) {
+                if !self.eligible(s, current.as_ref(), true) {
                     self.discard(s.verdict.clone())?;
                     continue;
                 }
@@ -230,6 +293,53 @@ impl Tend<'_> {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::Home;
+    use crate::state::State;
+
+    #[test]
+    fn durable_review_cannot_follow_a_changed_worker_or_reviewer() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = Home { root: tmp.path().to_owned() };
+        let project = home.create_project("review-fixture")?;
+        let state = State::open(&project)?;
+        let worker = Settings { model: "auto".into(), ..Settings::load(&home) };
+        let reviewer = Settings { provider: "openrouter".into(), ..worker.clone() };
+        let policies = |worker_id, reviewer_id: Option<&str>| Policy {
+            signature: policy(&worker, "worker-fixture", worker_id, &reviewer, "review-fixture"),
+            reviewer: reviewer.clone(),
+            key: "review-fixture".into(),
+            model: reviewer_id.map(str::to_owned),
+        };
+        let original = policies("gemini-decision-1", Some("typesafe/jev-1.1"));
+        let v = Verdict { fp: "fixture".into(), status: "staged".into(), ..Default::default() };
+        let action = json!({"op":"mark","rel":"example.md"});
+        let unknown = json!({"policy":original.signature,"reviewer":null});
+        let bound = json!({"policy":original.signature,"reviewer":"typesafe/jev-1.1"});
+        let signature_only = json!({"policy":original.signature});
+        let before = durable_action(&action, &unknown);
+        let after = durable_action(&action, &bound);
+        store::set_verdict(&state, &Verdict { action: before.clone(), ..v.clone() })?;
+        assert!(matches_policy(&unknown, &original, false));
+        assert!(!matches_policy(&unknown, &original, true));
+        assert!(!matches_policy(&signature_only, &original, false));
+        assert!(store::bind_reviewer(&state, &v.fp, &before, &after)?);
+        assert!(!store::bind_reviewer(&state, &v.fp, &before, &after)?);
+        assert!(!after.contains("worker-fixture") && !after.contains("review-fixture"));
+        drop(state);
+        let state = State::open(&project)?;
+        let saved: Value = serde_json::from_str(&store::verdict(&state, &v.fp).unwrap().action)?;
+        let review = &saved["_review"];
+        assert!(matches_policy(review, &original, true));
+        assert!(!matches_policy(review, &policies("gemini-decision-2", Some("typesafe/jev-1.1")), true));
+        assert!(!matches_policy(review, &policies("gemini-decision-1", Some("typesafe/jev-1.2")), false));
+        assert!(!matches_policy(review, &policies("gemini-decision-1", None), false));
         Ok(())
     }
 }

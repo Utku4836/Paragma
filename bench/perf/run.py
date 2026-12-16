@@ -41,6 +41,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+from isolation import child_env
 
 FIND = {  # fixed queries: name -> text
     "tr1": "ödeme iade süresi",
@@ -77,12 +78,7 @@ class Bench:
 
     # ---- running pg
     def env(self, home, **more):
-        e = dict(os.environ, PARAGMA_HOME=home, PARAGMA_AUTONOMY="off", PARAGMA_NO_SYNC="1", TZ="UTC",
-                 LC_ALL="C.UTF-8")
-        for k in ("PARAGMA_PROJECT", "PARAGMA_LOOK", "PARAGMA_SLEEP", "PARAGMA_DECIDE_FAKE"):
-            e.pop(k, None)
-        e.update(more)
-        return e
+        return child_env(home, **more)
 
     def quiet(self):
         """Waits until no background pg of this binary is left (look, sleep, tend)."""
@@ -138,6 +134,8 @@ class Bench:
             print(f"generating the memory in {self.gen}", flush=True)
             gen.Gen(self.gen, self.pg).make()
         self.home = os.path.join(self.gen, "home")
+        if os.path.lexists(os.path.join(self.home, "paragma.env")):
+            raise ValueError("benchmarks require a generated memory without provider credentials")
         self.big = os.path.join(self.gen, "code-big")
         self.small = os.path.join(self.gen, "code-small")
         self.manifest = json.load(open(os.path.join(self.gen, "manifest.json"), encoding="utf-8"))
@@ -147,14 +145,14 @@ class Bench:
     def copy_home(self, name):
         dst = os.path.join(self.work, name)
         shutil.rmtree(dst, ignore_errors=True)
-        subprocess.run(["cp", "-a", "--reflink=auto", self.home, dst], check=True)
+        subprocess.run(["cp", "-a", "--reflink=auto", self.home, dst], check=True, env=self.env(self.home))
         return dst
 
     def meta(self, proj="big"):
         return os.path.join(self.home, "projects", proj, ".pg")
 
     def git(self, *args, cwd=None):
-        env = dict(os.environ, GIT_AUTHOR_NAME="bench", GIT_AUTHOR_EMAIL="b@example.invalid",
+        env = self.env(self.home, GIT_AUTHOR_NAME="bench", GIT_AUTHOR_EMAIL="b@example.invalid",
                    GIT_COMMITTER_NAME="bench", GIT_COMMITTER_EMAIL="b@example.invalid")
         return subprocess.run(["git"] + list(args), cwd=cwd or self.big, env=env, capture_output=True, text=True,
                               check=True).stdout
@@ -204,7 +202,7 @@ class Bench:
 
         def fresh(_):
             shutil.rmtree(copy, ignore_errors=True)
-            subprocess.run(["cp", "-a", "--reflink=auto", self.home, copy], check=True)
+            subprocess.run(["cp", "-a", "--reflink=auto", self.home, copy], check=True, env=self.env(self.home))
 
         ops = {
             "write-note": ["write", "bench/new-note", "A note written by the benchmark about the nightly job."],

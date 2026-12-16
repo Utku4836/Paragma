@@ -40,6 +40,7 @@ jobs:
           cp target/release/pg "$RUNNER_TEMP/pg-candidate"
           node tools/npm-smoke.cjs "$RUNNER_TEMP/pg-candidate"
           python -I bench/perf/test_replay.py
+          python -I bench/perf/test_isolation.py
       - name: Check out the comparison revision
         if: runner.os == 'Linux' && github.event_name == 'pull_request'
         uses: actions/checkout@v4

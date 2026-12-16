@@ -354,3 +354,75 @@ fn failed_reads_keep_edits_and_do_not_trigger_attachment_side_effects() {
     assert!(disk.is_dir());
     assert!(app.status.as_ref().is_some_and(|(msg, bad, _)| *bad && msg.contains("Draft kept")));
 }
+
+#[test]
+fn saved_snapshot_remains_the_editor_base_after_the_next_completed_write() {
+    let (_tmp, mut app, p) = library();
+    let path = p.dir.join("first.md");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('X'));
+    ctrl(&mut app, 's');
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(app.open.as_ref().unwrap().base, saved);
+    assert!(saved.starts_with("---\nid: "));
+    assert!(saved.ends_with("XReview [[Orion#Plan|the plan]].\n"));
+
+    crate::index::update_note(&p, "first.md", |n, _, _| {
+        n.body = "The next writer's saved paragraph.".into();
+        Ok(())
+    })
+    .unwrap();
+    let later = std::fs::read_to_string(&path).unwrap();
+    press(&mut app, KeyCode::Char('Y'));
+    let mine = app.open.as_ref().unwrap().ed.text();
+    ctrl(&mut app, 's');
+    assert!(matches!(&app.modal, Some(Modal::Changed { theirs }) if theirs == &later));
+    let open = app.open.as_ref().unwrap();
+    assert!(open.ed.dirty);
+    assert_eq!(open.ed.text(), mine);
+    assert_eq!(open.base, saved);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), later);
+}
+
+#[test]
+fn guarded_write_reports_its_own_bytes_and_does_not_run_a_stale_edit() {
+    let (_tmp, _home, p) = fixture();
+    let mut edit_ran = false;
+    let (id, (), saved) = crate::index::update_note_checked(&p, "timeline.md", None, |n, exists, _| {
+        assert!(!exists);
+        n.props.set_text("title", "Timeline");
+        n.body = "First revision".into();
+        Ok(())
+    })
+    .unwrap();
+    let path = p.dir.join("timeline.md");
+    assert_eq!(saved, std::fs::read_to_string(&path).unwrap());
+    assert_eq!(crate::note::Note::parse(&saved).id(), Some(id.as_str()));
+    assert!(saved.ends_with("First revision\n"));
+    let (_, (), later) = crate::index::update_note_checked(&p, "timeline.md", Some(&saved), |n, _, _| {
+        n.body = "Second revision".into();
+        Ok(())
+    })
+    .unwrap();
+    let rejected = crate::index::update_note_checked(&p, "timeline.md", Some(&saved), |_, _, _| {
+        edit_ran = true;
+        Ok(())
+    });
+    assert!(rejected.is_err());
+    assert!(!edit_ran);
+    assert_ne!(later, saved);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), later);
+}
+
+#[test]
+fn only_not_found_is_treated_as_a_new_note() {
+    let (_tmp, _home, p) = fixture();
+    let path = p.dir.join("not-a-note.md");
+    std::fs::create_dir(&path).unwrap();
+    let change = |_: &mut crate::note::Note, _, _: &crate::index::Index| -> anyhow::Result<()> {
+        panic!("a read error must not reach the mutation")
+    };
+    assert!(crate::index::update_note(&p, "not-a-note.md", change).is_err());
+    assert!(crate::index::update_note_checked(&p, "not-a-note.md", None, change).is_err());
+    assert!(path.is_dir());
+}

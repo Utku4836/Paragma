@@ -10,7 +10,9 @@ struct Checkout(TempDir);
 impl Checkout {
     fn new() -> Self {
         let c = Checkout(tempfile::tempdir().unwrap());
-        fs::create_dir(c.0.path().join("code")).unwrap();
+        for dir in ["code", "home", "tmp"] {
+            fs::create_dir(c.0.path().join(dir)).unwrap();
+        }
         c.git(&["init", "-q", "-b", "feature/refund"]);
         c.write(".gitignore", "cases.xml\nresult.xml\n");
         c.write("before.rs", "pub fn refund() -> u32 { 1 }\n");
@@ -44,8 +46,32 @@ impl Checkout {
         c
     }
 
+    fn child(&self, program: &str) -> Command {
+        let home = self.0.path().join("home");
+        let tmp = self.0.path().join("tmp");
+        let mut cmd = Command::new(program);
+        // pg run executes a shell; do not pass its fixtures real provider
+        // keys, Git credentials, or operating-system profile settings.
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR", "ComSpec", "PATHEXT"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("TMPDIR", &tmp)
+            .env("TEMP", &tmp)
+            .env("TMP", &tmp)
+            .current_dir(self.0.path().join("code"));
+        cmd
+    }
+
     fn git(&self, args: &[&str]) {
-        let out = Command::new("git").current_dir(self.0.path().join("code")).args(args).output().unwrap();
+        let out = self.child("git").args(args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
@@ -54,15 +80,16 @@ impl Checkout {
     }
 
     fn pg(&self, session: &str, args: &[&str], ok: bool) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_pg"))
+        let out = self
+            .child(env!("CARGO_BIN_EXE_pg"))
             .env("PARAGMA_HOME", self.0.path().join("memory"))
             .env("PARAGMA_SESSION", session)
-            .env_remove("PARAGMA_PROJECT")
             .env("PARAGMA_NO_USAGE", "1")
             .env("PARAGMA_NO_SYNC", "1")
             .env("PARAGMA_SLEEP", "off")
             .env("PARAGMA_LOOK", "off")
-            .current_dir(self.0.path().join("code"))
+            .env("PARAGMA_AUTONOMY", "off")
+            .env("PG_DEPTH_FIXTURE", "non-secret-test-marker")
             .args(args)
             .output()
             .unwrap();
@@ -74,8 +101,13 @@ impl Checkout {
 
     fn report(&self, session: &str, xml: &str, ok: bool) -> Value {
         self.write("cases.xml", xml);
-        let cmd = if cfg!(windows) { "type cases.xml > result.xml" } else { "cat cases.xml > result.xml" };
-        let out = self.pg(session, &["run", "--json", "--report", "result.xml", "--", cmd], ok);
+        self.run_report(session, "", ok)
+    }
+
+    fn run_report(&self, session: &str, append: &str, ok: bool) -> Value {
+        let copy = if cfg!(windows) { "type cases.xml > result.xml" } else { "cat cases.xml > result.xml" };
+        let cmd = format!("{copy}{append}");
+        let out = self.pg(session, &["run", "--json", "--report", "result.xml", "--", &cmd], ok);
         serde_json::from_str(&out).unwrap()
     }
 }
@@ -140,4 +172,59 @@ fn sarif_errors_fail_the_check_but_are_not_tests_or_fixes() {
     let clean = c.report("a", r#"{"version":"2.1.0","runs":[{"results":[]}]}"#, true);
     assert_eq!(clean["tests"]["passed"], 0);
     assert!(c.pg("a", &["finish", "no tests", "--done", "2", "--check"], false).contains("did not show passing tests"));
+}
+
+#[test]
+fn a_successful_command_cannot_certify_code_changed_while_it_ran() {
+    let c = Checkout::new();
+    c.write("cases.xml", PASS);
+    let result = c.run_report("a", " && echo // edit-during-test >> before.rs", true);
+    assert_eq!(result["exit"], 0);
+    assert_eq!(result["tests"]["passed"], 1);
+    assert!(result["said"].to_string().contains("checkout changed during the command"));
+    let check = ["finish", "verified", "--done", "2", "--check"];
+    assert!(c.pg("a", &check, false).contains("no verified Git snapshot"));
+    assert!(c.pg("a", &["steps"], true).contains("3 open"));
+    c.run_report("a", "", true);
+    // Same commit and files, different branch: not the checkout tested.
+    c.git(&["switch", "-qc", "different"]);
+    assert!(c.pg("a", &check, false).contains("code changed"));
+    c.git(&["switch", "-q", "feature/refund"]);
+    assert!(c.pg("a", &check, true).contains("1 step closed"));
+}
+
+#[test]
+fn a_snapshot_after_the_command_does_not_rescue_missing_preflight_evidence() {
+    let c = Checkout::new();
+    c.git(&["switch", "--orphan", "empty"]);
+    c.write("cases.xml", PASS);
+    let result = c.run_report("a", " && git switch -q feature/refund", true);
+    assert_eq!(result["tests"]["passed"], 1);
+    let check = ["finish", "verified", "--done", "2", "--check"];
+    assert!(c.pg("a", &check, false).contains("no verified Git snapshot"));
+    assert!(c.pg("a", &["steps"], true).contains("3 open"));
+}
+
+#[test]
+fn the_test_shell_gets_only_fixture_environment() {
+    let c = Checkout::new();
+    let command = if cfg!(windows) {
+        "if defined OPENAI_API_KEY (exit /b 91) else if defined PG_DEPTH_HOST_ONLY (exit /b 92) else (echo %PG_DEPTH_FIXTURE%)"
+    } else {
+        "test -z \"${OPENAI_API_KEY+x}${PG_DEPTH_HOST_ONLY+x}\" && echo \"$PG_DEPTH_FIXTURE\""
+    };
+    let result = c.pg("a", &["run", "--json", "--", command], true);
+    assert!(result.contains("non-secret-test-marker"));
+}
+
+#[test]
+fn an_after_only_fingerprint_cannot_authorize_a_checked_handoff() {
+    let c = Checkout::new();
+    c.report("a", PASS, true);
+    // Simulate what a post-tool observation records: the exact same
+    // checkout fingerprint, but without before-and-after provenance.
+    let db = rusqlite::Connection::open(c.0.path().join("memory/projects/shop/.pg/state.db")).unwrap();
+    assert_eq!(db.execute("UPDATE runs SET code = substr(code, length('checkout-v2:') + 1)", []).unwrap(), 1);
+    let check = ["finish", "verified", "--done", "2", "--check"];
+    assert!(c.pg("a", &check, false).contains("no verified Git snapshot"));
 }

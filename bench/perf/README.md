@@ -2,6 +2,8 @@
 
 Python 3, standard library only; run every script with `python -I`. All of it runs on generated data, with `PARAGMA_HOME` set to a temporary folder, never on a real memory.
 
+Benchmark processes inherit only executable lookup variables. Home, Git configuration and provider routing are isolated: the performance suite runs without keys and points at loopback only. `--gen` is for the output of `gen.py`, not a user's profile; a generated home with a provider key file is rejected before running pg. The separate `autonomy.py` comparison uses a synthetic key and its own loopback HTTP fixture. Run `python -I bench/perf/test_isolation.py` to check the boundary with non-secret markers.
+
 | Script | What it does |
 | --- | --- |
 | `gen.py` | Makes a reproducible memory and code folders (fixed seed, same bytes every run). |

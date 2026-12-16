@@ -102,22 +102,34 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
 }
 
 /// Moves a note inside its project (pg's autonomous mode, and its undo):
-/// links to it follow, the index catches up. `to` must be free.
-pub(crate) fn move_note(project: &Project, rel: &str, to: &str) -> Result<()> {
-    {
+/// links to it follow, the index catches up. Never move a stale or
+/// unidentifiable source or replace an occupied destination. Capture the
+/// resulting note after link updates, before releasing the same lock.
+pub(crate) fn move_note_checked(
+    project: &Project,
+    rel: &str,
+    to: &str,
+    expected: &files::NoteStamp,
+) -> Result<files::NoteStamp> {
+    let moved = {
         let _lock = files::WriteLock::take(&project.meta_dir())?;
         if project.dir.join(to).exists() {
             anyhow::bail!("{to} already exists");
         }
         let before: Vec<String> = scan::notes(&project.dir).into_iter().map(|f| f.rel).collect();
         std::fs::create_dir_all(project.dir.join(to).parent().unwrap_or(&project.dir))?;
-        rename(&project.dir.join(rel), &project.dir.join(to))?;
+        let from = project.dir.join(rel);
+        let dest = project.dir.join(to);
+        expected.verify(&from)?;
+        rename(&from, &dest)?;
         follow_links(project, &before, &[(rel.to_string(), to.to_string())])?;
         super::rm::prune_empty(&project.dir, rel);
-    }
+        let (_, stamp) = files::NoteStamp::read(&dest)?;
+        stamp
+    };
     Index::open(project)?;
     State::open(project)?.record(crate::state::journal::Did::Mv { from: rel.to_string(), to: to.to_string() })?;
-    Ok(())
+    Ok(moved)
 }
 
 /// The project and path a destination names: "billing/notes/x" is in the

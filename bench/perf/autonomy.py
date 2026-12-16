@@ -49,7 +49,7 @@ def trial(pg, server, mode):
         project = Path(temp) / "projects/demo"
         (project / ".pg").mkdir(parents=True)
         env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR") if k in os.environ}
-        env.update(PARAGMA_HOME=temp, HOME=temp, NO_PROXY="127.0.0.1", PARAGMA_TEND_INLINE="1", PARAGMA_LOOK="off",
+        env.update(PARAGMA_HOME=temp, HOME=temp, PARAGMA_NO_SYNC="1", NO_PROXY="127.0.0.1", PARAGMA_TEND_INLINE="1", PARAGMA_LOOK="off",
                    PARAGMA_DECIDE_URL=f"http://127.0.0.1:{server.server_port}/decisions")
 
         def run(*args, key=False):

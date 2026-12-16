@@ -256,7 +256,8 @@ impl Tend<'_> {
         action["answer"] = Value::String(p.answer.clone());
         let op = action["op"].as_str().unwrap_or("").to_string();
         // 3. as sure as the model is
-        let mut line = self.act_for(p.question, &op);
+        let calibration = self.calibration(p.job, &op);
+        let mut line = self.act_for(p.question, &op, &calibration);
         // two independent witnesses agreeing: a little under the line
         if p.sources >= 2 {
             line = (((line - 0.05) * 100.0).round() / 100.0).max(0.85);
@@ -313,11 +314,18 @@ impl Tend<'_> {
             instructions: p.instructions.clone(),
             reason,
             second,
+            worker_model: self.worker_model().to_owned(),
+            calibration,
             ..Default::default()
         };
         // 6. time: a second look on another day
         if level == Level::Act && p.patient && self.settings.mode != Mode::Dry {
-            let second_day = prior.as_ref().is_some_and(|v| v.status == "pending" && now() - v.at >= again_after());
+            let second_day = prior.as_ref().is_some_and(|old| {
+                old.status == "pending"
+                    && now() - old.at >= again_after()
+                    && !v.calibration.is_empty()
+                    && old.calibration == v.calibration
+            });
             if !second_day {
                 v.status = "pending".into();
                 let _ = store::set_verdict(&self.state, &v);
@@ -475,7 +483,7 @@ impl Tend<'_> {
             &store::Logged {
                 job,
                 question: &v.question,
-                model: self.worker_model(),
+                model: &v.worker_model,
                 sure: v.sure,
                 answer: action["answer"].as_str().unwrap_or(""),
                 action: action["op"].as_str().unwrap_or(""),

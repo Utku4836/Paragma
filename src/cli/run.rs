@@ -23,6 +23,7 @@ use crate::project::files;
 use crate::record;
 use crate::state::State;
 use crate::state::journal::Did;
+use crate::state::links::Links;
 use crate::testrun::{self, Run, parse};
 use anyhow::{Context as _, Result};
 use std::io::{BufRead, BufReader, Write};
@@ -42,7 +43,8 @@ pub struct Args {
     json: bool,
 
     /// Require a fresh JUnit XML or SARIF 2.1 report written by the command
-    /// below this folder. Fail the check on missing, invalid or failing reports.
+    /// below this folder. Use a Git-ignored path for checked handoffs.
+    /// Fail the check on missing, invalid or failing reports.
     #[arg(long, value_name = "PATH")]
     report: Option<std::path::PathBuf>,
 
@@ -121,9 +123,14 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let secrets = cx.project.as_ref().map(crate::project::env::load).unwrap_or_default();
     let line = crate::project::env::substitute(&command, &secrets);
     crate::output::mark("run: secrets");
+    let before = checkout_state(cx);
     let started = Instant::now();
     let (mut exit, output, timed_out) = execute(&line, &cx.cwd, &secrets, a.timeout)?;
     let seconds = started.elapsed().as_secs_f64();
+    // A successful command says nothing about source first observed after
+    // it ran. Neither absent nor changed snapshots qualify for a handoff.
+    let after = checkout_state(cx);
+    let tested = before.filter(|s| after.as_ref() == Some(s));
     let output = crate::project::env::hide(&output, &secrets);
     // as shown and kept in the history of runs: without any value typed in it
     let command = crate::project::env::hide(&command, &secrets);
@@ -169,7 +176,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     // the command may have made or removed files
     crate::code::files::forget();
     if let Some(p) = &cx.project {
-        crate::code::git::changed_ahead(crate::state::links::Links::load(&cx.home).folders_of(&p.name));
+        crate::code::git::changed_ahead(Links::load(&cx.home).folders_of(&p.name));
     }
     let code = match &cx.project {
         Some(p) => notes::open(&cx.home, p)?,
@@ -190,7 +197,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         code: if exit == 0 && counts.as_ref().is_some_and(|c| c.failed > 0) {
             String::new()
         } else {
-            code.as_ref().map(code_state).unwrap_or_default()
+            tested.unwrap_or_default()
         },
     };
     crate::output::mark("run: code index and changes");
@@ -223,6 +230,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         }
         finish(&b, exit);
     };
+    if exit == 0 && run.passed > 0 && run.code.is_empty() && counts.as_ref().is_none_or(|c| c.failed == 0) {
+        b.add("checkout changed during the command or could not be verified; rerun the tests before pg finish --check");
+    }
     let state = State::open(project)?;
     let history = state.runs(Some(&command), HISTORY)?;
     let verdict = testrun::judge(&run, &history);
@@ -626,50 +636,76 @@ pub(super) fn changed_files(code: &CodeIndex) -> Vec<String> {
     code.folders.iter().flat_map(|f| git::changed(&f.dir).into_iter().map(|(p, _)| code.display(&f.key, &p))).collect()
 }
 
-/// The code as it is now, as one hash: each folder's commit and the text
-/// of each file changed on it. "" when a folder is not in git (nothing
-/// tells two runs' code apart).
+/// Hooks observe only the result after a shell command. Keep
+/// their snapshots useful for history without treating them as a check.
 pub(super) fn code_state(code: &CodeIndex) -> String {
+    fingerprint(code.folders.iter().map(|f| f.key.clone()).collect()).unwrap_or_default()
+}
+
+/// Checked handoffs use only samples taken on both sides of a command.
+/// Don't reuse a post-tool hook's hash or one from an older version.
+pub(super) const CHECKED: &str = "checkout-v2:";
+
+pub(super) fn checkout_state(cx: &Context) -> Option<String> {
+    let project = cx.project.as_ref()?;
+    let folders = Links::load(&cx.home).folders_of(&project.name);
+    fingerprint(folders).map(|s| format!("{CHECKED}{s}"))
+}
+
+/// Sample checkout identities and exact bytes of Git-visible edits.
+/// Missing repos, unresolved conflicts, and unsupported or unreadable
+/// changed paths mean there is no usable evidence.
+fn fingerprint(mut folders: Vec<String>) -> Option<String> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::io::Read;
-    // Symbol hashes intentionally discard whitespace; a test run cannot:
-    // indentation, literal spaces and byte changes can all affect behavior.
+    use std::path::Path;
+    if folders.is_empty() {
+        return None;
+    }
+    folders.sort_unstable();
     let mut hash = DefaultHasher::new();
     let mut block = [0u8; 16 * 1024];
-    for f in &code.folders {
-        let Some(head) = git::head(&f.dir) else { return String::new() };
-        (&f.key, head).hash(&mut hash);
-        let Some(files) = git::checked_changes(&f.dir) else { return String::new() };
-        let mut changed: Vec<String> = files.into_iter().map(|(p, _)| p).collect();
-        changed.sort();
-        for p in changed {
+    for key in folders {
+        let dir = Path::new(&key);
+        let (identity, paths) = git::checkout_status(dir)?;
+        (key.as_str(), identity).hash(&mut hash);
+        for p in paths {
+            let relative = Path::new(&p);
+            if !relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                return None;
+            }
             p.hash(&mut hash);
-            let path = f.dir.join(&p);
+            let path = dir.join(relative);
             let meta = match path.symlink_metadata() {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     "deleted".hash(&mut hash);
                     continue;
                 }
                 Ok(m) if m.is_file() => m,
-                _ => return String::new(),
+                _ => return None,
             };
+            let modified = meta.modified().ok()?;
             meta.len().hash(&mut hash);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 meta.permissions().mode().hash(&mut hash);
             }
-            let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
+            let mut file = std::fs::File::open(path).ok()?;
             loop {
-                match file.read(&mut block) {
-                    Ok(0) => break,
-                    Ok(n) => hash.write(&block[..n]),
-                    Err(_) => return String::new(),
+                let n = file.read(&mut block).ok()?;
+                if n == 0 {
+                    break;
                 }
+                hash.write(&block[..n]);
+            }
+            let end = file.metadata().ok()?;
+            if end.len() != meta.len() || end.modified().ok()? != modified {
+                return None;
             }
         }
     }
-    if code.folders.is_empty() { String::new() } else { format!("{:x}", hash.finish()) }
+    Some(format!("{:x}", hash.finish()))
 }
 
 /// The functions changed (by git) now, each with the hash of its body:

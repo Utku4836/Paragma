@@ -41,7 +41,8 @@ pub struct Tend<'a> {
     pub settings: Settings,
     pub key: String,
     pub state: State,
-    /// Last successfully used worker ID, for per-action diagnostics.
+    /// The resolved worker is pinned for one tend. Several answers can
+    /// support one action, and must not mix model versions.
     worker: std::cell::OnceCell<String>,
     /// The values that must never be sent.
     secrets: Vec<String>,
@@ -156,6 +157,23 @@ impl<'a> Tend<'a> {
         self.worker.get().map(String::as_str).unwrap_or(&self.settings.model)
     }
 
+    fn calibration(&self, job: &str, op: &str) -> String {
+        let Some(model) = self.worker.get().filter(|id| discovery::concrete(id)) else {
+            return String::new();
+        };
+        gate::hash(&format!(
+            "{:?}",
+            (
+                "calibration-v1",
+                questions::VERSION,
+                discovery::scope(&self.settings.provider, &self.key),
+                model,
+                job,
+                op,
+            )
+        ))
+    }
+
     fn ask_as(
         &self,
         settings: &Settings,
@@ -168,6 +186,11 @@ impl<'a> Tend<'a> {
             return Ok(Default::default());
         }
         let input = self.clean(input);
+        let pinned = (!matches!(request, Request::Review) && settings.model == "auto")
+            .then(|| self.worker.get().filter(|id| discovery::concrete(id)))
+            .flatten()
+            .map(|model| Settings { model: model.clone(), ..settings.clone() });
+        let settings = pinned.as_ref().unwrap_or(settings);
         let cache_key = |model: &str| {
             gate::hash(&format!(
                 "{}:{}:{}",
@@ -260,13 +283,13 @@ impl<'a> Tend<'a> {
     /// often it was right when it said that much: gate::calibrated, at
     /// most 0.2 under the action's own line), else from the undos and
     /// answers (gate::learnt).
-    pub fn act_for(&self, question: &str, op: &str) -> f64 {
+    fn act_for(&self, question: &str, op: &str, scope: &str) -> f64 {
         let base = self.settings.base_line(op);
         let now = crate::output::now();
-        let samples = store::samples(&self.state, question, now - 90 * 86_400);
+        let samples = store::samples(&self.state, question, scope, now - 90 * 86_400);
         gate::calibrated(&samples)
             .map(|c| c.max(((base - 0.2) * 100.0).round() / 100.0))
-            .unwrap_or_else(|| gate::learnt(base, &store::labels(&self.state, question, now - 60 * 86_400)))
+            .unwrap_or_else(|| gate::learnt(base, &store::labels(&self.state, question, scope, now - 60 * 86_400)))
     }
 
     pub fn may(&self, job: &str, source: &str) -> bool {
@@ -600,7 +623,7 @@ fn observe(state: &State, fp: &str, right: bool) {
         && v.by == "model"
         && !matches!(v.status.as_str(), "applied" | "undone" | "applying" | "interrupted")
     {
-        let _ = store::work_label(state, fp, &v.question, v.sure, right);
+        let _ = store::work_label(state, &v, right);
     }
 }
 
@@ -968,5 +991,110 @@ pub fn remove_timer() {
             );
         }
         let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    use super::*;
+
+    #[test]
+    fn migrated_votes_only_lower_the_line_for_the_resolved_model_and_discipline() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = Home { root: tmp.path().to_path_buf() };
+        let project = home.create_project("decision-fixture")?;
+        let state = State::open(&project)?;
+        store::ensure(&state)?;
+        // Simulate a DB whose previous executable wrote votes without any
+        // model provenance, including manually observed work labels.
+        state.conn().execute_batch(
+            "ALTER TABLE decide_ledger DROP COLUMN worker_model;
+             ALTER TABLE decide_ledger DROP COLUMN calibration;
+             ALTER TABLE decide_work DROP COLUMN calibration;",
+        )?;
+        for i in 0..12 {
+            let fp = format!("legacy-{i}");
+            state.conn().execute(
+                "INSERT INTO decide_ledger(fp,at,job,question,status,by,sure) VALUES(?1,?2,'tidy','pair','applied','answer',0.9)",
+                rusqlite::params![fp, crate::output::now()],
+            )?;
+            state.conn().execute(
+                "INSERT INTO decide_work(fp,at,question,sure,right) VALUES(?1,?2,'pair',0.9,1)",
+                rusqlite::params![fp, crate::output::now()],
+            )?;
+        }
+        drop(state);
+        let state = State::open(&project)?;
+        store::ensure(&state)?;
+        let t = Tend {
+            home: &home,
+            project: &project,
+            settings: Settings::load(&home),
+            key: "synthetic-fixture-key".into(),
+            state,
+            worker: Default::default(),
+            secrets: Vec::new(),
+            touched: Default::default(),
+            trouble: Default::default(),
+            staged: Default::default(),
+            bursts: Default::default(),
+            taken: Default::default(),
+        };
+        let base = t.settings.base_line("close_step");
+        let line = |job, op, q| t.act_for(q, op, &t.calibration(job, op));
+        assert!(t.calibration("tidy", "close_step").is_empty());
+        assert_eq!(line("tidy", "close_step", "pair"), base);
+        assert_eq!(store::verdict(&t.state, "legacy-0").unwrap().calibration, "");
+
+        // Synthetic replies, no endpoint or live credentials needed.
+        t.worker.set("gemini-decision-1".into()).unwrap();
+        let scope = t.calibration("tidy", "close_step");
+        assert_eq!(line("tidy", "close_step", "pair"), base);
+        for i in 0..12 {
+            let v = store::Verdict {
+                fp: format!("resolved-{i}"),
+                job: "tidy".into(),
+                question: "pair".into(),
+                status: "applied".into(),
+                by: "answer".into(),
+                sure: 0.9,
+                worker_model: t.worker_model().into(),
+                calibration: scope.clone(),
+                ..Default::default()
+            };
+            if i < 6 {
+                store::set_verdict(&t.state, &v)?;
+            } else {
+                store::work_label(&t.state, &v, true)?;
+            }
+        }
+        assert!(line("tidy", "close_step", "pair") < base);
+        assert_eq!(line("sort", "close_step", "pair"), base);
+        assert_eq!(line("tidy", "archive", "pair"), t.settings.base_line("archive"));
+        assert_eq!(line("tidy", "close_step", "different"), base);
+        for i in 0..4 {
+            store::set_verdict(
+                &t.state,
+                &store::Verdict {
+                    fp: format!("fuse-{i}"),
+                    job: "tidy".into(),
+                    status: "undone".into(),
+                    worker_model: t.worker_model().into(),
+                    calibration: scope.clone(),
+                    ..Default::default()
+                },
+            )?;
+        }
+        t.state.set(gate::TEST, "fail fixture")?;
+
+        let t = Tend { worker: std::cell::OnceCell::from("gemini-decision-2".to_owned()), ..t };
+        let new_scope = t.calibration("tidy", "close_step");
+        assert_ne!(new_scope, scope);
+        assert_eq!(t.act_for("pair", "close_step", &new_scope), base);
+        assert!(t.fused("tidy") && t.failed_test());
+
+        let t = Tend { worker: std::cell::OnceCell::from("auto".to_owned()), ..t };
+        assert!(t.calibration("tidy", "close_step").is_empty());
+        Ok(())
     }
 }
