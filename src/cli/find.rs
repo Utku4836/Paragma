@@ -89,7 +89,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let top = hits.first().map(|h| h.1.score).unwrap_or(0.0);
     hits.retain(|h| h.1.score >= top * KEEP_RATIO);
     // what another record replaced: named in a line, not shown as if it held
-    let mut replaced: Vec<(String, Option<String>)> = Vec::new();
+    let mut replaced = Vec::new();
     hits.retain(|(p, h)| {
         let props = indexes.iter().find(|i| i.0 == *p).map(|i| i.1.props_at(&h.path)).unwrap_or_default();
         if props["status"].as_str() != Some("superseded") {
@@ -102,19 +102,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 .filter(|_| h.text.contains("replaced by "))
                 .map(|r| r.trim_end_matches(')').trim().to_string())
         });
-        let id = if several { format!("{p}:{}", h.id) } else { h.id.clone() };
-        replaced.push((id, by));
+        replaced.push((p.clone(), h.id.clone(), by));
         false
     });
-    // the one that replaced it among the results says so already
-    let replaced: Vec<String> = replaced
-        .into_iter()
-        .filter(|(_, by)| by.as_ref().is_none_or(|b| !hits.iter().any(|(_, h)| h.id == *b)))
-        .map(|(id, by)| match by {
-            Some(b) => format!("{id} (replaced by {b})"),
-            None => id,
-        })
-        .collect();
+    // IDs are local: another project's d2 cannot supersede this project's d1.
+    let replaced = replacement_lines(replaced, &hits, several);
 
     let scope = if several { "all projects".to_string() } else { format!("project {}", projects[0].name) };
     let mut b = Budget::new(cx.budget);
@@ -258,6 +250,24 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn replacement_lines(
+    replaced: Vec<(String, String, Option<String>)>,
+    hits: &[(String, Hit)],
+    several: bool,
+) -> Vec<String> {
+    replaced
+        .into_iter()
+        .filter(|(p, _, by)| by.as_ref().is_none_or(|b| !hits.iter().any(|(project, h)| p == project && h.id == *b)))
+        .map(|(p, id, by)| {
+            let prefix = if several { format!("{p}:") } else { String::new() };
+            match by {
+                Some(b) => format!("{prefix}{id} (replaced by {prefix}{b})"),
+                None => format!("{prefix}{id}"),
+            }
+        })
+        .collect()
 }
 
 /// Library items the query names (`tree_sitter Parser new`), at the
@@ -408,4 +418,29 @@ fn full(id: &str, h: &Hit) -> String {
 /// "  (+3 similar)" when near duplicates were folded into the result.
 fn similar(h: &Hit) -> String {
     if h.similar == 0 { String::new() } else { format!("  (+{} similar)", h.similar) }
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    use super::*;
+
+    #[test]
+    fn another_projects_id_does_not_hide_a_superseded_decision() {
+        let old = || vec![("api".into(), "d1".into(), Some("d2".into()))];
+        let replacement = Hit {
+            id: "d2".into(),
+            path: "decisions/new.md".into(),
+            kind: crate::note::Kind::Decision,
+            heading: String::new(),
+            text: String::new(),
+            score: 1.0,
+            vec: Vec::new(),
+            similar: 0,
+        };
+        let mut hits = [("web".into(), replacement)];
+        assert_eq!(replacement_lines(old(), &hits, true), ["api:d1 (replaced by api:d2)"]);
+        assert_eq!(replacement_lines(old(), &[], false), ["d1 (replaced by d2)"]);
+        hits[0].0 = "api".into();
+        assert!(replacement_lines(old(), &hits, true).is_empty());
+    }
 }
