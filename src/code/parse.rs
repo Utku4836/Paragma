@@ -40,17 +40,24 @@ pub struct Symbol {
 const MAX_CALLS: usize = 200;
 
 pub fn symbols(lang: Lang, source: &str) -> Vec<Symbol> {
-    symbols_at(lang, source, 0)
+    symbols_at(lang, source, 0, false)
 }
 
-fn symbols_at(lang: Lang, source: &str, depth: usize) -> Vec<Symbol> {
+/// The index stores short display signatures. A structural comparison
+/// needs the declaration up to the grammar's body node: the first line
+/// alone misses changed parameters and mistakes inline edits for API edits.
+pub(super) fn for_diff(lang: Lang, source: &str) -> Vec<Symbol> {
+    symbols_at(lang, source, 0, true)
+}
+
+fn symbols_at(lang: Lang, source: &str, depth: usize, structural: bool) -> Vec<Symbol> {
     match lang {
         Lang::Markdown => return text::sections(source),
         Lang::Yaml => return text::yaml_jobs(source),
         Lang::Sql => return text::sql_objects(source),
         Lang::Vue | Lang::Svelte => {
             let (ts, scripts) = text::scripts_only(source);
-            return symbols_at(if ts { Lang::TypeScript } else { Lang::JavaScript }, &scripts, depth);
+            return symbols_at(if ts { Lang::TypeScript } else { Lang::JavaScript }, &scripts, depth, structural);
         }
         _ => {}
     }
@@ -60,7 +67,7 @@ fn symbols_at(lang: Lang, source: &str, depth: usize) -> Vec<Symbol> {
         return Vec::new();
     }
     let Some(tree) = parser.parse(source, None) else { return Vec::new() };
-    let mut w = Walk { lang, src: source, parents: Vec::new(), out: Vec::new(), embedded: Vec::new() };
+    let mut w = Walk { lang, src: source, structural, parents: Vec::new(), out: Vec::new(), embedded: Vec::new() };
     w.walk(tree.root_node(), 0);
     let mut out = w.out;
     if lang == Lang::Dockerfile {
@@ -71,7 +78,7 @@ fn symbols_at(lang: Lang, source: &str, depth: usize) -> Vec<Symbol> {
     }
     if depth < 2 {
         for e in &w.embedded {
-            out.extend(embedded_symbols(e, source, depth));
+            out.extend(embedded_symbols(e, source, depth, structural));
         }
     }
     out
@@ -104,6 +111,7 @@ struct Holder {
 struct Walk<'a> {
     lang: Lang,
     src: &'a str,
+    structural: bool,
     parents: Vec<(String, &'static str)>,
     out: Vec<Symbol>,
     embedded: Vec<Embedded>,
@@ -124,7 +132,17 @@ impl Walk<'_> {
             // the grammar predates module-level const and alias
             self.out.extend(wgsl_in_error(node, self.src, &self.parents));
         }
-        let found = definition(self.lang, node, self.src, &self.parents);
+        let mut found = definition(self.lang, node, self.src, &self.parents);
+        if self.structural
+            && let Some(s) = &mut found
+            && matches!(s.kind, "function" | "method")
+            && let Some(body) = node
+                .child_by_field_name("body")
+                .or_else(|| node.child_by_field_name("value")?.child_by_field_name("body"))
+        {
+            s.signature = self.src[node.start_byte()..body.start_byte()].trim().to_string();
+            s.body_hash ^= syntax_hash(body, self.src);
+        }
         if let Some(s) = &found {
             self.parents.push((s.name.clone(), s.kind));
         }
@@ -136,6 +154,28 @@ impl Walk<'_> {
         if let Some(s) = found {
             self.parents.pop();
             self.out.push(s);
+        }
+    }
+}
+
+/// Keep literal whitespace and nesting (including Python indentation)
+/// without counting layout between tokens. This hash never goes to disk.
+fn syntax_hash(node: Node, src: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    let mut cursor = node.walk();
+    loop {
+        let current = cursor.node();
+        current.kind_id().hash(&mut h);
+        current.child_count().hash(&mut h);
+        if cursor.goto_first_child() {
+            continue;
+        }
+        src[current.byte_range()].hash(&mut h);
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return h.finish();
+            }
         }
     }
 }
@@ -375,7 +415,7 @@ fn embedded_at(node: Node, src: &str, parents: &[(String, &'static str)]) -> Opt
 
 /// The symbols of an embedded string: the constant holding it, and what is
 /// defined inside, under that constant's name (or the function's around it).
-fn embedded_symbols(e: &Embedded, src: &str, depth: usize) -> Vec<Symbol> {
+fn embedded_symbols(e: &Embedded, src: &str, depth: usize, structural: bool) -> Vec<Symbol> {
     let mut out = Vec::new();
     // the rest of the file blanked, so lines stay where they are
     let blank = |b: u8| if b == b'\n' { b'\n' } else { b' ' };
@@ -433,7 +473,7 @@ fn embedded_symbols(e: &Embedded, src: &str, depth: usize) -> Vec<Symbol> {
         });
     }
     let (Some(lang), Ok(inner)) = (e.lang, String::from_utf8(inner)) else { return out };
-    for mut s in symbols_at(lang, &inner, depth + 1) {
+    for mut s in symbols_at(lang, &inner, depth + 1, structural) {
         if !prefix.is_empty() {
             s.qualified = format!("{prefix}.{}", s.qualified);
         }
@@ -615,3 +655,20 @@ pub fn hash(text: &str) -> u64 {
 #[rustfmt::skip]
 #[path = "../../unit/src/code/parse.rs"]
 mod tests;
+
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn structural_diff_ignores_layout_but_not_strings_or_nesting() {
+        let hash = |src| for_diff(Lang::Python, src)[0].body_hash;
+        assert_eq!(hash("def f(): return 'a b'"), hash("def f():\n    return 'a b'"));
+        assert_ne!(hash("def f(): return 'ab'"), hash("def f(): return 'a b'"));
+        assert_ne!(
+            hash("def f():\n    if ok:\n        first()\n        second()"),
+            hash("def f():\n    if ok:\n        first()\n    second()")
+        );
+    }
+}

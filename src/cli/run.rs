@@ -41,6 +41,11 @@ pub struct Args {
     #[arg(long)]
     json: bool,
 
+    /// Require a fresh JUnit XML or SARIF 2.1 report written by the command
+    /// below this folder. Fail the check on missing, invalid or failing reports.
+    #[arg(long, value_name = "PATH")]
+    report: Option<std::path::PathBuf>,
+
     /// The command, after --: pg run -- go test ./...
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, value_name = "COMMAND")]
     command: Vec<String>,
@@ -112,15 +117,52 @@ fn stamp() -> String {
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
     let command = join(&a.command);
-    let started = Instant::now();
+    let pending = a.report.as_ref().map(|path| testrun::report::Pending::new(&cx.cwd, path)).transpose()?;
     let secrets = cx.project.as_ref().map(crate::project::env::load).unwrap_or_default();
     let line = crate::project::env::substitute(&command, &secrets);
     crate::output::mark("run: secrets");
-    let (exit, output, timed_out) = execute(&line, &cx.cwd, &secrets, a.timeout)?;
+    let started = Instant::now();
+    let (mut exit, output, timed_out) = execute(&line, &cx.cwd, &secrets, a.timeout)?;
+    let seconds = started.elapsed().as_secs_f64();
     let output = crate::project::env::hide(&output, &secrets);
     // as shown and kept in the history of runs: without any value typed in it
     let command = crate::project::env::hide(&command, &secrets);
-    let parsed = parse::parse(&output);
+    let mut parsed = parse::parse(&output);
+    let mut report_note = None;
+    if let Some(report) = pending {
+        match report.read(&cx.cwd, &secrets) {
+            Ok(mut result) if result.counts.is_some() => {
+                if exit == 0 && !result.failed.is_empty() {
+                    exit = 1;
+                    report_note = Some("JUnit reported test failures although the command exited 0".to_string());
+                }
+                if exit != 0 && result.errors.is_empty() {
+                    result.errors = parsed.errors;
+                }
+                parsed = result;
+            }
+            Ok(result) => {
+                report_note = Some(if result.errors.is_empty() {
+                    "SARIF: no active errors".to_string()
+                } else {
+                    if exit == 0 {
+                        exit = 1;
+                    }
+                    parsed.errors = result.errors;
+                    "SARIF: active errors".to_string()
+                });
+            }
+            Err(e) => {
+                if exit == 0 {
+                    exit = 1;
+                }
+                // Do not infer fixed tests from partial stdout when the
+                // requested source of test evidence could not be read.
+                parsed = parse::Parsed::default();
+                report_note = Some(format!("report check failed: {e}"));
+            }
+        }
+    }
     // the numbers the test tool said itself; else the lines pg read
     let counts = parsed.counts;
     crate::output::mark("run: command done");
@@ -137,13 +179,19 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         at: now(),
         command: command.clone(),
         exit,
-        seconds: started.elapsed().as_secs_f64(),
+        seconds,
         failing: parsed.failed.clone(),
         passed: counts.as_ref().map(|c| c.passed).unwrap_or(parsed.passed),
         errors: parsed.errors.clone(),
         changed: code.as_ref().map(changed_files).unwrap_or_default(),
         symbols: code.as_ref().map(changed_symbols).unwrap_or_default(),
-        code: code.as_ref().map(code_state).unwrap_or_default(),
+        // A shell pipeline may have swallowed the test runner's exit
+        // status without naming the failed tests. It is not proof of a pass.
+        code: if exit == 0 && counts.as_ref().is_some_and(|c| c.failed > 0) {
+            String::new()
+        } else {
+            code.as_ref().map(code_state).unwrap_or_default()
+        },
     };
     crate::output::mark("run: code index and changes");
 
@@ -158,7 +206,15 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         b.add(&format!("fail {command} (exit {exit}, {:.1} s){tests}", run.seconds));
     }
 
+    if let Some(note) = report_note {
+        b.add(&note);
+    }
     let Some(project) = &cx.project else {
+        if a.report.is_some() {
+            for line in run.errors.iter().take(EXPLAINED) {
+                b.add(line);
+            }
+        }
         tail(&mut b, &output, if exit == 0 { 3 } else { 40 }, &mut log);
         b.add("(no project here: pg open keeps the history of runs and finds known fixes)");
         if a.json {
@@ -170,6 +226,12 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let state = State::open(project)?;
     let history = state.runs(Some(&command), HISTORY)?;
     let verdict = testrun::judge(&run, &history);
+    if let Some((median, n)) = testrun::slower_than_usual(&run, &history) {
+        b.add(&format!(
+            "slower than usual: {:.1} s vs median {median:.1} s across {n} passing runs with the same test count",
+            run.seconds
+        ));
+    }
     let list = |v: &[String]| v.join(", ");
     if !verdict.new.is_empty() {
         b.add(&format!("new: {}", list(&verdict.new)));
@@ -568,27 +630,46 @@ pub(super) fn changed_files(code: &CodeIndex) -> Vec<String> {
 /// of each file changed on it. "" when a folder is not in git (nothing
 /// tells two runs' code apart).
 pub(super) fn code_state(code: &CodeIndex) -> String {
-    let mut parts: Vec<String> = Vec::new();
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::io::Read;
+    // Symbol hashes intentionally discard whitespace; a test run cannot:
+    // indentation, literal spaces and byte changes can all affect behavior.
+    let mut hash = DefaultHasher::new();
+    let mut block = [0u8; 16 * 1024];
     for f in &code.folders {
         let Some(head) = git::head(&f.dir) else { return String::new() };
-        parts.push(format!("{}@{head}", f.key));
-        let mut changed: Vec<String> = git::changed(&f.dir).into_iter().map(|(p, _)| p).collect();
+        (&f.key, head).hash(&mut hash);
+        let Some(files) = git::checked_changes(&f.dir) else { return String::new() };
+        let mut changed: Vec<String> = files.into_iter().map(|(p, _)| p).collect();
         changed.sort();
         for p in changed {
-            let text = std::fs::read(f.dir.join(&p)).unwrap_or_default();
-            parts.push(format!("{p}={:x}", crate::code::parse::hash(&String::from_utf8_lossy(&text))));
+            p.hash(&mut hash);
+            let path = f.dir.join(&p);
+            let meta = match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    "deleted".hash(&mut hash);
+                    continue;
+                }
+                Ok(m) if m.is_file() => m,
+                _ => return String::new(),
+            };
+            meta.len().hash(&mut hash);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode().hash(&mut hash);
+            }
+            let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
+            loop {
+                match file.read(&mut block) {
+                    Ok(0) => break,
+                    Ok(n) => hash.write(&block[..n]),
+                    Err(_) => return String::new(),
+                }
+            }
         }
     }
-    if parts.is_empty() {
-        return String::new();
-    }
-    format!(
-        "{:x}",
-        crate::code::parse::hash(&parts.join(
-            "
-"
-        ))
-    )
+    if code.folders.is_empty() { String::new() } else { format!("{:x}", hash.finish()) }
 }
 
 /// The functions changed (by git) now, each with the hash of its body:
