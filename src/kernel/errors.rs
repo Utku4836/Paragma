@@ -186,25 +186,40 @@ pub fn flaky(runs: &[Run]) -> Vec<Flaky> {
     }
     let mut out = Vec::new();
     for (command, list) in by {
-        let mut tests: Vec<&str> = list.iter().flat_map(|r| r.failing.iter().map(String::as_str)).collect();
-        tests.sort_unstable();
-        tests.dedup();
-        for t in tests {
-            let fails = list.iter().filter(|r| r.failing.iter().any(|x| x == t)).count();
-            if fails < FLAKY_FAILS {
-                continue;
+        // A build failure and an unknown revision say nothing about
+        // whether the same test also passed with this code. Pool only
+        // failures that have a clean test run at their own revision.
+        let mut passed = BTreeMap::<&str, usize>::new();
+        let mut failures = BTreeMap::<&str, BTreeMap<&str, usize>>::new();
+        for r in &list {
+            if !r.code.is_empty() && r.exit == 0 && r.passed > 0 && r.failing.is_empty() {
+                *passed.entry(&r.code).or_default() += 1;
             }
-            // a failing run and a passing one (the test ran and did not fail)
-            // with the same code
-            let same_code = list.iter().any(|a| {
-                !a.code.is_empty()
-                    && a.failing.iter().any(|x| x == t)
-                    && list
-                        .iter()
-                        .any(|b| b.code == a.code && b.exit == 0 && ran_tests(b) && !b.failing.iter().any(|x| x == t))
-            });
-            if same_code {
-                out.push(Flaky { test: t.to_string(), command: command.clone(), fails, runs: list.len() });
+            let mut unique = BTreeSet::new();
+            for t in &r.failing {
+                if unique.insert(t) {
+                    *failures.entry(t).or_default().entry(&r.code).or_default() += 1;
+                }
+            }
+        }
+        for (t, revisions) in failures {
+            let (mut comparable, mut passes) = (0, 0);
+            for (code, count) in &revisions {
+                if let Some(clean) = passed.get(code) {
+                    comparable += count;
+                    passes += clean;
+                }
+            }
+            // A single failure is never enough, even in a short window.
+            // Require the 95% lower bound on failures to exceed 5% too.
+            // Keep the displayed counts over the original command window.
+            if comparable >= FLAKY_FAILS && super::adapt::wilson(comparable, comparable + passes).0 > 0.05 {
+                out.push(Flaky {
+                    test: t.to_string(),
+                    command: command.clone(),
+                    fails: revisions.values().sum(),
+                    runs: list.len(),
+                });
             }
         }
     }
@@ -285,3 +300,41 @@ pub fn recipe_section(f: &Facts) -> Option<String> {
 #[rustfmt::skip]
 #[path = "../../unit/src/kernel/errors.rs"]
 mod tests;
+
+#[cfg(test)]
+mod flaky_tests {
+    use super::*;
+
+    fn sample(code: &str, fail: bool) -> Run {
+        Run {
+            command: "go test".into(),
+            code: code.into(),
+            exit: i32::from(fail),
+            failing: if fail { vec!["TestA".into(), "TestA".into()] } else { vec![] },
+            passed: usize::from(!fail),
+            ..Run::default()
+        }
+    }
+
+    #[test]
+    fn unrelated_failures_do_not_make_a_draft() {
+        let f = sample("a", true);
+        let p = sample("a", false);
+        let other = sample("b", true);
+        assert!(flaky(&[f.clone(), p.clone(), other.clone()]).is_empty());
+        assert!(flaky(&[f.clone(), p.clone(), sample("", true)]).is_empty());
+        let hits = flaky(&[f, p, other, sample("b", false)]);
+        assert_eq!(hits, [Flaky { test: "TestA".into(), command: "go test".into(), fails: 2, runs: 4 }]);
+    }
+
+    #[test]
+    fn same_code_pass_must_actually_run_tests() {
+        let empty = Run { command: "go test".into(), code: "a".into(), ..Run::default() };
+        let mut history = vec![sample("a", true), sample("a", true), empty];
+        assert!(flaky(&history).is_empty());
+        history.extend(vec![sample("a", false); 8]);
+        assert_eq!(flaky(&history)[0].runs, FLAKY_RUNS);
+        history[..FLAKY_RUNS].fill(sample("a", true));
+        assert!(flaky(&history).is_empty());
+    }
+}

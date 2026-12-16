@@ -122,6 +122,16 @@ pub fn connected_by(
             add(&mut out, r, "a related error".to_string());
         }
     }
+    // A new error links to its older sibling, never the reverse.
+    // When reading the older one, show that same explicit relationship
+    // without rewriting either file or changing find's context.
+    if meaning && me.props["type"] == "error" {
+        for row in &rows {
+            if row.props["type"] == "error" && list(&row.props, "related").iter().any(|r| r == id) {
+                add(&mut out, row, "a related error".to_string());
+            }
+        }
+    }
     // [[links]] both ways: [[name]], [[folder/name]], [[name#Heading]],
     // [[name|label]], each to the one note it names
     crate::output::mark("connected: notes read");
@@ -153,7 +163,7 @@ pub fn connected_by(
             }
         }
     }
-    if !meaning {
+    if !meaning || out.len() >= max {
         out.truncate(max);
         return Ok(out);
     }

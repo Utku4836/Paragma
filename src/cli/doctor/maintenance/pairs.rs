@@ -53,7 +53,14 @@ impl Item {
         }
         let union = self.words.len() + other.words.len() - matches;
         if matches * 2 >= union && record::contradicts(&self.text, &other.text) {
-            return Some(true);
+            // Templates can share most of a sentence while the subject
+            // AND the value change. Require a single substitution (e.g.
+            // enable/disable), or identical terms apart from numbers.
+            // Don't fall through and call an uncertain pair a duplicate.
+            let named = |w: &&String| w.chars().any(char::is_alphabetic);
+            return (self.words.len().max(other.words.len()) - matches <= 1
+                || self.words.iter().filter(named).eq(other.words.iter().filter(named)))
+            .then_some(true);
         }
         if matches * 100 >= union * 82 && (matches >= 5 || self.text.eq_ignore_ascii_case(&other.text)) {
             return Some(false);
@@ -139,6 +146,19 @@ pub(super) fn collect(index: &Index, review: &mut Review) -> Result<(usize, usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_template_is_not_a_subject() {
+        let decision = |id: &str, text| Item::new(id.to_string(), Kind::Decision, text).unwrap();
+        let original = decision("d1", "Use a partial margin for permission; the value is 327 requests.");
+        let different = decision("d2", "Use a split blocklist for permission; the value is 155 requests.");
+        let changed = decision("d3", "Use a partial margin for permission; the value is 155 requests.");
+        assert_eq!(original.compare(&different), None);
+        assert_eq!(original.compare(&changed), Some(true));
+        let before = decision("d4", "Allow between 10 and 15 requests per minute");
+        let after = decision("d5", "Allow between 20 and 30 requests per minute");
+        assert_eq!(before.compare(&after), Some(true));
+    }
+
     #[test]
     fn opposite_settings_need_a_clear_direction() {
         assert!(record::contradicts("Yedekleme açık", "Yedekleme kapalı"));

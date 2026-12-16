@@ -255,6 +255,24 @@ impl State {
         Ok(self.db.last_insert_rowid())
     }
 
+    /// Explicit confirmations only, in time order, without materializing
+    /// unrelated events or counting ordinary reads as confirmations.
+    pub fn confirmations(&self, since: i64) -> Result<std::collections::HashMap<String, Vec<i64>>> {
+        let mut st = self
+            .db
+            .prepare("SELECT at,detail FROM events WHERE action='write' AND target='confirm' AND at>=?1 ORDER BY at")?;
+        let mut rows = st.query([since])?;
+        let mut out = std::collections::HashMap::<String, Vec<i64>>::new();
+        while let Some(row) = rows.next()? {
+            if let Some(detail) = row.get::<_, Option<String>>(1)?
+                && let Some(id) = detail.split_whitespace().next()
+            {
+                out.entry(id.into()).or_default().push(row.get(0)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// The log of one kind of event since a time, oldest first.
     pub fn journal_of(&self, action: &str, since: i64) -> Result<Vec<Entry>> {
         Ok(self.journal(since)?.into_iter().filter(|e| e.did.row().0 == action).collect())

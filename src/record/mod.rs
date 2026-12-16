@@ -11,6 +11,7 @@
 //! - an error seen again and again is said to be worth a lesson (a skill in
 //!   the project's skills folder).
 
+pub mod related;
 pub mod secrets;
 pub mod signature;
 pub mod upkeep;
@@ -444,8 +445,15 @@ pub fn error(project: &Project, e: &ErrorInput) -> Result<Written> {
         bail!("give the error line: pg write --error \"<the error as printed>\" --cause \"...\" --fix \"...\"");
     }
     let index = Index::open(project)?;
-    let near = nearest(&index, Kind::Error, &signature::message(&signature))?;
-    let same = match same_signature(&index, &signature)? {
+    let exact = same_signature(&index, &signature)?;
+    // Exact repeats already have their target. Avoid re-encoding every
+    // error unless the user explicitly asked for the nearest explanation.
+    let near = if exact.is_none() || std::env::var_os("PG_EXPLAIN").is_some() {
+        nearest(&index, Kind::Error, &signature::message(&signature))?
+    } else {
+        None
+    };
+    let same = match exact {
         Some(path) => Some(path),
         // pg's own drafts are one a thing, by their line: "flaky test: TestA"
         // and "... TestB" are close in words, not the same
@@ -502,7 +510,7 @@ pub fn error(project: &Project, e: &ErrorInput) -> Result<Written> {
                 fill(n);
                 return Ok((0, None, true));
             }
-            let seen = n.props.text("seen").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1) + 1;
+            let seen = n.props.text("seen").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1).saturating_add(1);
             n.props.set_text("seen", seen.to_string());
             n.props.set_text("last_seen", today.clone());
             merge_files(n);
@@ -684,7 +692,7 @@ fn promotion(index: &Index, n: &Note, project: &str) -> Result<Option<String>> {
         if other == id || !(linked || mine.contains(&other)) {
             continue;
         }
-        seen += props["seen"].as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(1);
+        seen = seen.saturating_add(props["seen"].as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(1));
     }
     if seen < PROMOTE_SEEN {
         return Ok(None);
