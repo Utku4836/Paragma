@@ -8,7 +8,7 @@
 
 use crate::note::Note;
 use crate::project::{Home, Project, files, plan};
-use crate::state::journal::{Did, Entry};
+use crate::state::journal::{Did, Entry, SkillReceipt, skill_receipts};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -489,6 +489,14 @@ fn full_text(e: &Entry) -> Option<String> {
                 (false, n) => format!("{n} failing"),
             }
         )),
+        Did::Find { ids, .. } if !ids.is_empty() => Some(format!(
+            "Sources surfaced by a lookup in this project:\n{}\nThis only records what was shown, not what was used.",
+            ids.iter().map(|s| crate::output::one_line(s, 120)).collect::<Vec<_>>().join("\n")
+        )),
+        Did::Picked { id, .. } => Some(format!(
+            "Opened after a lookup in this project's memory: {}. This is not evidence the source was applied.",
+            crate::output::one_line(id, 120)
+        )),
         _ => describe(e),
     }
 }
@@ -536,6 +544,54 @@ pub fn run_label(command: &str) -> String {
     crate::output::flat(&format!("{program} {rest}"), 60)
 }
 
+fn skill_activity(receipt: &SkillReceipt<'_>, folders: &HashMap<String, String>) -> ActRow {
+    let outcome = if receipt.reported.is_some() {
+        "Skill use reported"
+    } else if receipt.opened.is_some() {
+        "Skill opened"
+    } else if receipt.statusless {
+        "Skill advisory · opening not observed"
+    } else {
+        "Skill suggested · opening not observed"
+    };
+    let mut details = vec![
+        format!("{outcome}: {}", receipt.path),
+        "Scope: this project's memory".into(),
+        format!("Revision: {}", receipt.revision),
+    ];
+    let at = crate::output::date_time;
+    if let Some(when) = receipt.suggested {
+        let reason = if receipt.statusless {
+            "exact diagnostic match without an exit status; not recorded as a failed run"
+        } else {
+            "matched a recorded failure in this project"
+        };
+        details.push(format!("Suggested at {} · {reason}.", at(when)));
+    }
+    if let Some(when) = receipt.opened {
+        details.push(format!("Opened at {} · the full skill was shown in this conversation.", at(when)));
+    } else if receipt.suggested.is_some() {
+        details.push("Paragma did not observe this revision being opened; external reads are not ruled out.".into());
+    }
+    if let Some((when, event)) = receipt.reported {
+        details.push(format!(
+            "Reported at {} · command-reported pass, run event #{event}; linked Git-visible source was unchanged.",
+            at(when)
+        ));
+        details.push(
+            "This records the caller's report and command output, not proof of application or test execution.".into(),
+        );
+    }
+    ActRow {
+        at: receipt.latest.at,
+        who: who(receipt.latest, folders),
+        what: format!("{outcome}: {}", receipt.path),
+        undo: None,
+        auto: false,
+        full: details.join("\n"),
+    }
+}
+
 pub fn activity(p: &Project) -> Vec<ActRow> {
     let Ok(state) = crate::state::State::open(p) else { return Vec::new() };
     let now = crate::output::now();
@@ -543,9 +599,14 @@ pub fn activity(p: &Project) -> Vec<ActRow> {
     let folders = state.folders(now - 30 * 86_400).unwrap_or_default();
     let undone: Vec<i64> =
         journal.iter().filter_map(|e| if let Did::Undone { of } = e.did { Some(of) } else { None }).collect();
+    let mut receipts: HashMap<_, _> =
+        skill_receipts(&journal).into_iter().map(|receipt| (receipt.latest.seq, receipt)).collect();
     let mut out: Vec<ActRow> = journal
         .iter()
         .filter_map(|e| {
+            if let Some(receipt) = receipts.remove(&e.seq) {
+                return Some(skill_activity(&receipt, &folders));
+            }
             let what = describe(e)?;
             let auto = matches!(e.did, Did::Auto { .. });
             Some(ActRow {
@@ -750,6 +811,10 @@ fn describe(e: &Entry) -> Option<String> {
         Did::Auto { .. } => Some(format!("pg by itself: {}", crate::cli::undo_describe(e))),
         Did::Undone { of } => Some(format!("took back {of}")),
         Did::Secret { title, .. } => Some(format!("kept a secret: {title}")),
+        Did::Find { ids, .. } if !ids.is_empty() => {
+            Some(format!("Memory lookup · {} shown", crate::output::count(ids.len() as i64, "source")))
+        }
+        Did::Picked { id, .. } => Some(format!("Opened a lookup source: {}", crate::output::one_line(id, 70))),
         Did::Open => s("opened the project"),
         _ => None,
     }

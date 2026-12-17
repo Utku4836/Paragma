@@ -26,6 +26,9 @@ use std::path::Path;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Remove a local User note ID (not put in a project archive)
+    #[arg(long, conflicts_with = "hard")]
+    pub(super) user: bool,
     /// A note (id or path), a rule id, a folder/ or a project
     target: String,
 
@@ -35,6 +38,12 @@ pub struct Args {
 }
 
 pub const ARCHIVE: &str = ".archive";
+
+impl Args {
+    pub(super) fn run_user(self, home: &crate::project::Home) -> Result<()> {
+        super::personal::scoped_remove(home, self.target)
+    }
+}
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
     match resolve(cx, &a.target)? {

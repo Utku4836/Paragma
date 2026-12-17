@@ -51,7 +51,7 @@ const HELP: &str = "{about}
 {usage-heading} {usage}
 
 Work:
-  personal  Find or edit the owner's local preferences, separate from project memory
+  Add --user to write, find, read, ls, mv or rm for owner-local notes.
   open    Start or continue a project's work here and get its brief: goal, steps, last handoff, skills, matching rules
   finish  End this conversation's work: tick off its steps, save its handoff for the next one
   steps   The project's steps with their numbers, and the questions waiting on the user; --take, --defer, --drop, --edit one
@@ -123,7 +123,8 @@ enum Command {
     Answer(Gone),
     /// Search memory: a topic, a question, an error line, a file or a code name
     Find(find::Args),
-    /// Find or edit owner-local preferences, separate from project memory
+    /// Compatibility alias for the owner-local User scope
+    #[command(hide = true)]
     Personal(personal::Args),
     /// Print a note (id, path), one rule, or code: file#Function, file:10-20
     Read(read::Args),
@@ -179,6 +180,29 @@ enum Command {
     /// The autonomous mode's work, in the background (or every project: --all, from the system's scheduler)
     #[command(hide = true)]
     Tend(TendArgs),
+}
+
+impl Command {
+    fn private_user(&self) -> bool {
+        match self {
+            Self::Personal(_) => true,
+            Self::Find(a) => a.user,
+            Self::Read(a) => a.user,
+            Self::Write(a) => a.user,
+            Self::Ls(a) => a.user,
+            Self::Mv(a) => a.user,
+            Self::Rm(a) => a.user,
+            _ => false,
+        }
+    }
+}
+
+fn private_user_args(argv: &[String]) -> bool {
+    if !argv.iter().any(|arg| matches!(arg.as_str(), "--user" | "personal")) {
+        return false;
+    }
+    Cli::try_parse_from(std::iter::once("pg").chain(argv.iter().map(String::as_str)))
+        .is_ok_and(|cli| cli.command.is_some_and(|command| command.private_user()))
 }
 
 #[derive(clap::Args)]
@@ -269,7 +293,9 @@ pub const NOT_FOUND: u8 = 3;
 
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
-    match order::dispatch(cli) {
+    let result =
+        if cli.command.as_ref().is_some_and(Command::private_user) { dispatch(cli) } else { order::dispatch(cli) };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => match e.downcast_ref::<Exit>() {
             Some(x) if x.code == NOTHING_FOUND => {
@@ -337,9 +363,24 @@ fn dispatch(cli: Cli) -> Result<()> {
     {
         return Ok(());
     }
-    if let Command::Personal(args) = command {
-        return personal::run(&Home::locate(), cli.budget, args);
-    }
+    let user_args = || -> Result<Home> {
+        if cli.project.is_some() || cli.order.is_some() {
+            return Err(fail(USAGE, "User scope cannot be combined with a project or an ordered project action"));
+        }
+        Ok(Home::locate())
+    };
+    // Owner-local commands do not enter project resolution, activity,
+    // backups, sync, hooks, or autonomous jobs.
+    let command = match command {
+        Command::Personal(a) => return personal::run(&user_args()?, cli.budget, a),
+        Command::Find(a) if a.user => return a.run_user(&user_args()?, cli.budget),
+        Command::Read(a) if a.user => return a.run_user(&user_args()?, cli.budget),
+        Command::Write(a) if a.user => return a.run_user(&user_args()?),
+        Command::Ls(a) if a.user => return a.run_user(&user_args()?, cli.budget),
+        Command::Mv(a) if a.user => return a.run_user(&user_args()?),
+        Command::Rm(a) if a.user => return a.run_user(&user_args()?),
+        command => command,
+    };
     let cli = Parsed { project: cli.project, budget: cli.budget, command };
     let home = Home::locate();
     crate::upgrade::run(&home);

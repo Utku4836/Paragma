@@ -133,6 +133,74 @@ pub struct Entry {
     pub did: Did,
 }
 
+/// Observations of one project-local revision in one conversation.
+#[derive(Debug)]
+pub(crate) struct SkillReceipt<'a> {
+    pub latest: &'a Entry,
+    pub path: &'a str,
+    pub revision: &'a str,
+    pub suggested: Option<i64>,
+    pub statusless: bool,
+    pub opened: Option<i64>,
+    /// Recorded receipt time and the earlier run event it references.
+    pub reported: Option<(i64, i64)>,
+}
+
+/// Never join two different conversations or revisions. A missing open
+/// is absence of evidence, not a claim about an external client's usage.
+pub(crate) fn skill_receipts(events: &[Entry]) -> Vec<SkillReceipt<'_>> {
+    let mut receipts = std::collections::HashMap::new();
+    let mut runs = std::collections::HashMap::new();
+    for e in events {
+        if matches!(e.did, Did::Run { passed: true, failing: 0, .. }) {
+            runs.insert(e.seq, e.conversation.as_str());
+        }
+        let Did::Other { action, target, detail } = &e.did else { continue };
+        let (revision, run_event) = if action == "skill-use-reported" {
+            let Some((revision, link)) = detail.split_once(':') else { continue };
+            let Ok(run_event) = link.parse::<i64>() else { continue };
+            if run_event <= 0 || run_event >= e.seq || runs.get(&run_event) != Some(&e.conversation.as_str()) {
+                continue;
+            }
+            (revision, Some(run_event))
+        } else if matches!(action.as_str(), "skill-suggested" | "skill-advisory" | "skill-opened") {
+            (detail.as_str(), None)
+        } else {
+            continue;
+        };
+        if revision.len() != 64
+            || !revision.bytes().all(|b| b.is_ascii_hexdigit())
+            || target.is_empty()
+            || target.len() > 200
+            || target.chars().any(char::is_control)
+        {
+            continue;
+        }
+        let receipt = receipts.entry((e.conversation.as_str(), target.as_str(), revision)).or_insert(SkillReceipt {
+            latest: e,
+            path: target,
+            revision,
+            suggested: None,
+            statusless: false,
+            opened: None,
+            reported: None,
+        });
+        receipt.latest = e;
+        match action.as_str() {
+            "skill-suggested" | "skill-advisory" => {
+                receipt.suggested = Some(e.at);
+                receipt.statusless = action == "skill-advisory";
+            }
+            "skill-opened" => receipt.opened = Some(e.at),
+            "skill-use-reported" => receipt.reported = run_event.map(|seq| (e.at, seq)),
+            _ => {}
+        }
+    }
+    let mut out: Vec<_> = receipts.into_values().collect();
+    out.sort_unstable_by_key(|receipt| receipt.latest.seq);
+    out
+}
+
 fn words(s: &str) -> Vec<String> {
     s.split_whitespace().map(str::to_string).collect()
 }
@@ -255,6 +323,15 @@ impl State {
         Ok(self.db.last_insert_rowid())
     }
 
+    /// The greeting dedup marker alone is not a durable receipt.
+    pub(crate) fn observed_skill_open(&self, path: &str, revision: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE conversation=?1 AND action='skill-opened' AND target=?2 AND detail=?3)",
+            params![conversation::key(), path, revision],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Explicit confirmations only, in time order, without materializing
     /// unrelated events or counting ordinary reads as confirmations.
     pub fn confirmations(&self, since: i64) -> Result<std::collections::HashMap<String, Vec<i64>>> {
@@ -303,3 +380,55 @@ impl State {
 #[rustfmt::skip]
 #[path = "../../unit/src/state/journal.rs"]
 mod tests;
+
+#[cfg(test)]
+mod skill_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn skill_receipts_preserve_scope_revision_and_partial_evidence() {
+        let old = "a".repeat(64);
+        let new = "b".repeat(64);
+        let event = |seq, conversation: &str, action: &str, detail: &str| Entry {
+            seq,
+            at: seq * 10,
+            conversation: conversation.into(),
+            did: Did::Other {
+                action: action.into(),
+                detail: detail.into(),
+                target: "atlas-skills/billing/window".into(),
+            },
+        };
+        let events = [
+            event(1, "codex:a", "skill-suggested", &old),
+            event(2, "codex:a", "skill-opened", &old),
+            event(3, "codex:b", "skill-suggested", &old),
+            event(4, "codex:a", "skill-advisory", &new),
+            event(5, "codex:b", "skill-opened", "not-a-revision"),
+            Entry {
+                seq: 6,
+                at: 60,
+                conversation: "codex:a".into(),
+                did: Did::Run { command: "fixture check".into(), passed: true, failing: 0 },
+            },
+            event(7, "codex:a", "skill-use-reported", &format!("{old}:6")),
+            event(8, "codex:b", "skill-use-reported", &format!("{old}:6")),
+            event(9, "codex:a", "skill-use-reported", &format!("{new}:999")),
+        ];
+        let receipts = skill_receipts(&events);
+        assert_eq!(receipts.len(), 3);
+        assert_eq!(receipts[0].latest.conversation, "codex:b");
+        assert_eq!(receipts[0].suggested, Some(30));
+        assert_eq!(receipts[0].opened, None);
+        assert_eq!(receipts[1].revision, new);
+        assert_eq!(receipts[1].opened, None);
+        assert!(receipts[1].statusless);
+        assert!(!receipts[2].statusless);
+        assert_eq!(receipts[2].revision, old);
+        assert_eq!(receipts[2].suggested, Some(10));
+        assert_eq!(receipts[2].opened, Some(20));
+        assert_eq!(receipts[2].reported, Some((70, 6)));
+        assert!(receipts[0].reported.is_none());
+        assert!(receipts[1].reported.is_none());
+    }
+}

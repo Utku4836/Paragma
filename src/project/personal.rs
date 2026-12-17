@@ -1,23 +1,25 @@
-//! Owner-local preferences. The original preferences.md remains the single
-//! source; project indexes, hooks and providers do not index these entries.
+//! Private owner-local User memory. The detached legacy snapshot is only
+//! read until a User manifest exists; project commands do not use this store.
 
 use super::{Home, files};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashSet,
-    fs::File,
-    io::{BufRead, BufReader, Read},
-    path::Path,
-};
+use std::{collections::HashSet, fs::File, io::Read, path::Path};
 use unicode_normalization::UnicodeNormalization;
 
 const MAGIC: &str = "<!-- paragma:personal 1 -->";
 const BODY: &str = "# Personal Brain\n\n```json\n";
 const END: &str = "\n```\n";
-const MAX_FILE: u64 = 1024 * 1024;
-const MAX_CUE: u64 = 16 * 1024;
+const MAX_LEGACY_FILE: u64 = 1024 * 1024;
+// A legacy JSON record needs well over 32 bytes just for its field names,
+// so no admissible 1 MiB legacy file can reach this bound.
+const MAX_RECORDS: usize = 32_768;
 pub const DEFAULT_CATEGORY: &str = "General";
+mod store;
+
+fn default_name() -> String {
+    "User".into()
+}
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -40,6 +42,8 @@ impl Origin {
 pub struct Preference {
     pub id: u64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub category: String,
     pub tags: Vec<String>,
     pub origin: Origin,
@@ -57,6 +61,8 @@ pub struct Personal {
     pub records: Vec<Preference>,
     pub categories: Vec<String>,
     pub tags: Vec<String>,
+    #[serde(skip, default = "default_name")]
+    pub display_name: String,
     #[serde(skip)]
     pub cue: String,
 }
@@ -68,6 +74,7 @@ impl Default for Personal {
             records: Vec::new(),
             categories: vec![DEFAULT_CATEGORY.into()],
             tags: Vec::new(),
+            display_name: default_name(),
             cue: String::new(),
         }
     }
@@ -89,6 +96,7 @@ fn path(home: &Home) -> std::path::PathBuf {
 pub(crate) struct ProjectBoundary {
     root: std::path::PathBuf,
     resolved_root: Option<std::path::PathBuf>,
+    user_root: Option<std::path::PathBuf>,
     #[cfg(unix)]
     identity: Option<(u64, u64)>,
 }
@@ -96,6 +104,11 @@ pub(crate) struct ProjectBoundary {
 impl ProjectBoundary {
     pub(crate) fn new(root: &Path) -> Self {
         let resolved_root = root.canonicalize().ok();
+        let user_root = root
+            .join("user")
+            .canonicalize()
+            .ok()
+            .filter(|path| resolved_root.as_ref().is_some_and(|home| path.starts_with(home)));
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
@@ -107,6 +120,7 @@ impl ProjectBoundary {
         Self {
             root: root.to_path_buf(),
             resolved_root,
+            user_root,
             #[cfg(unix)]
             identity,
         }
@@ -175,7 +189,7 @@ impl ProjectBoundary {
     }
 
     pub(crate) fn excludes_checkout(&self, file: &Path) -> bool {
-        self.data_path(file) || self.excludes(file)
+        self.data_path(file) || std::fs::symlink_metadata(file).is_ok_and(|m| self.same_owner_file(&m))
     }
 
     /// Only a local cache key: moving the data home invalidates its derived
@@ -186,6 +200,9 @@ impl ProjectBoundary {
     }
 
     fn reserved(&self, file: &Path) -> bool {
+        if self.in_user_store(file) {
+            return true;
+        }
         let Some(name) = file.file_name().and_then(|n| n.to_str()) else { return false };
         #[cfg(windows)]
         let normalized = name.to_ascii_lowercase();
@@ -201,6 +218,36 @@ impl ProjectBoundary {
                     .as_ref()
                     .is_some_and(|root| parent == root || parent.canonicalize().is_ok_and(|present| present == *root))
         })
+    }
+
+    fn in_user_store(&self, file: &Path) -> bool {
+        if file.starts_with(self.root.join("user")) {
+            return true;
+        }
+        let Some(root) = self.resolved_root.as_ref() else { return false };
+        let inside = |value: &Path| {
+            let Ok(rel) = value.strip_prefix(root) else { return false };
+            rel.iter().next().is_some_and(|first| {
+                first.to_str().is_some_and(|s| {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    {
+                        s.eq_ignore_ascii_case("user")
+                    }
+                    #[cfg(not(any(windows, target_os = "macos")))]
+                    {
+                        s == "user"
+                    }
+                })
+            })
+        };
+        if inside(file) {
+            return true;
+        }
+        // Reuse the resolved scope for explicit paths through links, but
+        // do not add canonical lookups to ordinary reads on an empty profile.
+        self.user_root
+            .as_ref()
+            .is_some_and(|user| file.canonicalize().is_ok_and(|actual| actual.starts_with(user) || inside(&actual)))
     }
 
     pub(crate) fn excludes(&self, file: &Path) -> bool {
@@ -241,18 +288,18 @@ fn regular(path: &Path) -> Result<Option<(File, u64)>> {
         Err(e) => return Err(e).context("read preferences.md metadata"),
     };
     ensure!(m.is_file(), "preferences.md is not a regular file");
-    ensure!(m.len() <= MAX_FILE, "preferences.md exceeds the 1 MiB limit");
+    ensure!(m.len() <= MAX_LEGACY_FILE, "preferences.md exceeds the 1 MiB limit");
     let file = File::open(path).context("open preferences.md")?;
     let now = file.metadata()?;
-    ensure!(now.is_file() && now.len() <= MAX_FILE, "preferences.md is not a bounded regular file");
+    ensure!(now.is_file() && now.len() <= MAX_LEGACY_FILE, "preferences.md is not a bounded regular file");
     Ok(Some((file, now.len())))
 }
 
 fn raw(home: &Home) -> Result<Option<String>> {
     let Some((file, _)) = regular(&path(home))? else { return Ok(None) };
     let mut text = String::new();
-    file.take(MAX_FILE + 1).read_to_string(&mut text).context("read UTF-8 preferences.md")?;
-    ensure!(text.len() as u64 <= MAX_FILE, "preferences.md exceeds the 1 MiB limit");
+    file.take(MAX_LEGACY_FILE + 1).read_to_string(&mut text).context("read UTF-8 preferences.md")?;
+    ensure!(text.len() as u64 <= MAX_LEGACY_FILE, "preferences.md exceeds the 1 MiB limit");
     Ok(Some(text))
 }
 
@@ -276,42 +323,37 @@ impl Personal {
     }
 
     pub fn load(home: &Home) -> Result<Self> {
-        Self::decode(raw(home)?.as_deref())
+        store::load(home)
     }
 
     pub fn change<T>(home: &Home, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let _lock = files::WriteLock::take(&home.root.join(".personal"))?;
-        let before = raw(home)?;
-        let mut this = Self::decode(before.as_deref())?;
-        let out = change(&mut this)?;
-        this.validate()?;
-        let next = format!(
-            "{MAGIC}\n{}\n{BODY}{}{END}",
-            serde_json::to_string(&this.cue)?,
-            serde_json::to_string_pretty(&this)?
-        );
-        ensure!(next.len() as u64 <= MAX_FILE, "Personal Brain exceeds the 1 MiB limit; remove or shorten a record");
-        // Coordinate pg writers, and do not overwrite a change already
-        // saved by another editor while this mutation was prepared.
-        ensure!(raw(home)? == before, "preferences.md changed; reread it before saving");
-        if before.as_deref() != Some(&next) {
-            files::write_private_atomic(&path(home), next.as_bytes())?;
-        }
-        Ok(out)
+        store::change(home, change)
+    }
+
+    pub fn rename(&mut self, name: &str) -> Result<()> {
+        let name = name.trim();
+        display_label(name)?;
+        self.display_name = name.into();
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
+        display_label(&self.display_name)?;
         for names in [&self.categories, &self.tags] {
             ensure!(names.len() <= 256, "too many labels");
             let mut keys = HashSet::new();
             for name in names {
                 label(name)?;
-                ensure!(keys.insert(fold(name)), "a Personal Brain label is duplicated");
+                ensure!(keys.insert(fold(name)), "a User label is duplicated");
             }
         }
         let categories: HashSet<_> = self.categories.iter().map(String::as_str).collect();
         let tags: HashSet<_> = self.tags.iter().map(String::as_str).collect();
         let mut ids = HashSet::new();
+        ensure!(
+            self.records.len() <= MAX_RECORDS && self.cue.len() as u64 <= MAX_LEGACY_FILE,
+            "User memory is over its limit"
+        );
         ensure!(self.next > 0, "invalid next preference ID");
         for r in &self.records {
             ensure!(r.id > 0 && r.id < self.next && ids.insert(r.id), "invalid or duplicate preference ID");
@@ -323,6 +365,12 @@ impl Personal {
                 "unknown or duplicate record tag"
             );
             field(&r.text, 4096, "text")?;
+            if let Some(title) = &r.title {
+                ensure!(
+                    !title.trim().is_empty() && title.len() <= 180 && !title.chars().any(char::is_control),
+                    "User title must be a single line of at most 180 bytes"
+                );
+            }
             field(&r.source, 400, "source")?;
             for v in [&r.example, &r.reason].into_iter().flatten() {
                 field(v, 4096, "reason or example")?;
@@ -454,6 +502,16 @@ impl Personal {
     }
 }
 
+fn display_label(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.chars().count() <= 40
+            && name.chars().all(|c| c.is_alphanumeric() || " ._'’-".contains(c)),
+        "User display name needs 1 to 40 letters, numbers, spaces or simple punctuation"
+    );
+    Ok(())
+}
+
 fn label(value: &str) -> Result<String> {
     let value = value.trim();
     ensure!(
@@ -471,25 +529,4 @@ fn field(value: &str, max: usize, name: &str) -> Result<()> {
         "invalid {name}: use nonempty text up to {max} UTF-8 bytes"
     );
     Ok(())
-}
-
-/// Only the old, explicitly saved shared cue may appear in a project brief.
-/// Read at most the original cue limit or its JSON-escaped header, never
-/// search or deliver the Personal Brain records automatically.
-pub fn legacy_cue(root: &Path) -> Option<String> {
-    let (file, len) = regular(&root.join("preferences.md")).ok()??;
-    let mut reader = BufReader::new(file.take(MAX_CUE * 6 + 256));
-    let mut header = String::new();
-    reader.read_line(&mut header).ok()?;
-    if header.trim_end_matches(['\r', '\n']) == MAGIC {
-        let mut cue = String::new();
-        reader.read_line(&mut cue).ok()?;
-        let cue: String = serde_json::from_str(&cue).ok()?;
-        return (cue.len() as u64 <= MAX_CUE).then_some(cue);
-    }
-    if header.starts_with("<!-- paragma:personal") || len > MAX_CUE {
-        return None;
-    }
-    reader.read_to_string(&mut header).ok()?;
-    (header.len() as u64 <= MAX_CUE).then_some(header)
 }

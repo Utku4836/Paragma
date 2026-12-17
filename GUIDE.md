@@ -68,53 +68,57 @@ In **Notes** (**3**), press **n** to write a new note or **N** to create a folde
 
 Press **l** on a note to follow outgoing links or backlinks. Markdown remains on disk: Obsidian-style `[[path#heading|label]]` displays the label and opens the linked note. The picker recognizes YAML `aliases` too. Attach PDFs, images and Office files to keep the originals alongside the note. Paragma can read a Word section, an Excel range or a PowerPoint slide individually. [File and task commands](#write-and-maintain-memory)
 
-### Local preferences and code fragments
+### User
 
-To provide a short cue in every project, put non-sensitive text in
-`preferences.md` directly under your Paragma home. The brief uses up to 240
-characters from this regular, non-symlink file (16 KiB limit). It does not
-load other projects' preferences. As with every brief, an agent reading it
-may share it with its model provider. Use `pg personal cue --clear` to stop
-including the cue without removing saved preferences.
+Press **0** or select **User** to open its private terminal view. Use **/** to
+find a note, **Enter** to open it, **n** to add, and **r** to set its display
+name. The default is User; the display name never changes the scope or folder.
+For scripted use, `pg personal name "My notes"` changes the same label.
 
-### Personal Brain
-
-Use `pg personal` locally for owner preferences that should be available from
-any project. Look up only the owner preference relevant to the task, and save or change an entry only at the owner’s request. It uses the existing `preferences.md` as its source and preserves
-the old short shared cue. New entries are not added to project search,
-briefs, sync or backups, or exposed through project MCP. Save your own
-private backup of `preferences.md` if you need it elsewhere. This is an
-application data boundary, not an operating-system restriction on a client
-you have authorized to read local files or run commands. Project file reads,
-and imports do not read the owner store. Checkout-based code and document
-search exclude the active Paragma data tree, even when a custom data home
-sits inside a checkout. Only checkout-source changes are eligible for
-optional model review. Use the memory commands to read project notes in
-their own scope.
-
-Versions before 0.9.1 do not understand structured `preferences.md`: they
-may show its format marker rather than your cue, or skip it. Keep all
-clients sharing one data home on 0.9.1 or newer. If you must use an older
-client, give it a separate data home and copy only a non-sensitive plain
-text cue (read it with `pg personal cue` on the newer client). Do not point
-an older binary at the structured store or overwrite the private original.
+Use the owner-local User scope when the task calls for a particular fact or
+preference. User is one private folder, separate from your projects, with
+individual Markdown notes and category folders. It is available from any
+working directory. A project may still have its own note named `user`.
 
 ```sh
-pg personal category add Writing
-pg personal tag add docs
-pg personal add "Use concrete examples" --origin stated --source "Documentation feedback"   --category Writing --tag docs --reason "Readers need to see the format"
-pg personal find examples --category Writing
-pg personal show p1
+pg write --user "Prefer concise headings" --source "Owner feedback" --category "Writing/Reviews"
+pg find --user "headings"
+pg read --user p1
+pg ls --user
+pg write --user --file feedback.md --title "Writing notes" --source "Owner-selected note"
+pg write --user p1 "Prefer descriptive headings" --source "Owner correction"
+pg mv --user p1 "Writing/Guides"
+pg rm --user p1
 ```
 
-Use `edit` to correct an entry without changing its ID, `move` for its
-category, `retag` for its tags, and `remove` to delete it from current memory.
-`category` and `tag` can list, add, rename, merge or remove labels. Move or
-merge the entries before removing a nonempty category. Removing a tag removes
-that label, not its entries. Use `--origin inferred` to keep an inference
-distinct from something the user said. An explicit local lookup may be
-sent to a model by the client that asked for it. Keep credentials out of
-these notes.
+Look up only the relevant current information and change it only at the
+owner's request. User is not added to project briefs, indexes, model
+requests, project sync, project backups or project MCP. An agent that
+reads it explicitly must still honor its existing outbound permissions.
+This is a Paragma scope boundary, not an OS permission boundary for clients
+that already have local filesystem or shell access. For a private backup,
+include the whole `user/` folder and keep its manifest and notes together.
+Remove an entry with `pg rm --user`; this does not remove old copies you
+made or the detached legacy file. Treat note IDs as stable, not the
+underlying storage filenames. Optional titles make notes easier to scan.
+Keep credentials out of User. Use `pg personal category` and
+`pg personal tag` for the existing label-management commands. User file
+imports read a chosen Markdown or plain-text file below the working folder,
+without attaching, copying or uploading the original file.
+
+The first explicit User edit imports the existing `preferences.md` once.
+Opening or searching User before that is read-only. The original file is
+left byte-for-byte unchanged. It is a detached rollback copy, not a second
+source of current records. `pg personal` remains a compatibility alias to
+the same current store, including its label and legacy-note commands.
+Older binaries cannot read updates in `user/` and may still show the old
+short cue from their legacy file. For a mixed-version setup, use separate
+data homes rather than editing both stores. New briefs never show the
+legacy note; use `pg personal cue` to read it explicitly.
+
+Checkout-based code and document search excludes the active Paragma data
+tree, even when a custom data home sits inside a checkout. Project notes
+otherwise continue to work in their own scope.
 
 `pg find --contains refund_` adds up to three literal matches in qualified
 symbol names in one project. It does not change the default query policy.
@@ -163,6 +167,8 @@ pg run -- go test ./...
 ```
 
 `pg run` compares failures against previous runs, flags flaky tests and brings up recorded fixes. `pg run --json -- go test ./...` gives scripts a structured result. Supported output formats include Cargo, pytest, unittest, Node, Jest, Vitest, Mocha and .NET. Counts depend on what each runner reports.
+
+To report skill use, open the full current project skill in this conversation, then run `pg run --used-skill <full-skill-path> -- <check>` after applying the relevant steps. Activity distinguishes a suggestion, an observed full open, and caller-reported use linked to a recorded command-reported pass. A changed checkout or skill revision, a generic command exit with no passing output, or an open in another conversation does not qualify. This records the caller's report and the command's output; it is not proof that tests ran, the skill was applied, or it caused the result.
 
 For a stricter handoff, tag a step with `[branch:feature/refund]` and use `pg steps --branch` (or supply a name). Untagged steps stay visible with their original numbers. `pg finish "verified" --done 2 --check` requires passing tests from this conversation since the last handoff, unchanged Git snapshots and matching branch tags. A checked handoff needs a fresh `pg run`; old results and observations collected only after a shell command do not count. The Git-visible files, index, branch and commit are sampled before and after testing and checked again at handoff. Testing and handoff must start in the same linked Git worktree (its subdirectories are fine). This does not make the checkout immutable or cover ignored files. Keep generated reports in a Git-ignored location. `pg run --report results.xml -- pytest --junitxml=results.xml` requires a fresh JUnit XML or SARIF 2.1.0 file below the working directory (16 MiB max). Missing, stale or invalid reports, failed cases or active SARIF errors turn exit 0 into 1. Diagnostics alone do not count as tests. Large slowdowns versus at least three comparable runs are hints, not failures. `pg ls --changed` shows structural edits and moves; historical failures are suggestions, not coverage.
 

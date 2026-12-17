@@ -147,6 +147,9 @@ fn call(cwd: &std::path::Path, id: Value, params: &Value) -> Value {
     if name == "pg_batch" {
         return match batch_commands(&params["arguments"]) {
             Ok(commands) => {
+                if commands.iter().any(|member| super::private_user_args(member)) {
+                    return error(id, -32602, "User is available through the local CLI, not project MCP");
+                }
                 if let Some(order) = s(&params["arguments"], "order") {
                     let mut argv = vec!["--order".into(), order];
                     if let Some(project) = s(&params["arguments"], "project") {
@@ -166,6 +169,9 @@ fn call(cwd: &std::path::Path, id: Value, params: &Value) -> Value {
     }
     match command(name, &params["arguments"]) {
         Some(mut argv) => {
+            if super::private_user_args(&argv) {
+                return error(id, -32602, "User is available through the local CLI, not project MCP");
+            }
             if name == "pg_find" {
                 argv.push("--mcp-result".into());
             }
@@ -233,7 +239,8 @@ fn answer(cx: &Context, msg: &Value, hooked: bool) -> Option<Value> {
 fn instructions(cx: &Context, hooked: bool) -> String {
     let core = crate::skills::CORE;
     let tools = "Use pg_<command> or pg with args. All accept project, budget (tokens, default 1200) and order. \
-                 pg_batch runs independent reads together. Prompts are the selected project's skills.";
+                 pg_batch runs independent reads together. Prompts are the selected project's skills. \
+                 User notes and commands are local CLI only, never available in project MCP.";
     let brief = match &cx.project {
         Some(_) if hooked => "\n\nParagma's hooks give this conversation the project's brief at its start.".to_string(),
         Some(project) => {

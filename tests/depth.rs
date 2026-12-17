@@ -264,3 +264,97 @@ fn project_selection_cannot_certify_a_different_checkout_even_of_the_same_commit
     assert!(c.pg_at(&other, "a", &handoff, false).contains("no verified Git snapshot"));
     assert!(c.pg("a", &handoff, true).contains("1 step closed"));
 }
+
+#[test]
+fn project_focus_changes_with_local_work_and_recorded_blockers() {
+    let c = Checkout::new();
+    assert!(c.pg("fresh", &["open"], true).contains("Focus · returning to this project"));
+    c.pg("fresh", &["steps", "--take", "2"], true);
+    let active = c.pg("fresh", &["open"], true);
+    assert!(
+        active.contains("Focus · active work in this conversation") && active.contains("Working on: 2. two"),
+        "{active}"
+    );
+    let command = if cfg!(windows) {
+        "echo error: refund window policy mismatch & exit /b 1"
+    } else {
+        "echo 'error: refund window policy mismatch' >&2; exit 1"
+    };
+    c.pg("fresh", &["run", "--", command], false);
+    let blocked = c.pg("fresh", &["open"], true);
+    assert!(blocked.contains("Focus · blocked on a check in this conversation"), "{blocked}");
+    assert!(blocked.contains("Latest failing check here: exit 1"), "{blocked}");
+    let another = c.pg("other", &["open"], true);
+    assert!(!another.contains("Latest failing check here"), "{another}");
+    c.pg("fresh", &["write", "--ask", "Which policy window?"], true);
+    let waiting = c.pg("fresh", &["open"], true);
+    assert!(waiting.contains("Focus · waiting for input") && waiting.contains("Which policy window?"), "{waiting}");
+    let first = c.pg("new", &["open", "atlas", "--new", "--goal", "Verify the map"], true);
+    assert!(first.contains("Focus · starting a new project"), "{first}");
+}
+
+#[test]
+fn returning_focus_uses_the_recent_current_decision_without_filling_an_empty_budget() {
+    let c = Checkout::new();
+    let first = c.pg("writer", &["write", "--decision", "Use the east channel for the pilot route"], true);
+    assert!(first.contains("ok d1 (decision created)"), "{first}");
+    let early = c.pg("reviewer", &["open"], true);
+    assert!(early.contains("Recent recorded decision: d1") && early.contains("east channel"), "{early}");
+    c.pg("writer", &["write", "--decision", "Prefer the west channel after the ferry repair"], true);
+    let late = c.pg("reviewer", &["open"], true);
+    let focus = late.lines().find(|l| l.starts_with("Recent recorded decision:")).unwrap_or_default();
+    assert!(focus.contains("west channel") && !focus.contains("east channel"), "{late}");
+    let short = c.pg("reviewer", &["--budget", "10", "open"], true);
+    assert!(!short.contains("Recent recorded decision:"), "{short}");
+}
+
+#[test]
+fn skill_use_receipt_links_the_recorded_command_report_to_the_opened_revision() {
+    let c = Checkout::new();
+    let skill = "shop-skills/billing/refund-window";
+    let text = "# Refund window policy mismatch\n\nCheck the billing fixture before rerunning.";
+    c.pg("a", &["write", skill, text], true);
+    let fails = if cfg!(windows) {
+        "echo error: refund window policy mismatch & exit /b 1"
+    } else {
+        "echo 'error: refund window policy mismatch' >&2; exit 1"
+    };
+    c.pg("unobserved", &["run", "--", fails], false);
+    c.pg("a", &["read", skill], true);
+    let failed_attempt = c.pg("b", &["run", "--used-skill", skill, "--", "echo must not run"], false);
+    assert!(!failed_attempt.contains("Skill use reported"), "{failed_attempt}");
+    let source = c.pg("a", &["read", skill], true);
+    assert!(source.contains("Check the billing fixture"), "{source}");
+    let unreported = c.pg("a", &["run", "--used-skill", skill, "--", "echo check finished"], true);
+    assert!(unreported.contains("Skill use not recorded"));
+    let passing = "echo test result: ok. 1 passed; 0 failed; 0 ignored";
+    let passing = if cfg!(windows) { passing } else { "echo 'test result: ok. 1 passed; 0 failed; 0 ignored'" };
+    let applied = c.pg("a", &["run", "--used-skill", skill, "--", passing], true);
+    assert!(
+        applied.contains("Skill use reported") && applied.contains("command reported a passing check"),
+        "{applied}"
+    );
+    let db = rusqlite::Connection::open(c.0.path().join("memory/projects/shop/.pg/state.db")).unwrap();
+    let linked: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM events report JOIN events run
+         ON run.rowid = CAST(substr(report.detail, 66) AS INTEGER)
+         AND run.conversation = report.conversation AND run.rowid < report.rowid
+         JOIN runs stored ON stored.conversation = run.conversation AND stored.command = run.target
+         WHERE report.action = 'skill-use-reported' AND run.action = 'run' AND stored.exit = 0 AND stored.passed = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(linked, 1);
+    let report = c.pg("maint", &["doctor", "--maintenance"], true);
+    assert!(
+        report.contains(
+            "1 suggested, 1 opened, 1 reported uses with command-reported passes, 1 suggestions with no opening observed"
+        ),
+        "{report}"
+    );
+    c.pg("setup", &["write", skill, &format!("{text}\n\nUpdated procedure.")], true);
+    let stale = c.pg("a", &["run", "--used-skill", skill, "--", passing], false);
+    assert!(!stale.contains("Skill use reported"), "{stale}");
+}

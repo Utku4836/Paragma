@@ -26,7 +26,7 @@ struct Palette {
     hover_bg: Color,
     bright: Color,
     /// One colour a section: its dot, its name when chosen, its headings.
-    sections: [Color; 9],
+    sections: [Color; 10],
 }
 
 const DARK: Palette = Palette {
@@ -53,6 +53,7 @@ const DARK: Palette = Palette {
         Color::Rgb(244, 114, 182), // Activity: pink
         Color::Rgb(56, 189, 248),  // Sync: sky
         Color::Rgb(161, 161, 170), // Setup: grey
+        Color::Rgb(196, 181, 253), // User: lavender
     ],
 };
 
@@ -81,6 +82,7 @@ const LIGHT: Palette = Palette {
         Color::Rgb(190, 24, 93),
         Color::Rgb(3, 105, 161),
         Color::Rgb(82, 82, 91),
+        Color::Rgb(109, 40, 217),
     ],
 };
 
@@ -90,14 +92,16 @@ static NERD: AtomicBool = AtomicBool::new(false);
 /// The sections' icons from a Nerd Font (Font Awesome and Octicons, in
 /// every Nerd Font): house, folders, note, checklist, paperclip, robot,
 /// history, cloud, gear.
-const NERD_ICONS: [&str; 9] =
-    ["\u{f015}", "\u{f07c}", "\u{f15c}", "\u{f0ae}", "\u{f0c6}", "\u{f477}", "\u{f1da}", "\u{f0c2}", "\u{f013}"];
+const NERD_ICONS: [&str; 10] = [
+    "\u{f015}", "\u{f07c}", "\u{f15c}", "\u{f0ae}", "\u{f0c6}", "\u{f477}", "\u{f1da}", "\u{f0c2}", "\u{f013}",
+    "\u{f007}",
+];
 /// The same in shapes every font has.
-const PLAIN_ICONS: [&str; 9] = ["⌂", "◇", "■", "✓", "□", "●", "≡", "↕", "*"];
+const PLAIN_ICONS: [&str; 10] = ["⌂", "◇", "■", "✓", "□", "●", "≡", "↕", "*", "○"];
 
 /// A section's icon, by its index in SECTIONS.
 pub fn icon(i: usize) -> &'static str {
-    if NERD.load(Ordering::Relaxed) { NERD_ICONS[i.min(8)] } else { PLAIN_ICONS[i.min(8)] }
+    if NERD.load(Ordering::Relaxed) { NERD_ICONS[i.min(9)] } else { PLAIN_ICONS[i.min(9)] }
 }
 
 /// Nerd Font icons, or the plain ones: config.toml's icons (nerd, plain),
@@ -178,12 +182,12 @@ pub fn light_background(setting: &str) -> bool {
 
 /// The section drawn now (its index in SECTIONS): headings take its colour.
 pub fn set_section(i: usize) {
-    SECTION.with(|s| s.set(i.min(8)));
+    SECTION.with(|s| s.set(i.min(9)));
 }
 
 /// A section's own colour, by its index in SECTIONS.
 pub fn section(i: usize) -> Color {
-    p().sections[i.min(8)]
+    p().sections[i.min(9)]
 }
 
 /// The banner's letters and their shadow (as in the README's banner).

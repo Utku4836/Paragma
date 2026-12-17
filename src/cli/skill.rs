@@ -54,11 +54,12 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         Some((project, found)) if found.len() == 1 => {
             let file = project.dir.join(format!("{}.md", found[0].path));
             if crate::project::personal::ProjectBoundary::new(&cx.home.root).excludes(&file) {
-                return Err(fail(NOT_FOUND, "Personal Brain storage is local; use pg personal instead"));
+                return Err(fail(NOT_FOUND, "User memory is local; use the explicit --user scope"));
             }
             let text = crate::project::files::read_text(&file)?;
             println!("[skill] {}", found[0].path);
             super::read::read_by_path(project, &found[0].path);
+            note_opened(project, &found[0].path, &text);
             print!("{}", text.trim_start());
             if !text.ends_with('\n') {
                 println!();
@@ -85,6 +86,8 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
 pub(super) struct ErrorHint {
     key: String,
     text: String,
+    source: Option<(String, String)>,
+    statusless: bool,
 }
 
 impl ErrorHint {
@@ -94,7 +97,12 @@ impl ErrorHint {
 
     pub(super) fn deliver(&self, state: &crate::state::State, budget: &mut crate::output::Budget) -> Result<bool> {
         if budget.fits(&self.text) && state.say_once(&self.key)? {
-            return Ok(budget.add(&self.text));
+            let rendered = budget.add(&self.text);
+            if rendered && let Some((path, revision)) = &self.source {
+                let what = if self.statusless { "skill-advisory" } else { "skill-suggested" };
+                let _ = observe(state, what, path, revision);
+            }
+            return Ok(rendered);
         }
         Ok(false)
     }
@@ -178,6 +186,8 @@ fn matching_skill(
         }
         return Some(ErrorHint {
             key: format!("project-skill:{revision:x}:{stem}"),
+            source: Some((stem.to_string(), format!("{revision:x}"))),
+            statusless: exact_title.is_some(),
             text: format!(
                 "  project skill: {quoted} (open with pg read or pg_read; if applicable, follow it and rerun the failing check)"
             ),
@@ -190,12 +200,14 @@ fn matching_skill(
     Some(ErrorHint {
         key: format!("project-skill-miss:{:x}", Sha256::digest(sig.as_bytes())),
         text: "  no matching project skill for this error".into(),
+        source: None,
+        statusless: false,
     })
 }
 
 /// Read only bounded regular files in this project's own skill folder.
 /// A symlink anywhere below the project is not an automatic suggestion.
-fn local_skill(project: &crate::project::Project, rel: &str) -> Option<String> {
+pub(super) fn local_skill(project: &crate::project::Project, rel: &str) -> Option<String> {
     use std::io::Read;
     use std::path::{Component, Path};
     const MAX_BYTES: u64 = 64 * 1024;
@@ -222,4 +234,97 @@ fn local_skill(project: &crate::project::Project, rel: &str) -> Option<String> {
     let mut text = String::new();
     f.take(MAX_BYTES + 1).read_to_string(&mut text).ok()?;
     (text.len() as u64 <= MAX_BYTES).then_some(text)
+}
+
+/// Prefer a current explicit association over a search suggestion. Neither
+/// route edits or creates a procedure.
+pub(super) fn existing_for_record(
+    project: &crate::project::Project,
+    index: &crate::index::Index,
+    id: &str,
+    symptom: &str,
+) -> Option<String> {
+    for item in crate::project::skills::list(project) {
+        let Some(text) = local_skill(project, &format!("{}.md", item.path)) else { continue };
+        let note = crate::note::Note::parse(&text);
+        if note.props.text("superseded_by").is_none()
+            && !matches!(note.props.text("status"), Some("superseded" | "archived" | "draft"))
+            && crate::kernel::errors::cited(&text).iter().any(|source| source == id)
+        {
+            return Some(item.path);
+        }
+    }
+    for_error(index, project, symptom)?.source.map(|(path, _)| path)
+}
+
+fn digest(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn observe(state: &crate::state::State, action: &str, path: &str, revision: &str) -> Result<()> {
+    state.record(crate::state::journal::Did::Other {
+        action: action.into(),
+        target: path.into(),
+        detail: revision.into(),
+    })
+}
+
+/// Log what pg actually showed, without guessing whether the agent read a
+/// file by some other means or followed the procedure.
+pub(super) fn note_opened(project: &crate::project::Project, rel: &str, exact: &str) {
+    if !crate::project::skills::is_skill(project, rel) {
+        return;
+    }
+    let path = rel.trim_end_matches(".md");
+    let hash = digest(exact);
+    if let Ok(state) = crate::state::State::open(project)
+        && (state.say_once(&format!("skill-opened:{hash}:{path}")).unwrap_or(false)
+            || !state.observed_skill_open(path, &hash).unwrap_or(true))
+    {
+        let _ = observe(&state, "skill-opened", path, &hash);
+    }
+}
+
+/// The caller reports use. Paragma checks the exact prior opening and
+/// revision, and saves a link to the command's own reported result.
+pub(super) struct ClaimedUse {
+    path: String,
+    revision: String,
+}
+
+impl ClaimedUse {
+    pub(super) fn begin(cx: &Context, path: &str) -> Result<Self> {
+        let project =
+            cx.project.as_ref().ok_or_else(|| super::fail(super::USAGE, "skill checks need a linked project"))?;
+        let path = path.trim_end_matches(".md").replace('\\', "/");
+        if !crate::project::skills::is_skill(project, &path) {
+            return Err(super::fail(super::USAGE, "give the full skill path inside the linked project"));
+        }
+        let exact = local_skill(project, &format!("{path}.md"))
+            .ok_or_else(|| super::fail(super::NOT_FOUND, "project skill not found"))?;
+        let note = crate::note::Note::parse(&exact);
+        if note.props.text("superseded_by").is_some()
+            || matches!(note.props.text("status"), Some("superseded" | "archived" | "draft"))
+        {
+            return Err(super::fail(super::USAGE, "that skill revision is not current"));
+        }
+        let revision = digest(&exact);
+        let state = crate::state::State::open(project)?;
+        if !state.observed_skill_open(&path, &revision)? {
+            return Err(super::fail(
+                super::USAGE,
+                "open the current skill in this conversation before recording its use",
+            ));
+        }
+        Ok(Self { path, revision })
+    }
+
+    pub(super) fn current(&self, project: &crate::project::Project) -> bool {
+        local_skill(project, &format!("{}.md", self.path)).is_some_and(|text| digest(&text) == self.revision)
+    }
+
+    pub(super) fn report(&self, state: &crate::state::State, run_event: i64) -> Result<()> {
+        observe(state, "skill-use-reported", &self.path, &format!("{}:{run_event}", self.revision))
+    }
 }

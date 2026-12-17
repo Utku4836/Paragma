@@ -12,6 +12,8 @@
 //! conversations are doing, and the rules, decisions and errors that match
 //! the goal and the steps.
 
+mod focus;
+
 use super::{Context, USAGE, fail};
 use crate::code::{CodeIndex, git, work};
 use crate::index::{Index, update_note};
@@ -246,13 +248,6 @@ fn linkable(cx: &Context) -> bool {
     cx.cwd.parent().is_some() && home.as_deref() != Some(cx.cwd.as_path()) && !cx.cwd.starts_with(&cx.home.root)
 }
 
-fn local_preferences(home: &Path) -> Option<String> {
-    let text = crate::project::personal::legacy_cue(home)?;
-    let (safe, _) = crate::record::secrets::mask(&text);
-    let line = one_line(safe.trim(), 240);
-    (!line.is_empty()).then(|| format!("local preferences (preferences.md): {line}"))
-}
-
 fn brief(
     cx: &Context,
     project: &Project,
@@ -277,11 +272,6 @@ fn brief(
     }
     let mut b = Budget::new(cx.budget);
     b.add(first);
-    // Only preferences explicitly saved by the user on this computer.
-    // No other project's memory is ever searched or shared implicitly.
-    if let Some(line) = local_preferences(&cx.home.root) {
-        b.add(&line);
-    }
     // a newer pg on npm
     if let Some(line) = crate::decide::newer_line(&cx.home) {
         b.add(&line);
@@ -321,6 +311,24 @@ fn brief(
     let goal = plan::goal(&note);
     let steps = plan::steps(&note);
     let open: Vec<&plan::Step> = steps.iter().filter(|s| s.open()).collect();
+    let index = Index::open(project)?;
+    let questions: Vec<(usize, plan::Question)> =
+        plan::questions(&note).into_iter().enumerate().filter(|(_, q)| q.answer.is_none()).collect();
+    let first_open = matches!(how, How::New { .. });
+    focus::write(
+        &mut b,
+        focus::Input {
+            project,
+            state,
+            facts: &facts,
+            claims: &claims,
+            steps: &steps,
+            questions: &questions,
+            index: &index,
+            first_open,
+            compacted,
+        },
+    );
     if goal.is_empty() {
         b.add("no goal yet: pg open --goal \"...\" --step \"...\"");
     } else {
@@ -345,8 +353,6 @@ fn brief(
         }
     }
     // what waits on the user: not asked again, not forgotten
-    let questions: Vec<(usize, plan::Question)> =
-        plan::questions(&note).into_iter().enumerate().filter(|(_, q)| q.answer.is_none()).collect();
     if !questions.is_empty() {
         b.add(&format!("waiting on the user ({}; answered: pg write --answer <number> \"...\"):", questions.len()));
         for (i, q) in questions.iter().take(QUESTIONS_SHOWN) {
@@ -408,7 +414,6 @@ fn brief(
     }
     state.say(&hints.iter().map(|h| h.key.clone()).collect::<Vec<_>>())?;
 
-    let index = Index::open(project)?;
     let query: String =
         std::iter::once(goal.as_str()).chain(open.iter().map(|s| s.text.as_str())).collect::<Vec<_>>().join(". ");
     if !query.trim().is_empty() {
@@ -728,30 +733,4 @@ fn open_steps(project: Option<&Project>) -> i64 {
         .and_then(|p| files::read_text(&p.note_file(plan::FILE)).ok())
         .map(|t| plan::steps(&Note::parse(&t)).iter().filter(|s| s.open()).count() as i64)
         .unwrap_or(0)
-}
-
-#[cfg(test)]
-mod explicit_preferences {
-    use super::*;
-
-    #[test]
-    fn preferences_are_local_bounded_and_masked() {
-        let d = tempfile::tempdir().unwrap();
-        assert!(local_preferences(d.path()).is_none());
-        let p = d.path().join("preferences.md");
-        std::fs::write(&p, "short replies\npassword=sample123456\n").unwrap();
-        let line = local_preferences(d.path()).unwrap();
-        assert!(!line.contains("sample123456"));
-        assert!(line.contains("short replies"));
-        std::fs::write(&p, "x".repeat(16 * 1024 + 1)).unwrap();
-        assert!(local_preferences(d.path()).is_none());
-        #[cfg(unix)]
-        {
-            let elsewhere = d.path().join("elsewhere");
-            std::fs::write(&elsewhere, "other project's text").unwrap();
-            std::fs::remove_file(&p).unwrap();
-            std::os::unix::fs::symlink(elsewhere, p).unwrap();
-            assert!(local_preferences(d.path()).is_none());
-        }
-    }
 }

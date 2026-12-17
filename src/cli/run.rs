@@ -48,6 +48,10 @@ pub struct Args {
     #[arg(long, value_name = "PATH")]
     report: Option<std::path::PathBuf>,
 
+    /// Report use of an opened project skill alongside the recorded check result
+    #[arg(long, value_name = "PROJECT_SKILL")]
+    used_skill: Option<String>,
+
     /// The command, after --: pg run -- go test ./...
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, value_name = "COMMAND")]
     command: Vec<String>,
@@ -118,6 +122,7 @@ fn stamp() -> String {
 }
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
+    let skill_check = a.used_skill.as_deref().map(|path| super::skill::ClaimedUse::begin(cx, path)).transpose()?;
     let command = join(&a.command);
     let pending = a.report.as_ref().map(|path| testrun::report::Pending::new(&cx.cwd, path)).transpose()?;
     let secrets = cx.project.as_ref().map(crate::project::env::load).unwrap_or_default();
@@ -464,7 +469,16 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     }
 
     state.record_run(&run)?;
-    state.record(Did::Run { command: command.clone(), passed: exit == 0, failing: run.failing.len() })?;
+    let run_event =
+        state.record_numbered(Did::Run { command: command.clone(), passed: exit == 0, failing: run.failing.len() })?;
+    if let Some(skill) = skill_check {
+        if exit == 0 && run.passed > 0 && run.failing.is_empty() && !run.code.is_empty() && skill.current(project) {
+            skill.report(&state, run_event)?;
+            b.add("Skill use reported: the recorded command reported a passing check on unchanged linked source.");
+        } else {
+            b.add("Skill use not recorded: a command-reported pass, matching checkout and current opened revision are required.");
+        }
+    }
     // a test that failed and passed with the same code: a draft record
     let recent: Vec<Run> = std::iter::once(run.clone()).chain(history.iter().cloned()).collect();
     if !crate::kernel::errors::flaky(&recent).is_empty() {

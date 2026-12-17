@@ -24,10 +24,11 @@ pub enum Section {
     Activity,
     Sync,
     Setup,
+    User,
 }
 
 /// How many sections there are.
-pub const N: usize = 9;
+pub const N: usize = 10;
 
 pub const SECTIONS: [(Section, &str, &str); N] = [
     (Section::Home, mark::HOME, "Home"),
@@ -39,6 +40,7 @@ pub const SECTIONS: [(Section, &str, &str); N] = [
     (Section::Activity, mark::ACTIVITY, "Activity"),
     (Section::Sync, mark::SYNC, "Sync"),
     (Section::Setup, mark::SETUP, "Setup"),
+    (Section::User, "○", "User"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +54,10 @@ pub enum Focus {
 pub enum Ask {
     Goal,
     NewNote,
+    UserQuery,
+    UserNewTitle,
+    UserNewBody(String),
+    UserDisplayName,
     NewFolder,
     Move(String),
     NewProject,
@@ -449,6 +455,7 @@ pub struct App {
     pub activity: Vec<ActRow>,
     pub agents: Vec<AgentRow>,
     pub setup: Vec<SetupRow>,
+    pub user: super::user::View,
     /// The chosen row of each section's list.
     pub cur: [usize; N],
     /// The first row shown of each section's list.
@@ -559,6 +566,7 @@ impl App {
             activity: Vec::new(),
             agents: Vec::new(),
             setup: Vec::new(),
+            user: super::user::View::default(),
             cur: [0; N],
             top: [0; N],
             page: [10; N],
@@ -770,6 +778,7 @@ impl App {
             Section::Activity => self.activity_lines().len(),
             Section::Sync => self.sync_rows().len(),
             Section::Setup => self.setup.len(),
+            Section::User => self.user.rows.len(),
         }
     }
 
@@ -819,13 +828,21 @@ impl App {
         self.set_cur(at as usize);
     }
 
-    pub fn go(&mut self, s: Section) {
+    fn select_section(&mut self, s: Section) {
+        if self.section == Section::User && s != Section::User {
+            self.user = super::user::View::default();
+        }
         self.section = s;
+    }
+
+    pub fn go(&mut self, s: Section) {
+        self.select_section(s);
         self.focus = Focus::Main;
         // what a section shows is read again only when the notes changed
         // (the rest is kept fresh by tick); the slow Setup rows come from
         // the background: the section is shown at once
         match s {
+            Section::User => self.refresh_user(),
             Section::Setup => self.refresh_setup(),
             Section::Projects | Section::Home => {
                 let changed = self.project.as_ref().is_some_and(|p| data::signature(p) != self.sig);
@@ -965,6 +982,7 @@ impl App {
                 self.hide_library = !self.hide_library;
                 return;
             }
+            KeyCode::Char('n') if ctrl && self.section == Section::User => return self.user_key('n', self.cur()),
             KeyCode::Char('n') if ctrl && self.project.is_some() => return self.new_in_library(false),
             KeyCode::PageDown if ctrl => return self.next_tab(1),
             KeyCode::PageUp if ctrl => return self.next_tab(-1),
@@ -985,7 +1003,10 @@ impl App {
                 self.focus = if self.focus == Focus::Sidebar { Focus::Main } else { Focus::Sidebar }
             }
             KeyCode::Char(c @ '1'..='9') => self.go(SECTIONS[(c as u8 - b'1') as usize].0),
+            KeyCode::Char('0') => self.go(Section::User),
+            KeyCode::Char('/') if self.section == Section::User => self.user_key('/', self.cur()),
             KeyCode::Char('/') => self.search(""),
+            KeyCode::F(5) if self.section == Section::User => self.refresh_user(),
             KeyCode::F(5) => {
                 self.reload();
                 self.say("read again", false);
@@ -993,12 +1014,12 @@ impl App {
             // the section tabs have the keys: ← → go along them, ↓ or Enter into one
             KeyCode::Left if self.focus == Focus::Sidebar => {
                 let i = index(self.section);
-                self.section = SECTIONS[(i + N - 1) % N].0;
+                self.select_section(SECTIONS[(i + N - 1) % N].0);
                 self.move_cur(0);
             }
             KeyCode::Right if self.focus == Focus::Sidebar => {
                 let i = index(self.section);
-                self.section = SECTIONS[(i + 1) % N].0;
+                self.select_section(SECTIONS[(i + 1) % N].0);
                 self.move_cur(0);
             }
             KeyCode::Enter | KeyCode::Down if self.focus == Focus::Sidebar => self.go(self.section),
@@ -1119,6 +1140,7 @@ impl App {
         let row = self.cur();
         match self.section {
             Section::Home => self.home_key(c, row),
+            Section::User => self.user_key(c, row),
             Section::Projects => match c {
                 '\n' | '→' => self.choose_project(row),
                 'n' => self.ask(Ask::NewProject, "New project: its name", ""),
@@ -1932,10 +1954,13 @@ impl App {
             app.reload();
             ran.ok
         };
-        if text.is_empty() {
+        if text.is_empty() && ask != Ask::UserQuery {
             return;
         }
         match ask {
+            Ask::UserQuery | Ask::UserDisplayName | Ask::UserNewTitle | Ask::UserNewBody(_) => {
+                self.user_answer(ask, text);
+            }
             Ask::Goal => {
                 if let Some(n) = name.clone() {
                     run(self, vec!["open".into(), n, "--goal".into(), text]);

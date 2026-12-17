@@ -18,6 +18,9 @@ use anyhow::Result;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// List local User notes, optionally by category
+    #[arg(long, conflicts_with_all = ["code", "todo", "all", "due", "changed"])]
+    pub(super) user: bool,
     /// A project, a folder of notes (project/folder), or a folder or file of the code
     path: Option<String>,
     /// The map of the project's code (all of it, or the folder or file given)
@@ -35,6 +38,12 @@ pub struct Args {
     /// What changed in the code since the last commit and what it reaches: callers not updated, the tests to run
     #[arg(long, conflicts_with_all = ["code", "todo", "due"])]
     changed: bool,
+}
+
+impl Args {
+    pub(super) fn run_user(self, home: &crate::project::Home, budget: usize) -> Result<()> {
+        super::personal::scoped_list(home, budget, self.path)
+    }
 }
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {

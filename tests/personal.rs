@@ -1,4 +1,4 @@
-//! Disposable two-project fixtures. The Personal Brain never reads an
+//! Disposable two-project fixtures. User never reads an
 //! installed account, past conversation or the actual user's preferences.
 
 use serde_json::{Value, json};
@@ -154,33 +154,129 @@ fn categories_and_tags_can_be_renamed_merged_and_moved_without_changing_ids() {
 }
 
 #[test]
-fn one_file_preserves_legacy_cue_and_excludes_structured_preferences_from_project_mcp() {
+fn explicit_migration_preserves_legacy_records_and_keeps_user_off_project_surfaces() {
     let f = Fixture::new();
-    let legacy = "Use concise descriptions.\r\nDo not repeat headings.\r\n";
-    fs::write(f.prefs(), legacy).unwrap();
-    assert!(f.pg("harbor", &["open"], true).contains("Use concise descriptions."));
-    f.pg("orchard", &["personal", "list"], true);
+    let legacy_note = "Use concise descriptions.";
+    let legacy = format!(
+        "<!-- paragma:personal 1 -->\n{}\n# Personal Brain\n\n```json\n{}\n```\n",
+        json!(legacy_note),
+        json!({
+            "next": 11,
+            "categories": ["Writing", "General"],
+            "tags": ["docs"],
+            "records": [{
+                "id": 10, "text": "Use descriptive captions", "category": "Writing",
+                "tags": ["docs"], "origin": "stated", "source": "Legacy fixture",
+                "reason": "Clarity", "example": "Short caption",
+                "created": 100, "updated": 101
+            }]
+        })
+    );
+    fs::write(f.prefs(), &legacy).unwrap();
+    assert!(!f.pg("harbor", &["open"], true).contains(legacy_note));
+    assert!(f.pg("orchard", &["read", "--user", "p10"], true).contains("Use descriptive captions"));
+    assert!(!f.0.path().join("memory/user").exists(), "a read must not migrate");
+    let first = f.add(ORIGINAL);
+    assert!(first.contains("p11") && first.contains("original preferences.md is unchanged"));
     assert_eq!(fs::read_to_string(f.prefs()).unwrap(), legacy);
-    f.add(ORIGINAL);
-    let on_disk = fs::read_to_string(f.prefs()).unwrap();
-    assert!(on_disk.contains(ORIGINAL) && on_disk.contains("Use concise descriptions."));
-    assert!(f.pg("orchard", &["personal", "cue"], true).contains("Do not repeat headings."));
+    assert!(f.pg("orchard", &["personal", "cue"], true).contains(legacy_note));
+    assert!(f.pg("orchard", &["read", "--user", "p10"], true).contains("Legacy fixture"));
+    assert!(f.add(CORRECTED).contains("p12"));
+    assert_eq!(fs::read_to_string(f.prefs()).unwrap(), legacy);
     let output = f.mcp(&[
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pg","arguments":{"args":["personal","show","p1"]}}}),
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pg","arguments":{"args":["batch","[[\"personal\",\"show\",\"p1\"]]"]}}}),
-        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pg_batch","arguments":{"calls":[["personal","show","p1"]]}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pg","arguments":{"args":["personal","show","p11"]}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pg","arguments":{"args":["find","--user","emerald"]}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pg_batch","arguments":{"calls":[["read","--user","p11"]]}}}),
     ]);
     assert!(!output.contains(ORIGINAL), "{output}");
     assert!(output.contains("not project MCP"), "{output}");
     f.pg("harbor", &["personal", "cue", "--clear"], true);
-    assert!(!f.pg("orchard", &["open"], true).contains("Use concise descriptions."));
-    assert!(f.pg("harbor", &["personal", "show", "p1"], true).contains(ORIGINAL));
+    assert!(!f.pg("orchard", &["open"], true).contains(legacy_note));
+    assert_eq!(fs::read_to_string(f.prefs()).unwrap(), legacy);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(f.prefs()).unwrap().permissions().mode() & 0o777, 0o600);
+        let root = f.0.path().join("memory/user");
+        assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(root.join(".manifest.json")).unwrap().permissions().mode() & 0o777, 0o600);
     }
+}
+
+#[test]
+fn scoped_verbs_use_one_multifile_store_without_stealing_project_names() {
+    fn markdown(dir: &std::path::Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .flat_map(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    markdown(&path)
+                } else if path.extension().is_some_and(|x| x == "md") {
+                    vec![path]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect()
+    }
+    let f = Fixture::new();
+    let root = f.0.path().join("memory/user");
+    f.pg("harbor", &["write", "user", "Ordinary project note"], true);
+    assert!(f.pg("harbor", &["read", "user"], true).contains("Ordinary project note"));
+    fs::write(f.0.path().join("harbor/review.txt"), "Use clear transcript labels").unwrap();
+    assert!(
+        f.pg(
+            "harbor",
+            &[
+                "write",
+                "--user",
+                "--file",
+                "review.txt",
+                "--title",
+                "Audio reviews",
+                "--source",
+                "Selected fixture",
+                "--category",
+                "Media/Audio"
+            ],
+            true
+        )
+        .contains("p1")
+    );
+    assert!(f.pg("orchard", &["write", "--user", ORIGINAL, "--source", "Owner fixture"], true).contains("p2"));
+    assert_eq!(markdown(&root.join("notes")).len(), 2);
+    assert!(
+        markdown(&root.join("notes")).iter().any(|p| p
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("audio-reviews"))
+    );
+    assert!(f.pg("orchard", &["read", "--user", "p1"], true).contains("Use clear transcript labels"));
+    assert!(f.pg("orchard", &["find", "--user", "audio reviews"], true).contains("Audio reviews"));
+    assert!(f.pg("orchard", &["ls", "--user", "Media/Audio"], true).contains("p1"));
+    assert!(!f.pg("harbor", &["open"], true).contains("Audio reviews"));
+    let project_only = f.pg("harbor", &["find", "Audio reviews"], false);
+    assert!(!project_only.contains("clear transcript labels") && !project_only.contains("Selected fixture"));
+    f.pg("harbor", &["mv", "--user", "p1", "Writing/Scripts"], true);
+    f.pg("orchard", &["write", "--user", "p1", "Use clear script headings", "--title", "Script notes"], true);
+    let updated = f.pg("harbor", &["personal", "show", "p1"], true);
+    assert!(updated.contains("Writing/Scripts") && updated.contains("Use clear script headings"));
+    f.pg("harbor", &["rm", "--user", "p1"], true);
+    f.pg("orchard", &["read", "--user", "p1"], false);
+    assert_eq!(markdown(&root.join("notes")).len(), 1);
+    assert!(f.pg("harbor", &["personal", "name"], true).contains("User"));
+    f.pg("harbor", &["personal", "name", "Reader Desk"], true);
+    assert!(f.pg("orchard", &["ls", "--user"], true).contains("Reader Desk"));
+    assert!(!f.pg("harbor", &["open"], true).contains("Reader Desk"));
+    assert!(f.pg("harbor", &["read", "--user", "p2"], true).contains(ORIGINAL));
+    f.pg("harbor", &["personal", "name", "A\nB"], false);
+    f.pg("harbor", &["-p", "harbor", "find", "--user", "emerald"], false);
+    let ordered = f.pg("harbor", &["--order", "local-scope:1", "read", "--user", "p2"], false);
+    assert!(ordered.contains("User scope cannot be combined") && !ordered.contains(ORIGINAL));
+    assert!(root.join(".manifest.json").is_file());
 }
 
 #[test]
@@ -199,7 +295,7 @@ fn workspace_documents_keep_their_normal_name_and_local_personal_commands_stay_e
 fn core_uses_scoped_explicit_personal_commands() {
     let f = Fixture::new();
     let core = f.pg("harbor", &["skill"], true);
-    assert!(core.contains("pg personal find") && core.contains("pg personal show"));
+    assert!(core.contains("pg find --user") && core.contains("pg read --user"));
     assert!(core.contains("not project records") && core.contains("only at the owner's request"));
     assert!(core.contains("do not collect or preload") && core.contains("Honor existing outbound sharing permissions"));
 }
@@ -224,4 +320,31 @@ fn parallel_writers_keep_both_preferences() {
     assert_ne!(a, b);
     assert!(f.pg("orchard", &["personal", "find", "emerald"], true).contains(ORIGINAL));
     assert!(f.pg("orchard", &["personal", "find", "cobalt"], true).contains(CORRECTED));
+}
+
+#[test]
+fn imports_large_admissible_legacy_profile_without_a_record_count_regression() {
+    let f = Fixture::new();
+    const COUNT: usize = 4102;
+    let records: Vec<_> = (1..=COUNT)
+        .map(|id| {
+            json!({
+                "id": id, "text": "A brief fixture preference", "category": "General",
+                "tags": [], "origin": "stated", "source": "Owner feedback",
+                "reason": null, "example": null, "created": 30, "updated": 30
+            })
+        })
+        .collect();
+    let source = format!(
+        "<!-- paragma:personal 1 -->\n\"\"\n# Personal Brain\n\n```json\n{}\n```\n",
+        json!({"next": COUNT + 1, "categories": ["General"], "tags": [], "records": records})
+    );
+    assert!(source.len() < 1024 * 1024);
+    fs::write(f.prefs(), &source).unwrap();
+    assert!(f.pg("harbor", &["read", "--user", "p4102"], true).contains("brief fixture preference"));
+    assert!(!f.0.path().join("memory/user").exists());
+    assert!(f.add("A new User note after the import").contains("p4103"));
+    assert!(f.pg("orchard", &["read", "--user", "p4102"], true).contains("brief fixture preference"));
+    assert!(f.pg("orchard", &["read", "--user", "p4103"], true).contains("after the import"));
+    assert_eq!(fs::read_to_string(f.prefs()).unwrap(), source);
 }

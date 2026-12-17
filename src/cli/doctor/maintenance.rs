@@ -215,6 +215,18 @@ pub(super) fn run(cx: &Context, project: &Project, mark: bool, files: &[PathBuf]
     let period = if saved.is_some() { "checkpoint" } else { "first review, 30 days" };
     println!("maintenance · {} · local activity since {} ({period}):", project.name, date_time(since));
     println!("{summary}");
+    let events = state.journal(since)?;
+    let receipts = crate::state::journal::skill_receipts(&events);
+    if !receipts.is_empty() {
+        let suggested = receipts.iter().filter(|r| r.suggested.is_some()).count();
+        let opened = receipts.iter().filter(|r| r.opened.is_some()).count();
+        let unchecked = receipts.iter().filter(|r| r.suggested.is_some() && r.opened.is_none()).count();
+        let checked = receipts.iter().filter(|r| r.reported.is_some()).count();
+        println!(
+            "  skill receipts: {suggested} suggested, {opened} opened, {checked} reported uses with command-reported passes, {unchecked} suggestions with no opening observed"
+        );
+    }
+
     for line in local {
         println!("  {line}");
     }
