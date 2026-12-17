@@ -268,6 +268,12 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         v
     };
     let said = state.said()?;
+    let skill_hints: Vec<_> = if exit != 0 {
+        run.errors.iter().take(EXPLAINED).map(|line| super::skill::for_error(&index, project, line)).collect()
+    } else {
+        Vec::new()
+    };
+    let new_skill_hint = skill_hints.iter().flatten().any(|hint| hint.is_new(&said));
     // ...unless memory has a fix for one of them not shown yet
     let news = run.errors.iter().take(EXPLAINED).any(|line| {
         known(&index, project, line)
@@ -279,6 +285,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let same_as_before = exit != 0
         && !run.errors.is_empty()
         && !news
+        && !new_skill_hint
         && previous.as_ref().is_some_and(|p| signatures(&p.errors) == signatures(&run.errors));
     let mut places: Vec<usize> = Vec::new();
     if same_as_before {
@@ -291,7 +298,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         b.add("errors:");
         // lines already said as part of an error above are not errors again
         let mut told: Vec<String> = Vec::new();
-        for line in run.errors.iter().take(EXPLAINED) {
+        for (line, skill_hint) in run.errors.iter().take(EXPLAINED).zip(skill_hints) {
             if told.iter().any(|t| t.trim() == line.trim()) {
                 continue;
             }
@@ -340,12 +347,8 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 None if unexplained.is_none() => unexplained = Some((line.clone(), files_hit)),
                 None => {}
             }
-            // a lesson the project kept about it (its skills folder)
-            if let Some(s) = skill_for(&index, project, line)
-                && !said.contains(&format!("skill:{s}"))
-            {
-                b.add(&format!("  skill: pg read {s}"));
-                state.say(&[format!("skill:{s}")])?;
+            if let Some(hint) = skill_hint {
+                hint.deliver(&state, &mut b)?;
             }
         }
     }
@@ -589,24 +592,6 @@ pub(super) fn known(index: &Index, project: &crate::project::Project, line: &str
 }
 
 /// The record id a `known` line is about, when it is in this project.
-/// The project's skill an error line is about: the first of its skills
-/// among the best matches of a search for the line (its path), if any.
-pub(super) fn skill_for(index: &Index, project: &crate::project::Project, line: &str) -> Option<String> {
-    let hits = crate::search::find(index, line).ok()?;
-    let said = crate::search::query::words(line);
-    hits.iter()
-        .take(SKILL_AMONG)
-        .filter(|h| crate::project::skills::is_skill(project, &h.path))
-        // close in meaning is not enough: it names the error's own words
-        .find(|h| crate::search::query::words(&h.text).iter().filter(|w| said.contains(w)).count() >= SKILL_WORDS)
-        .map(|h| h.path.trim_end_matches(".md").to_string())
-}
-
-/// A skill counts as about an error when it is among this many best matches
-/// and shares this many of the error line's words.
-const SKILL_AMONG: usize = 3;
-const SKILL_WORDS: usize = 2;
-
 pub(super) fn known_id(known: &str) -> Option<&str> {
     if known.starts_with("in project ") {
         return None;
