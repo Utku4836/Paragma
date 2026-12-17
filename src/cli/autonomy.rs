@@ -50,7 +50,8 @@ pub fn run(cx: &Context, c: Change) -> Result<()> {
     // Collect input before acquiring the settings lock. Any requested
     // provider check runs after the settings and key update has committed.
     let key = c.key.map(read_key).transpose()?;
-    let s = Settings::edit(&cx.home, key.as_deref(), |s| apply_settings(cx, &c, s))?;
+    let reset_sharing = c.mode == Some("off") && !c.this_project && c.allow == ["none"];
+    let s = Settings::edit_or_recover(&cx.home, key.as_deref(), reset_sharing, |s| apply_settings(cx, &c, s))?;
     if let Some(value) = key {
         if value.is_empty() {
             println!("ok the locally saved key of {} is removed", s.provider);
@@ -191,12 +192,21 @@ pub fn status(cx: &Context, s: &Settings) {
         Mode::On | Mode::Now => "on",
     };
     println!("autonomous mode: {mode}");
-    let key = settings::key(&cx.home, s.key_var());
+    if s.binding_pending() {
+        println!("{}", settings::RECOVER_BINDING);
+    }
+    let key = (!s.binding_pending()).then(|| settings::key(&cx.home, s.key_var())).flatten();
     println!(
         "model: {} ({}), key: {}",
         discovery::status(&cx.home, s, key.as_deref()),
         s.provider,
-        if key.is_some() { "set" } else { "none (pg setup --autonomy-key -)" }
+        if s.binding_pending() {
+            "paused"
+        } else if key.is_some() {
+            "set"
+        } else {
+            "none (pg setup --autonomy-key -)"
+        }
     );
     let allowed: Vec<String> = SOURCES
         .iter()

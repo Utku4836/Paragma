@@ -269,7 +269,7 @@ If writing the action journal fails, pg tries to reverse its own change. The sta
 
 **Credentials.** Use `pg write --secret "Build key" -` with a trusted local source on stdin. The dash reads to end of input. This stores the value in the project's env file. A child started by `pg run` receives the project's secrets in its environment, so run only commands you trust. Refer to this example by `$BUILD_KEY`. Paragma masks known values in captured output. Keep secrets out of chats, notes, logs and shell history.
 
-Older provider keys in `[keys]` are imported once to the machine's `paragma.env`. Use the local setup key control or `pg setup --autonomy-key -` to replace a saved key. Use `pg setup --autonomy-key ""` to remove a saved key; an environment key must be removed from the shell separately. Project env files have a separate opt-in setting for sync. Keep local memory and its backups private.
+Older provider keys in `[keys]` are imported once to the machine's `paragma.env`. Use the local setup key control or `pg setup --autonomy-key -` to replace a saved key. Use `pg setup --autonomy-key ""` to remove a saved key; an environment key must be removed from the shell separately. If a key update is interrupted, Decision pauses instead of using a partly saved configuration. Run `pg setup --autonomy off --allow none`, verify which key or environment override should be used, and explicitly allow only the sources you want before turning Decision on again. Other local memory work is unaffected. Project env files have a separate opt-in setting for sync. Keep local memory and its backups private.
 
 Paragma coordinates its own configuration writes. If you use a separate
 editor, reload `config.toml` before saving changes made alongside setup or

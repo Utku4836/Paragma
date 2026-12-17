@@ -255,6 +255,9 @@ pub fn ask(
 
 /// One small request with the key: works, or why not.
 pub fn test_key(home: &crate::project::Home, s: &Settings, key: &str) -> (bool, String) {
+    if Settings::load(home).binding_pending() {
+        return (false, super::settings::RECOVER_BINDING.into());
+    }
     let q = crate::decide::questions::only_ack("t");
     // "--autonomy-key -AQ...": the dash went into the key
     let dash = if key.starts_with('-') && key.len() > 1 {

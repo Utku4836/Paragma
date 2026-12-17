@@ -1024,6 +1024,10 @@ pub fn setup_rows(home: &Home, project: Option<&Project>) -> Vec<SetupRow> {
         Mode::On | Mode::Now => "on",
     };
     out.push(SetupRow::AutoMode { mode });
+    if s.binding_pending() {
+        out.push(SetupRow::Head(settings::RECOVER_BINDING));
+        return out;
+    }
     out.push(SetupRow::AutoLayered { on: s.layered });
     let key = settings::key(home, s.key_var());
     out.push(SetupRow::AutoKey {

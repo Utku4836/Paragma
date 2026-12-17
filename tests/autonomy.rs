@@ -81,6 +81,10 @@ fn serve_observed(
 
 impl Harness {
     fn pg(&self, args: &[&str]) -> String {
+        self.pg_with_env(args, &[])
+    }
+
+    fn pg_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> String {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pg"));
         cmd.env_clear();
         for key in ["PATH", "SystemRoot", "WINDIR", "PATHEXT", "COMSPEC"] {
@@ -100,8 +104,14 @@ impl Harness {
             .env("HOME", self.tmp.path())
             .env("NO_PROXY", "127.0.0.1")
             .env("no_proxy", "127.0.0.1");
-        let mut child =
-            cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut child = cmd
+            .envs(env.iter().copied())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
         if args.contains(&"--autonomy-key") {
             writeln!(child.stdin.take().unwrap(), "{KEY}").unwrap();
         }
@@ -115,6 +125,27 @@ impl Harness {
 
 fn probe() -> Value {
     json!({"answers":{"t":{"noul":0.99},"kind":{"probabilities":{"note":0.95,"step":0.05}}}})
+}
+
+#[test]
+fn interrupted_key_update_pauses_decision_and_supports_local_reset() {
+    let (finish, done) = mpsc::channel();
+    let (cli, server) = serve_observed(Vec::new(), |_, _| {}, Some(done));
+    let config = cli.tmp.path().join("config.toml");
+    std::fs::write(&config, "[autonomy]\nmode = \"off\"\nbinding_pending = \"on\"\n[sees]\nwrites = off\ncode = off\n")
+        .unwrap();
+    let env = [("PARAGMA_AUTONOMY", "now"), ("GEMINI_API_KEY", KEY)];
+    let status = cli.pg_with_env(&["setup", "--autonomy", "status"], &env);
+    assert!(status.contains("autonomous mode: off") && status.contains("pg setup --autonomy off --allow none"));
+    assert!(status.contains("key: paused"));
+    cli.pg_with_env(&["open", "demo", "--step", "Review harbor guide"], &env);
+    cli.pg_with_env(TEND, &env);
+    cli.pg_with_env(&["setup", "--autonomy", "off", "--allow", "none"], &env);
+    let text = std::fs::read_to_string(config).unwrap();
+    assert!(!text.contains("binding_pending") && text.contains("mode = \"off\""));
+    assert!(text.contains("writes = off") && text.contains("code = off"));
+    finish.send(()).unwrap();
+    assert!(server.join().unwrap().is_empty());
 }
 
 #[test]
