@@ -326,6 +326,53 @@ fn quick_open_matches_alias_and_pending_search_never_opens_a_stale_hit() {
 }
 
 #[test]
+fn quick_open_has_scoped_targets_and_switches_project_from_the_keyboard() {
+    use super::app::PAct;
+    let (_tmp, mut app, project) = library();
+    let other = app.home.create_project("orchard").unwrap();
+    app.projects = data::projects(&app.home);
+    let folder = crate::project::skills::folder(&project);
+    std::fs::create_dir_all(project.dir.join(&folder)).unwrap();
+    std::fs::write(project.dir.join(format!("{folder}/refund-window.md")), "# Refund window\n\nA synthetic procedure.")
+        .unwrap();
+    app.reload();
+    let items = app.palette_items("refund-window");
+    assert!(
+        items.iter().any(|item| matches!(&item.act, PAct::Note(p) if p.ends_with("refund-window"))
+            && item.hint.starts_with("skill ·"))
+    );
+    assert!(app.palette_items("open user").iter().any(|item| item.act == PAct::Cmd("personal")));
+    assert!(app.palette_items("context use").iter().any(|item| item.act == PAct::Cmd("context")));
+    assert!(app.palette_items("zzqxvzzqxv").iter().all(|item| matches!(item.act, PAct::Search(_))));
+    ctrl(&mut app, 'k');
+    for ch in "orchard".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    assert!(screen(&mut app, 74, 15).contains("Open project orchard"));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.project_name().as_deref(), Some(other.name.as_str()));
+    assert_eq!(app.section, Section::Home);
+}
+
+#[test]
+fn quick_open_keeps_history_stable_while_typing_and_refreshes_on_reopen() {
+    use super::app::PAct;
+    let (_tmp, mut app, _p) = library();
+    let history = app.home.root.join("palette.txt");
+    std::fs::write(&history, "cmd:new-note\n").unwrap();
+    ctrl(&mut app, 'k');
+    assert!(matches!(app.modal, Some(Modal::Palette { ref items, .. }) if items[0].act == PAct::Cmd("new-note")));
+    std::fs::write(&history, "cmd:new-folder\n").unwrap();
+    for ch in "new".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    assert!(matches!(app.modal, Some(Modal::Palette { ref items, .. }) if items[0].act == PAct::Cmd("new-note")));
+    press(&mut app, KeyCode::Esc);
+    ctrl(&mut app, 'k');
+    assert!(matches!(app.modal, Some(Modal::Palette { ref items, .. }) if items[0].act == PAct::Cmd("new-folder")));
+}
+
+#[test]
 fn activity_draft_is_reachable_with_an_empty_journal_and_scrolls_in_small_terminals() {
     let (_tmp, mut app, _p) = library();
     app.go(Section::Activity);
@@ -488,4 +535,74 @@ fn keep_mine_distinguishes_a_missing_note_from_a_new_empty_revision() {
     assert!(app.modal.is_none());
     assert_eq!(crate::note::Note::parse(&std::fs::read_to_string(&path).unwrap()).body, draft);
     assert!(!app.unsaved());
+}
+
+#[test]
+fn responsive_header_and_private_user_navigation_keep_context_separate() {
+    use crate::project::personal::Personal;
+    let (_tmp, mut app, _) = library();
+    Personal::change(&app.home, |p| p.rename("Fixture Desk")).unwrap();
+    for width in [132, 74] {
+        app.go(Section::Home);
+        let home = screen(&mut app, width, 26);
+        assert!(home.contains("Home · Atlas") && home.contains("Ctrl+K Open"), "{home}");
+        assert!(home.contains("User") && !home.contains("Fixture Desk"), "{home}");
+        assert!(app.user.rows.is_empty());
+        press(&mut app, KeyCode::Char('0'));
+        assert_eq!(app.section, Section::User);
+        let user = screen(&mut app, width, 26);
+        assert!(user.contains("Fixture Desk") && user.contains("/ Find") && user.contains("n Add"), "{user}");
+        press(&mut app, KeyCode::Char('/'));
+        assert!(matches!(app.modal, Some(Modal::Input { ask: super::app::Ask::UserQuery, .. })));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('1'));
+        assert!(!app.user.active && app.user.rows.is_empty());
+        assert!(!screen(&mut app, width, 26).contains("Fixture Desk"));
+    }
+}
+
+#[test]
+fn home_keeps_the_same_navigation_and_feed_order_in_full_screen() {
+    use super::app::HomeRow;
+    use ratatui::style::{Color, Modifier};
+    let (_tmp, mut app, _) = library();
+    app.go(Section::Home);
+    app.home_list = vec![
+        HomeRow::Goal("Prepare the atlas".into()),
+        HomeRow::Blank,
+        HomeRow::Stats(1, 1),
+        HomeRow::Title("Next actions".into()),
+        HomeRow::Step(1, "Verify the route".into(), String::new()),
+        HomeRow::Blank,
+        HomeRow::Title("Waiting for input".into()),
+        HomeRow::Question(1, "Confirm the date".into()),
+        HomeRow::Blank,
+        HomeRow::Title("Latest decision".into()),
+        HomeRow::Decision("decisions/map.md".into(), "Use the local map".into(), "d1".into()),
+        HomeRow::Blank,
+        HomeRow::Title("Highlights".into()),
+    ];
+    app.home_list.extend((1..=14).map(|i| HomeRow::Lately(1, "Fixture".into(), format!("Project event {i:02}"), i)));
+    app.set_cur(4);
+    let narrow = screen(&mut app, 76, 23);
+    let full = screen(&mut app, 148, 36);
+    for output in [&narrow, &full] {
+        let tabs = output.lines().next().unwrap();
+        for tab in ["Home", "Projects", "Notes", "Activity", "User"] {
+            assert!(tabs.contains(tab), "{tabs}");
+        }
+        assert!(output.contains("Home · Atlas") && output.contains("Ctrl+K Open"), "{output}");
+        let y: Vec<_> = ["Next actions", "Waiting for input", "Latest decision", "Highlights"]
+            .iter()
+            .map(|word| output.lines().position(|line| line.contains(word)).unwrap())
+            .collect();
+        assert_eq!(y, [7, 10, 13, 16]);
+    }
+    assert!(!narrow.contains("Project event 14") && full.contains("Project event 14"));
+    let mut term = Terminal::new(TestBackend::new(148, 36)).unwrap();
+    frame(&mut term, &mut app);
+    let tab = term.backend().buffer().cell((2, 0)).unwrap();
+    assert_eq!(tab.symbol(), "H");
+    assert_eq!(tab.bg, Color::Reset);
+    assert!(tab.modifier.contains(Modifier::UNDERLINED));
 }

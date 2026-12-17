@@ -202,6 +202,8 @@ pub struct PItem {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PAct {
     Section(Section),
+    /// A project selected explicitly in the palette.
+    Project(String),
     /// A note, by its path without .md.
     Note(String),
     Cmd(&'static str),
@@ -334,11 +336,16 @@ pub enum HomeRow {
     Blank,
     Goal(String),
     Step(usize, String, String),
+    Question(usize, String),
+    Decision(String, String, String),
+    Stats(usize, usize),
+    Jump(Section, String),
     Due(String, String, i64),
     /// A note opened lately: its path and its title.
     Recent(String, String),
     /// Something done lately: when, who, what.
-    Lately(i64, String, String),
+    // Timestamp, actor, compact label, and index in the same activity snapshot.
+    Lately(i64, String, String, usize),
     Agent(String, String),
     Sync(String, bool),
     Handoff(String, String),
@@ -347,7 +354,10 @@ pub enum HomeRow {
 
 impl HomeRow {
     pub fn acts(&self) -> bool {
-        !matches!(self, HomeRow::Title(_) | HomeRow::Line(_) | HomeRow::Blank | HomeRow::Version(..))
+        !matches!(
+            self,
+            HomeRow::Title(_) | HomeRow::Line(_) | HomeRow::Blank | HomeRow::Version(..) | HomeRow::Stats(..)
+        )
     }
 }
 
@@ -496,6 +506,8 @@ pub struct App {
     pub cache: data::Cache,
     /// The notes opened last in this project, the last first.
     pub recent: Vec<String>,
+    /// Command history snapshot for the current picker; filtering does no disk I/O.
+    pub(super) palette_recent: Vec<String>,
     pub sync_view: SyncView,
     /// A connection, transfer or backup being chosen.
     pub pending: Pending,
@@ -592,6 +604,7 @@ impl App {
             preview_of: String::new(),
             cache: data::Cache::default(),
             recent: Vec::new(),
+            palette_recent: Vec::new(),
             sync_view: SyncView::Main,
             pending: Pending::default(),
             jobs: Vec::new(),
@@ -828,7 +841,7 @@ impl App {
         self.set_cur(at as usize);
     }
 
-    fn select_section(&mut self, s: Section) {
+    pub(super) fn select_section(&mut self, s: Section) {
         if self.section == Section::User && s != Section::User {
             self.user = super::user::View::default();
         }
@@ -1125,6 +1138,7 @@ impl App {
                 },
             })
             .collect();
+        self.reload_palette_history();
         self.modal = Some(Modal::Palette { text: String::new(), items, cur: 0 });
     }
 
@@ -1202,7 +1216,7 @@ impl App {
                 'a' => self.ask(Ask::Attach, "Keep a file: its path (or drop the file on the window)", ""),
                 'g' => {
                     if let Some(f) = self.files.get(row).cloned() {
-                        self.section = Section::Notes;
+                        self.select_section(Section::Notes);
                         self.reveal(&format!("{}.md", f.note));
                     }
                 }
@@ -1986,7 +2000,7 @@ impl App {
                                 what: "created by the user".into(),
                             });
                         }
-                        self.section = Section::Notes;
+                        self.select_section(Section::Notes);
                         self.reveal(&format!("{rel}.md"));
                         self.open_note(&format!("{rel}.md"), false);
                     }
@@ -2409,6 +2423,13 @@ impl App {
             }
             "new" => self.section_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
             "search" => self.search(""),
+            "page-user-find" | "page-user-add" => {
+                self.focus = Focus::Main;
+                self.user_key(if b == "page-user-find" { '/' } else { 'n' }, self.cur());
+            }
+            "page-plan" => self.go(Section::Plan),
+            "page-refresh" => self.reload(),
+            "page-step" => self.section_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
             "palette" => self.palette(),
             "help" => self.modal = Some(Modal::Help),
             "quit" => self.quit = true,

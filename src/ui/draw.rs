@@ -1,6 +1,5 @@
-//! Drawing the interface: a header, the sections on the left (each with
-//! its icon on a tile), the chosen one on the right with the tabs of the
-//! notes open above it, keys and messages at the bottom, windows on top.
+//! Drawing the interface: text navigation, a compact page header, project
+//! or User content, and the relevant keyboard shortcuts.
 //! Each frame also keeps where things are, for the mouse (`App::hits`).
 
 use super::app::{App, Focus, FoldOf, Hit, HomeRow, Modal, PlanRow, SECTIONS, Section, SyncRow, SyncView};
@@ -37,6 +36,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let main = Rect { y: tabs.bottom(), height: area.height - header - bottom, ..area };
     let footer = Rect { y: main.bottom(), height: bottom, ..area };
     draw_section_tabs(f, app, tabs);
+    let main = if main.height >= 8 && main.width >= 26 {
+        draw_page_header(f, app, Rect { height: 1, ..main });
+        Rect { y: main.y + 2, height: main.height - 2, ..main }
+    } else {
+        main
+    };
     // work going on: a band at the top, moving while it runs
     let main = if app.jobs.is_empty() || main.height < 6 {
         main
@@ -45,7 +50,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Rect { y: main.y + 1, height: main.height - 1, ..main }
     };
     // the notes open: their tabs above what is shown
-    let main = if app.tab_order.is_empty() || main.height < 4 {
+    let main = if app.tab_order.is_empty() || main.height < 4 || app.section == Section::User {
         main
     } else {
         draw_tabs(f, app, Rect { height: 1, ..main });
@@ -173,63 +178,49 @@ fn sync_chip<'a>(app: &App) -> Option<Span<'a>> {
     })
 }
 
-/// The sections as tabs: each its icon (in its colour) and its name; the
-/// one shown lit, the one the mouse is over lit by its letters; a line
-/// under them. A narrow window: the icons and keys only.
+/// At small widths shorten the actual section names rather than
+/// substituting unrelated glyphs. The User scope remains named.
 fn draw_section_tabs(f: &mut Frame, app: &mut App, area: Rect) {
     if area.height == 0 {
         return;
     }
-    let focused = app.focus == Focus::Sidebar && app.open.is_none() && app.modal.is_none();
-    let full: usize = SECTIONS.iter().map(|(_, _, l)| l.chars().count() + 6).sum();
-    let short = full > area.width as usize;
-    let named = SECTIONS.iter().map(|(_, _, label)| label.len() + 3).sum::<usize>() <= area.width as usize;
+    const SHORT: [&str; super::app::N] =
+        ["Home", "Proj", "Notes", "Plan", "Files", "Agents", "Act", "Sync", "Setup", "User"];
+    let names_fit = SECTIONS.iter().map(|(_, _, label)| label.len() + 2).sum::<usize>() < area.width as usize;
+    let short_fit = SHORT.iter().map(|label| label.len() + 2).sum::<usize>() < area.width as usize;
     let mut x = area.x + 1;
-    let end = area.x + area.width;
-    for (i, (s, _, label)) in SECTIONS.iter().enumerate() {
-        let chosen = if app.open.is_some() { *s == Section::Notes } else { *s == app.section };
+    let end = area.right();
+    for (i, (section, _, label)) in SECTIONS.iter().enumerate() {
+        let chosen = if app.open.is_some() { *section == Section::Notes } else { *section == app.section };
         let key = (i + 1) % 10;
-        let text = if !short {
-            format!(" {}  {} ", theme::icon(i), label)
-        } else if named {
-            format!(" {label} ")
-        } else if *s == Section::User && area.width >= 30 {
-            // This is a different scope, not an unlabeled project tool.
-            if area.width >= 46 { " 0 User ".into() } else { "0 User".into() }
-        } else if area.width >= 66 {
-            format!(" {} {} ", theme::icon(i), key)
-        } else if area.width >= 46 {
-            format!(" {key} ")
+        let text = if names_fit {
+            format!(" {label}")
+        } else if short_fit {
+            format!(" {}", SHORT[i])
+        } else if *section == Section::User && area.width >= 28 {
+            " 0 User".into()
         } else {
             key.to_string()
         };
-        let w = text.chars().count() as u16;
-        if x + w > end {
+        let w = text.len() as u16;
+        if x.saturating_add(w) > end {
             break;
         }
         let r = Rect { x, y: area.y, width: w, height: 1 };
-        let hovered = app.hover.is_some_and(|(hx, hy)| hy == r.y && hx >= r.x && hx < r.x + r.width);
-        let colour = Style::default().fg(theme::section(i));
-        let line = if chosen {
-            // the one shown: a tab of colour, underlined when the tabs have the keys
-            let st = theme::key().add_modifier(if focused { Modifier::UNDERLINED } else { Modifier::empty() });
-            Line::from(Span::styled(text, st))
-        } else if short && (named || area.width < 66 || *s == Section::User) {
-            Line::from(Span::styled(text, if hovered { theme::hovered() } else { theme::dim() }))
+        let hovered = app.hover.is_some_and(|(hx, hy)| r.contains((hx, hy).into()));
+        let style = if chosen {
+            theme::focus_text().add_modifier(Modifier::UNDERLINED)
+        } else if hovered {
+            theme::hovered()
         } else {
-            let (icon_part, rest) = text.split_at(text.char_indices().nth(2).map(|(b, _)| b).unwrap_or(0));
-            Line::from(vec![
-                Span::styled(icon_part.to_string(), colour),
-                Span::styled(rest.to_string(), if hovered { theme::hovered() } else { theme::dim() }),
-            ])
+            theme::dim()
         };
-        f.render_widget(line, r);
+        f.render_widget(Span::styled(text, style), r);
         app.hits.push((r, Hit::Section(i)));
         x += w + u16::from(area.width >= 18);
     }
-    // at the right: the sync, when the memory is kept somewhere
     if let Some(chip) = sync_chip(app) {
-        let w = chip.content.chars().count() as u16 + 1;
+        let w = chip.width() as u16 + 1;
         if x + w + 2 <= end {
             let r = Rect { x: end - w, y: area.y, width: w, height: 1 };
             f.render_widget(chip, r);
@@ -244,7 +235,49 @@ fn draw_section_tabs(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-/// The tabs of the notes open: the one shown lit, each with its ×.
+fn draw_page_header(f: &mut Frame, app: &mut App, area: Rect) {
+    let section = if app.open.is_some() { Section::Notes } else { app.section };
+    let name = SECTIONS[super::app::index(section)].2;
+    let label = match section {
+        Section::Home | Section::Notes | Section::Plan | Section::Files | Section::Agents | Section::Activity => {
+            app.project.as_ref().map(|p| format!("{name} · {}", p.name)).unwrap_or_else(|| name.to_owned())
+        }
+        _ => name.to_owned(),
+    };
+    let options: &[(&str, &str)] = if app.open.is_some() {
+        &[("Ctrl+K Open", "palette")]
+    } else {
+        match section {
+            Section::User => &[("/ Find", "page-user-find"), ("n Add", "page-user-add")],
+            Section::Notes if app.project.is_some() => {
+                &[("/ Find", "search"), ("n New note", "notebook-new"), ("Ctrl+K Open", "palette")]
+            }
+            Section::Home if app.project.is_some() => &[("Ctrl+K Open", "palette"), ("4 Plan", "page-plan")],
+            Section::Activity => &[("F5 Refresh", "page-refresh")],
+            Section::Plan => &[("a Add step", "page-step")],
+            _ => &[("Ctrl+K Open", "palette")],
+        }
+    };
+    let mut end = area.right().saturating_sub(1);
+    let minimum = area.x + area.width.min(23);
+    for (title, click) in options.iter().rev() {
+        let width = title.len() as u16;
+        if end < minimum + width + 2 {
+            continue;
+        }
+        let rect = Rect { x: end - width, width, height: 1, ..area };
+        f.render_widget(Span::styled(*title, theme::dim()), rect);
+        app.hits.push((rect, Hit::Button((*click).into())));
+        end -= width + 3;
+    }
+    let width = end.saturating_sub(area.x).saturating_sub(1);
+    f.render_widget(
+        Span::styled(format!(" {}", fit(&label, width.saturating_sub(1) as usize)), theme::focus_text()),
+        Rect { width, ..area },
+    );
+    f.render_widget(Span::styled("─".repeat(area.width as usize), theme::faint()), Rect { y: area.y + 1, ..area });
+}
+
 fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
     let active = app.active_tab();
     let mut x = area.x;
@@ -350,9 +383,17 @@ fn draw_window(
         } else if row == cur && section == Section::User {
             Some(theme::text().add_modifier(Modifier::BOLD))
         } else if row == cur && focused {
-            Some(theme::chosen())
+            Some(if matches!(section, Section::Home | Section::Activity) {
+                theme::focus_text()
+            } else {
+                theme::chosen()
+            })
         } else if row == cur {
-            Some(theme::chosen_idle())
+            Some(if matches!(section, Section::Home | Section::Activity) {
+                theme::text().add_modifier(Modifier::UNDERLINED)
+            } else {
+                theme::chosen_idle()
+            })
         } else if hovered {
             Some(theme::hovered())
         } else {
@@ -389,8 +430,10 @@ fn draw_window(
             Scrollbar::new(ScrollbarOrientation::VerticalRight)
                 .begin_symbol(None)
                 .end_symbol(None)
-                .thumb_style(theme::accent())
-                .track_style(Style::default().fg(theme::frame())),
+                .thumb_symbol("│")
+                .track_symbol(Some("│"))
+                .thumb_style(theme::dim())
+                .track_style(theme::faint()),
             area,
             &mut state,
         );
@@ -415,6 +458,10 @@ fn home_line(r: &HomeRow) -> Line<'static> {
             Line::from(spans)
         }
         HomeRow::Line(t) => Line::from(Span::styled(format!("  {t}"), theme::faint())),
+        HomeRow::Question(_, q) => Line::from(Span::styled(format!("  ! {q}"), theme::text())),
+        HomeRow::Decision(_, title, id) => Line::from(Span::styled(format!("  {id}  {title}"), theme::text())),
+        HomeRow::Stats(a, b) => Line::from(Span::styled(format!("  {a} open · {b} waiting"), theme::dim())),
+        HomeRow::Jump(_, label) => Line::from(Span::styled(format!("  {label}"), theme::text())),
         HomeRow::Blank => Line::from(""),
         HomeRow::Goal(g) => Line::from(Span::styled(
             if g.is_empty() { "(none yet: Enter writes it)".into() } else { g.clone() },
@@ -439,7 +486,7 @@ fn home_line(r: &HomeRow) -> Line<'static> {
             Span::styled(title.clone(), theme::text()),
             Span::styled(format!("   {}", rel.rsplit_once('/').map(|(f, _)| f).unwrap_or("")), theme::faint()),
         ]),
-        HomeRow::Lately(at, who, what) => Line::from(vec![
+        HomeRow::Lately(at, who, what, _) => Line::from(vec![
             Span::styled(format!("  {:>8}  ", crate::output::ago(*at, crate::output::now())), theme::faint()),
             Span::styled(what.clone(), theme::text()),
             Span::styled(format!("   {who}"), theme::faint()),
@@ -465,10 +512,75 @@ fn home_line(r: &HomeRow) -> Line<'static> {
     }
 }
 
-/// Home as a board of cards: the goal across the top; the version at work,
-/// the notes due and the notes opened last on the left; the agents, the
-/// sync and the last handoff on the right (one column when narrow).
+/// One Home feed at all widths. A larger viewport exposes more of the
+/// same project work rather than reordering it into separate panels.
 fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
+    if app.project.is_none() {
+        return draw_home_welcome(f, app, area);
+    }
+    let now = crate::output::now();
+    let muted = theme::dim();
+    let strong = theme::text().add_modifier(Modifier::BOLD);
+    let lines = app
+        .home_list
+        .iter()
+        .map(|row| match row {
+            HomeRow::Goal(goal) => Line::from(vec![
+                Span::styled(" ", theme::text()),
+                Span::styled(if goal.is_empty() { "No goal recorded".to_string() } else { goal.clone() }, strong),
+            ]),
+            HomeRow::Title(title) => Line::from(Span::styled(format!(" {title}"), strong)),
+            HomeRow::Step(n, step, claim) => Line::from(vec![
+                Span::styled(format!("  {:>2}. ", n), muted),
+                Span::styled(step.clone(), theme::text()),
+                Span::styled(if claim.is_empty() { String::new() } else { format!("  ·  {claim}") }, muted),
+            ]),
+            HomeRow::Version(v, done, total) => Line::from(vec![
+                Span::styled(format!(" NEXT · {v}"), theme::heading()),
+                Span::styled(format!("  {done}/{total} done"), muted),
+            ]),
+            HomeRow::Question(_, q) => {
+                Line::from(vec![Span::styled("  ! ", muted), Span::styled(q.clone(), theme::text())])
+            }
+            HomeRow::Decision(_, title, id) => {
+                Line::from(vec![Span::styled(format!("  {id}  "), muted), Span::styled(title.clone(), theme::text())])
+            }
+            HomeRow::Stats(open, waiting) => {
+                Line::from(Span::styled(format!(" {open} open  ·  {waiting} waiting"), muted))
+            }
+            HomeRow::Jump(_, label) => Line::from(Span::styled(format!("  {label}"), theme::text())),
+            HomeRow::Due(rel, date, _) => Line::from(vec![
+                Span::styled(format!("  ! {date}  "), theme::warn()),
+                Span::styled(rel.clone(), theme::text()),
+            ]),
+            HomeRow::Recent(_, title) => Line::from(vec![
+                Span::styled(format!("  {} ", theme::semantic_icon("\u{f15c}", ":")), theme::link()),
+                Span::styled(title.clone(), theme::text()),
+            ]),
+            HomeRow::Lately(at, by, what, _) => Line::from(vec![
+                Span::styled(format!("  {}  {by}  ", crate::output::ago(*at, now)), muted),
+                Span::styled(crate::output::one_line(what, 150), theme::text()),
+            ]),
+            HomeRow::Agent(who, doing) => Line::from(vec![
+                Span::styled(format!("  {} {who}  ", theme::semantic_icon("\u{f007}", "@")), theme::accent()),
+                Span::styled(doing.clone(), muted),
+            ]),
+            HomeRow::Sync(value, alert) => {
+                Line::from(Span::styled(format!("  {value}"), if *alert { theme::warn() } else { muted }))
+            }
+            HomeRow::Handoff(title, _) => Line::from(vec![
+                Span::styled("  Latest · ", theme::faint()),
+                Span::styled(title.clone(), theme::text()),
+            ]),
+            HomeRow::Line(value) => Line::from(Span::styled(format!("  {value}"), muted)),
+            HomeRow::Projects => Line::from(Span::styled("  Choose a project", theme::accent())),
+            HomeRow::Blank => Line::raw(""),
+        })
+        .collect();
+    draw_list(f, app, area, Section::Home, lines, "No project work recorded yet.");
+}
+
+fn draw_home_welcome(f: &mut Frame, app: &mut App, area: Rect) {
     let lines: Vec<Line<'static>> = app.home_list.iter().map(home_line).collect();
     // the rows in cards: a card starts at a heading, ends at a blank row
     let mut goal: Option<usize> = None;
@@ -675,7 +787,7 @@ fn draw_card(
         let mut y = inner.y;
         let now = crate::output::now();
         for &row in rows {
-            let Some(HomeRow::Lately(at, who, what)) = app.home_list.get(row) else { continue };
+            let Some(HomeRow::Lately(at, who, what, _)) = app.home_list.get(row) else { continue };
             if y >= inner.y + inner.height {
                 break;
             }
@@ -780,7 +892,7 @@ fn draw_user(f: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .map(|r| match r {
             Row::Category(name, count) => Line::from(vec![
-                Span::styled("◇ ", theme::accent()),
+                Span::raw("   "),
                 Span::raw(crate::output::one_line(name, 85)),
                 Span::styled(format!("  {count}"), theme::dim()),
             ]),
@@ -796,7 +908,7 @@ fn draw_user(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_projects(f: &mut Frame, app: &mut App, area: Rect) {
-    let t = titled("Projects", app, Section::Projects);
+    let t = titled("Project library", app, Section::Projects);
     let b = block(&t, app.focus == Focus::Main);
     let inner = b.inner(area);
     f.render_widget(b, area);
@@ -1030,41 +1142,85 @@ fn draw_agents(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_activity(f: &mut Frame, app: &mut App, area: Rect) {
+    use super::data::ActivityKind::*;
     if app.project.is_none() {
         return no_project(f, area, "Activity");
     }
-    let t = titled("Activity: what agents and pg did here", app, Section::Activity);
-    let b = block(&t, app.focus == Focus::Main);
-    let inner = b.inner(area);
-    f.render_widget(b, area);
     let now = crate::output::now();
-    let lines: Vec<Line<'static>> = app
+    let width = area.width as usize;
+    let actor_width = if width >= 70 {
+        16
+    } else if width >= 42 {
+        11
+    } else {
+        0
+    };
+    let time_width = if width >= 70 {
+        14
+    } else if width >= 42 {
+        10
+    } else {
+        0
+    };
+    let event_width = width.saturating_sub(actor_width + time_width + 8).max(1);
+    let headline = u16::from(area.height > 3);
+    let columns = |signal: &str, event: &str, actor: &str, time: &str, emphasis: Style| {
+        let mut spans = vec![
+            Span::styled(format!(" {signal}  "), theme::dim()),
+            Span::styled(format!("{:<event_width$}", fit(event, event_width)), emphasis),
+        ];
+        if actor_width != 0 {
+            spans.push(Span::styled(format!(" {:<actor_width$}", fit(actor, actor_width)), theme::dim()));
+            spans.push(Span::styled(format!(" {}", fit(time, time_width)), theme::dim()));
+        }
+        Line::from(spans)
+    };
+    if headline != 0 {
+        f.render_widget(columns(" ", "Event", "Actor", "Time", theme::dim()), Rect { height: 1, ..area });
+    }
+    let list = Rect { y: area.y + headline, height: area.height.saturating_sub(headline), ..area };
+    let lines = app
         .activity_lines()
         .into_iter()
-        .map(|l| match l {
-            super::app::ActLine::Day(d) => Line::from(Span::styled(d, theme::heading())),
+        .map(|item| match item {
+            super::app::ActLine::Day(d) => Line::styled(format!(" {d}"), theme::text().add_modifier(Modifier::BOLD)),
             super::app::ActLine::Row { first, count } => {
-                let a = &app.activity[first];
-                Line::from(vec![
-                    Span::styled(format!("{:>11}  ", crate::output::ago(a.at, now)), theme::faint()),
-                    Span::styled(
-                        format!("{:<24}", fit(&a.who, 24)),
-                        if a.auto { theme::accent() } else { theme::dim() },
-                    ),
-                    Span::styled(a.what.clone(), theme::text()),
-                    Span::styled(
-                        if count > 1 { format!("   and {} more like it", count - 1) } else { String::new() },
-                        theme::faint(),
-                    ),
-                    Span::styled(
-                        if a.undo.is_some() { "   u: undo".to_string() } else { String::new() },
-                        theme::warn(),
-                    ),
-                ])
+                let row = &app.activity[first];
+                let (glyph, plain) = match row.kind {
+                    Passed => ("\u{f00c}", "+"),
+                    Failed => ("\u{f071}", "!"),
+                    Decision => ("\u{f219}", "#"),
+                    Skill => ("\u{f0ad}", "*"),
+                    Context => ("\u{f02d}", ":"),
+                    Confirmed => ("\u{f05d}", "="),
+                    Automatic => ("\u{f0e7}", "~"),
+                    Work => ("\u{f111}", "·"),
+                };
+                let who = row.who.split(" · ").next().unwrap_or(&row.who);
+                let when = crate::output::ago(row.at, now);
+                let mut event = if row.kind == Skill {
+                    match row.what.split_once(": ") {
+                        Some((label, path)) => format!("{label}: {}", path.rsplit('/').next().unwrap_or(path)),
+                        None => row.what.clone(),
+                    }
+                } else {
+                    row.what.clone()
+                };
+                if count > 1 {
+                    event.push_str(&format!(" · +{}", count - 1));
+                }
+                if row.undo.is_some() {
+                    event.push_str(" · undo");
+                }
+                let mut style = theme::text();
+                if matches!(row.kind, Failed | Decision) {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                columns(theme::semantic_icon(glyph, plain), &event, who, &when, style)
             }
         })
         .collect();
-    draw_list(f, app, inner, Section::Activity, lines, "Nothing done here in the last two weeks.");
+    draw_list(f, app, list, Section::Activity, lines, "Nothing done here in the last two weeks.");
 }
 
 fn on_off(on: bool) -> Span<'static> {
@@ -1597,13 +1753,9 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
                 vec![("Enter", "open"), ("a", "keep a file"), ("g", "go to its note"), ("drop", "a file")]
             }
             Section::Agents => vec![("Enter", "what it did"), ("t", "tell them all"), ("F5", "refresh")],
-            Section::Activity => vec![
-                ("w", "agent writes"),
-                ("r", "release draft"),
-                ("Enter", "in full"),
-                ("u", "undo what pg did"),
-                ("F5", "refresh"),
-            ],
+            Section::Activity => {
+                vec![("Enter", "details"), ("w", "agent writes"), ("F5", "refresh")]
+            }
             Section::Sync if matches!(app.sync_view, SyncView::Repos { .. }) => {
                 vec![("type", "narrow"), ("Enter", "choose"), ("Esc", "back")]
             }
@@ -1787,7 +1939,16 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
                 .iter()
                 .map(|i| (i.label.clone(), i.hint.clone(), matches!(i.act, super::app::PAct::Note(_))))
                 .collect();
-            finder(f, app, area, "Commands and notes", &text, &rows, cur, "↑↓ choose · Enter do it · Esc close");
+            finder(
+                f,
+                app,
+                area,
+                "Quick open · commands, projects and notes",
+                &text,
+                &rows,
+                cur,
+                "↑↓ choose · Enter do it · Esc close",
+            );
         }
         Modal::Search { text, results, cur, note } => {
             // what the note says first, where it is after it (once)

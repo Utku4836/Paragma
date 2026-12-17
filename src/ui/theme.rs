@@ -89,19 +89,10 @@ const LIGHT: Palette = Palette {
 static ON_LIGHT: AtomicBool = AtomicBool::new(false);
 static NERD: AtomicBool = AtomicBool::new(false);
 
-/// The sections' icons from a Nerd Font (Font Awesome and Octicons, in
-/// every Nerd Font): house, folders, note, checklist, paperclip, robot,
-/// history, cloud, gear.
-const NERD_ICONS: [&str; 10] = [
-    "\u{f015}", "\u{f07c}", "\u{f15c}", "\u{f0ae}", "\u{f0c6}", "\u{f477}", "\u{f1da}", "\u{f0c2}", "\u{f013}",
-    "\u{f007}",
-];
-/// The same in shapes every font has.
-const PLAIN_ICONS: [&str; 10] = ["⌂", "◇", "■", "✓", "□", "●", "≡", "↕", "*", "○"];
-
-/// A section's icon, by its index in SECTIONS.
-pub fn icon(i: usize) -> &'static str {
-    if NERD.load(Ordering::Relaxed) { NERD_ICONS[i.min(9)] } else { PLAIN_ICONS[i.min(9)] }
+/// A meaningful action/status mark, replaced by a plain symbol when
+/// no supported font is selected.
+pub fn semantic_icon<'a>(nerd: &'a str, ascii: &'a str) -> &'a str {
+    if NERD.load(Ordering::Relaxed) { nerd } else { ascii }
 }
 
 /// Nerd Font icons, or the plain ones: config.toml's icons (nerd, plain),
@@ -230,6 +221,12 @@ pub mod mark {
     pub const UNSENT: &str = "↑";
     pub const ON: &str = "●";
     pub const OFF: &str = "○";
+}
+
+/// The focused text is brighter, not painted onto a selected tile.
+pub fn focus_text() -> Style {
+    let foreground = if ON_LIGHT.load(Ordering::Relaxed) { p().text } else { Color::Rgb(242, 242, 248) };
+    Style::default().fg(foreground).add_modifier(Modifier::BOLD)
 }
 
 pub fn text() -> Style {

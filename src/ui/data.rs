@@ -101,6 +101,7 @@ pub struct Meta {
     pub id: String,
     pub kind: String,
     pub title: Option<String>,
+    pub status: Option<String>,
     pub due: Option<String>,
     /// The notes it links to ([[name]]), as written.
     pub links: Vec<String>,
@@ -131,6 +132,7 @@ impl Cache {
             id: note.id().unwrap_or("-").to_string(),
             kind: note.kind().as_str().to_string(),
             title: note.props.text("title").map(str::to_string),
+            status: note.props.text("status").map(str::to_string),
             due: note.props.text("due").map(str::to_string),
             links: links_in(&note.body),
             aliases: note.props.list("aliases"),
@@ -283,6 +285,7 @@ pub fn tree_from(
 pub struct Catalog {
     pub notes: Vec<Listing>,
     pub due: Vec<(String, String, i64)>,
+    pub latest_decision: Option<(i64, String, String, String)>,
     pub folders: HashMap<String, Vec<(String, String)>>,
     links: HashMap<String, Connections>,
 }
@@ -318,6 +321,13 @@ impl Catalog {
             }
             let file = rel.rsplit('/').next().unwrap_or(rel);
             let title = m.title.clone().unwrap_or_else(|| file.to_string());
+            if m.kind == "decision"
+                && m.id != "-"
+                && !matches!(m.status.as_deref(), Some("superseded" | "archived" | "stale"))
+                && out.latest_decision.as_ref().is_none_or(|(changed, ..)| n.mtime > *changed)
+            {
+                out.latest_decision = Some((n.mtime, n.rel.clone(), title.clone(), m.id.clone()));
+            }
             paths.insert(rel.to_lowercase(), rel);
             if file != rel {
                 names.entry(file.to_lowercase()).or_insert(rel);
@@ -461,10 +471,35 @@ pub fn kept_files_from(p: &Project, cache: &mut Cache, notes: &[crate::project::
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityKind {
+    Work,
+    Decision,
+    Passed,
+    Failed,
+    Context,
+    Skill,
+    Confirmed,
+    Automatic,
+}
+
+fn activity_kind(event: &Entry) -> ActivityKind {
+    match &event.did {
+        Did::Write { kind, .. } if kind == "decision" => ActivityKind::Decision,
+        Did::Write { kind, .. } if kind == "confirm" => ActivityKind::Confirmed,
+        Did::Run { passed: true, .. } => ActivityKind::Passed,
+        Did::Run { passed: false, .. } => ActivityKind::Failed,
+        Did::Find { .. } | Did::Picked { .. } => ActivityKind::Context,
+        Did::Auto { .. } => ActivityKind::Automatic,
+        _ => ActivityKind::Work,
+    }
+}
+
 /// A line of the activity: when, who, what; the number pg undo takes for
 /// what pg did by itself.
 #[derive(Clone, Debug)]
 pub struct ActRow {
+    pub kind: ActivityKind,
     pub at: i64,
     pub who: String,
     pub what: String,
@@ -583,6 +618,7 @@ fn skill_activity(receipt: &SkillReceipt<'_>, folders: &HashMap<String, String>)
         );
     }
     ActRow {
+        kind: ActivityKind::Skill,
         at: receipt.latest.at,
         who: who(receipt.latest, folders),
         what: format!("{outcome}: {}", receipt.path),
@@ -610,6 +646,7 @@ pub fn activity(p: &Project) -> Vec<ActRow> {
             let what = describe(e)?;
             let auto = matches!(e.did, Did::Auto { .. });
             Some(ActRow {
+                kind: activity_kind(e),
                 at: e.at,
                 who: who(e, &folders),
                 full: full_text(e).unwrap_or_else(|| what.clone()),
