@@ -606,3 +606,96 @@ fn home_keeps_the_same_navigation_and_feed_order_in_full_screen() {
     assert_eq!(tab.bg, Color::Reset);
     assert!(tab.modifier.contains(Modifier::UNDERLINED));
 }
+
+#[test]
+fn parked_note_title_uses_its_project_after_switching_contexts() {
+    let (_tmp, mut app, atlas) = library();
+    let other = app.home.create_project("orchard").unwrap();
+    app.projects = data::projects(&app.home);
+    app.open_note("first.md", true);
+    app.park();
+    ctrl(&mut app, 'k');
+    for ch in "orchard".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.project_name().as_deref(), Some(other.name.as_str()));
+    assert!(screen(&mut app, 76, 23).contains("Home · orchard"));
+    app.activate(0);
+    assert_eq!(app.open.as_ref().unwrap().project, atlas.name);
+    for width in [76, 148] {
+        let visible = screen(&mut app, width, 26);
+        assert!(visible.contains("Notes · Atlas") && !visible.contains("Notes · orchard"), "{visible}");
+    }
+    app.park();
+    assert!(screen(&mut app, 148, 26).contains("Home · orchard"));
+}
+
+#[test]
+fn user_palette_hints_match_the_zero_shortcut() {
+    use super::app::{PAct, index};
+    let (_tmp, mut app, _) = library();
+    assert!(app.palette_items("go to user").iter().any(|i| i.act == PAct::Section(Section::User) && i.hint == "0"));
+    app.palette_recent = vec![format!("section:{}", index(Section::User))];
+    assert_eq!(app.palette_items("")[0].hint, "used last · 0");
+    press(&mut app, KeyCode::Char('0'));
+    assert_eq!(app.section, Section::User);
+}
+
+#[test]
+fn home_latest_decision_uses_current_records_and_recorded_order() {
+    use crate::state::{State, journal::Did};
+    let (_tmp, mut app, project) = library();
+    let now = crate::output::now();
+    let day = now.div_euclid(86_400) * 86_400 - 86_400;
+    let recorded_day = crate::output::date(day);
+    let earlier_day = crate::output::date(day - 86_400);
+    let write = |name: &str, id: &str, title: &str, date: &str, flags: &str| {
+        std::fs::write(
+            project.dir.join(name),
+            format!("---\nid: {id}\ntype: decision\ntitle: {title}\n{date}{flags}---\n\n## Decision\n{title}\n"),
+        )
+        .unwrap();
+    };
+    write("a-current.md", "d3", "Use documented tide times", &format!("date: {recorded_day}\n"), "status: active\n");
+    write("z-prior.md", "d2", "Keep the schedule local", &format!("date: {recorded_day}\n"), "status: active\n");
+    write("draft.md", "d4", "Unconfirmed route", &format!("date: {recorded_day}\n"), "status: draft\n");
+    write(
+        "replaced.md",
+        "d5",
+        "Old maps only",
+        &format!("date: {recorded_day}\n"),
+        "status: active\nsuperseded_by: d3\n",
+    );
+    write("unknown-date.md", "d6", "No dated record", "", "status: active\n");
+    write("edited-last.md", "d1", "Use preliminary tide times", &format!("date: {earlier_day}\n"), "status: active\n");
+    // A filesystem edit or sync can occur after the other notes were saved.
+    let future = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now as u64 + 86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(project.dir.join("edited-last.md"))
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(future))
+        .unwrap();
+
+    let journal = State::open(&project).unwrap();
+    let db = rusqlite::Connection::open(project.state_path()).unwrap();
+    for (i, id) in ["d2", "d3", "d4", "d5", "d1"].into_iter().enumerate() {
+        let seq = journal
+            .record_numbered(Did::Write { kind: "decision".into(), id: id.into(), what: "created".into() })
+            .unwrap();
+        db.execute("UPDATE events SET at=?1 WHERE rowid=?2", (day + i as i64, seq)).unwrap();
+    }
+    // Editing a dated decision the next day must not erase its original
+    // journal ordering among decisions from the same recorded day.
+    journal.record(Did::Write { kind: "decision".into(), id: "d3".into(), what: "updated".into() }).unwrap();
+    app.reload();
+    app.go(Section::Home);
+    assert_eq!(app.catalog.latest_decision.as_ref().unwrap().2, "d3");
+    assert!(screen(&mut app, 76, 23).contains("Use documented tide times"));
+
+    write("a-current.md", "d3", "Use documented tide times", &format!("date: {recorded_day}\n"), "status: stale\n");
+    write("z-prior.md", "d2", "Keep the schedule local", "", "status: active\n");
+    app.reload();
+    assert_eq!(app.catalog.latest_decision.as_ref().unwrap().2, "d2");
+}

@@ -4,7 +4,7 @@
 use crate::{
     index::Index,
     kernel::{Facts, conversations::Claim},
-    note::Kind,
+    note::{Kind, decision_is_current},
     output::{Budget, ago, one_line},
     project::{Project, plan},
     state::{State, journal::Did},
@@ -89,7 +89,7 @@ fn decision(f: &Input<'_>) -> Option<(String, String)> {
             continue;
         }
         let props = f.index.props_at(&row.path);
-        if matches!(props["status"].as_str(), Some("superseded" | "draft")) || props["superseded_by"].is_string() {
+        if !decision_is_current(props["status"].as_str(), props["superseded_by"].is_string()) {
             continue;
         }
         if let Some(title) = props["title"].as_str().filter(|s| !s.is_empty()) {

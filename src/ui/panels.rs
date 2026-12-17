@@ -77,7 +77,7 @@ impl App {
             out.push(HomeRow::Title("Waiting for input".into()));
             out.extend(questions.into_iter().map(|(n, q)| HomeRow::Question(n + 1, q.text)));
         }
-        if let Some((_, path, title, id)) = &self.catalog.latest_decision {
+        if let Some((path, title, id)) = &self.catalog.latest_decision {
             out.push(HomeRow::Blank);
             out.push(HomeRow::Title("Latest decision".into()));
             out.push(HomeRow::Decision(path.clone(), title.clone(), id.clone()));
@@ -1319,13 +1319,14 @@ impl App {
         }
         for (i, (s, _, name)) in SECTIONS.iter().enumerate() {
             let label = format!("Go to {name}");
-            let item = PItem { label: label.clone(), hint: format!("{}", i + 1), act: PAct::Section(*s) };
+            let key = (i + 1) % 10;
+            let item = PItem { label: label.clone(), hint: key.to_string(), act: PAct::Section(*s) };
             let score = fuzzy(text, &label);
             if !text.is_empty() && score == 0 {
                 continue;
             }
             match rank(&format!("section:{i}")) {
-                Some(r) if text.is_empty() => first.push((r, PItem { hint: format!("used last · {}", i + 1), ..item })),
+                Some(r) if text.is_empty() => first.push((r, PItem { hint: format!("used last · {key}"), ..item })),
                 Some(_) => scored.push((score + 3, item)),
                 None => scored.push((score, item)),
             }

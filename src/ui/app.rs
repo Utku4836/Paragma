@@ -748,7 +748,7 @@ impl App {
                 self.tree = data::tree_from(&p, &self.expanded, &mut self.cache, synced, &notes, &folders);
                 self.files = data::kept_files_from(&p, &mut self.cache, &notes);
                 self.catalog = data::Catalog::build(&p, &notes, &mut self.cache);
-                self.activity = data::activity(&p);
+                self.activity = data::activity(&p, &mut self.catalog);
                 self.agents = data::agents(&p);
                 let ns = synced.saturating_mul(1_000_000_000);
                 self.unsent = if synced > 0 { notes.iter().filter(|n| n.mtime > ns).count() } else { 0 };

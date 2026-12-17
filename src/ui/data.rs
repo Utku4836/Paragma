@@ -6,7 +6,7 @@
 //! Notes are read once and kept by their time and size (`Cache`): a frame,
 //! a reload or the live watch reads only what changed.
 
-use crate::note::Note;
+use crate::note::{Kind, Note, decision_is_current};
 use crate::project::{Home, Project, files, plan};
 use crate::state::journal::{Did, Entry, SkillReceipt, skill_receipts};
 use std::collections::{HashMap, HashSet};
@@ -101,7 +101,8 @@ pub struct Meta {
     pub id: String,
     pub kind: String,
     pub title: Option<String>,
-    pub status: Option<String>,
+    current_decision: bool,
+    decision_date: Option<i64>,
     pub due: Option<String>,
     /// The notes it links to ([[name]]), as written.
     pub links: Vec<String>,
@@ -128,11 +129,23 @@ impl Cache {
         let path = entry.key();
         let text = files::read_text(path).unwrap_or_default();
         let note = Note::parse(&text);
+        let kind = note.kind();
+        let current_decision = kind == Kind::Decision
+            && decision_is_current(note.props.text("status"), note.props.text("superseded_by").is_some());
+        let decision_date = if current_decision {
+            note.props.text("date").and_then(|value| {
+                let at = crate::output::parse_date(value)?;
+                (value.trim().get(..10) == Some(crate::output::date(at).as_str())).then_some(at)
+            })
+        } else {
+            None
+        };
         let meta = Meta {
             id: note.id().unwrap_or("-").to_string(),
-            kind: note.kind().as_str().to_string(),
+            kind: kind.as_str().to_string(),
             title: note.props.text("title").map(str::to_string),
-            status: note.props.text("status").map(str::to_string),
+            current_decision,
+            decision_date,
             due: note.props.text("due").map(str::to_string),
             links: links_in(&note.body),
             aliases: note.props.list("aliases"),
@@ -285,9 +298,17 @@ pub fn tree_from(
 pub struct Catalog {
     pub notes: Vec<Listing>,
     pub due: Vec<(String, String, i64)>,
-    pub latest_decision: Option<(i64, String, String, String)>,
+    pub latest_decision: Option<(String, String, String)>,
+    decisions: Vec<DecisionCard>,
     pub folders: HashMap<String, Vec<(String, String)>>,
     links: HashMap<String, Connections>,
+}
+
+struct DecisionCard {
+    date: Option<i64>,
+    path: String,
+    title: String,
+    id: String,
 }
 
 /// Lowercase once per refresh instead of allocating path/name copies for
@@ -305,6 +326,35 @@ pub struct Connections {
 }
 
 impl Catalog {
+    /// Compare decision dates rather than timestamps from editing or sync.
+    /// The activity snapshot breaks same-day ties and dates legacy records
+    /// that otherwise lack a date. A later edit cannot move a dated decision
+    /// to a different day.
+    fn choose_latest_decision(&mut self, journal: &[Entry]) {
+        let day = |at: i64| at.div_euclid(86_400) * 86_400;
+        let mut writes = HashMap::new();
+        let mut sequences = HashMap::new();
+        for event in journal {
+            if let Did::Write { kind, id, .. } = &event.did
+                && kind == "decision"
+            {
+                let on = day(event.at);
+                writes.insert(id.as_str(), on);
+                sequences.insert((id.as_str(), on), event.seq);
+            }
+        }
+        self.latest_decision = self
+            .decisions
+            .iter()
+            .filter_map(|record| {
+                let on = record.date.or_else(|| writes.get(record.id.as_str()).copied())?;
+                let order = sequences.get(&(record.id.as_str(), on)).copied();
+                Some(((on, order), record))
+            })
+            .max_by(|(a, left), (b, right)| a.cmp(b).then_with(|| left.path.cmp(&right.path)))
+            .map(|(_, record)| (record.path.clone(), record.title.clone(), record.id.clone()));
+    }
+
     pub fn build(p: &Project, notes: &[crate::project::scan::FileState], cache: &mut Cache) -> Self {
         let mut out = Self::default();
         let mut paths = HashMap::with_capacity(notes.len());
@@ -321,12 +371,18 @@ impl Catalog {
             }
             let file = rel.rsplit('/').next().unwrap_or(rel);
             let title = m.title.clone().unwrap_or_else(|| file.to_string());
-            if m.kind == "decision"
+            if m.current_decision
                 && m.id != "-"
-                && !matches!(m.status.as_deref(), Some("superseded" | "archived" | "stale"))
-                && out.latest_decision.as_ref().is_none_or(|(changed, ..)| n.mtime > *changed)
+                && !m.id.is_empty()
+                && let Some(title) = &m.title
+                && !title.trim().is_empty()
             {
-                out.latest_decision = Some((n.mtime, n.rel.clone(), title.clone(), m.id.clone()));
+                out.decisions.push(DecisionCard {
+                    date: m.decision_date,
+                    path: n.rel.clone(),
+                    title: title.clone(),
+                    id: m.id.clone(),
+                });
             }
             paths.insert(rel.to_lowercase(), rel);
             if file != rel {
@@ -628,10 +684,14 @@ fn skill_activity(receipt: &SkillReceipt<'_>, folders: &HashMap<String, String>)
     }
 }
 
-pub fn activity(p: &Project) -> Vec<ActRow> {
-    let Ok(state) = crate::state::State::open(p) else { return Vec::new() };
+pub fn activity(p: &Project, catalog: &mut Catalog) -> Vec<ActRow> {
+    let Ok(state) = crate::state::State::open(p) else {
+        catalog.choose_latest_decision(&[]);
+        return Vec::new();
+    };
     let now = crate::output::now();
     let journal = state.journal(now - 14 * 86_400).unwrap_or_default();
+    catalog.choose_latest_decision(&journal);
     let folders = state.folders(now - 30 * 86_400).unwrap_or_default();
     let undone: Vec<i64> =
         journal.iter().filter_map(|e| if let Did::Undone { of } = e.did { Some(of) } else { None }).collect();

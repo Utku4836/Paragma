@@ -239,9 +239,13 @@ fn draw_page_header(f: &mut Frame, app: &mut App, area: Rect) {
     let section = if app.open.is_some() { Section::Notes } else { app.section };
     let name = SECTIONS[super::app::index(section)].2;
     let label = match section {
-        Section::Home | Section::Notes | Section::Plan | Section::Files | Section::Agents | Section::Activity => {
-            app.project.as_ref().map(|p| format!("{name} · {}", p.name)).unwrap_or_else(|| name.to_owned())
-        }
+        Section::Home | Section::Notes | Section::Plan | Section::Files | Section::Agents | Section::Activity => app
+            .open
+            .as_ref()
+            .map(|note| note.project.as_str())
+            .or_else(|| app.project.as_ref().map(|project| project.name.as_str()))
+            .map(|project| format!("{name} · {project}"))
+            .unwrap_or_else(|| name.to_owned()),
         _ => name.to_owned(),
     };
     let options: &[(&str, &str)] = if app.open.is_some() {
