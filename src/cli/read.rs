@@ -25,11 +25,18 @@ pub struct Args {
     pub(super) user: bool,
     /// A note id (e45), a rule id (r3), a note path, or code: file#Function, file:10-20, file
     target: String,
+    /// Explicit local inspection of a PDF, image, audio file or pasted source.
+    #[arg(long, conflicts_with = "user")]
+    pub(super) attachment: bool,
 }
 
 impl Args {
     pub(super) fn run_user(self, home: &crate::project::Home, budget: usize) -> Result<()> {
         super::personal::scoped_read(home, budget, self.target)
+    }
+
+    pub(super) fn run_attachment(self, cx: &Context) -> Result<()> {
+        read_attachment(cx, &self.target)
     }
 }
 
@@ -190,6 +197,56 @@ fn tail(project: Option<&crate::project::Project>) {
     for l in project.map(super::perceive::tail).unwrap_or_default() {
         println!("{l}");
     }
+}
+
+/// An explicitly selected local attachment. A project can read files in
+/// its own notes or working directory, not a different Paragma data scope.
+fn read_attachment(cx: &Context, target: &str) -> Result<()> {
+    use std::path::Path;
+    let (given, selector) = target.split_once('#').unwrap_or((target, ""));
+    let requested = Path::new(given);
+    let scope = crate::project::personal::ProjectBoundary::new(&cx.home.root);
+    let no_home = std::fs::symlink_metadata(&cx.home.root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let own = cx.project.as_ref().and_then(|p| p.dir.canonicalize().ok());
+    let work = cx.cwd.canonicalize().ok().filter(|cwd| {
+        cx.project.as_ref().is_none_or(|p| {
+            cx.code_dirs(p)
+                .iter()
+                .any(|linked| Path::new(linked).canonicalize().is_ok_and(|root| cwd.starts_with(root)))
+        })
+    });
+    let in_note = own.as_ref().and_then(|p| p.join(requested).canonicalize().ok()).filter(|file| {
+        !scope.excludes(file)
+            && own.as_ref().is_some_and(|p| {
+                file.strip_prefix(p).is_ok_and(|rel| {
+                    rel.components().all(|part| {
+                matches!(part, std::path::Component::Normal(name) if !name.to_string_lossy().starts_with('.'))
+            })
+                })
+            })
+    });
+    let in_work = || {
+        work.as_ref().and_then(|d| d.join(requested).canonicalize().ok()).filter(|file| {
+            work.as_ref().is_some_and(|d| file.starts_with(d))
+                && if no_home { !scope.excludes(file) } else { !scope.excludes_checkout(file) }
+        })
+    };
+    let file = in_note
+        .or_else(in_work)
+        .ok_or_else(|| fail(NOT_FOUND, "choose an attachment in this project's notes or working directory"))?;
+    let result = crate::docs::local::inspect(&file, selector)?;
+    let label = file.file_name().and_then(|x| x.to_str()).unwrap_or("attachment");
+    let mut b = Budget::new(cx.budget);
+    b.add(&format!("[{label}] {} · explicit local preview", result.kind));
+    for row in result.text.lines() {
+        let plain = row.chars().filter(|c| !c.is_control() || *c == '\t').collect::<String>();
+        if !b.add(&plain) {
+            b.add("(cut to the budget; choose a smaller part or raise --budget)");
+            break;
+        }
+    }
+    print!("{}", b.out);
+    Ok(())
 }
 
 /// A workbook, a document or a deck (xlsx, docx, pptx), by its path in the

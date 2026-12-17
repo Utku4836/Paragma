@@ -298,14 +298,10 @@ fn brief(
     }
 
     // what the kernel decides from: the event log, the runs, what was said
-    let mut facts = super::perceive::facts(project, state, compacted)?;
-    // a conversation that stopped without a handoff: pg writes it (cli/act.rs)
-    let mut written_for = super::act::handoffs_for_stopped(project, state, &facts)?;
-    // a known error that keeps coming back: said, a lesson worth a skill
-    written_for.extend(super::act::repeated_errors(project, state, &facts)?);
-    if !written_for.is_empty() {
-        facts = super::perceive::facts(project, state, compacted)?; // what is said now
-    }
+    let facts = super::perceive::facts(project, state, compacted)?;
+    // Readers see local evidence and advice; opening a project does not
+    // create a handoff for a conversation that did not write one.
+    let advice = super::act::repeated_errors(project, state, &facts)?;
     let claims = crate::kernel::conversations::claims(&facts);
     let note = files::read_text(&project.note_file(plan::FILE)).map(|t| Note::parse(&t)).unwrap_or_default();
     let goal = plan::goal(&note);
@@ -381,7 +377,7 @@ fn brief(
     for h in handoffs.iter().skip(1).take(EARLIER_HANDOFFS) {
         b.add(&format!("earlier ({}): {}", h.heading, one_line(&h.text, 90)));
     }
-    for line in &written_for {
+    for line in &advice {
         b.add(line);
     }
     // what the code's changes left behind, looked at after an earlier command

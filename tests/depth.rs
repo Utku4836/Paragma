@@ -232,6 +232,65 @@ fn split_decision_conflicts_use_the_statement_not_the_matched_rationale() {
     }
 }
 
+#[test]
+fn a_compacted_conversation_preserves_activity_without_writing_a_handoff() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let c = Checkout::new();
+    c.pg("claude:native-fixture", &["write", "reference/notes", "Prepared a local test fixture."], true);
+    let plan = c.0.path().join("memory/projects/shop/project.md");
+    let before = fs::read(&plan).unwrap();
+    let event = serde_json::json!({
+        "hook_event_name":"PreCompact", "session_id":"native-fixture", "cwd":c.0.path().join("code")
+    });
+    let mut native = c
+        .child(env!("CARGO_BIN_EXE_pg"))
+        .env("PARAGMA_HOME", c.0.path().join("memory"))
+        .env("PARAGMA_AUTONOMY", "off")
+        .env("PARAGMA_NO_SYNC", "1")
+        .args(["hook", "claude"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(native.stdin.take().unwrap(), "{event}").unwrap();
+    let result = native.wait_with_output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(fs::read(&plan).unwrap(), before);
+    let ready = c.pg("claude:native-fixture", &["open"], true);
+    assert!(ready.contains("two"));
+    let chosen = c.pg("claude:native-fixture", &["finish", "Fixture prepared; confirm the regular build next"], true);
+    assert!(chosen.contains("handoff saved"));
+    assert!(fs::read_to_string(&plan).unwrap().contains("Fixture prepared"));
+}
+
+#[test]
+fn explicit_source_preview_neither_executes_the_attachment_nor_initializes_memory() {
+    let root = tempfile::tempdir().unwrap();
+    let c = Checkout(root);
+    for dir in ["code", "home", "tmp"] {
+        fs::create_dir(c.0.path().join(dir)).unwrap();
+    }
+    c.write("sample.sh", "#!/bin/sh\necho hello > ran.txt\n");
+    let out = c.pg("preview", &["read", "--attachment", "sample.sh#2"], true);
+    assert!(out.contains("source text") && out.contains("echo hello > ran.txt"), "{out}");
+    assert!(!out.contains("#!/bin/sh"), "{out}");
+    assert!(!c.0.path().join("code/ran.txt").exists());
+    assert!(!c.0.path().join("memory").exists());
+}
+
+#[test]
+fn linked_attachment_preview_keeps_note_and_working_directory_choices() {
+    let c = Checkout::new();
+    c.write("working.rs", "fn local_source() {}\n");
+    fs::write(c.0.path().join("memory/projects/shop/notes.toml"), "title = \"Shelf notes\"\n").unwrap();
+    let from_work = c.pg("preview", &["read", "--attachment", "working.rs"], true);
+    let from_notes = c.pg("preview", &["read", "--attachment", "notes.toml"], true);
+    assert!(from_work.contains("fn local_source()"), "{from_work}");
+    assert!(from_notes.contains("Shelf notes"), "{from_notes}");
+}
+
 const PASS: &str = r#"<testsuite><testcase name="works"/></testsuite>"#;
 const FAIL: &str = r#"<testsuite><testcase name="works"><failure message="broken"/></testcase></testsuite>"#;
 

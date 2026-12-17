@@ -375,6 +375,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Personal(a) => return personal::run(&user_args()?, cli.budget, a),
         Command::Find(a) if a.user => return a.run_user(&user_args()?, cli.budget),
         Command::Read(a) if a.user => return a.run_user(&user_args()?, cli.budget),
+        // This preview uses local input only. Unlike an ordinary project
+        // read, it must not schedule upgrades, backup, look or Decision.
+        Command::Read(a) if a.attachment => return a.run_attachment(&context(cli.project.as_deref(), cli.budget)?),
         Command::Write(a) if a.user => return a.run_user(&user_args()?),
         Command::Ls(a) if a.user => return a.run_user(&user_args()?, cli.budget),
         Command::Mv(a) if a.user => return a.run_user(&user_args()?),

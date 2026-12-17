@@ -15,7 +15,7 @@ use std::path::PathBuf;
 /// What the decision model may be shown, each asked for on its own.
 pub const SOURCES: &[(&str, &str)] = &[
     ("writes", "what agents write with pg write"),
-    ("conversations", "the conversations of Claude Code and Codex on a linked project"),
+    ("conversations", "legacy setting; automatic conversation collection is retired"),
     ("code", "the changes to a linked project's code"),
 ];
 
@@ -23,8 +23,8 @@ pub const SOURCES: &[(&str, &str)] = &[
 pub const JOBS: &[(&str, &str)] = &[
     ("sort", "what is written: its kind, its folder, the same thing written twice, a decision replaced"),
     ("scan", "text that tries to steer an agent"),
-    ("listen", "decisions, steps, rules and corrections from the conversations, in the user's words"),
-    ("context", "the notes a message of the user needs, given with it (hooks)"),
+    ("listen", "legacy setting; automatic conversation extraction is retired"),
+    ("context", "legacy setting; prompt-triggered context selection is retired"),
     ("code", "skills for an error, notes a code change made wrong, changes against a rule"),
     ("tidy", "once a day: steps left open, notes no longer of use to the archive, notes in the wrong folder"),
     (
