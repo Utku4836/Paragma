@@ -48,7 +48,7 @@ pub struct Args {
     #[arg(long, value_name = "PATH")]
     report: Option<std::path::PathBuf>,
 
-    /// Link a passing checked run to a project skill opened and applied in this conversation
+    /// Report use of an opened project skill alongside the recorded check result
     #[arg(long, value_name = "PROJECT_SKILL")]
     used_skill: Option<String>,
 
@@ -239,14 +239,6 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         b.add("checkout changed during the command or could not be verified; rerun the tests before pg finish --check");
     }
     let state = State::open(project)?;
-    if let Some(skill) = skill_check {
-        if exit == 0 && run.passed > 0 && run.failing.is_empty() && !run.code.is_empty() && skill.current(project) {
-            skill.passed(&state)?;
-            b.add("Skill check passed: the caller reported applying the opened revision; the linked tests passed.");
-        } else {
-            b.add("Skill use was not verified: a passing test, matching checkout and unchanged skill revision are required.");
-        }
-    }
     let history = state.runs(Some(&command), HISTORY)?;
     let verdict = testrun::judge(&run, &history);
     if let Some((median, n)) = testrun::slower_than_usual(&run, &history) {
@@ -477,7 +469,16 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     }
 
     state.record_run(&run)?;
-    state.record(Did::Run { command: command.clone(), passed: exit == 0, failing: run.failing.len() })?;
+    let run_event =
+        state.record_numbered(Did::Run { command: command.clone(), passed: exit == 0, failing: run.failing.len() })?;
+    if let Some(skill) = skill_check {
+        if exit == 0 && run.passed > 0 && run.failing.is_empty() && !run.code.is_empty() && skill.current(project) {
+            skill.report(&state, run_event)?;
+            b.add("Skill use reported: the recorded command reported a passing check on unchanged linked source.");
+        } else {
+            b.add("Skill use not recorded: a command-reported pass, matching checkout and current opened revision are required.");
+        }
+    }
     // a test that failed and passed with the same code: a draft record
     let recent: Vec<Run> = std::iter::once(run.clone()).chain(history.iter().cloned()).collect();
     if !crate::kernel::errors::flaky(&recent).is_empty() {

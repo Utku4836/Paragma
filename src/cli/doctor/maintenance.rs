@@ -221,9 +221,9 @@ pub(super) fn run(cx: &Context, project: &Project, mark: bool, files: &[PathBuf]
         let suggested = receipts.iter().filter(|r| r.suggested.is_some()).count();
         let opened = receipts.iter().filter(|r| r.opened.is_some()).count();
         let unchecked = receipts.iter().filter(|r| r.suggested.is_some() && r.opened.is_none()).count();
-        let checked = receipts.iter().filter(|r| r.checked.is_some()).count();
+        let checked = receipts.iter().filter(|r| r.reported.is_some()).count();
         println!(
-            "  skill receipts: {suggested} suggested, {opened} opened, {checked} reported applications with passing checks, {unchecked} suggestions with no opening observed"
+            "  skill receipts: {suggested} suggested, {opened} opened, {checked} reported uses with command-reported passes, {unchecked} suggestions with no opening observed"
         );
     }
 

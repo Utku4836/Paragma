@@ -279,14 +279,15 @@ pub(super) fn note_opened(project: &crate::project::Project, rel: &str, exact: &
     let path = rel.trim_end_matches(".md");
     let hash = digest(exact);
     if let Ok(state) = crate::state::State::open(project)
-        && state.say_once(&format!("skill-opened:{hash}:{path}")).unwrap_or(false)
+        && (state.say_once(&format!("skill-opened:{hash}:{path}")).unwrap_or(false)
+            || !state.observed_skill_open(path, &hash).unwrap_or(true))
     {
         let _ = observe(&state, "skill-opened", path, &hash);
     }
 }
 
-/// The caller, not pg, says the skill was applied. We only verify its
-/// identity, prior open and subsequent passing check in the linked checkout.
+/// The caller reports use. Paragma checks the exact prior opening and
+/// revision, and saves a link to the command's own reported result.
 pub(super) struct ClaimedUse {
     path: String,
     revision: String,
@@ -310,7 +311,7 @@ impl ClaimedUse {
         }
         let revision = digest(&exact);
         let state = crate::state::State::open(project)?;
-        if !state.said()?.contains(&format!("skill-opened:{revision}:{path}")) {
+        if !state.observed_skill_open(&path, &revision)? {
             return Err(super::fail(
                 super::USAGE,
                 "open the current skill in this conversation before recording its use",
@@ -323,7 +324,7 @@ impl ClaimedUse {
         local_skill(project, &format!("{}.md", self.path)).is_some_and(|text| digest(&text) == self.revision)
     }
 
-    pub(super) fn passed(&self, state: &crate::state::State) -> Result<()> {
-        observe(state, "skill-checked", &self.path, &self.revision)
+    pub(super) fn report(&self, state: &crate::state::State, run_event: i64) -> Result<()> {
+        observe(state, "skill-use-reported", &self.path, &format!("{}:{run_event}", self.revision))
     }
 }

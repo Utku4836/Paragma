@@ -2,7 +2,7 @@
 //! and commit their small manifest last. Interrupted edits cannot make a
 //! partly written category or an unreferenced note visible to a reader.
 
-use super::{Home, MAX_FILE, Personal, Preference, files, fold, raw};
+use super::{Home, MAX_RECORDS, Personal, Preference, files, fold, raw};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,7 +13,13 @@ use std::{
 };
 
 const MARK: &str = "<!-- paragma:user-note 1\n";
-const NOTE_LIMIT: u64 = 20 * 1024;
+// A split Markdown profile has per-record headers, paths and manifest rows.
+// Give every admissible 1 MiB legacy profile room for those, including JSON
+// escaping in the independent note metadata. Limits are then enforced on
+// every subsequent read and write, not on the number of legacy note files.
+const NOTE_LIMIT: u64 = 128 * 1024;
+const USER_BYTES: u64 = 8 * 1024 * 1024;
+const MANIFEST_BYTES: u64 = 6 * 1024 * 1024;
 const MANIFEST: &str = ".manifest.json";
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -57,12 +63,14 @@ fn directory(path: &Path, create: bool) -> Result<bool> {
         }
     };
     if !check()? && create {
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         match builder.create(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -135,7 +143,7 @@ fn encode(note: &Preference) -> Result<String> {
     let mut meta = note.clone();
     meta.text.clear();
     // A JSON-string '>' could otherwise terminate the metadata comment.
-    let metadata = serde_json::to_string(&meta)?.replace('>', "\\u003e");
+    let metadata = serde_json::to_string(&meta)?.replace("-->", "--\\u003e");
     Ok(format!("{MARK}{metadata}\n-->\n\n{}", note.text))
 }
 
@@ -165,7 +173,7 @@ fn snapshot(home: &Home, root: &Path, manifest: Option<String>) -> Result<Snapsh
         });
     };
     let loaded: Manifest = serde_json::from_str(&text).context("read User manifest")?;
-    ensure!(loaded.format == 1 && loaded.files.len() <= 4096, "unsupported User manifest");
+    ensure!(loaded.format == 1 && loaded.files.len() <= MAX_RECORDS, "unsupported User manifest");
     let mut disk = HashMap::new();
     let mut notes = Vec::new();
     let mut total = 0;
@@ -173,7 +181,7 @@ fn snapshot(home: &Home, root: &Path, manifest: Option<String>) -> Result<Snapsh
         let file = entry.path(root, false)?;
         let bytes = read(&file, NOTE_LIMIT)?.context("a User note is missing")?;
         total += bytes.len();
-        ensure!(total as u64 <= MAX_FILE, "User notes exceed 1 MiB");
+        ensure!(total as u64 <= USER_BYTES, "User notes exceed 8 MiB");
         let record = parse(&bytes)?;
         ensure!(
             record.id == entry.id && record.category == entry.category && record.title == entry.title,
@@ -203,9 +211,9 @@ pub(super) fn load(home: &Home) -> Result<Personal> {
     // A concurrent writer may retire the notes in the previously observed
     // manifest. Repeat on a changed manifest instead of using partial data.
     for _ in 0..4 {
-        let before = read(&manifest, MAX_FILE)?;
+        let before = read(&manifest, MANIFEST_BYTES)?;
         let loaded = snapshot(home, &root, before.clone());
-        if read(&manifest, MAX_FILE)? == before {
+        if read(&manifest, MANIFEST_BYTES)? == before {
             return loaded.map(|state| state.personal);
         }
     }
@@ -222,7 +230,7 @@ pub(super) fn change<T>(home: &Home, edit: impl FnOnce(&mut Personal) -> Result<
     }
     let _lock = files::WriteLock::take(&root)?;
     let manifest_file = root.join(MANIFEST);
-    let before = read(&manifest_file, MAX_FILE)?;
+    let before = read(&manifest_file, MANIFEST_BYTES)?;
     // Also honour the legacy writer's lock during the one-time import.
     // The old file is never edited by this binary.
     let legacy_lock = if before.is_none() && raw(home)?.is_some() {
@@ -244,7 +252,7 @@ pub(super) fn change<T>(home: &Home, edit: impl FnOnce(&mut Personal) -> Result<
     for note in &personal.records {
         let text = encode(note)?;
         total += text.len();
-        ensure!(text.len() as u64 <= NOTE_LIMIT && total as u64 <= MAX_FILE, "User notes exceed their storage limit");
+        ensure!(text.len() as u64 <= NOTE_LIMIT && total as u64 <= USER_BYTES, "User notes exceed their storage limit");
         let digest = files::digest(text.as_bytes());
         let entry = Ref {
             id: note.id,
@@ -284,9 +292,9 @@ pub(super) fn change<T>(home: &Home, edit: impl FnOnce(&mut Personal) -> Result<
             "legacy preferences changed while importing; rerun this User command"
         );
     }
-    ensure!(read(&manifest_file, MAX_FILE)? == manifest, "User manifest changed while saving");
+    ensure!(read(&manifest_file, MANIFEST_BYTES)? == manifest, "User manifest changed while saving");
     let next = format!("{}\n", serde_json::to_string_pretty(&next)?);
-    ensure!(next.len() as u64 <= MAX_FILE, "User manifest exceeds 1 MiB");
+    ensure!(next.len() as u64 <= MANIFEST_BYTES, "User manifest exceeds 6 MiB");
     if manifest.as_deref() != Some(&next) {
         files::write_private_atomic(&manifest_file, next.as_bytes())?;
     }

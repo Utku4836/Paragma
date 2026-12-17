@@ -545,8 +545,8 @@ pub fn run_label(command: &str) -> String {
 }
 
 fn skill_activity(receipt: &SkillReceipt<'_>, folders: &HashMap<String, String>) -> ActRow {
-    let outcome = if receipt.checked.is_some() {
-        "Skill check passed"
+    let outcome = if receipt.reported.is_some() {
+        "Skill use reported"
     } else if receipt.opened.is_some() {
         "Skill opened"
     } else if receipt.statusless {
@@ -573,11 +573,14 @@ fn skill_activity(receipt: &SkillReceipt<'_>, folders: &HashMap<String, String>)
     } else if receipt.suggested.is_some() {
         details.push("Paragma did not observe this revision being opened; external reads are not ruled out.".into());
     }
-    if let Some(when) = receipt.checked {
+    if let Some((when, event)) = receipt.reported {
         details.push(format!(
-            "Check passed at {} · the caller reported applying this revision; linked tests passed on unchanged Git-visible source.",
+            "Reported at {} · command-reported pass, run event #{event}; linked Git-visible source was unchanged.",
             at(when)
         ));
+        details.push(
+            "This records the caller's report and command output, not proof of application or test execution.".into(),
+        );
     }
     ActRow {
         at: receipt.latest.at,

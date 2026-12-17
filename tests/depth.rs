@@ -309,7 +309,7 @@ fn returning_focus_uses_the_recent_current_decision_without_filling_an_empty_bud
 }
 
 #[test]
-fn skill_application_needs_current_open_in_same_conversation_and_stable_passing_tests() {
+fn skill_use_receipt_links_the_recorded_command_report_to_the_opened_revision() {
     let c = Checkout::new();
     let skill = "shop-skills/billing/refund-window";
     let text = "# Refund window policy mismatch\n\nCheck the billing fixture before rerunning.";
@@ -322,21 +322,39 @@ fn skill_application_needs_current_open_in_same_conversation_and_stable_passing_
     c.pg("unobserved", &["run", "--", fails], false);
     c.pg("a", &["read", skill], true);
     let failed_attempt = c.pg("b", &["run", "--used-skill", skill, "--", "echo must not run"], false);
-    assert!(!failed_attempt.contains("Skill check passed"), "{failed_attempt}");
+    assert!(!failed_attempt.contains("Skill use reported"), "{failed_attempt}");
     let source = c.pg("a", &["read", skill], true);
     assert!(source.contains("Check the billing fixture"), "{source}");
+    let unreported = c.pg("a", &["run", "--used-skill", skill, "--", "echo check finished"], true);
+    assert!(unreported.contains("Skill use not recorded"));
     let passing = "echo test result: ok. 1 passed; 0 failed; 0 ignored";
     let passing = if cfg!(windows) { passing } else { "echo 'test result: ok. 1 passed; 0 failed; 0 ignored'" };
     let applied = c.pg("a", &["run", "--used-skill", skill, "--", passing], true);
-    assert!(applied.contains("Skill check passed"), "{applied}");
+    assert!(
+        applied.contains("Skill use reported") && applied.contains("command reported a passing check"),
+        "{applied}"
+    );
+    let db = rusqlite::Connection::open(c.0.path().join("memory/projects/shop/.pg/state.db")).unwrap();
+    let linked: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM events report JOIN events run
+         ON run.rowid = CAST(substr(report.detail, 66) AS INTEGER)
+         AND run.conversation = report.conversation AND run.rowid < report.rowid
+         JOIN runs stored ON stored.conversation = run.conversation AND stored.command = run.target
+         WHERE report.action = 'skill-use-reported' AND run.action = 'run' AND stored.exit = 0 AND stored.passed = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(linked, 1);
     let report = c.pg("maint", &["doctor", "--maintenance"], true);
     assert!(
         report.contains(
-            "1 suggested, 1 opened, 1 reported applications with passing checks, 1 suggestions with no opening observed"
+            "1 suggested, 1 opened, 1 reported uses with command-reported passes, 1 suggestions with no opening observed"
         ),
         "{report}"
     );
     c.pg("setup", &["write", skill, &format!("{text}\n\nUpdated procedure.")], true);
     let stale = c.pg("a", &["run", "--used-skill", skill, "--", passing], false);
-    assert!(!stale.contains("Skill check passed"), "{stale}");
+    assert!(!stale.contains("Skill use reported"), "{stale}");
 }

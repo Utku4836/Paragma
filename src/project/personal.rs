@@ -10,7 +10,10 @@ use unicode_normalization::UnicodeNormalization;
 const MAGIC: &str = "<!-- paragma:personal 1 -->";
 const BODY: &str = "# Personal Brain\n\n```json\n";
 const END: &str = "\n```\n";
-const MAX_FILE: u64 = 1024 * 1024;
+const MAX_LEGACY_FILE: u64 = 1024 * 1024;
+// A legacy JSON record needs well over 32 bytes just for its field names,
+// so no admissible 1 MiB legacy file can reach this bound.
+const MAX_RECORDS: usize = 32_768;
 pub const DEFAULT_CATEGORY: &str = "General";
 mod store;
 
@@ -285,18 +288,18 @@ fn regular(path: &Path) -> Result<Option<(File, u64)>> {
         Err(e) => return Err(e).context("read preferences.md metadata"),
     };
     ensure!(m.is_file(), "preferences.md is not a regular file");
-    ensure!(m.len() <= MAX_FILE, "preferences.md exceeds the 1 MiB limit");
+    ensure!(m.len() <= MAX_LEGACY_FILE, "preferences.md exceeds the 1 MiB limit");
     let file = File::open(path).context("open preferences.md")?;
     let now = file.metadata()?;
-    ensure!(now.is_file() && now.len() <= MAX_FILE, "preferences.md is not a bounded regular file");
+    ensure!(now.is_file() && now.len() <= MAX_LEGACY_FILE, "preferences.md is not a bounded regular file");
     Ok(Some((file, now.len())))
 }
 
 fn raw(home: &Home) -> Result<Option<String>> {
     let Some((file, _)) = regular(&path(home))? else { return Ok(None) };
     let mut text = String::new();
-    file.take(MAX_FILE + 1).read_to_string(&mut text).context("read UTF-8 preferences.md")?;
-    ensure!(text.len() as u64 <= MAX_FILE, "preferences.md exceeds the 1 MiB limit");
+    file.take(MAX_LEGACY_FILE + 1).read_to_string(&mut text).context("read UTF-8 preferences.md")?;
+    ensure!(text.len() as u64 <= MAX_LEGACY_FILE, "preferences.md exceeds the 1 MiB limit");
     Ok(Some(text))
 }
 
@@ -347,7 +350,10 @@ impl Personal {
         let categories: HashSet<_> = self.categories.iter().map(String::as_str).collect();
         let tags: HashSet<_> = self.tags.iter().map(String::as_str).collect();
         let mut ids = HashSet::new();
-        ensure!(self.records.len() <= 4096 && self.cue.len() as u64 <= MAX_FILE, "User memory is over its limit");
+        ensure!(
+            self.records.len() <= MAX_RECORDS && self.cue.len() as u64 <= MAX_LEGACY_FILE,
+            "User memory is over its limit"
+        );
         ensure!(self.next > 0, "invalid next preference ID");
         for r in &self.records {
             ensure!(r.id > 0 && r.id < self.next && ids.insert(r.id), "invalid or duplicate preference ID");

@@ -321,3 +321,30 @@ fn parallel_writers_keep_both_preferences() {
     assert!(f.pg("orchard", &["personal", "find", "emerald"], true).contains(ORIGINAL));
     assert!(f.pg("orchard", &["personal", "find", "cobalt"], true).contains(CORRECTED));
 }
+
+#[test]
+fn imports_large_admissible_legacy_profile_without_a_record_count_regression() {
+    let f = Fixture::new();
+    const COUNT: usize = 4102;
+    let records: Vec<_> = (1..=COUNT)
+        .map(|id| {
+            json!({
+                "id": id, "text": "A brief fixture preference", "category": "General",
+                "tags": [], "origin": "stated", "source": "Owner feedback",
+                "reason": null, "example": null, "created": 30, "updated": 30
+            })
+        })
+        .collect();
+    let source = format!(
+        "<!-- paragma:personal 1 -->\n\"\"\n# Personal Brain\n\n```json\n{}\n```\n",
+        json!({"next": COUNT + 1, "categories": ["General"], "tags": [], "records": records})
+    );
+    assert!(source.len() < 1024 * 1024);
+    fs::write(f.prefs(), &source).unwrap();
+    assert!(f.pg("harbor", &["read", "--user", "p4102"], true).contains("brief fixture preference"));
+    assert!(!f.0.path().join("memory/user").exists());
+    assert!(f.add("A new User note after the import").contains("p4103"));
+    assert!(f.pg("orchard", &["read", "--user", "p4102"], true).contains("brief fixture preference"));
+    assert!(f.pg("orchard", &["read", "--user", "p4103"], true).contains("after the import"));
+    assert_eq!(fs::read_to_string(f.prefs()).unwrap(), source);
+}
