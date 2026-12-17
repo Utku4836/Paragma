@@ -33,7 +33,59 @@ pub struct Change<'a> {
 }
 
 pub fn run(cx: &Context, c: Change) -> Result<()> {
-    let mut s = Settings::load(&cx.home);
+    let changes_settings = c.mode.is_some_and(|m| m != "status")
+        || c.key.is_some()
+        || c.provider.is_some()
+        || c.model.is_some()
+        || !c.allow.is_empty()
+        || !c.job_off.is_empty()
+        || !c.job_on.is_empty()
+        || c.orchestration.is_some()
+        || c.commits_file.is_some()
+        || c.token_cap.is_some();
+    if !changes_settings {
+        status(cx, &Settings::load(&cx.home));
+        return Ok(());
+    }
+    // Collect input before acquiring the settings lock. Any requested
+    // provider check runs after the settings and key update has committed.
+    let key = c.key.map(read_key).transpose()?;
+    let s = Settings::edit(&cx.home, key.as_deref(), |s| apply_settings(cx, &c, s))?;
+    if let Some(value) = key {
+        if value.is_empty() {
+            println!("ok the locally saved key of {} is removed", s.provider);
+            if settings::key(&cx.home, s.key_var()).is_some() {
+                println!("{} in the environment is still active; remove it from the shell to turn it off", s.key_var());
+            }
+        } else {
+            println!("ok the key of {} is kept on this computer only (never synced, never shown)", s.provider);
+            println!("{}", discovery::test_key(&cx.home, &s, &value).1);
+            if settings::key(&cx.home, s.key_var()).is_some_and(|k| k != value) {
+                println!("{} in the environment overrides this saved key", s.key_var());
+            }
+        }
+    } else if c.model.is_some()
+        && let Some(k) = settings::key(&cx.home, s.key_var())
+    {
+        println!("{}", discovery::test_key(&cx.home, &s, &k).1);
+    }
+    status(cx, &Settings::load(&cx.home));
+    Ok(())
+}
+
+fn read_key(arg: &str) -> Result<String> {
+    if arg != "-" {
+        return Ok(arg.trim().to_string());
+    }
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    if input.trim().is_empty() {
+        return Err(fail(USAGE, "no key on stdin; use the local key control in pg setup"));
+    }
+    Ok(input.trim().to_string())
+}
+
+fn apply_settings(cx: &Context, c: &Change<'_>, s: &mut Settings) -> Result<bool> {
     let mut changed = false;
     if let Some(p) = c.provider {
         let Some((name, model, _)) = PROVIDERS.iter().find(|(n, _, _)| *n == p) else {
@@ -53,31 +105,6 @@ pub fn run(cx: &Context, c: Change) -> Result<()> {
         }
         s.model = model.into();
         changed = true;
-    }
-    if let Some(k) = c.key {
-        let value = if k == "-" {
-            let mut v = String::new();
-            std::io::stdin().read_to_string(&mut v)?;
-            if v.trim().is_empty() {
-                return Err(fail(USAGE, "no key on stdin; use the local key control in pg setup"));
-            }
-            v.trim().to_string()
-        } else {
-            k.trim().to_string()
-        };
-        settings::set_key(&cx.home, s.key_var(), &value)?;
-        if value.is_empty() {
-            println!("ok the locally saved key of {} is removed", s.provider);
-            if settings::key(&cx.home, s.key_var()).is_some() {
-                println!("{} in the environment is still active; remove it from the shell to turn it off", s.key_var());
-            }
-        } else {
-            println!("ok the key of {} is kept on this computer only (never synced, never shown)", s.provider);
-            println!("{}", discovery::test_key(&cx.home, &s, &value).1);
-            if settings::key(&cx.home, s.key_var()).is_some_and(|k| k != value) {
-                println!("{} in the environment overrides this saved key", s.key_var());
-            }
-        }
     }
     for a in c.allow {
         for src in a.split(',').map(str::trim).filter(|x| !x.is_empty()) {
@@ -154,17 +181,7 @@ pub fn run(cx: &Context, c: Change) -> Result<()> {
         }
         Some(other) => return Err(fail(USAGE, format!("--autonomy on, off, dry or status, not {other:?}"))),
     }
-    if changed {
-        s.save(&cx.home)?;
-    }
-    if c.key.is_none()
-        && c.model.is_some()
-        && let Some(k) = settings::key(&cx.home, s.key_var())
-    {
-        println!("{}", discovery::test_key(&cx.home, &s, &k).1);
-    }
-    status(cx, &Settings::load(&cx.home));
-    Ok(())
+    Ok(changed)
 }
 
 pub fn status(cx: &Context, s: &Settings) {

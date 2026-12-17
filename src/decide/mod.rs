@@ -102,12 +102,12 @@ pub enum Outcome {
 
 impl<'a> Tend<'a> {
     pub fn new(home: &'a Home, project: &'a Project) -> Result<Option<Tend<'a>>> {
-        let settings = Settings::load(home);
+        let (settings, key) = Settings::decision_binding(home)?;
         if settings.mode == Mode::Off || settings.projects_off.contains(&project.name) {
             return Ok(None);
         }
         let state = State::open(project)?;
-        let Some(key) = settings::key(home, settings.key_var()) else {
+        let Some(key) = key else {
             let _ =
                 state.set("decide:trouble", &format!("no key: pg setup --autonomy-key <key> ({})", settings.key_var()));
             return Ok(None);
@@ -181,9 +181,9 @@ impl<'a> Tend<'a> {
     /// Recheck before an outbound decision request and before applying
     /// one that arrived while the owner was editing Settings.
     fn current_decision_policy(&self) -> bool {
-        let current = Settings::load(self.home);
-        self.settings.same_decision_policy(&current)
-            && settings::key(self.home, current.key_var()).as_deref() == Some(self.key.as_str())
+        Settings::decision_binding(self.home).is_ok_and(|(current, key)| {
+            self.settings.same_decision_policy(&current) && key.as_deref() == Some(self.key.as_str())
+        })
     }
 
     fn ask_as(

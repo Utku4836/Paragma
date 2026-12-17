@@ -2070,10 +2070,16 @@ impl App {
                 self.ask(Ask::DavPassword, "Its password (an app password from its settings is best)", "");
             }
             Ask::AutoKey => {
-                let s = crate::decide::settings::Settings::load(&self.home);
-                match crate::decide::settings::set_key(&self.home, s.key_var(), text.trim()) {
-                    Ok(()) if text.trim().is_empty() => self.say("The key is out".to_string(), false),
-                    Ok(()) => {
+                match crate::decide::settings::Settings::edit(&self.home, Some(text.trim()), |_| Ok(false)) {
+                    Ok(s) if text.trim().is_empty() => {
+                        let message = if crate::decide::settings::key(&self.home, s.key_var()).is_some() {
+                            "Saved key removed. The environment key is still active."
+                        } else {
+                            "Saved key removed."
+                        };
+                        self.say(message, false);
+                    }
+                    Ok(s) => {
                         // Save first. Probe only the selected provider, without
                         // blocking redraws, logging the key or passing it as argv.
                         let home = Home { root: self.home.root.clone() };
@@ -2364,11 +2370,14 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) => {
                 self.dragging = false;
                 // the widths kept for the next time (config.toml's [screen])
-                if self.resizing.take().is_some() {
-                    let mut s = crate::decide::settings::Settings::load(&self.home);
-                    s.notes_split = self.notes_split;
-                    s.home_split = self.home_split;
-                    let _ = s.save(&self.home);
+                if let Some((which, _)) = self.resizing.take() {
+                    let _ = crate::decide::settings::Settings::edit(&self.home, None, |s| {
+                        match which {
+                            Split::Notes => s.notes_split = self.notes_split,
+                            Split::Home => s.home_split = self.home_split,
+                        }
+                        Ok(true)
+                    });
                 }
                 if let (Some(from), Some(over)) = (self.drag_from.take(), self.drag_over.take()) {
                     self.dropped_on(from, over);

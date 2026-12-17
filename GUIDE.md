@@ -271,6 +271,10 @@ If writing the action journal fails, pg tries to reverse its own change. The sta
 
 Older provider keys in `[keys]` are imported once to the machine's `paragma.env`. Use the local setup key control or `pg setup --autonomy-key -` to replace a saved key. Use `pg setup --autonomy-key ""` to remove a saved key; an environment key must be removed from the shell separately. Project env files have a separate opt-in setting for sync. Keep local memory and its backups private.
 
+Paragma coordinates its own configuration writes. If you use a separate
+editor, reload `config.toml` before saving changes made alongside setup or
+the terminal interface.
+
 ## Sync and backups
 
 `pg sync` shows the destination and last sync status. Use the **Sync** view in `pg` to browse folders, review the files and size, and check the cloud client. You can also connect from the CLI. Pick one destination.
