@@ -64,6 +64,9 @@ pub(super) fn complete(ok: bool) -> Result<()> {
 
 pub(super) fn dispatch(cli: Cli) -> Result<()> {
     let Some(order) = &cli.order else { return super::dispatch(cli) };
+    if matches!(cli.command.as_ref(), Some(Command::Read(a)) if a.attachment) {
+        return Err(fail(USAGE, "--attachment cannot be combined with --order"));
+    }
     if matches!(cli.command, None | Some(Command::Mcp(_) | Command::Hook(_))) {
         return Err(fail(USAGE, "give --order to individual commands or tools"));
     }

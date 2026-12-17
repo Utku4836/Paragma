@@ -2,6 +2,7 @@
 //! program to execute. Only PDF text and explicitly requested OCR use
 //! optional executables, with bounded input, time and output.
 use anyhow::{Context, Result, bail, ensure};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,9 +18,7 @@ pub(crate) struct Preview {
 }
 
 pub(crate) fn inspect(path: &Path, selector: &str) -> Result<Preview> {
-    let mut file = std::fs::File::open(path)?;
-    let meta = file.metadata()?;
-    ensure!(meta.is_file() && meta.len() <= INPUT, "preview requires a regular file of at most 24 MiB");
+    let (mut file, meta) = open_regular(path)?;
     let filename = path.to_string_lossy();
     let extension = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
     match extension.as_str() {
@@ -118,6 +117,46 @@ pub(crate) fn inspect(path: &Path, selector: &str) -> Result<Preview> {
         }
         _ => bail!("local attachment previews support PDF, PNG/JPEG, PCM WAV and known UTF-8 source files"),
     }
+}
+
+fn open_regular(path: &Path) -> Result<(File, Metadata)> {
+    let check = |meta: &Metadata| {
+        ensure!(meta.is_file() && meta.len() <= INPUT, "preview requires a regular file of at most 24 MiB");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            ensure!(
+                meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                "preview requires a regular local file"
+            );
+        }
+        Ok(())
+    };
+    let before = std::fs::symlink_metadata(path)?;
+    check(&before)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    check(&opened)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(before.dev() == opened.dev() && before.ino() == opened.ino(), "attachment changed before opening");
+    }
+    Ok((file, opened))
 }
 
 fn range(s: &str, max_count: usize) -> Result<(usize, usize)> {
@@ -263,6 +302,19 @@ fn tool(name: &str, args: &[&str]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_checks_regular_input_and_size_before_reading() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ordinary = tmp.path().join("sample.txt");
+        std::fs::write(&ordinary, "A local preview.\n")?;
+        assert_eq!(open_regular(&ordinary)?.1.len(), 17);
+        assert!(open_regular(tmp.path()).is_err());
+        let over_limit = tmp.path().join("over.txt");
+        File::create(&over_limit)?.set_len(INPUT + 1)?;
+        assert!(open_regular(&over_limit).is_err());
+        Ok(())
+    }
 
     #[test]
     fn local_previews_are_bounded_and_make_their_support_clear() -> Result<()> {

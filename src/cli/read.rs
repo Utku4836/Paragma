@@ -235,18 +235,36 @@ fn read_attachment(cx: &Context, target: &str) -> Result<()> {
         .or_else(in_work)
         .ok_or_else(|| fail(NOT_FOUND, "choose an attachment in this project's notes or working directory"))?;
     let result = crate::docs::local::inspect(&file, selector)?;
-    let label = file.file_name().and_then(|x| x.to_str()).unwrap_or("attachment");
+    let name = preview_text(file.file_name().and_then(|x| x.to_str()).unwrap_or("attachment"), false);
+    let label = if name.trim().is_empty() { "attachment" } else { name.trim() };
     let mut b = Budget::new(cx.budget);
     b.add(&format!("[{label}] {} · explicit local preview", result.kind));
     for row in result.text.lines() {
-        let plain = row.chars().filter(|c| !c.is_control() || *c == '\t').collect::<String>();
-        if !b.add(&plain) {
+        if !b.add(&preview_text(row, true)) {
             b.add("(cut to the budget; choose a smaller part or raise --budget)");
             break;
         }
     }
     print!("{}", b.out);
     Ok(())
+}
+
+fn preview_text(s: &str, tabs: bool) -> String {
+    s.chars()
+        .map(|c| {
+            let formatting = matches!(
+                c,
+                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            );
+            if c == '\t' && tabs {
+                c
+            } else if c.is_control() || formatting {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// A workbook, a document or a deck (xlsx, docx, pptx), by its path in the
@@ -495,4 +513,16 @@ fn print_lines(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::preview_text;
+
+    #[test]
+    fn labels_stay_on_one_line_and_source_indentation_is_preserved() {
+        assert_eq!(preview_text("Café\tpreview\nJuly.pdf", false), "Café preview July.pdf");
+        assert_eq!(preview_text("\tA heading\u{2029}paragraph", true), "\tA heading paragraph");
+        assert_eq!(preview_text("Önbellek örneği.rs", false), "Önbellek örneği.rs");
+    }
 }

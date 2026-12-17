@@ -263,6 +263,10 @@ fn a_compacted_conversation_preserves_activity_without_writing_a_handoff() {
     let chosen = c.pg("claude:native-fixture", &["finish", "Fixture prepared; confirm the regular build next"], true);
     assert!(chosen.contains("handoff saved"));
     assert!(fs::read_to_string(&plan).unwrap().contains("Fixture prepared"));
+    let saved = fs::read(&plan).unwrap();
+    let after = c.pg("another-conversation", &["open"], true);
+    assert!(after.contains("Fixture prepared"), "{after}");
+    assert_eq!(fs::read(&plan).unwrap(), saved);
 }
 
 #[test]
@@ -273,6 +277,9 @@ fn explicit_source_preview_neither_executes_the_attachment_nor_initializes_memor
         fs::create_dir(c.0.path().join(dir)).unwrap();
     }
     c.write("sample.sh", "#!/bin/sh\necho hello > ran.txt\n");
+    let incompatible = c.pg("preview", &["--order", "local:1", "read", "--attachment", "sample.sh"], false);
+    assert!(incompatible.contains("--attachment cannot be combined with --order"), "{incompatible}");
+    assert!(!c.0.path().join("memory").exists());
     let out = c.pg("preview", &["read", "--attachment", "sample.sh#2"], true);
     assert!(out.contains("source text") && out.contains("echo hello > ran.txt"), "{out}");
     assert!(!out.contains("#!/bin/sh"), "{out}");

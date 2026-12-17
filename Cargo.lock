@@ -1230,6 +1230,7 @@ dependencies = [
  "clap",
  "fst",
  "half",
+ "libc",
  "proptest",
  "quick-xml",
  "ratatui",
