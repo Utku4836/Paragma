@@ -1,6 +1,6 @@
 [package]
 name = "paragma"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 description = "Agent-first memory: project notes as Markdown files, found by hybrid search"
 license = "MIT"
@@ -20,6 +20,7 @@ sha2 = "0.10"
 half = "2"
 regex = "1.13.1"
 rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tree-sitter = "0.27.1"
 tree-sitter-bash = "0.25.1"

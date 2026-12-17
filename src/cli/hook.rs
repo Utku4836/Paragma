@@ -197,7 +197,8 @@ fn session_start(cx: &Context, project: &crate::project::Project, source: &str) 
 /// edit itself is never held up.
 fn before_edit(cx: &Context, project: &crate::project::Project, event: &Value) -> Result<()> {
     let cwd = cx.cwd.clone();
-    let targets = edit_targets(event["tool_name"].as_str().unwrap_or(""), &event["tool_input"], &cwd);
+    let private = crate::project::personal::ProjectBoundary::new(&cx.home.root);
+    let targets = edit_targets(event["tool_name"].as_str().unwrap_or(""), &event["tool_input"], &cwd, &private);
     if targets.is_empty() {
         return Ok(());
     }
@@ -376,13 +377,20 @@ struct Target {
 /// the text they replace, Write the whole file; Codex's apply_patch gives a
 /// patch, whose removed lines (or, for a pure addition, the line before
 /// it) are found in the file.
-fn edit_targets(tool: &str, input: &Value, cwd: &Path) -> Vec<Target> {
-    let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+fn edit_targets(
+    tool: &str,
+    input: &Value,
+    cwd: &Path,
+    private: &crate::project::personal::ProjectBoundary,
+) -> Vec<Target> {
+    let read = |p: &Path| {
+        if private.excludes_checkout(p) { String::new() } else { std::fs::read_to_string(p).unwrap_or_default() }
+    };
     let abs = |p: &str| {
         let p = PathBuf::from(p);
         if p.is_absolute() { p } else { cwd.join(p) }
     };
-    match tool {
+    let mut targets = match tool {
         "Edit" | "MultiEdit" => {
             let Some(path) = input["file_path"].as_str() else { return Vec::new() };
             let file = abs(path);
@@ -455,7 +463,9 @@ fn edit_targets(tool: &str, input: &Value, cwd: &Path) -> Vec<Target> {
             out
         }
         _ => Vec::new(),
-    }
+    };
+    targets.retain(|t| !private.excludes_checkout(&t.file));
+    targets
 }
 
 /// The lines (1-based) the text `old` covers where it stands in `source`:
@@ -615,7 +625,9 @@ fn codex_statusless_advisory(project: &crate::project::Project, message: &str) -
 /// After a tool: an edit is remembered, a failing test run is explained.
 fn after_tool(cx: &Context, project: &crate::project::Project, event: &Value) -> Result<Option<String>> {
     let tool = event["tool_name"].as_str().unwrap_or("");
-    let edited = edited_files(tool, &event["tool_input"]);
+    let mut edited = edited_files(tool, &event["tool_input"]);
+    let private = crate::project::personal::ProjectBoundary::new(&cx.home.root);
+    edited.retain(|f| !private.excludes_checkout(&cx.cwd.join(f)));
     if !edited.is_empty() {
         let state = State::open(project)?;
         let success = event["hook_event_name"] != "PostToolUseFailure";
@@ -655,6 +667,7 @@ fn after_tool(cx: &Context, project: &crate::project::Project, event: &Value) ->
         if let Some(f) = event["tool_input"]["file_path"].as_str()
             && is_document(f)
             && !std::path::Path::new(f).starts_with(&project.dir)
+            && !private.excludes_checkout(&cx.cwd.join(f))
         {
             State::open(project)?.record(Did::ReadFile { file: f.to_string() })?;
         }
@@ -683,7 +696,7 @@ fn after_tool(cx: &Context, project: &crate::project::Project, event: &Value) ->
     }
     // one history for `go test ./...`, `cd app && go test ./... 2>&1 | head`
     let command = &testrun::normalized(command);
-    crate::code::git::changed_ahead(Links::load(&cx.home).folders_of(&project.name));
+    crate::code::git::changed_ahead(cx.code_dirs(project), &cx.home);
     let code = crate::code::notes::open(&cx.home, project)?;
     let run = Run {
         at: now(),

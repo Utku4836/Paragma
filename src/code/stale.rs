@@ -139,7 +139,7 @@ impl<'a> Staleness<'a> {
     /// (left out of the index, yet there).
     fn anywhere(&mut self, file: &str) -> bool {
         let Ok(Some(code)) = self.code() else { return false };
-        code.folders.iter().any(|f| f.dir.join(file).is_file())
+        code.folders.iter().any(|f| code.allows_path(&f.key, file) && f.dir.join(file).is_file())
     }
 
     /// The symbols of a file as it was at a commit (None: git does not know).
@@ -152,6 +152,9 @@ impl<'a> Staleness<'a> {
             let code = self.code().ok()??;
             let dir = code.folders.iter().find(|f| f.key == folder).map(|f| f.dir.clone())?;
             let lang = Lang::of(path)?;
+            if !code.allows_path(folder, path) {
+                return None;
+            }
             let text = git::at_commit(&dir, commit, path)?;
             Some(parse::symbols(lang, &text))
         })();
@@ -248,7 +251,7 @@ pub fn state_of(code: &CodeIndex, files: &[String], symbols: &[String]) -> Resul
         {
             let place = code.display(&folder, &path);
             let dir = code.folders.iter().find(|x| x.key == folder).map(|x| x.dir.clone()).unwrap_or_default();
-            if let Ok(t) = std::fs::read_to_string(dir.join(&path)) {
+            if let Ok(t) = code.read_source(&dir.join(&path)) {
                 entries.push(format!("{place}={}", short(parse::hash(&t))));
             }
         }

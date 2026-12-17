@@ -55,7 +55,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             }
         },
     };
-    let note = Note::parse(&files::read_text(&project.dir.join(&row.path))?);
+    let file = project.dir.join(&row.path);
+    if crate::project::personal::ProjectBoundary::new(&cx.home.root).excludes(&file) {
+        return Err(fail(NOT_FOUND, "Personal Brain storage is local; use pg personal instead"));
+    }
+    let note = Note::parse(&files::read_text(&file)?);
     let mut b = Budget::new(cx.budget);
 
     // a rule id: just that rule
@@ -183,18 +187,25 @@ fn read_document(cx: &Context, target: &str) -> Result<Option<String>> {
     if crate::docs::Kind::of(std::path::Path::new(path)).is_none() {
         return Ok(None);
     }
+    let scope = crate::project::personal::ProjectBoundary::new(&cx.home.root);
     // (an absolute path joined stays itself: in memory only if under it)
     let in_memory = cx
         .project
         .as_ref()
         .map(|p| (p.dir.join(path), p.dir.clone()))
-        .filter(|(f, d)| f.is_file() && f.starts_with(d))
+        .filter(|(f, d)| {
+            f.starts_with(d)
+                && !scope.excludes(f)
+                && f.is_file()
+                && f.canonicalize().is_ok_and(|f| d.canonicalize().is_ok_and(|d| f.starts_with(&d)))
+        })
         .map(|(f, _)| f);
     let outside = in_memory.is_none();
-    let file = match in_memory.or_else(|| Some(cx.cwd.join(path)).filter(|f| f.is_file())) {
-        Some(f) => f,
-        None => return Err(fail(NOT_FOUND, format!("no file {path} in the notes or here"))),
-    };
+    let file =
+        match in_memory.or_else(|| Some(cx.cwd.join(path)).filter(|f| !scope.excludes_checkout(f) && f.is_file())) {
+            Some(f) => f,
+            None => return Err(fail(NOT_FOUND, format!("no file {path} in the notes or here"))),
+        };
     // read from outside memory: remembered (kernel/watch.rs keep_file)
     if outside && let Some(p) = &cx.project {
         let abs = std::path::absolute(&file).unwrap_or_else(|_| file.clone());
@@ -399,7 +410,11 @@ fn print_lines(
     shown: &str,
 ) -> Result<()> {
     let dir = code.folders.iter().find(|f| f.key == folder).map(|f| f.dir.clone()).unwrap_or_default();
-    let text = files::read_text(&dir.join(path))?;
+    let file = dir.join(path);
+    if code.excludes_source(&file) {
+        return Err(fail(NOT_FOUND, "not a checkout source; use project memory commands for Paragma data"));
+    }
+    let text = files::read_text(&file)?;
     let lines: Vec<&str> = text.lines().collect();
     let to = to.min(lines.len());
     for (i, l) in lines.iter().enumerate().take(to).skip(from.saturating_sub(1)) {

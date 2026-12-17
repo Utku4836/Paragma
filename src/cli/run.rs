@@ -176,7 +176,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     // the command may have made or removed files
     crate::code::files::forget();
     if let Some(p) = &cx.project {
-        crate::code::git::changed_ahead(Links::load(&cx.home).folders_of(&p.name));
+        crate::code::git::changed_ahead(cx.code_dirs(p), &cx.home);
     }
     let code = match &cx.project {
         Some(p) => notes::open(&cx.home, p)?,
@@ -618,13 +618,15 @@ pub(super) fn known_elsewhere(cx: &Context, here: &crate::project::Project, line
 
 /// Files changed (by git) in the project's code folders, as output shows them.
 pub(super) fn changed_files(code: &CodeIndex) -> Vec<String> {
-    code.folders.iter().flat_map(|f| git::changed(&f.dir).into_iter().map(|(p, _)| code.display(&f.key, &p))).collect()
+    code.folders.iter().flat_map(|f| code.changed(f).into_iter().map(|(p, _)| code.display(&f.key, &p))).collect()
 }
 
 /// Hooks observe only the result after a shell command. Keep
 /// their snapshots useful for history without treating them as a check.
 pub(super) fn code_state(code: &CodeIndex) -> String {
-    fingerprint(code.folders.iter().map(|f| f.key.clone()).collect(), None).map(|s| s.code).unwrap_or_default()
+    fingerprint(code.folders.iter().map(|f| f.key.clone()).collect(), None, code.source_scope())
+        .map(|s| s.code)
+        .unwrap_or_default()
 }
 
 /// Checked handoffs use only samples taken on both sides of a command.
@@ -641,7 +643,11 @@ pub(super) fn checkout_state(cx: &Context) -> Option<Checkout> {
     use std::path::Path;
     let project = cx.project.as_ref()?;
     let folders = Links::load(&cx.home).folders_of(&project.name);
+    let scope = crate::project::personal::ProjectBoundary::new(&cx.home.root);
     let cwd = cx.cwd.canonicalize().ok()?;
+    if scope.excludes_checkout(&cwd) {
+        return None;
+    }
     let root = git::worktree_root(&cwd)?;
     if !cwd.starts_with(&root) {
         return None;
@@ -650,7 +656,7 @@ pub(super) fn checkout_state(cx: &Context) -> Option<Checkout> {
     // started in an unrelated or nested checkout just because the plan's
     // linked folders themselves happened to be clean.
     let link = folders.iter().find(|key| Path::new(key).canonicalize().ok().as_ref() == Some(&root))?.clone();
-    let mut state = fingerprint(folders, Some((&link, &root)))?;
+    let mut state = fingerprint(folders, Some((&link, &root)), &scope)?;
     state.code.insert_str(0, CHECKED);
     Some(state)
 }
@@ -658,7 +664,11 @@ pub(super) fn checkout_state(cx: &Context) -> Option<Checkout> {
 /// Sample checkout identities and exact bytes of Git-visible edits.
 /// Missing repos, unresolved conflicts, and unsupported or unreadable
 /// changed paths mean there is no usable evidence.
-fn fingerprint(mut folders: Vec<String>, current: Option<(&str, &std::path::Path)>) -> Option<Checkout> {
+fn fingerprint(
+    mut folders: Vec<String>,
+    current: Option<(&str, &std::path::Path)>,
+    scope: &crate::project::personal::ProjectBoundary,
+) -> Option<Checkout> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::io::Read;
     use std::path::Path;
@@ -672,6 +682,9 @@ fn fingerprint(mut folders: Vec<String>, current: Option<(&str, &std::path::Path
     let mut block = [0u8; 16 * 1024];
     for key in folders {
         let dir = Path::new(&key);
+        if scope.data_location(dir)? {
+            continue;
+        }
         let status = git::checkout_status(dir)?;
         (key.as_str(), status.identity).hash(&mut hash);
         if current.is_some_and(|(linked, _)| linked == key) {
@@ -682,8 +695,11 @@ fn fingerprint(mut folders: Vec<String>, current: Option<(&str, &std::path::Path
             if !relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
                 return None;
             }
-            p.hash(&mut hash);
             let path = dir.join(relative);
+            if scope.data_location(&path)? || scope.excludes(&path) {
+                continue;
+            }
+            p.hash(&mut hash);
             let meta = match path.symlink_metadata() {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     "deleted".hash(&mut hash);

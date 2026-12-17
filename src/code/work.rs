@@ -2,7 +2,7 @@
 //! (down to the function), how the project runs its tests, and the code a
 //! task is likely to touch.
 
-use super::{CodeIndex, Sym, git};
+use super::{CodeIndex, Sym};
 use anyhow::Result;
 use std::path::Path;
 
@@ -30,7 +30,7 @@ impl Change {
 pub fn changed(code: &CodeIndex) -> Result<Vec<Change>> {
     let mut out = Vec::new();
     for f in &code.folders {
-        for (path, ranges) in git::changed(&f.dir) {
+        for (path, ranges) in code.changed(f) {
             let Some(ranges) = ranges else {
                 out.push(Change { folder: f.key.clone(), path, symbol: None });
                 continue;
@@ -84,8 +84,8 @@ pub fn narrow_test(cmd: &str, dir: &Path, file: &str) -> Option<String> {
 }
 
 /// The package manager of a Node project, from its lock file.
-fn node_manager(dir: &Path) -> &'static str {
-    let has = |f: &str| dir.join(f).exists();
+fn node_manager(code: &CodeIndex, dir: &Path) -> &'static str {
+    let has = |f: &str| !code.excludes_source(&dir.join(f)) && dir.join(f).exists();
     if has("pnpm-lock.yaml") {
         "pnpm"
     } else if has("yarn.lock") {
@@ -99,9 +99,9 @@ fn node_manager(dir: &Path) -> &'static str {
 
 /// What a project is built with, from the files at its root: "go 1.22",
 /// "node (pnpm; scripts: dev, build, test)", "make: build, test", ...
-pub fn stack(dir: &Path) -> Vec<String> {
-    let has = |f: &str| dir.join(f).exists();
-    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+pub fn stack(code: &CodeIndex, dir: &Path) -> Vec<String> {
+    let has = |f: &str| !code.excludes_source(&dir.join(f)) && dir.join(f).exists();
+    let read = |f: &str| code.read_source(&dir.join(f)).unwrap_or_default();
     let mut out = Vec::new();
     if has("go.mod") {
         let version = read("go.mod").lines().find_map(|l| l.strip_prefix("go ").map(|v| v.trim().to_string()));
@@ -115,7 +115,7 @@ pub fn stack(dir: &Path) -> Vec<String> {
         let scripts: Vec<String> =
             v["scripts"].as_object().map(|m| m.keys().take(6).cloned().collect()).unwrap_or_default();
         let scripts = if scripts.is_empty() { String::new() } else { format!("; scripts: {}", scripts.join(", ")) };
-        out.push(format!("node ({}{scripts})", node_manager(dir)));
+        out.push(format!("node ({}{scripts})", node_manager(code, dir)));
     }
     let python = if has("uv.lock") {
         Some("uv")
@@ -154,8 +154,8 @@ pub fn stack(dir: &Path) -> Vec<String> {
 }
 
 /// How a project runs its tests, from the files at its root.
-pub fn test_command(dir: &Path) -> Option<&'static str> {
-    let has = |f: &str| dir.join(f).exists();
+pub fn test_command(code: &CodeIndex, dir: &Path) -> Option<&'static str> {
+    let has = |f: &str| !code.excludes_source(&dir.join(f)) && dir.join(f).exists();
     if has("go.mod") {
         return Some("go test ./...");
     }
@@ -163,9 +163,9 @@ pub fn test_command(dir: &Path) -> Option<&'static str> {
         return Some("cargo test");
     }
     if has("package.json") {
-        let pkg = std::fs::read_to_string(dir.join("package.json")).unwrap_or_default();
+        let pkg = code.read_source(&dir.join("package.json")).unwrap_or_default();
         let v: serde_json::Value = serde_json::from_str(&pkg).unwrap_or_default();
-        let test = match node_manager(dir) {
+        let test = match node_manager(code, dir) {
             "pnpm" => "pnpm test",
             "yarn" => "yarn test",
             "bun" => "bun test",

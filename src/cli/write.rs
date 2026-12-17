@@ -202,6 +202,11 @@ impl Args {
 }
 
 pub fn run(cx: &Context, mut a: Args) -> Result<()> {
+    if let Some(file) = &a.file
+        && crate::project::personal::ProjectBoundary::new(&cx.home.root).excludes(&cx.cwd.join(file))
+    {
+        return Err(fail(USAGE, "Personal Brain storage is local; use pg personal instead"));
+    }
     if let Some(text) = a.tell.clone() {
         return super::tell::tell(cx, &text);
     }

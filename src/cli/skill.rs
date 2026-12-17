@@ -52,7 +52,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let own = cx.project.as_ref().map(|p| (p, crate::project::skills::named(p, &name)));
     match own {
         Some((project, found)) if found.len() == 1 => {
-            let text = crate::project::files::read_text(&project.dir.join(format!("{}.md", found[0].path)))?;
+            let file = project.dir.join(format!("{}.md", found[0].path));
+            if crate::project::personal::ProjectBoundary::new(&cx.home.root).excludes(&file) {
+                return Err(fail(NOT_FOUND, "Personal Brain storage is local; use pg personal instead"));
+            }
+            let text = crate::project::files::read_text(&file)?;
             println!("[skill] {}", found[0].path);
             super::read::read_by_path(project, &found[0].path);
             print!("{}", text.trim_start());

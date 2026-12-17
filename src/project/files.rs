@@ -119,6 +119,15 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
 
 /// Replaces `path` with `data` in one step, creating missing folders.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    write_atomic_with_access(path, data, false)
+}
+
+/// Replaces a private text file without first creating a world-readable copy.
+pub(super) fn write_private_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    write_atomic_with_access(path, data, true)
+}
+
+fn write_atomic_with_access(path: &Path, data: &[u8], _private: bool) -> Result<()> {
     let dir = path.parent().context("file has no folder")?;
     std::fs::create_dir_all(dir).with_context(|| format!("make the folder {}", dir.display()))?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("note");
@@ -129,7 +138,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    if name.to_ascii_lowercase().ends_with(".env") {
+    if _private || name.to_ascii_lowercase().ends_with(".env") {
         use std::os::unix::fs::OpenOptionsExt;
         // Restrict at creation, including copies arriving through sync.
         options.mode(0o600);

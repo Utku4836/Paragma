@@ -244,7 +244,7 @@ pub fn of_changes(code: &CodeIndex, only: Option<&[(String, String)]>) -> Result
     let mut changed_lines: HashMap<(String, String), Vec<(usize, usize)>> = HashMap::new();
     let mut files: Vec<(String, std::path::PathBuf, String)> = Vec::new();
     for f in &code.folders {
-        for (path, ranges) in git::changed(&f.dir) {
+        for (path, ranges) in code.changed(f) {
             changed_lines
                 .insert((f.key.clone(), path.clone()), ranges.clone().unwrap_or_else(|| vec![(1, usize::MAX)]));
             files.push((f.key.clone(), f.dir.clone(), path));
@@ -262,7 +262,7 @@ pub fn of_changes(code: &CodeIndex, only: Option<&[(String, String)]>) -> Result
     for (folder, dir, path) in &files {
         let Some(lang) = Lang::of(path) else { continue };
         let head = git::at_head(dir, path).unwrap_or_default();
-        let now = std::fs::read_to_string(dir.join(path)).unwrap_or_default();
+        let now = code.read_source(&dir.join(path)).unwrap_or_default();
         let before = parse::for_diff(lang, &head);
         let after = parse::for_diff(lang, &now);
         let key = |s: &parse::Symbol| (folder.as_str(), family(lang), s.kind, s.body_hash);
@@ -365,7 +365,7 @@ pub fn of_symbol(code: &CodeIndex, s: &Sym) -> Result<Ripple> {
                 .folders
                 .iter()
                 .find(|f| f.key == s.folder)
-                .and_then(|f| std::fs::read_to_string(f.dir.join(&s.path)).ok())
+                .and_then(|f| code.read_source(&f.dir.join(&s.path)).ok())
                 .unwrap_or_default();
             rust_private(lang, &parse::symbols(lang, &text), &s.qualified, &s.signature)
         }
@@ -387,7 +387,7 @@ pub fn of_symbol(code: &CodeIndex, s: &Sym) -> Result<Ripple> {
     };
     let mut lines = HashMap::new();
     for f in &code.folders {
-        for (path, ranges) in git::changed(&f.dir) {
+        for (path, ranges) in code.changed(f) {
             lines.insert((f.key.clone(), path), ranges.unwrap_or_else(|| vec![(1, usize::MAX)]));
         }
     }
@@ -506,7 +506,7 @@ fn users(
             continue;
         }
         let Some(f) = code.folders.iter().find(|f| f.key == folder) else { continue };
-        let Ok(text) = std::fs::read_to_string(f.dir.join(&path)) else { continue };
+        let Ok(text) = code.read_source(&f.dir.join(&path)) else { continue };
         if let Some((n, _)) = text.lines().enumerate().find(|(_, l)| re.is_match(l)) {
             let line = n + 1;
             let touched = changed
@@ -569,7 +569,7 @@ fn named_at(
         if Lang::of(&path).map(family) != lang_of_def.map(family) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(f.dir.join(&path)) else { continue };
+        let Ok(text) = code.read_source(&f.dir.join(&path)) else { continue };
         if !word_in(&text, &r.name) {
             continue;
         }
@@ -695,7 +695,7 @@ fn fill(code: &CodeIndex, r: &mut Ripple, changed: &HashMap<(String, String), Ve
             code.folders
                 .iter()
                 .find(|f| f.key == s.folder)
-                .and_then(|f| std::fs::read_to_string(f.dir.join(&s.path)).ok())
+                .and_then(|f| code.read_source(&f.dir.join(&s.path)).ok())
                 .unwrap_or_default()
         });
         let sure = file_reaches(r, &s.folder, &s.path, text);
