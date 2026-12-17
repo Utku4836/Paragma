@@ -41,8 +41,10 @@ pub fn for_message(home: &Home, project: &Project, message: &str) -> Option<Stri
     let state = State::open(project).ok()?;
     let since = crate::output::now() - 12 * 3600;
     let fresh = |id: &str, path: &str| {
+        let props = index.props_at(path);
         !state.shown_to_me(id, since).unwrap_or(false)
-            && !index.props_at(path)["from"].as_str().is_some_and(crate::record::outside)
+            && !props["from"].as_str().is_some_and(crate::record::outside)
+            && !matches!(props["status"].as_str(), Some("superseded" | "archived" | "stale"))
     };
     let mut items: Vec<Item> = Vec::new();
     for h in crate::search::find(&index, message).ok()? {
@@ -50,7 +52,7 @@ pub fn for_message(home: &Home, project: &Project, message: &str) -> Option<Stri
             break;
         }
         if matches!(h.kind, Kind::Rule | Kind::Decision | Kind::Error | Kind::Note)
-            && index.props_at(&h.path)["status"].as_str() != Some("superseded")
+            && h.status.is_current()
             && fresh(&h.id, &h.path)
         {
             items.push(Item { id: h.id, kind: h.kind, text: h.text });

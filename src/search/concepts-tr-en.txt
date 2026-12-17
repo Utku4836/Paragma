@@ -1,0 +1,45 @@
+# Common implementation, operations, and change language. Prefer specific
+# phrases to generic filler so unrelated concepts are not silently expanded.
+download | indirme | indir | téléchargement | descarga
+front end | frontend | ön uç | ön yüz | interfaz de usuario
+backup | yedek | yedekleme | copia de seguridad
+profile | profil | perfil
+receipt | makbuz | alındı belgesi | reçu
+notification | bildirim | uyarı iletisi
+pending | bekleyen | beklemede | en attente
+signed | imzalı | firmado | signé
+acknowledgement | onay iletisi | alındı onayı
+cached | önbelleğe alınmış | önbellekli
+stale | eskimiş | güncelliğini yitirmiş | bayat
+expired | süresi dolmuş | expiré
+pinned | sabitlenmiş | fijo
+required | zorunlu | gerekli | obligatoire
+optional | isteğe bağlı | seçimlik
+verified | doğrulanmış | confirmado
+atomic | atomik | bölünmez
+shared | paylaşılan | ortak
+incremental | artımlı | kademeli
+snapshot | anlık görüntü | durum kopyası
+limiter | sınırlayıcı | kısıtlayıcı
+fingerprint | parmak izi | parmakizi
+checksum | sağlama toplamı | doğrulama toplamı
+mutex | karşılıklı dışlama | dışlama kilidi
+partition | bölüm | bölümleme
+aggregation | rollup | toplulaştırma
+backfill | geriye dönük doldurma | geçmiş veriyi tamamlama
+replay | yeniden oynatma | tekrar yürütme
+resolver | çözümleyici | çözümleyici bileşen
+watchdog | gözetmen | gözcü | bekçi
+heartbeat | kalp atışı | canlılık sinyali
+bundle | paket demeti | paket
+allowlist | izin listesi | kabul listesi
+feature flag | özellik bayrağı | özellik anahtarı
+cached dataset | önbelleğe alınan veri kümesi
+reconciliation | mutabakat | uzlaştırma
+read only | read-only | salt okunur
+file system | filesystem | dosya sistemi
+mount | bağlama | bağla
+jitter | gecikme dalgalanması | titreşim
+backoff | geri çekilme | yeniden deneme aralığı
+connection pool | bağlantı havuzu
+webhook delivery | web kancası teslimatı

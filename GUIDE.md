@@ -127,6 +127,15 @@ otherwise continue to work in their own scope.
 `pg find --contains refund_` adds up to three literal matches in qualified
 symbol names in one project. It does not change the default query policy.
 
+`pg find --why "<topic>"` names the project, record date when present,
+origin, status and observed ranking signals for the results it shows.
+Word or glossary matches and meaning matches are search evidence, not
+proof a record is true. A replaced decision is history; open its source
+with `pg read <id>`. Possible conflicts are two nearby decisions in the
+same project that appear to differ, not a ruling about which to apply.
+Project scope stays explicit and User remains a separate local
+lookup.
+
 ### Project skills
 
 When a test fails again, Paragma looks for a matching fix. If the same problem keeps coming back, it can suggest saving a skill. An agent can also write a skill for a routine task such as publishing a release.

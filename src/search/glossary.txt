@@ -132,3 +132,9 @@ service | hizmet | servis | servicio | dienst | service | serviço | servizio
 validation | doğrulama | validación | validierung | prüfung | validation | validação | convalida
 window | pencere | ventana | fenster | fenêtre | janela | finestra
 limit | sınır | límite | grenze | limite
+scope | kapsam | alcance | umfang | portée | escopo | ambito
+memory | hafıza | bellek | memoria | gedächtnis | mémoire | memória
+source | kaynak | fuente | quelle | source | fonte
+conflict | çakışma | uyuşmazlık | conflicto | konflikt | conflit | conflito
+archive | arşiv | archivo | archiv | archive | arquivo | archivio
+restore | geri yükleme | restaurar | wiederherstellen | restaurer | restaurar | ripristino
