@@ -30,6 +30,26 @@ impl Fixture {
         for project in ["invoice", "other"] {
             me.pg(project, "setup", &["open", project], true);
             fs::write(me.0.path().join(project).join("window.txt"), "outdated\n").unwrap();
+            #[cfg(windows)]
+            {
+                let dir = me.0.path().join(project);
+                // Compare bytes rather than relying on findstr's line-ending rules.
+                fs::write(dir.join("approved-window.txt"), b"approved\n").unwrap();
+                fs::write(
+                    dir.join("check-window.cmd"),
+                    concat!(
+                        "@echo off\r\n",
+                        "fc.exe /b window.txt approved-window.txt >nul\r\n",
+                        "if errorlevel 1 (\r\n",
+                        "  echo error: refund window policy mismatch 1>&2\r\n",
+                        "  exit /b 1\r\n",
+                        ")\r\n",
+                        "echo checkout passed\r\n",
+                        "exit /b 0\r\n"
+                    ),
+                )
+                .unwrap();
+            }
         }
         me
     }
@@ -115,7 +135,7 @@ fn check(out: Output, pass: bool) -> String {
 
 fn command() -> &'static str {
     if cfg!(windows) {
-        "findstr /x approved window.txt > nul && (echo checkout passed & exit /b 0) || (echo error: refund window policy mismatch & exit /b 1)"
+        "call check-window.cmd"
     } else {
         "if grep -qx approved window.txt; then echo checkout passed; else echo 'error: refund window policy mismatch' >&2; exit 1; fi"
     }
