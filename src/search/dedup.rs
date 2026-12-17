@@ -17,7 +17,18 @@ const LOOKED_AT: usize = 300;
 pub fn fold(hits: Vec<Hit>) -> Vec<Hit> {
     let mut kept: Vec<Hit> = Vec::new();
     for h in hits.into_iter().take(LOOKED_AT) {
-        let twin = kept.iter_mut().find(|k| k.kind == h.kind && embed::similarity(&k.vec, &h.vec) >= SAME_THING);
+        let twin = kept.iter_mut().find(|k| {
+            k.kind == h.kind
+                // History must not hide a current result, or disappear into one.
+                && (k.status == h.status || (k.status.is_current() && h.status.is_current()))
+                && embed::similarity(&k.vec, &h.vec) >= SAME_THING
+                // Rationale similarity cannot establish that two decisions
+                // agree. Compare their statements, or keep both when unknown.
+                && (k.kind != crate::note::Kind::Decision
+                    || k.path == h.path
+                    || k.decision.as_deref().zip(h.decision.as_deref())
+                        .is_some_and(|(a, b)| !crate::record::contradicts(a, b)))
+        });
         match twin {
             Some(k) => k.similar += 1,
             None => kept.push(h),

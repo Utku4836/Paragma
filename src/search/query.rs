@@ -34,7 +34,9 @@ pub fn classify(q: &str) -> QueryKind {
     // "...returns an error" in a task or a code signature is not an error line
     let code_words = ["func ", "fn ", "def ", "function ", "class ", "->"].iter().any(|w| lower.contains(w));
     let n = q.split_whitespace().count();
-    let marked = error_marks.iter().any(|m| lower.contains(m)) && (3..=14).contains(&n) && !code_words;
+    let turkish_diagnostic = ["hata:", "istisna:", "zaman aşımına uğradı"].iter().any(|m| lower.contains(m));
+    let marked =
+        (turkish_diagnostic || error_marks.iter().any(|m| lower.contains(m))) && (3..=14).contains(&n) && !code_words;
     // a place in code (file.go:12) is what error lines carry
     if !crate::testrun::parse::locations(q).is_empty() || marked {
         return QueryKind::ErrorLine;
@@ -71,7 +73,9 @@ const STOP_WORDS: &[&str] = &[
 pub fn words(q: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut add = |w: &str| {
-        let w = w.to_lowercase();
+        // Dotted capital I lowercases with a combining mark; SQLite and
+        // the literal glossary use its ordinary lowercase spelling.
+        let w = w.replace('İ', "i").to_lowercase();
         if w.chars().count() >= 2 && !STOP_WORDS.contains(&w.as_str()) && !out.contains(&w) {
             out.push(w);
         }

@@ -6,31 +6,73 @@
 use std::sync::OnceLock;
 
 static TEXT: &str = include_str!("glossary.txt");
+static TR_EN: &str = include_str!("concepts-tr-en.txt");
 
-/// The concepts, each a list of lower-case words and phrases.
+fn parse(text: &'static str) -> impl Iterator<Item = Vec<String>> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.split('|').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect())
+}
+
+/// The established search expansions remain separate from optional concept coverage.
 fn concepts() -> &'static [Vec<String>] {
     static C: OnceLock<Vec<Vec<String>>> = OnceLock::new();
+    C.get_or_init(|| parse(TEXT).collect())
+}
+
+fn coverage_concepts() -> &'static [Vec<String>] {
+    static C: OnceLock<Vec<Vec<String>>> = OnceLock::new();
     C.get_or_init(|| {
-        TEXT.lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(|l| l.split('|').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect())
-            .collect()
+        let mut groups = concepts().to_vec();
+        for group in parse(TR_EN) {
+            if let Some(base) = groups.iter_mut().find(|g| g.first() == group.first()) {
+                for term in group {
+                    if !base.contains(&term) {
+                        base.push(term);
+                    }
+                }
+            } else {
+                groups.push(group);
+            }
+        }
+        groups
     })
+}
+
+/// Distinct concepts with an explicit query anchor. Synonyms inside one
+/// concept are alternatives, not separate evidence for the same term.
+pub(super) fn anchored(query: &str, words: &[String]) -> Vec<&'static [String]> {
+    anchors_in(coverage_concepts(), query, words)
+}
+
+fn anchors_in(groups: &'static [Vec<String>], query: &str, words: &[String]) -> Vec<&'static [String]> {
+    let lower = query.replace('İ', "i").to_lowercase();
+    groups
+        .iter()
+        .filter(|concept| {
+            concept.iter().any(|term| {
+                if term.contains(' ') {
+                    let mut occurrences = lower.match_indices(term);
+                    occurrences.any(|(start, part)| {
+                        let before = lower[..start].chars().next_back();
+                        let after = lower[start + part.len()..].chars().next();
+                        before.is_none_or(|c| !c.is_alphanumeric()) && after.is_none_or(|c| !c.is_alphanumeric())
+                    })
+                } else {
+                    words.iter().any(|w| matches(w, term))
+                }
+            })
+        })
+        .map(Vec::as_slice)
+        .collect()
 }
 
 /// Words of the concepts the query mentions, besides the ones it uses; only
 /// single words (what word search can look for).
 pub fn related_words(query: &str, words: &[String]) -> Vec<String> {
-    let lower = query.to_lowercase();
     let mut out: Vec<String> = Vec::new();
-    for concept in concepts() {
-        let mentioned = concept.iter().any(|term| {
-            if term.contains(' ') { lower.contains(term.as_str()) } else { words.iter().any(|w| matches(w, term)) }
-        });
-        if !mentioned {
-            continue;
-        }
+    for concept in anchors_in(concepts(), query, words) {
         for term in concept.iter().filter(|t| !t.contains(' ')) {
             if !words.contains(term) && !out.contains(term) {
                 out.push(term.clone());
@@ -46,6 +88,16 @@ pub fn related_words(query: &str, words: &[String]) -> Vec<String> {
 /// four-letter ones take endings of two letters at most ("para" is not
 /// "paralel").
 fn matches(word: &str, term: &str) -> bool {
+    if word == term {
+        return true;
+    }
+    // Latin keyboards often leave Turkish dotless i unmarked. Keep the
+    // original word for FTS; fold only the glossary comparison.
+    let word = std::borrow::Cow::from(word);
+    let term = std::borrow::Cow::from(term);
+    let word = if word.contains('ı') { std::borrow::Cow::Owned(word.replace('ı', "i")) } else { word };
+    let term = if term.contains('ı') { std::borrow::Cow::Owned(term.replace('ı', "i")) } else { term };
+    let (word, term) = (word.as_ref(), term.as_ref());
     if word == term {
         return true;
     }

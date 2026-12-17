@@ -4,6 +4,7 @@
 //! duplicates fold into one result.
 
 mod dedup;
+pub mod evidence;
 mod glossary;
 pub mod graph;
 pub mod query;
@@ -16,10 +17,87 @@ use crate::embed;
 use crate::index::Index;
 use crate::note::Kind;
 use anyhow::Result;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 /// The RRF constant: how quickly lower ranks stop counting.
 const RRF_K: f64 = 60.0;
+
+/// Which routes returned this result, not a probability the note is true.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MatchSignal {
+    pub words: bool,
+    pub meaning: bool,
+    pub concepts: bool,
+}
+
+impl MatchSignal {
+    pub const fn label(self) -> &'static str {
+        if self.concepts {
+            return if self.meaning { "concept coverage + meaning" } else { "concept coverage" };
+        }
+        match (self.words, self.meaning) {
+            (true, true) => "words + meaning",
+            (true, false) => "words or glossary",
+            (false, true) => "meaning only",
+            (false, false) => "unclassified match",
+        }
+    }
+
+    pub const fn support(self) -> &'static str {
+        match (self.words, self.meaning) {
+            (true, true) => "corroborated",
+            (true, false) | (false, true) => "single signal",
+            _ => "unclassified",
+        }
+    }
+}
+
+/// The record's explicit status in this index snapshot. An unmarked note
+/// is not proof that a decision continues to hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecordStatus {
+    #[default]
+    Unmarked,
+    Active,
+    Superseded,
+    Archived,
+    Stale,
+    Draft,
+}
+
+impl RecordStatus {
+    fn from_props(raw: &str) -> Self {
+        match raw {
+            "active" => Self::Active,
+            "superseded" => Self::Superseded,
+            "archived" => Self::Archived,
+            "stale" => Self::Stale,
+            "draft" => Self::Draft,
+            _ => Self::Unmarked,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unmarked => "unmarked",
+            Self::Active => "active",
+            Self::Superseded => "superseded",
+            Self::Archived => "archived",
+            Self::Stale => "stale",
+            Self::Draft => "draft",
+        }
+    }
+
+    pub const fn is_current(self) -> bool {
+        matches!(self, Self::Active | Self::Unmarked)
+    }
+}
+
+// For the index's notes table (aliased as n). Legacy replacements carry
+// this property even when the ordinary sort status is still "active".
+const INDEX_STATUS: &str = "CASE WHEN n.kind = 'decision' AND
+    json_type(CASE WHEN json_valid(n.props) THEN n.props ELSE '{}' END, '$.superseded_by') = 'text'
+    THEN 'superseded' ELSE n.status END";
 
 #[derive(Clone, Debug)]
 pub struct Hit {
@@ -31,6 +109,12 @@ pub struct Hit {
     pub heading: String,
     pub text: String,
     pub score: f64,
+    pub signal: MatchSignal,
+    pub status: RecordStatus,
+    /// Requested by user-facing search only; from the same snapshot as text.
+    pub props: Option<serde_json::Value>,
+    /// Only a complete indexed Decision section, never the matched excerpt.
+    pub decision: Option<Arc<str>>,
     /// The piece's meaning vector.
     pub vec: Vec<f32>,
     /// Near duplicates folded into this result.
@@ -38,19 +122,42 @@ pub struct Hit {
 }
 
 pub fn find(index: &Index, query: &str) -> Result<Vec<Hit>> {
+    find_impl(index, query, false)
+}
+
+pub fn find_with_evidence(index: &Index, query: &str) -> Result<Vec<Hit>> {
+    find_impl(index, query, true)
+}
+
+fn find_impl(index: &Index, query: &str, with_evidence: bool) -> Result<Vec<Hit>> {
     // every query below reads one snapshot: a parallel write replacing a
     // note's pieces meanwhile must not make a found piece vanish
     let _snapshot = index.db.unchecked_transaction()?;
+    find_in_snapshot(index, query, with_evidence)
+}
+
+/// Search within a read transaction already held by the caller.
+pub(crate) fn find_in_snapshot(index: &Index, query: &str, with_evidence: bool) -> Result<Vec<Hit>> {
     let qk = classify(query);
     let (w_words, w_meaning) = match qk {
         QueryKind::ErrorLine | QueryKind::Code => (1.5, 0.6),
         QueryKind::Sentence => (0.8, 1.3),
         QueryKind::Words => (1.0, 1.0),
     };
-    let mut score: HashMap<i64, f64> = HashMap::new();
+    let mut score: HashMap<i64, (f64, MatchSignal)> = HashMap::new();
     crate::output::mark("search: start");
     for (rank, rowid) in rank::by_words(index, query)?.into_iter().enumerate() {
-        *score.entry(rowid).or_default() += w_words / (RRF_K + rank as f64);
+        let (score, signal) = score.entry(rowid).or_default();
+        *score += w_words / (RRF_K + rank as f64);
+        signal.words = true;
+    }
+    if matches!(qk, QueryKind::Words | QueryKind::Sentence) {
+        for (rank, rowid) in rank::concept_matches(index, query)?.into_iter().enumerate() {
+            let (score, signal) = score.entry(rowid).or_default();
+            *score += 0.85 / (RRF_K + rank as f64);
+            signal.words = true;
+            signal.concepts = true;
+        }
     }
     crate::output::mark("search: by words");
     let meaning = rank::by_meaning(index, query)?;
@@ -76,23 +183,32 @@ pub fn find(index: &Index, query: &str) -> Result<Vec<Hit>> {
         return Ok(Vec::new()); // nothing in memory is about this
     }
     for (rank, (rowid, _)) in meaning.ranked.into_iter().enumerate() {
-        *score.entry(rowid).or_default() += w_meaning / (RRF_K + rank as f64);
+        let (score, signal) = score.entry(rowid).or_default();
+        *score += w_meaning / (RRF_K + rank as f64);
+        signal.meaning = true;
     }
     let mut hits = Vec::with_capacity(score.len());
-    let mut st = index.db.prepare_cached(
-        "SELECT c.path, c.ref, c.kind, c.heading, c.text, n.status, c.vec FROM chunks c JOIN notes n ON n.path = c.path WHERE c.rowid = ?1",
-    )?;
-    for (rowid, s) in score {
-        let h = st.query_row([rowid], |r| {
+    let mut st = index.db.prepare_cached(&format!(
+        "SELECT c.path, c.ref, c.kind, c.heading, c.text,
+                {INDEX_STATUS},
+                c.vec, CASE WHEN ?2 THEN n.props ELSE NULL END
+         FROM chunks c JOIN notes n ON n.path = c.path WHERE c.rowid = ?1"
+    ))?;
+    for (rowid, (s, signal)) in score {
+        let h = st.query_row(rusqlite::params![rowid, with_evidence], |r| {
             let kind = Kind::parse(&r.get::<_, String>(2)?);
-            let status: String = r.get::<_, Option<String>>(5)?.unwrap_or_default();
+            let status = RecordStatus::from_props(r.get::<_, Option<String>>(5)?.as_deref().unwrap_or(""));
             Ok(Hit {
                 path: r.get(0)?,
                 id: r.get(1)?,
                 kind,
                 heading: r.get(3)?,
                 text: r.get(4)?,
-                score: s * kind_weight(kind) * status_weight(&status),
+                score: s * kind_weight(kind) * status_weight(status),
+                signal,
+                status,
+                props: r.get::<_, Option<String>>(7)?.and_then(|p| serde_json::from_str(&p).ok()),
+                decision: None,
                 vec: embed::from_bytes(&r.get::<_, Vec<u8>>(6)?),
                 similar: 0,
             })
@@ -100,8 +216,43 @@ pub fn find(index: &Index, query: &str) -> Result<Vec<Hit>> {
         hits.push(h?);
     }
     hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+    fill_decisions(index, &mut hits)?;
     crate::output::mark("search: hits read");
     Ok(dedup::fold(hits))
+}
+
+fn fill_decisions(index: &Index, hits: &mut [Hit]) -> Result<()> {
+    let mut statements: HashMap<String, Option<Arc<str>>> = HashMap::new();
+    let mut st = index.db.prepare_cached(
+        "SELECT heading, text FROM chunks WHERE path = ?1 AND ref = ?2 AND kind = 'decision'
+         AND (heading = '' OR heading = 'decision' COLLATE NOCASE) ORDER BY rowid",
+    )?;
+    for hit in hits.iter_mut().filter(|h| h.kind == Kind::Decision) {
+        hit.decision = match statements.entry(hit.path.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut picked = None;
+                let mut rows = st.query(rusqlite::params![hit.path, hit.id])?;
+                while let Some(row) = rows.next()? {
+                    let heading: String = row.get(0)?;
+                    let body: String = row.get(1)?;
+                    // Short notes carry the whole body; long notes carry
+                    // full sections and may also have a preamble.
+                    let statement = if heading.is_empty() {
+                        crate::note::Note { body, ..Default::default() }.section("Decision")
+                    } else {
+                        Some(body)
+                    };
+                    if let Some(statement) = statement.filter(|s| !s.trim().is_empty()) {
+                        picked = Some(Arc::from(statement));
+                        break;
+                    }
+                }
+                entry.insert(picked).clone()
+            }
+        };
+    }
+    Ok(())
 }
 
 /// What a pick says at most: a record read right after a search for the
@@ -168,11 +319,11 @@ fn kind_weight(k: Kind) -> f64 {
     }
 }
 
-fn status_weight(status: &str) -> f64 {
+fn status_weight(status: RecordStatus) -> f64 {
     match status {
-        "superseded" => 0.5,
-        "archived" => 0.4,
-        "stale" => 0.8,
-        _ => 1.0,
+        RecordStatus::Superseded => 0.5,
+        RecordStatus::Archived => 0.4,
+        RecordStatus::Stale => 0.8,
+        RecordStatus::Active | RecordStatus::Unmarked | RecordStatus::Draft => 1.0,
     }
 }

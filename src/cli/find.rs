@@ -9,14 +9,14 @@ use crate::code::notes::{CodeNotes, marks};
 use crate::index::Index;
 use crate::output::{Budget, count, one_line};
 use crate::project::Project;
-use crate::search::{self, Hit, QueryKind};
+use crate::search::{self, Hit, QueryKind, RecordStatus};
 use crate::state::State;
 use anyhow::Result;
 
 #[derive(clap::Args)]
 pub struct Args {
     /// Search owner-local User notes, not any project
-    #[arg(long, conflicts_with_all = ["in_project", "all", "contains", "mcp_result"])]
+    #[arg(long, conflicts_with_all = ["in_project", "all", "contains", "mcp_result", "why"])]
     pub(super) user: bool,
     /// What to look for: a topic, a question, an error line, a file or a code name
     #[arg(required = true)]
@@ -33,6 +33,10 @@ pub struct Args {
     /// Also list code symbols containing this literal fragment (one project)
     #[arg(long, conflicts_with = "all")]
     contains: bool,
+
+    /// Explain displayed sources, match signals and possible decision conflicts.
+    #[arg(long)]
+    why: bool,
 
     /// Send the MCP adapter the displayed records alongside the CLI answer.
     #[arg(long, hide = true)]
@@ -72,7 +76,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let indexes: Vec<(String, Index)> =
         projects.iter().map(|p| Ok((p.name.clone(), Index::open(p)?))).collect::<Result<_>>()?;
     for ((p, state), (_, index)) in projects.iter().zip(&states).zip(&indexes) {
-        let mut found = search::find(index, &query)?;
+        let mut found = search::find_with_evidence(index, &query)?;
         if let Some(state) = state {
             search::weigh_outcomes(&mut found, state);
             search::weigh_picks(&mut found, state, &query);
@@ -100,15 +104,16 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         return Err(fail(NOTHING_FOUND, format!("no results for {query:?}")));
     }
     let top = hits.first().map(|h| h.1.score).unwrap_or(0.0);
-    hits.retain(|h| h.1.score >= top * KEEP_RATIO);
     // what another record replaced: named in a line, not shown as if it held
     let mut replaced = Vec::new();
     hits.retain(|(p, h)| {
-        let props = indexes.iter().find(|i| i.0 == *p).map(|i| i.1.props_at(&h.path)).unwrap_or_default();
-        if props["status"].as_str() != Some("superseded") {
+        if h.status != RecordStatus::Superseded {
             return true;
         }
-        let by = props["superseded_by"].as_str().map(str::to_string).or_else(|| {
+        if h.score < top * KEEP_RATIO {
+            return false;
+        }
+        let by = h.props.as_ref().and_then(|p| p["superseded_by"].as_str()).map(str::to_string).or_else(|| {
             h.text
                 .rsplit("replaced by ")
                 .next()
@@ -118,6 +123,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         replaced.push((p.clone(), h.id.clone(), by));
         false
     });
+    // A relevant historical match cannot set the cutoff for current records.
+    let best_current = hits.first().map(|h| h.1.score).unwrap_or(0.0);
+    hits.retain(|h| h.1.score >= best_current * KEEP_RATIO);
     // IDs are local: another project's d2 cannot supersede this project's d1.
     let replaced = replacement_lines(replaced, &hits, several);
 
@@ -153,8 +161,8 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         projects.iter().map(|p| (p.name.clone(), crate::code::stale::Staleness::new(&cx.home, p))).collect();
     for (project, h) in &hits {
         let id = if several { format!("{project}:{}", h.id) } else { h.id.clone() };
-        let props = indexes.iter().find(|i| i.0 == *project).map(|i| i.1.props_at(&h.path)).unwrap_or_default();
-        let from = props["from"].as_str().filter(|f| crate::record::outside(f)).map(|f| format!(" (from {f})"));
+        let evidence = search::evidence::Evidence::from_hit(project, h);
+        let from = evidence.origin.filter(|f| crate::record::outside(f)).map(|f| format!(" (from {f})"));
         let short = seen.contains(&(project.clone(), h.id.clone()));
         let block = if short {
             format!(
@@ -166,9 +174,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             )
         } else {
             in_full.push((project.clone(), h.id.clone()));
-            let warning = match stale.iter_mut().find(|s| s.0 == *project) {
-                Some((_, s)) => s.check(&props)?,
-                None => None,
+            let warning = match (stale.iter_mut().find(|s| s.0 == *project), &h.props) {
+                (Some((_, s)), Some(props)) => s.check(props)?,
+                _ => None,
             };
             let block = match warning {
                 Some(w) => full(&id, h).replacen('\n', &format!("\n({w})\n"), 1),
@@ -181,8 +189,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             }
         };
         if b.add(&block) {
+            if a.why {
+                let _ = b.add(&evidence.line(&id));
+            }
             if a.mcp_result {
-                records.push(serde_json::json!({"id":h.id,"project":project,"kind":h.kind.as_str(),"path":h.path}));
+                records.push(evidence.record(h));
             }
             shown += 1;
         } else {
@@ -198,8 +209,12 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         let id = if several { format!("{project}:{}", h.id) } else { h.id.clone() };
         if b.add(&format!("{id} {} {}{}: {}", h.kind.as_str(), where_(h), similar(h), one_line(&h.text, 90))) {
             snippets.push((project, h));
+            let evidence = search::evidence::Evidence::from_hit(project, h);
+            if a.why {
+                let _ = b.add(&evidence.line(&id));
+            }
             if a.mcp_result {
-                records.push(serde_json::json!({"id":h.id,"project":project,"kind":h.kind.as_str(),"path":h.path}));
+                records.push(evidence.record(h));
             }
         }
     }
@@ -228,6 +243,16 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     }
     if !replaced.is_empty() {
         b.add(&format!("replaced, not in force: {} (pg read <id> for its history)", replaced.join(", ")));
+    }
+    // A conflicting decision is a review prompt, never silently resolved by age.
+    if a.why || a.mcp_result {
+        let displayed = hits[..shown].iter().map(|(p, h)| (p, h)).chain(snippets.iter().copied());
+        for (project, left, right) in search::evidence::possible_conflicts(displayed) {
+            let prefix = if several { format!("{project}:") } else { String::new() };
+            let _ = b.add(&format!(
+                "possible conflict: {prefix}{left} and {prefix}{right}: compare the sources before applying either"
+            ));
+        }
     }
     // a note another conversation here left, once
     if !several && let Some(state) = &states[0] {
@@ -449,6 +474,10 @@ mod replacement_tests {
             heading: String::new(),
             text: String::new(),
             score: 1.0,
+            signal: search::MatchSignal::default(),
+            status: RecordStatus::Active,
+            props: None,
+            decision: None,
             vec: Vec::new(),
             similar: 0,
         };

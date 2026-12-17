@@ -118,6 +118,120 @@ impl Checkout {
     }
 }
 
+#[test]
+fn recall_evidence_keeps_rank_support_separate_from_source_status_and_scope() {
+    let c = Checkout::new();
+    let project = c.0.path().join("memory/projects/shop");
+    fs::create_dir_all(project.join("decisions")).unwrap();
+    for (path, id, date, status, amount) in [
+        ("pilot-a.md", "d1", "2026-04-10", "active", "14"),
+        ("pilot-b.md", "d2", "2026-04-11", "active", "30"),
+        ("pilot-old.md", "d3", "2026-03-08", "active", "90"),
+        ("pilot-draft.md", "d4", "2026-04-12", "draft", "45"),
+    ] {
+        let replaced = if id == "d3" { "superseded_by: d2\n" } else { "" };
+        fs::write(project.join("decisions").join(path), format!(
+            "---\nid: {id}\ntype: decision\ntitle: Harbor pilot archive policy\ndate: {date}\nstatus: {status}\n{replaced}---\n# Harbor pilot archive policy\n\n## Decision\nRetain the harbor pilot archive for {amount} days.\n",
+        )).unwrap();
+    }
+    let text = c.pg("evidence", &["find", "harbor pilot archive policy", "--why", "--budget", "4000"], true);
+    assert!(text.contains("d1 evidence: shop · 2026-04-10 · active"), "{text}");
+    assert!(text.contains("d2 evidence: shop · 2026-04-11 · active"), "{text}");
+    assert!(text.contains("d4 evidence: shop · 2026-04-12 · draft") && !text.contains("90 days"), "{text}");
+    let conflicts: Vec<_> = text.lines().filter(|line| line.contains("possible conflict:")).collect();
+    assert_eq!(conflicts.len(), 1, "{text}");
+    assert!(conflicts[0].contains("d1") && conflicts[0].contains("d2") && !conflicts[0].contains("d4"), "{text}");
+    let machine =
+        c.pg("mcp-evidence", &["find", "harbor pilot archive policy", "--mcp-result", "--budget", "4000"], true);
+    let body: Value = serde_json::from_str(&machine).unwrap();
+    let rows = body["matches"].as_array().unwrap();
+    let note = rows.iter().find(|r| r["id"] == "d2").unwrap();
+    assert_eq!(note["project"], "shop");
+    assert_eq!(note["evidence"]["record_date"], "2026-04-11");
+    assert_eq!(note["evidence"]["status"], "active");
+    assert!(note["evidence"]["rank_support"].is_string());
+    assert!(rows.iter().all(|r| r["id"] != "d3"));
+    assert_eq!(rows.iter().find(|r| r["id"] == "d4").unwrap()["evidence"]["status"], "draft");
+    let old = c.pg("history", &["read", "d3"], true);
+    assert!(old.contains("90 days") && old.contains("not in force"), "{old}");
+}
+
+#[test]
+fn recall_finds_existing_english_and_turkish_notes_in_both_directions() {
+    let c = Checkout::new();
+    c.pg("seed", &["write", "reference/payment", "Refunds return the deposit to the same voucher holder."], true);
+    c.pg("seed", &["write", "reference/cache", "Önbellek yeniden kurulur. Süre dolunca dosyalar kaldırılır."], true);
+    let english = c.pg("english", &["find", "cache expiration", "--why"], true);
+    assert!(english.contains("reference/cache") && english.contains("Önbellek"), "{english}");
+    let turkish = c.pg("turkish", &["find", "İADE", "--why"], true);
+    assert!(turkish.contains("reference/payment") && turkish.contains("same voucher"), "{turkish}");
+    assert!(turkish.lines().any(|line| line.contains("evidence:") && line.contains("· unmarked ·")), "{turkish}");
+}
+
+#[test]
+fn historical_literal_titles_do_not_hide_translated_coverage() {
+    let c = Checkout::new();
+    let project = c.0.path().join("memory/projects/shop");
+    c.pg("seed", &["write", "reference/schedule", "Yedekleme gece yapılır. Bildirim sabah gönderilir."], true);
+    let draft = project.join("literal.md");
+    for (session, state, coverage) in [
+        ("draft", "status: draft", true),
+        ("replaced", "superseded_by: d2", true),
+        ("current", "status: active", false),
+    ] {
+        fs::write(
+            &draft,
+            format!(
+                "---\nid: d1\ntype: decision\ntitle: Backup notification\n{state}\n---\n\
+                 ## Decision\nThe lantern desk accepts boxes in the morning.\n"
+            ),
+        )
+        .unwrap();
+        let out = c.pg(session, &["find", "backup notification", "--why", "--budget", "4000"], true);
+        assert_eq!(
+            out.lines().any(|line| line.contains("n1 evidence:") && line.contains("concept coverage")),
+            coverage,
+            "{out}"
+        );
+        assert!(out.contains("reference/schedule"), "{out}");
+    }
+}
+
+#[test]
+fn split_decision_conflicts_use_the_statement_not_the_matched_rationale() {
+    let c = Checkout::new();
+    let project = c.0.path().join("memory/projects/shop");
+    // Make the decision statement and rationale distinct index chunks.
+    let padding = "Supporting notes by the harbor committee for its project record. ".repeat(27);
+    for same_statement in [true, false] {
+        for (id, days, visits) in [("d1", 14, 6), ("d2", if same_statement { 14 } else { 30 }, 8)] {
+            fs::write(
+                project.join(format!("{id}.md")),
+                format!(
+                    "---\nid: {id}\ntype: decision\ntitle: Harbor pilot archive policy\nstatus: active\n---\n\
+                     ## Decision\nRetain the records for {days} days.\n\n\
+                     ## Rationale\nThe lighthouse beacon commissioning register has {visits} visits.\n\n\
+                     ## Background\n{padding}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let out = c.pg(
+            if same_statement { "shared" } else { "different" },
+            &["find", "lighthouse beacon commissioning register visits", "--why", "--budget", "4000"],
+            true,
+        );
+        assert!(out.contains("Rationale"), "{out}");
+        let conflicts: Vec<_> = out.lines().filter(|line| line.contains("possible conflict:")).collect();
+        if same_statement {
+            assert!(conflicts.is_empty(), "{out}");
+        } else {
+            assert_eq!(conflicts.len(), 1, "{out}");
+            assert!(conflicts[0].contains("d1") && conflicts[0].contains("d2"), "{out}");
+        }
+    }
+}
+
 const PASS: &str = r#"<testsuite><testcase name="works"/></testsuite>"#;
 const FAIL: &str = r#"<testsuite><testcase name="works"><failure message="broken"/></testcase></testsuite>"#;
 

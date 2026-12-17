@@ -44,6 +44,57 @@ pub fn by_words(index: &Index, query: &str) -> Result<Vec<i64>> {
     Ok(rows.collect::<rusqlite::Result<Vec<i64>>>()?)
 }
 
+/// Matches with coverage of each independently anchored concept. This
+/// is a narrow second ranking, not a replacement for lexical/meaning search.
+pub fn concept_matches(index: &Index, text: &str) -> Result<Vec<i64>> {
+    let words = query::words(text);
+    let groups = glossary::anchored(text, &words);
+    if !(2..=5).contains(&groups.len()) {
+        return Ok(Vec::new());
+    }
+    // A direct two-term current title is stronger than a translated
+    // match in prose. Body mentions or inactive records cannot veto it.
+    if (2..=8).contains(&words.len()) {
+        let terms: Vec<_> = words.iter().filter(|w| w.chars().count() >= 3).map(|w| format!("\"{w}\"*")).collect();
+        let matches: Vec<_> = terms
+            .iter()
+            .enumerate()
+            .flat_map(|(i, left)| terms[i + 1..].iter().map(move |right| format!("({left} AND {right})")))
+            .collect();
+        if !matches.is_empty() {
+            let bound = format!("title:({})", matches.join(" OR "));
+            let literal: bool = index.db.query_row(
+                &format!(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM chunks_fts
+                         JOIN chunks c ON c.rowid = chunks_fts.rowid JOIN notes n ON n.path = c.path
+                         WHERE chunks_fts MATCH ?1 AND COALESCE(({}), '') NOT IN ('superseded', 'archived', 'stale', 'draft')
+                     )",
+                    super::INDEX_STATUS
+                ),
+                [&bound],
+                |r| r.get(0),
+            )?;
+            if literal {
+                return Ok(Vec::new());
+            }
+        }
+    }
+    let expr = groups
+        .into_iter()
+        .map(|group| {
+            let any = group.iter().map(|w| format!("\"{w}\"*")).collect::<Vec<_>>().join(" OR ");
+            format!("({any})")
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let mut st = index.db.prepare_cached(
+        "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 ORDER BY bm25(chunks_fts, 4.0, 2.0, 1.0), rowid LIMIT 24",
+    )?;
+    let hits = st.query_map([expr], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(hits)
+}
+
 /// The meaning ranking and how clearly its best piece stands out.
 pub struct Meaning {
     pub ranked: Vec<(i64, f32)>,
