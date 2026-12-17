@@ -540,9 +540,12 @@ pub fn agents_handoffs(note: &Note, n: usize) -> Vec<String> {
 
 /// The subjects of the linked code's commits since a time, newest first.
 fn commit_subjects(t: &Tend, since: i64) -> Vec<String> {
+    if !t.may("code", "code") {
+        return Vec::new();
+    }
     let mut commits: Vec<String> = Vec::new();
+    let scope = crate::project::personal::ProjectBoundary::new(&t.home.root);
     for dir in crate::state::links::Links::load(t.home).folders_of(&t.project.name) {
-        let scope = crate::project::personal::ProjectBoundary::new(&t.home.root);
         let (subjects, _) = crate::code::git::since(std::path::Path::new(&dir), since, &scope);
         commits.extend(subjects.into_iter().take(30));
     }
@@ -1035,7 +1038,7 @@ fn self_test(t: &Tend) -> Result<bool> {
     if now - last < 7 * 86_400 && std::env::var_os("PARAGMA_TEST_NOW").is_none() {
         return Ok(true);
     }
-    let labels = store::recent_labels(&t.state, 20);
+    let labels = store::recent_labels(&t.state, 20, t.may("code", "code"));
     if labels.len() < 10 {
         t.state.set("decide:tested", &now.to_string())?;
         return Ok(true);

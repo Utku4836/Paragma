@@ -525,18 +525,20 @@ pub fn accuracy(state: &State, since: i64) -> Vec<(String, i64, i64, i64, i64, i
 
 /// The newest labels with what they were judged on (the weekly test):
 /// (question as sent, input, the answer pg acted on, whether it was right).
-pub fn recent_labels(state: &State, n: usize) -> Vec<(serde_json::Value, String, String, bool)> {
+/// Only labels with an unambiguous currently allowed source are reused.
+pub fn recent_labels(state: &State, n: usize, code: bool) -> Vec<(serde_json::Value, String, String, bool)> {
     if ensure(state).is_err() {
         return Vec::new();
     }
     let Ok(mut st) = state.conn().prepare(
         "SELECT instructions, input, action, status FROM decide_ledger
          WHERE input != '' AND instructions != '' AND by IN ('model', 'answer') AND status IN ('applied', 'undone', 'refused')
+         AND (job IN ('sort', 'scan') OR (?2 AND job = 'code'))
          ORDER BY at DESC LIMIT ?1",
     ) else {
         return Vec::new();
     };
-    st.query_map([n as i64], |r| {
+    st.query_map(params![n as i64, code], |r| {
         let q: String = r.get(0)?;
         let action: String = r.get(2)?;
         let status: String = r.get(3)?;
@@ -670,4 +672,45 @@ pub fn commits_of(state: &State, reference: &str, limit: usize) -> Vec<(i64, Str
     st.query_map(params![reference, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .map(|r| r.flatten().collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod review_samples {
+    use super::*;
+
+    #[test]
+    fn replay_uses_only_unambiguous_currently_allowed_sources() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = crate::project::Home { root: tmp.path().into() };
+        let project = home.create_project("label-fixture")?;
+        let state = State::open(&project)?;
+        for (job, input) in [
+            ("sort", "Explicit note sorting fixture"),
+            ("code", "Scoped source fixture"),
+            ("tidy", "Unclassified maintenance fixture"),
+            ("listen", "Retired listener fixture"),
+        ] {
+            set_verdict(
+                &state,
+                &Verdict {
+                    fp: job.into(),
+                    job: job.into(),
+                    status: "applied".into(),
+                    input: input.into(),
+                    action: r#"{"answer":"yes"}"#.into(),
+                    instructions: r#"{"type":"noul","instructions":"Fixture"}"#.into(),
+                    ..Default::default()
+                },
+            )?;
+        }
+        let inputs = |code| {
+            recent_labels(&state, 12, code)
+                .into_iter()
+                .map(|(_, input, _, _)| input)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(inputs(false), ["Explicit note sorting fixture".into()].into());
+        assert_eq!(inputs(true), ["Explicit note sorting fixture".into(), "Scoped source fixture".into()].into());
+        Ok(())
+    }
 }

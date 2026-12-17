@@ -9,6 +9,8 @@
 //! pg read deck.pptx#3
 //! ```
 
+pub(crate) mod local;
+
 use anyhow::{Context, Result, bail};
 use quick_xml::Reader;
 use quick_xml::events::Event;

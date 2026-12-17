@@ -4,8 +4,8 @@
 //!
 //! It runs in short background jobs, never as a server nor on a timer:
 //! `pg tend` starts after the commands agents call and after hooks, does
-//! what waits, and ends. What it reads (conversation files, the queue) stays on disk, so
-//! nothing is lost while it does not run; it goes on from where it was.
+//! what waits, and ends. The queue remains on disk across runs. This background work
+//! does not open agent history or capture prompts.
 //!
 //! How sure the model is decides what happens (settings.rs): at or above
 //! `act` pg does it (logged, `pg undo` takes it back), between `ask` and
@@ -13,7 +13,6 @@
 //! yes|no` answers), below it nothing. In dry mode it only logs.
 
 pub mod act;
-pub mod context;
 pub mod discovery;
 pub mod gate;
 pub mod jobs;
@@ -69,7 +68,6 @@ pub enum TroubleKind {
 enum Request {
     Work,
     Fresh,
-    Hook(u32),
     Review,
 }
 
@@ -199,7 +197,7 @@ impl<'a> Tend<'a> {
                 provider::body(model, &input, questions)
             ))
         };
-        let kept = matches!(request, Request::Work | Request::Hook(_));
+        let kept = matches!(request, Request::Work);
         if kept
             && let Some(model) = discovery::known(self.home, settings, provider_key)
             && let Some(kept) = store::cached(&self.state, &cache_key(&model), crate::output::now() - 3 * 86_400)
@@ -225,11 +223,7 @@ impl<'a> Tend<'a> {
             self.trouble.set(Some(TroubleKind::Later));
             return Err(Trouble::Later("the day's token cap is reached".into()));
         }
-        let (secs, kind) = match request {
-            Request::Hook(secs) => (secs, discovery::Use::Hook),
-            _ => (60, discovery::Use::Work),
-        };
-        match discovery::ask(self.home, settings, provider_key, &input, questions, secs, kind) {
+        match discovery::ask(self.home, settings, provider_key, &input, questions, 60, discovery::Use::Work) {
             Ok((model, r)) => {
                 // Hooks can run concurrently with a tend. Do not lose
                 // their tokens in a read/modify/write race.
@@ -333,8 +327,7 @@ pub(crate) fn ask_text(a: &Value) -> String {
     t
 }
 
-/// The background job: what waits, done; the conversations read on from
-/// where they were; the day's tidying when due.
+/// The background job processes explicitly queued work and the day's tidying.
 pub fn tend(home: &Home, project: &Project) -> Result<()> {
     let lock_path = project.meta_dir().join("decide.lock");
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
@@ -351,9 +344,6 @@ pub fn tend(home: &Home, project: &Project) -> Result<()> {
     t.review()?; // finish interrupted work before making any new proposals
     if paused(&t.state) {
         return Ok(());
-    }
-    if t.may("listen", "conversations") {
-        talk::listen(&t)?;
     }
     if !paused(&t.state) {
         jobs::run_queue(&t)?;
@@ -387,6 +377,17 @@ fn ask_applies(project: &Project, action: &Value) -> std::result::Result<(), Str
     Ok(())
 }
 
+/// A saved draft from the retired raw-conversation listener is history, not
+/// an authorization to re-open its source or write it on a future run.
+fn retired_job(job: &str) -> bool {
+    matches!(job, "listen" | "context")
+}
+
+fn retired_ask(state: &State, id: i64) -> Option<String> {
+    let fp = store::verdict_of_ask(state, id)?;
+    store::verdict(state, &fp).filter(|v| retired_job(&v.job)).map(|_| fp)
+}
+
 /// The questions kept right: one whose action can no longer be done goes
 /// (the step was closed meanwhile), one unanswered for `gate::ASK_DAYS`
 /// is let go (decided again only on new evidence).
@@ -395,7 +396,7 @@ pub fn keep_asks(project: &Project, state: &State) {
     let old: Vec<i64> =
         store::asks_before(state, now - gate::ASK_DAYS * 86_400).into_iter().map(|(id, _)| id).collect();
     for a in store::open_asks(state) {
-        let status = if ask_applies(project, &a.action).is_err() {
+        let status = if retired_ask(state, a.id).is_some() || ask_applies(project, &a.action).is_err() {
             "moot"
         } else if old.contains(&a.id) {
             "expired"
@@ -584,6 +585,11 @@ pub fn answer(home: &Home, project: &Project, id: i64, yes: bool, why: Option<&s
     let Some(ask) = store::open_asks(&state).into_iter().find(|a| a.id == id) else {
         anyhow::bail!("no open question p{id} (the brief lists them)");
     };
+    if let Some(fp) = retired_ask(&state, id) {
+        store::close_ask(&state, id, "moot")?;
+        store::mark_verdict(&state, &fp, "moot", None)?;
+        return Ok(format!("ok p{id}: retired conversation proposal; save any chosen memory explicitly"));
+    }
     let fp = store::verdict_of_ask(&state, id);
     let by = if why.is_some_and(|w| !w.trim().is_empty()) { "answer" } else { "answered" };
     let mark = |status: &str| {

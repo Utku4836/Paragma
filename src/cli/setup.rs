@@ -99,7 +99,7 @@ struct Options {
     #[arg(long, value_name = "ID|auto")]
     model: Option<String>,
 
-    /// What may be sent to the decision model: writes, conversations, code, all or none (comma separated)
+    /// Model data: writes, code, all or none. The legacy conversations value is accepted but inactive.
     #[arg(long, value_name = "SOURCES")]
     allow: Vec<String>,
 

@@ -452,18 +452,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 one_line(line, 120)
             ));
         } else {
-            // pg keeps it as a draft by itself (cli/act.rs): the agent says why
-            let names: Vec<String> = shown.iter().map(|s| s.to_string()).collect();
             let files: Vec<String> = files.iter().take(5).cloned().collect();
-            match super::act::draft_fix(project, &state, line, &names, &files)? {
-                Some(said) => b.add(&format!("fixed: {said}")),
-                None => b.add(&format!(
-                    "fixed: remember it (the change is filled in, say what was wrong and how): pg write --error {:?} --cause \"...\" --fix \"...: {}\" --files {}",
-                    one_line(line, 120),
-                    shown.join(", "),
-                    files.join(",")
-                )),
-            };
+            b.add(&format!(
+                "fixed: no note written. To keep the verified fix: pg write --error {:?} --cause \"...\" --fix \"...: {}\" --files {}",
+                one_line(line, 120), shown.join(", "), files.join(",")
+            ));
         }
         state.record(Did::Fixed { line: line.clone(), tests: verdict.fixed.clone() })?;
     }
@@ -482,8 +475,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     // a test that failed and passed with the same code: a draft record
     let recent: Vec<Run> = std::iter::once(run.clone()).chain(history.iter().cloned()).collect();
     if !crate::kernel::errors::flaky(&recent).is_empty() {
-        let facts = super::perceive::facts(project, &state, false)?;
-        for line in super::act::flaky_records(project, &state, &facts, &command)? {
+        for line in super::act::flaky_records(project, &state, &command)? {
             b.add(&line);
         }
     }

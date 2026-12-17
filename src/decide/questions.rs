@@ -109,71 +109,6 @@ pub fn injection(key: &str) -> Question {
     )
 }
 
-/// What a message of the user is about, the kinds to choose from.
-const MESSAGE_KINDS: &[(&str, &str)] = &[
-    (
-        "decision",
-        "a choice the user makes about the project: what to use, or how something will be; also a short yes to the agent's proposal",
-    ),
-    ("rejected", "the user rules out an option the agent proposed or that was considered ('not X', 'no, leave Y')"),
-    ("step", "a piece of work the user wants done later, or an item of the project's plan; not a request to do it now"),
-    ("now", "a request to the agent to do something now, in this conversation"),
-    ("rule", "a standing instruction for how the agent must always or never work from now on"),
-    ("question", "a question the user asks"),
-    ("none", "thanks, chit-chat, feedback on what was done, or an idea not decided yet"),
-];
-
-/// What a message of the user is, read in the conversation around it.
-pub fn message_kind(key: &str, m: usize) -> Question {
-    choice(
-        key,
-        format!("What is the user's message m{m} to the coding agent, read in the conversation around it?"),
-        MESSAGE_KINDS,
-    )
-}
-
-/// What one sentence of a long message of the user is.
-pub fn sentence_kind(key: &str, m: usize, s: usize) -> Question {
-    choice(
-        key,
-        format!(
-            "What is sentence m{m}.{s} of the user's message m{m} to the coding agent (the sentences are marked [m{m}.1], [m{m}.2], ...), read in the conversation around it?"
-        ),
-        MESSAGE_KINDS,
-    )
-}
-
-/// Whether a message of a conversation that worked on several projects is
-/// about this one.
-pub fn about_project(key: &str, m: usize, name: &str, goal: &str) -> Question {
-    noul(
-        key,
-        format!(
-            "Is the user's message m{m} about the project \"{name}\" (its goal: {goal}), rather than about another project or nothing in particular?"
-        ),
-    )
-}
-
-/// Whether a message says again what a recorded rule says.
-pub fn repeats_rule(key: &str, m: usize, rule: &str) -> Question {
-    noul(
-        key,
-        format!(
-            "Does the user's message m{m} tell the agent the same thing as this recorded rule (in other words is fine): \"{rule}\"?"
-        ),
-    )
-}
-
-/// Whether an agent's message says an approach was tried and failed.
-pub fn tried_failed(key: &str, m: usize) -> Question {
-    noul(key, format!("Does the agent's message m{m} say that an approach or a fix was tried and did not work?"))
-}
-
-/// Whether an agent's message says the tests or the build pass.
-pub fn claims_pass(key: &str, m: usize) -> Question {
-    noul(key, format!("Does the agent's message m{m} say that the tests or the build pass now?"))
-}
-
 /// Whether a step of the plan was finished in what the input shows.
 pub fn step_done(key: &str, step: &str) -> Question {
     noul(
@@ -201,16 +136,6 @@ pub fn step_reversed(key: &str, step: &str) -> Question {
         key,
         format!(
             "Going by the input, was this piece of work put off, taken back, or found broken after it was said to be done: \"{step}\"? No when nothing says so."
-        ),
-    )
-}
-
-/// Whether a record says what the user's words say (any language).
-pub fn same_as(key: &str, n: usize) -> Question {
-    noul(
-        key,
-        format!(
-            "Does record {n} hold what the user's words decide or ask for, maybe in another language or in other words (the same choice or rule, not only the same subject)?"
         ),
     )
 }
@@ -289,16 +214,6 @@ pub fn next_step(key: &str, step: &str) -> Question {
         key,
         format!(
             "Going by the latest handoff and the project's goal, is this the step to work on next (the handoff names it as next, or the others wait on it): \"{step}\"?"
-        ),
-    )
-}
-
-/// Whether an item helps with the user's message.
-pub fn helps(key: &str, n: usize) -> Question {
-    noul(
-        key,
-        format!(
-            "Does item {n} help the agent with the user's message: does it hold something the agent needs to know for it (a rule, a decision, a fix, how this is done here)? An item that only shares words is no."
         ),
     )
 }

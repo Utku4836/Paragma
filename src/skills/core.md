@@ -6,7 +6,7 @@ Paragma keeps this project's decisions, rules, open work, known fixes, skills an
 - When personal context matters, use `pg find --user "<topic>"` and `pg read --user <id>` for only the relevant current information. Store user-stated personal facts, likes, dislikes and preferences in User, not project records. Save only at the owner's request with `pg write --user - --source "<brief source>"` (stdin); do not collect or preload. Honor existing outbound sharing permissions.
 - Save useful decisions, rules and verified fixes with `pg write`. Link the reason or evidence. For a recurring task or failure, update the matching project skill rather than making a copy. Project skills live in `<project>-skills/`.
 - Keep credentials out of notes, chat and command arguments. Use `pg write --secret "<title>" -` from a trusted local input when authorized.
-- Coordinate with `pg steps --take` and `pg write --tell`. Use `pg finish` to record an explicit handoff and completed steps. Do not mark work done without evidence.
+- Coordinate with `pg steps --take` and `pg write --tell`. Record a handoff with `pg finish` only when the owner requests it. Project activity is not a handoff. Do not mark work done without evidence.
 - Correct outdated records by superseding them; preserve useful history. Use `pg undo` to inspect or reverse supported automatic changes.
 
 More: `pg skill coding`, `pg skill projects`, `pg skill knowledge`, `pg skill maintenance`.

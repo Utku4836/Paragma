@@ -1,5 +1,5 @@
 //! A layered action may outlive the tend that proposed it: a reviewer can
-//! time out *after* the job was consumed or the conversation cursor moved.
+//! time out *after* the original job left the local queue.
 //! Keep just enough in the local staged row to review again, not permission
 //! to apply. A later review still passes the gates and writes its intent.
 
@@ -34,7 +34,7 @@ fn policy(s: &Settings, key: &str, worker: &str, reviewer: &Settings, other_key:
     hash(&format!(
         "{:?}",
         (
-            "review-v3",
+            "review-v4",
             (discovery::scope(&s.provider, key), &s.model, worker),
             (discovery::scope(&reviewer.provider, other_key), &reviewer.model),
             &s.allowed,
@@ -137,6 +137,7 @@ impl Tend<'_> {
             verdict.input = review["input"].as_str().unwrap_or("").to_string();
             verdict.instructions = review["instructions"].as_str().unwrap_or("").to_string();
             if !self.settings.layered
+                || crate::decide::retired_job(&verdict.job)
                 || !review.is_object()
                 || act::fingerprint(&action) != fp
                 || !(0..EXPIRES).contains(&now().saturating_sub(verdict.at))
@@ -329,6 +330,32 @@ mod tests {
         assert!(!file.exists());
         act::undo(&project, &undo.to_string())?;
         assert_eq!(std::fs::read(&file)?, changed);
+        Ok(())
+    }
+
+    #[test]
+    fn retired_conversation_question_does_not_authorize_later_memory_write() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = Home { root: tmp.path().to_owned() };
+        let project = home.create_project("retired-fixture")?;
+        let state = State::open(&project)?;
+        let action = json!({"op":"move","rel":"draft.md","to":"moved.md"});
+        crate::cli::write::write_note(&project, "draft.md", "Seed note", false)?;
+        let id = store::ask(&state, "fixture", "Move existing draft?", &action)?;
+        let verdict = Verdict {
+            fp: act::fingerprint(&action),
+            job: "listen".into(),
+            status: "asked".into(),
+            ask: Some(id),
+            action: action.to_string(),
+            ..Default::default()
+        };
+        store::set_verdict(&state, &verdict)?;
+        assert!(crate::decide::answer(&home, &project, id, true, None)?.contains("save any chosen memory explicitly"));
+        assert_eq!(store::verdict(&state, &verdict.fp).unwrap().status, "moot");
+        assert!(store::open_asks(&state).is_empty());
+        assert!(project.note_file("draft.md").exists());
+        assert!(!project.note_file("moved.md").exists());
         Ok(())
     }
 

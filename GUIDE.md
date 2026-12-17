@@ -72,6 +72,20 @@ In **Notes** (**3**), press **n** to write a new note or **N** to create a folde
 
 Press **l** on a note to follow outgoing links or backlinks. Markdown remains on disk: Obsidian-style `[[path#heading|label]]` displays the label and opens the linked note. The picker recognizes YAML `aliases` too. Attach PDFs, images and Office files to keep the originals alongside the note. Paragma can read a Word section, an Excel range or a PowerPoint slide individually. [File and task commands](#write-and-maintain-memory)
 
+### Local attachment previews
+
+Use `pg read --attachment <file>` for an explicitly selected file in the
+current working directory or the current project's notes. `#8-20` selects
+lines of UTF-8 source text; Paragma displays it without executing it. PDF text
+uses an installed local `pdftotext` executable (`#2-4` selects pages).
+PNG/JPEG open as dimensions; `#ocr` or `#ocr:tur+eng` explicitly requests
+OCR using installed Tesseract and its language packs. These are optional
+local tools: Paragma does not download them, upload the attachment to a
+model, or OCR scanned PDF pages automatically. PCM WAV previews give
+channels, duration and sample rate, not transcription. Inputs and tool
+output are bounded. A preview leaves the original unchanged and does not
+start background analysis or model work.
+
 ### User
 
 Press **0** or select **User** to open its private terminal view. Use **/** to
@@ -183,6 +197,12 @@ pg run -- go test ./...
 
 To report skill use, open the full current project skill in this conversation, then run `pg run --used-skill <full-skill-path> -- <check>` after applying the relevant steps. Activity distinguishes a suggestion, an observed full open, and caller-reported use linked to a recorded command-reported pass. A changed checkout or skill revision, a generic command exit with no passing output, or an open in another conversation does not qualify. This records the caller's report and the command's output; it is not proof that tests ran, the skill was applied, or it caused the result.
 
+Use `pg finish` only when the owner requests a handoff. Compaction, leaving
+or reopening a project can show its recent activity, but never creates a
+handoff. Project hooks do not read raw conversation files or forward user
+prompts. For a transcript or memory export you intentionally choose, use
+the explicit `pg doctor --facts-from <file>` preview.
+
 For a stricter handoff, tag a step with `[branch:feature/refund]` and use `pg steps --branch` (or supply a name). Untagged steps stay visible with their original numbers. `pg finish "verified" --done 2 --check` requires passing tests from this conversation since the last handoff, unchanged Git snapshots and matching branch tags. A checked handoff needs a fresh `pg run`; old results and observations collected only after a shell command do not count. The Git-visible files, index, branch and commit are sampled before and after testing and checked again at handoff. Testing and handoff must start in the same linked Git worktree (its subdirectories are fine). This does not make the checkout immutable or cover ignored files. Keep generated reports in a Git-ignored location. `pg run --report results.xml -- pytest --junitxml=results.xml` requires a fresh JUnit XML or SARIF 2.1.0 file below the working directory (16 MiB max). Missing, stale or invalid reports, failed cases or active SARIF errors turn exit 0 into 1. Diagnostics alone do not count as tests. Large slowdowns versus at least three comparable runs are hints, not failures. `pg ls --changed` shows structural edits and moves; historical failures are suggestions, not coverage.
 
 ### Write and maintain memory
@@ -222,7 +242,7 @@ For calls sent separately use a **fresh group name** per chain, in the same conv
 
 **Autonomy and import.** Review `pg setup autonomy` and `pg setup import`. Check the configured provider, allowed data and whether decisions are logged or applied. Import can send source text to the chosen model. Inspect proposed entries before accepting them. `pg setup --autonomy status` shows the current mode. `pg doctor` reports invalid settings in `~/.paragma/config.toml`.
 
-**Automatic records.** Paragma can reconstruct a missing handoff from logged actions, draft a fix when a test starts passing, or flag a test that both passed and failed on unchanged code. A repeated fix can become a draft rule for review. Inspect `pg undo` and `pg doctor --experts`. The latter shows what each expert reported and how often agents acted on its suggestions.
+**Recovery suggestions.** Recent results and repeated failures may suggest checking a flaky test or saving a fix. These hints do not create notes or handoffs. Use `pg write` to save a chosen fix and `pg finish` to record a handoff. `pg doctor --experts` shows local evidence and the actions agents actually reported.
 
 **Local maintenance.** Run `pg doctor --maintenance` to review failed and recovered runs, repeated error signatures, unread notes, code drift, likely duplicates and conflicts. The scores prioritise review; they do not change retrieval. The first interval covers 30 days. After reviewing, add `--checkpoint` to start a new interval and track folder growth. Neither command edits notes. `pg skill maintenance` explains the checks.
 
@@ -239,7 +259,7 @@ Run `pg setup --provider gemini --autonomy-key -` (or choose `openrouter`) with 
 
 ### Reviewing and recovering autonomous work
 
-With `--orchestration on`, a second pass checks up to 12 proposed actions together, asking both whether each is right and whether it is a mistake. By default it uses the other configured provider if both keys are available, otherwise the worker again. Set `review_model` in `[autonomy]` to pin a separate reviewer on the worker's **same provider**. The project token cap includes the provider's reported input usage for worker, reviewer and context hooks. It stops subsequent calls once reached, not a call already underway.
+With `--orchestration on`, a second pass checks up to 12 proposed actions together, asking both whether each is right and whether it is a mistake. By default it uses the other configured provider if both keys are available, otherwise the worker again. Set `review_model` in `[autonomy]` to pin a separate reviewer on the worker's **same provider**. The project token cap includes the provider's reported input usage for worker and reviewer. It stops subsequent calls once reached, not a call already underway.
 
 Ordinary choices wait for the end of the batch in the brief. Pending work, questions and recent results remain visible in `pg setup --autonomy status`. Uncertain actions still require a decision; uncertainty is not consent. After a temporary interruption the next eligible run can recheck a staged proposal for up to 24 hours. The local ledger holds a clipped, masked review excerpt. Changes in permissions, keys, the resolved worker or reviewer model, reviewer policy or affected notes invalidate stale work. Learned confidence thresholds are scoped to the worker model, kind of work and question. A new or unresolved model does not inherit a more permissive threshold. Prior undo and safety limits still apply. A stopped operation that was already being applied is flagged for inspection, not blindly run again.
 

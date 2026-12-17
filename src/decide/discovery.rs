@@ -150,7 +150,6 @@ pub fn known(home: &Home, s: &Settings, key: &str) -> Option<String> {
 pub enum Use {
     Setup,
     Work,
-    Hook,
 }
 
 /// Use a single deadline for catalogue + candidate calls. On a busy or
@@ -210,7 +209,7 @@ pub fn ask(
                 remember(home, &s.provider, key, &id, stale || failed.is_some() || rank > 0);
                 return Ok((id, r));
             }
-            Err(Trouble::Model(_)) if !matches!(kind, Use::Hook) => continue,
+            Err(Trouble::Model(_)) => continue,
             Err(e) => return Err(e),
         }
     }
