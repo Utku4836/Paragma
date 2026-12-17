@@ -542,7 +542,8 @@ pub fn agents_handoffs(note: &Note, n: usize) -> Vec<String> {
 fn commit_subjects(t: &Tend, since: i64) -> Vec<String> {
     let mut commits: Vec<String> = Vec::new();
     for dir in crate::state::links::Links::load(t.home).folders_of(&t.project.name) {
-        let (subjects, _) = crate::code::git::since(std::path::Path::new(&dir), since);
+        let scope = crate::project::personal::ProjectBoundary::new(&t.home.root);
+        let (subjects, _) = crate::code::git::since(std::path::Path::new(&dir), since, &scope);
         commits.extend(subjects.into_iter().take(30));
     }
     commits

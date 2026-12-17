@@ -49,7 +49,9 @@ fn log_ahead(dir: &Path, args: Vec<String>) {
 }
 
 fn since_args(time: i64) -> Vec<String> {
-    ["log", &format!("--since=@{time}"), "--name-only", "--format=%x00%s"].map(str::to_string).to_vec()
+    ["log", &format!("--since=@{time}"), "--name-only", "-z", "--no-renames", "--format=%x00%H"]
+        .map(str::to_string)
+        .to_vec()
 }
 
 fn together_args(commits: usize) -> Vec<String> {
@@ -131,8 +133,9 @@ pub fn changed(dir: &Path, scope: &ProjectBoundary) -> Changed {
 /// Enumerate names before asking Git for text. No excluded path is passed
 /// to a patch-producing command, including the optional provider context.
 fn allowed_diff_paths(dir: &Path, scope: &ProjectBoundary) -> Vec<String> {
-    let names = git(dir, &["diff", "HEAD", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--", "."])
-        .unwrap_or_default();
+    let names =
+        git(dir, &["diff", "HEAD", "--relative", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--", "."])
+            .unwrap_or_default();
     names
         .split('\0')
         .filter(|path| !path.is_empty() && !scope.excludes_checkout(&dir.join(path)))
@@ -149,7 +152,9 @@ fn checkout_patches(dir: &Path, scope: &ProjectBoundary, args: &[&str], most: us
     let mut units = 0;
     let mut add = |batch: &mut Vec<&str>| {
         if !batch.is_empty() {
-            let argv = [["--literal-pathspecs", "diff", "HEAD"].as_slice(), args, &["--"], batch.as_slice()].concat();
+            let argv =
+                [["--literal-pathspecs", "diff", "HEAD", "--relative"].as_slice(), args, &["--"], batch.as_slice()]
+                    .concat();
             if let Some(diff) = git(dir, &argv) {
                 out.push(diff);
             }
@@ -390,22 +395,76 @@ pub fn head(dir: &Path) -> Option<String> {
     Some(h.trim().chars().take(12).collect())
 }
 
-/// Commits since a time (seconds since the epoch): their subjects, newest
-/// first, and the files they changed.
-pub fn since(dir: &Path, time: i64) -> (Vec<String>, Vec<String>) {
-    let Some(log) = log_once(dir, since_args(time)) else {
+/// Checkout history visible to this project. Inspect changed names before
+/// requesting any subjects. Mixed commits are rendered with an ordinary
+/// source count, never the original message; private-only commits are omitted.
+pub fn since(dir: &Path, time: i64, scope: &ProjectBoundary) -> (Vec<String>, Vec<String>) {
+    if scope.data_path(dir) {
         return (Vec::new(), Vec::new());
-    };
-    let (mut subjects, mut files) = (Vec::new(), Vec::new());
-    for commit in log.split('\0').filter(|c| !c.trim().is_empty()) {
-        let mut lines = commit.lines();
-        subjects.push(lines.next().unwrap_or("").trim().to_string());
-        for f in lines.map(str::trim).filter(|l| !l.is_empty()) {
-            if !files.iter().any(|x: &String| x == f) {
-                files.push(f.to_string());
+    }
+    let Some(repository) = worktree_root(dir) else { return (Vec::new(), Vec::new()) };
+    let Ok(linked) = dir.canonicalize() else { return (Vec::new(), Vec::new()) };
+    let Some(log) = log_once(dir, since_args(time)) else { return (Vec::new(), Vec::new()) };
+    let (mut commits, mut files) = (Vec::new(), Vec::new());
+    // `git log -z` terminates names with NUL. The format marks each hash
+    // with one extra NUL; Git separates its first name with one newline.
+    for commit in log.trim_start_matches('\0').split("\0\0") {
+        let (hash, names) = commit.split_once('\0').unwrap_or((commit, ""));
+        if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let mut mixed = false;
+        let mut allowed = 0;
+        for name in names.strip_prefix('\n').unwrap_or(names).split_terminator('\0') {
+            if name.is_empty() {
+                continue;
+            }
+            let path = Path::new(name);
+            if name.contains(char::REPLACEMENT_CHARACTER)
+                || !path.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                mixed = true;
+                continue;
+            }
+            let full = repository.join(path);
+            let Ok(rel) = full.strip_prefix(&linked) else {
+                mixed = true;
+                continue;
+            };
+            if scope.excludes_checkout(&full) {
+                mixed = true;
+                continue;
+            }
+            allowed += 1;
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if !files.contains(&rel) {
+                files.push(rel);
+            }
+        }
+        if allowed > 0 {
+            commits.push((hash, allowed, mixed));
+        }
+    }
+    let mut labels = HashMap::new();
+    let safe: Vec<_> = commits.iter().filter_map(|(hash, _, mixed)| (!mixed).then_some(*hash)).collect();
+    for batch in safe.chunks(96) {
+        let argv = [["show", "--no-patch", "--no-notes", "--format=%H%x00%s%x00"].as_slice(), batch].concat();
+        let Some(shown) = git(dir, &argv) else { continue };
+        let mut parts = shown.split_terminator('\0');
+        while let (Some(hash), Some(subject)) = (parts.next(), parts.next()) {
+            if batch.contains(&hash.trim()) {
+                labels.insert(hash.trim().to_string(), subject.to_string());
             }
         }
     }
+    let subjects = commits
+        .into_iter()
+        .map(|(hash, allowed, _)| {
+            labels.remove(hash).unwrap_or_else(|| {
+                format!("Updated {allowed} checkout {}", if allowed == 1 { "source" } else { "sources" })
+            })
+        })
+        .collect();
     (subjects, files)
 }
 
@@ -444,6 +503,54 @@ pub fn changed_together(dir: &Path, commits: usize) -> HashMap<String, Vec<(Stri
 #[cfg(test)]
 mod source_scope_tests {
     use super::*;
+
+    #[test]
+    fn linked_subdirectory_uses_one_relative_base_for_git_context_and_history() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let checkout = temp.path().join("checkout");
+        let team = checkout.join("interface");
+        let home = team.join("data-home");
+        std::fs::create_dir_all(&home)?;
+        let normal = team.join("guide.md");
+        let unrelated = checkout.join("README.md");
+        let memory = home.join("overview.md");
+        let ok = |args: &[&str]| assert!(git(&checkout, args).is_some(), "git {args:?}");
+        let commit = |message: &str| {
+            ok(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.org",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                message,
+            ])
+        };
+        ok(&["init", "-q"]);
+        std::fs::write(&normal, "Checkout guide.\n")?;
+        ok(&["add", "interface/guide.md"]);
+        commit("Add interface guide");
+        std::fs::write(&unrelated, "Root documentation.\n")?;
+        std::fs::write(&memory, "Memory fixture.\n")?;
+        ok(&["add", "."]);
+        commit("Local housekeeping");
+        std::fs::write(&normal, "Update guide.\n")?;
+        std::fs::write(&memory, "Updated memory fixture.\n")?;
+        ok(&["add", "."]);
+        commit("Coordinate the documentation update");
+        let scope = ProjectBoundary::new(&home);
+        let (subjects, files) = since(&team, 1, &scope);
+        assert_eq!(subjects, ["Updated 1 checkout source", "Add interface guide"]);
+        assert_eq!(files, ["guide.md"]);
+        std::fs::write(&normal, "A new guide revision.\n")?;
+        std::fs::write(&unrelated, "New root documentation.\n")?;
+        assert_eq!(allowed_diff_paths(&team, &scope), ["guide.md"]);
+        let diff = outbound_diff(&team, &scope);
+        assert!(diff.contains("A new guide revision") && !diff.contains("README.md"));
+        Ok(())
+    }
 
     #[test]
     fn checkout_context_respects_the_configured_source_tree() -> anyhow::Result<()> {
