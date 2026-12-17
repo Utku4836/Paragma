@@ -136,6 +136,7 @@ fn parse(text: &str) -> (std::collections::HashMap<String, String>, Vec<String>)
             Some((k, v)) if !k.trim().is_empty() => {
                 out.insert(format!("{section}.{}", k.trim()), v.trim().trim_matches('"').to_string());
             }
+            _ if section == "keys" => bad.push(format!("line {}: invalid key setting", i + 1)),
             _ => bad.push(format!("line {}: {}", i + 1, raw.trim())),
         }
     }
@@ -376,7 +377,7 @@ impl Settings {
         // its line says "saved" from now on (set_key writes it)
         for (name, _, var) in PROVIDERS {
             if let Some(k) = get(&format!("keys.{name}")).map(str::trim).filter(|k| !k.is_empty() && *k != SAVED) {
-                let _ = set_key(home, var, k);
+                let _ = update_key(home, var, k, true);
             }
         }
         s
@@ -448,9 +449,8 @@ impl Settings {
             t.push_str(&line(n, oo(!self.jobs_off.iter().any(|j| j == n)).into(), about));
         }
         t.push_str("\n[keys]\n");
-        t.push_str("# Paste the provider's key between the quotes and save: the next pg command\n");
-        t.push_str("# moves it to paragma.env (this computer only, never synced or shown) and\n");
-        t.push_str("# writes \"saved\" here. Only you write keys; agents never do.\n");
+        t.push_str("# Legacy key import is one-time. Add, replace, or remove a key in pg setup\n");
+        t.push_str("# or use pg setup --autonomy-key -. Keys stay on this computer.\n");
         for (name, _, var) in PROVIDERS {
             let v = if stored_key(home, var).is_some() { SAVED } else { "" };
             t.push_str(&format!("{name} = \"{v}\"\n"));
@@ -511,6 +511,7 @@ impl Settings {
             && self.act == current.act
             && self.ask == current.ask
             && self.layered == current.layered
+            && self.commits_file == current.commits_file
             && self.token_cap == current.token_cap
     }
 
@@ -548,46 +549,58 @@ pub fn key(home: &Home, var: &str) -> Option<String> {
 /// The key kept in this computer's paragma.env.
 fn stored_key(home: &Home, var: &str) -> Option<String> {
     let text = std::fs::read_to_string(key_file(home)).ok()?;
+    recorded_key(&text, var).filter(|v| !v.is_empty())
+}
+
+fn recorded_key(text: &str, var: &str) -> Option<String> {
     text.lines().find_map(|l| {
         let (n, v) = l.trim().split_once('=')?;
-        (n.trim() == var).then(|| v.trim().trim_matches('"').to_string()).filter(|v| !v.is_empty())
+        (n.trim() == var).then(|| v.trim().trim_matches('"').to_string())
     })
 }
 
 /// Keeps the key in this computer's `paragma.env` (replacing the one there).
 pub fn set_key(home: &Home, var: &str, value: &str) -> Result<()> {
+    update_key(home, var, value, false)
+}
+
+fn update_key(home: &Home, var: &str, value: &str, legacy_import: bool) -> Result<()> {
     anyhow::ensure!(!value.chars().any(char::is_control), "a key must be a single line");
+    let _lock = crate::project::files::WriteLock::take(&home.root.join(".provider-keys"))?;
     let path = key_file(home);
     let old = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),
     };
-    let mut lines: Vec<String> = old
-        .lines()
-        .filter(|l| l.trim().split_once('=').is_none_or(|(n, _)| n.trim() != var))
-        .map(str::to_string)
-        .collect();
-    if lines.is_empty() {
-        lines.push("# Keys of Paragma's autonomous mode on this computer: never synced, never shown.".into());
-    }
-    if !value.is_empty() {
+    let recorded = recorded_key(&old, var);
+    // An empty record is an explicit removal, not a missing value to
+    // fill from an earlier config copy. Only an explicit key operation
+    // may replace an existing record. Serialize migration with that operation.
+    if !legacy_import || recorded.is_none() {
+        let mut lines: Vec<String> = old
+            .lines()
+            .filter(|l| l.trim().split_once('=').is_none_or(|(n, _)| n.trim() != var))
+            .map(str::to_string)
+            .collect();
+        if lines.is_empty() {
+            lines.push("# Keys of Paragma's autonomous mode on this computer: never synced, never shown.".into());
+        }
         lines.push(format!("{var}={value}"));
+        crate::project::files::write_private_atomic(&path, format!("{}\n", lines.join("\n")).as_bytes())?;
     }
-    std::fs::create_dir_all(&home.root)?;
-    crate::project::files::write_atomic(&path, format!("{}\n", lines.join("\n")).as_bytes())?;
-    crate::project::env::private_file(&path);
     // config.toml's line for it: "saved", or empty once it is out; the key
     // itself is never written there
     if let Some((name, _, _)) = PROVIDERS.iter().find(|(_, _, v)| *v == var)
         && let Ok(text) = std::fs::read_to_string(file(home))
     {
         let mut section = String::new();
-        let shown = if value.is_empty() { "" } else { SAVED };
+        let present = if legacy_import { recorded.as_deref().unwrap_or(value) } else { value };
+        let shown = if present.is_empty() { "" } else { SAVED };
         let out: Vec<String> = text
             .lines()
             .map(|l| {
-                let t = l.trim();
+                let t = strip_comment(l).trim();
                 if t.starts_with('[') {
                     section = t.to_string();
                 }
@@ -595,7 +608,15 @@ pub fn set_key(home: &Home, var: &str, value: &str) -> Result<()> {
                 if is_it { format!("{name} = \"{shown}\"") } else { l.to_string() }
             })
             .collect();
-        crate::project::files::write_atomic(&file(home), format!("{}\n", out.join("\n")).as_bytes())?;
+        if legacy_import {
+            // Do not replace a newer control file with the contents of an
+            // older parse, or repeatedly rewrite a clean migration record.
+            if text.lines().zip(&out).any(|(before, after)| before != after) {
+                crate::project::files::write_private_atomic(&file(home), format!("{}\n", out.join("\n")).as_bytes())?;
+            }
+        } else {
+            crate::project::files::write_private_atomic(&file(home), format!("{}\n", out.join("\n")).as_bytes())?;
+        }
     }
     Ok(())
 }
@@ -655,6 +676,30 @@ mod active_decision_scope {
         let cosmetic = Settings { theme: "light".into(), ..permit.clone() };
         assert!(!permit.same_decision_policy(&revoked));
         assert!(permit.same_decision_policy(&cosmetic));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_key_removal_survives_a_legacy_settings_copy() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = Home { root: tmp.path().into() };
+        let legacy = "[autonomy]\nmode = \"off\"\n[keys] # legacy fixture\ngemini = \"fixture-first\"\n";
+        std::fs::write(file(&home), legacy)?;
+        Settings::load(&home);
+        assert!(stored_key(&home, "GEMINI_API_KEY").is_some());
+        set_key(&home, "OPENROUTER_API_KEY", "fixture-other")?;
+        set_key(&home, "GEMINI_API_KEY", "")?;
+        std::fs::write(file(&home), legacy)?;
+        for _ in 0..2 {
+            Settings::load(&home);
+            assert!(stored_key(&home, "GEMINI_API_KEY").is_none());
+        }
+        let local = std::fs::read_to_string(key_file(&home))?;
+        assert_eq!(recorded_key(&local, "GEMINI_API_KEY").as_deref(), Some(""));
+        assert!(stored_key(&home, "OPENROUTER_API_KEY").is_some());
+        assert!(!std::fs::read_to_string(file(&home))?.contains("fixture-first"));
+        set_key(&home, "GEMINI_API_KEY", "fixture-explicit")?;
+        assert!(stored_key(&home, "GEMINI_API_KEY").is_some());
         Ok(())
     }
 }

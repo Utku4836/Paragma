@@ -578,20 +578,21 @@ pub fn accuracy(state: &State, since: i64) -> Vec<(String, i64, i64, i64, i64, i
 
 /// The newest labels with what they were judged on (the weekly test):
 /// (question as sent, input, the answer pg acted on, whether it was right).
-/// Only labels with an unambiguous currently allowed source are reused.
-pub fn recent_labels(state: &State, n: usize, code: bool) -> Vec<(serde_json::Value, String, String, bool)> {
+/// Reuse only write-origin labels: old mixed checkouts carry no durable
+/// proof that their Git and memory inputs met the current source boundary.
+pub fn recent_labels(state: &State, n: usize) -> Vec<(serde_json::Value, String, String, bool)> {
     if ensure(state).is_err() {
         return Vec::new();
     }
     let Ok(mut st) = state.conn().prepare(
         "SELECT instructions, input, action, status FROM decide_ledger
          WHERE input != '' AND instructions != '' AND by IN ('model', 'answer') AND status IN ('applied', 'undone', 'refused')
-         AND (job IN ('sort', 'scan') OR (?2 AND job = 'code'))
+         AND job IN ('sort', 'scan')
          ORDER BY at DESC LIMIT ?1",
     ) else {
         return Vec::new();
     };
-    st.query_map(params![n as i64, code], |r| {
+    st.query_map([n as i64], |r| {
         let q: String = r.get(0)?;
         let action: String = r.get(2)?;
         let status: String = r.get(3)?;
@@ -696,6 +697,11 @@ pub fn cache(state: &State, key: &str, answers: &str) -> Result<()> {
 }
 
 /// A commit of the linked code, seen once.
+pub fn commit_seen(state: &State, hash: &str) -> Result<bool> {
+    ensure(state)?;
+    Ok(state.conn().query_row("SELECT EXISTS(SELECT 1 FROM decide_commits WHERE hash = ?1)", [hash], |r| r.get(0))?)
+}
+
 pub fn add_commit(state: &State, hash: &str, at: i64, subject: &str, folder: &str) -> Result<bool> {
     ensure(state)?;
     let n = state.conn().execute(
@@ -756,14 +762,9 @@ mod review_samples {
                 },
             )?;
         }
-        let inputs = |code| {
-            recent_labels(&state, 12, code)
-                .into_iter()
-                .map(|(_, input, _, _)| input)
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        assert_eq!(inputs(false), ["Explicit note sorting fixture".into()].into());
-        assert_eq!(inputs(true), ["Explicit note sorting fixture".into(), "Scoped source fixture".into()].into());
+        let inputs: std::collections::BTreeSet<_> =
+            recent_labels(&state, 12).into_iter().map(|(_, input, _, _)| input).collect();
+        assert_eq!(inputs, ["Explicit note sorting fixture".into()].into());
         Ok(())
     }
 }

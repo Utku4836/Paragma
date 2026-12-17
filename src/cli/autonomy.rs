@@ -59,7 +59,7 @@ pub fn run(cx: &Context, c: Change) -> Result<()> {
             let mut v = String::new();
             std::io::stdin().read_to_string(&mut v)?;
             if v.trim().is_empty() {
-                return Err(fail(USAGE, "no key on stdin. Enter the key locally in config.toml under [keys]."));
+                return Err(fail(USAGE, "no key on stdin; use the local key control in pg setup"));
             }
             v.trim().to_string()
         } else {
@@ -67,7 +67,10 @@ pub fn run(cx: &Context, c: Change) -> Result<()> {
         };
         settings::set_key(&cx.home, s.key_var(), &value)?;
         if value.is_empty() {
-            println!("ok the key of {} is out", s.provider);
+            println!("ok the locally saved key of {} is removed", s.provider);
+            if settings::key(&cx.home, s.key_var()).is_some() {
+                println!("{} in the environment is still active; remove it from the shell to turn it off", s.key_var());
+            }
         } else {
             println!("ok the key of {} is kept on this computer only (never synced, never shown)", s.provider);
             println!("{}", discovery::test_key(&cx.home, &s, &value).1);

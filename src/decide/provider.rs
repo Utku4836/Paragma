@@ -79,6 +79,8 @@ pub fn answers_json(answers: &std::collections::HashMap<String, Answer>) -> Valu
 pub enum Trouble {
     /// Local permission or routing changed; a fresh run must reconsider it.
     PolicyChanged,
+    /// The project's current token budget is exhausted.
+    Budget,
     /// No key, or the key was refused: nothing to do until the user acts.
     Key(String),
     /// Busy (429), down (5xx), no network: try again later.

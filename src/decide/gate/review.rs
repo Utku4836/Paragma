@@ -30,7 +30,7 @@ fn policy(s: &Settings, key: &str, worker: &str, reviewer: &Settings) -> String 
     hash(&format!(
         "{:?}",
         (
-            "review-v5",
+            "review-v6",
             (discovery::scope(&s.provider, key), &s.model, worker),
             (&reviewer.provider, &reviewer.model),
             &s.allowed,
@@ -146,6 +146,7 @@ impl Tend<'_> {
     fn eligible(&self, s: &Staged, policy: Option<&Policy>, bound: bool) -> bool {
         let a = &s.action;
         policy.is_some_and(|current| matches_policy(&s.review, current, bound))
+            && (s.verdict.job != "code" || (self.may("code", "code") && self.may("code", "writes")))
             && s.review
                 .get("subject")
                 .is_some_and(|subject| act::review_subject(self.project, a).as_ref() == Some(subject))

@@ -123,7 +123,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 /// Replaces a private text file without first creating a world-readable copy.
-pub(super) fn write_private_atomic(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_private_atomic(path: &Path, data: &[u8]) -> Result<()> {
     write_atomic_with_access(path, data, true)
 }
 

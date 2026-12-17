@@ -323,17 +323,11 @@ fn link_plan(t: &Tend, id: &str, text: &str, done_too: bool) -> Result<bool> {
 /// A failing run's error line. Payload: `{"line", "conversation"}`.
 /// `first`: its first try (the count of the error goes up once).
 fn error(t: &Tend, p: &Value, first: bool) -> Result<bool> {
-    if !t.may("code", "writes") {
+    if !t.may("code", "writes") && !t.may("code", "code") {
         return Ok(true);
     }
     let line = p["line"].as_str().unwrap_or("");
     let conv = p["conversation"].as_str().unwrap_or("");
-    let index = Index::open(t.project)?;
-    let skills: Vec<crate::search::Hit> = crate::search::find(&index, line)?
-        .into_iter()
-        .filter(|h| crate::project::skills::is_skill(t.project, &h.path))
-        .take(5)
-        .collect();
     let key = format!("decide:errors:{}", crate::record::signature::normalize(line));
     let mut seen = t.state.get(&key).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
     if first {
@@ -341,6 +335,17 @@ fn error(t: &Tend, p: &Value, first: bool) -> Result<bool> {
         t.state.set(&key, &seen.to_string())?;
     }
     let mut found = None;
+    // A diagnostic is code context; a skill is project memory. The
+    // existing local hint stays available without external permission.
+    let skills: Vec<_> = if code_and_notes(t) {
+        crate::search::find(&Index::open(t.project)?, line)?
+            .into_iter()
+            .filter(|h| crate::project::skills::is_skill(t.project, &h.path))
+            .take(5)
+            .collect()
+    } else {
+        Vec::new()
+    };
     if !skills.is_empty() {
         let input = format!(
             "Error:\n{line}\n\n{}",
@@ -384,6 +389,10 @@ fn error(t: &Tend, p: &Value, first: bool) -> Result<bool> {
     Ok(true)
 }
 
+fn code_and_notes(t: &Tend) -> bool {
+    t.may("code", "code") && t.may("code", "writes") && t.current_decision_policy()
+}
+
 /// The files a diff changes, by name (`+++ b/src/cart.rs`: `cart`).
 fn changed_names(diff: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -402,7 +411,7 @@ fn changed_names(diff: &str) -> Vec<String> {
 /// a decision are said; notes
 /// the change made wrong are marked (when they name a changed file).
 fn change(t: &Tend, p: &Value) -> Result<bool> {
-    if !t.may("code", "code") {
+    if !code_and_notes(t) {
         return Ok(true);
     }
     // An old advisory job could have been captured before the checkout
@@ -541,7 +550,7 @@ pub fn agents_handoffs(note: &Note, n: usize) -> Vec<String> {
 
 /// The subjects of the linked code's commits since a time, newest first.
 fn commit_subjects(t: &Tend, since: i64) -> Vec<String> {
-    if !t.may("code", "code") {
+    if !t.may("code", "code") || !t.current_decision_policy() {
         return Vec::new();
     }
     let mut commits: Vec<String> = Vec::new();
@@ -1039,7 +1048,7 @@ fn self_test(t: &Tend) -> Result<bool> {
     if now - last < 7 * 86_400 && std::env::var_os("PARAGMA_TEST_NOW").is_none() {
         return Ok(true);
     }
-    let labels = store::recent_labels(&t.state, 20, t.may("code", "code"));
+    let labels = store::recent_labels(&t.state, 20);
     if labels.len() < 10 {
         t.state.set("decide:tested", &now.to_string())?;
         return Ok(true);
@@ -1087,112 +1096,139 @@ fn self_test(t: &Tend) -> Result<bool> {
 /// for the subject and the files), the model says which the commit is
 /// about. Optionally a line each in the project's changes.log.
 pub fn commits(t: &Tend) -> Result<bool> {
+    if !t.may("code", "code") || !t.current_decision_policy() {
+        return Ok(true);
+    }
     let now = now();
     let since = t.state.get("decide:commits").and_then(|v| v.parse::<i64>().ok()).unwrap_or(now - 7 * 86_400);
-    let mut found: Vec<(String, i64, String, Vec<String>, String)> = Vec::new();
+    let scope = crate::project::personal::ProjectBoundary::new(&t.home.root);
+    let mut found = Vec::new();
     for dir in crate::state::links::Links::load(t.home).folders_of(&t.project.name) {
-        let out = std::process::Command::new("git")
-            .args([
-                "-C",
-                &dir,
-                "log",
-                &format!("--since=@{since}"),
-                "--format=%x00%H%x1f%ct%x1f%s",
-                "--name-only",
-                "-n",
-                "40",
-            ])
-            .output();
-        let Ok(o) = out else { continue };
-        for c in String::from_utf8_lossy(&o.stdout).split('\0').filter(|c| !c.trim().is_empty()) {
-            let mut lines = c.lines();
-            let head = lines.next().unwrap_or("");
-            let parts: Vec<&str> = head.split('\u{1f}').collect();
-            if parts.len() < 3 {
-                continue;
-            }
-            let files: Vec<String> = lines.map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
-            found.push((
-                parts[0].to_string(),
-                parts[1].parse().unwrap_or(now),
-                parts[2].to_string(),
-                files,
-                dir.clone(),
-            ));
+        if !t.current_decision_policy() {
+            return Ok(false);
         }
+        let history = crate::code::git::scoped_history(std::path::Path::new(&dir), since, &scope, Some(40));
+        found.extend(history.into_iter().map(|commit| (commit, dir.clone())));
     }
-    let index = Index::open(t.project)?;
-    let note = Note::parse(&crate::project::files::read_text(&t.project.note_file(plan::FILE)).unwrap_or_default());
-    let steps = plan::steps(&note);
+    // Code-only permission allows a local history. Reading project
+    // steps/notes and combining them with checkout metadata is separate.
+    let links = if !found.is_empty() && code_and_notes(t) {
+        let index = Index::open(t.project)?;
+        let note = Note::parse(&crate::project::files::read_text(&t.project.note_file(plan::FILE)).unwrap_or_default());
+        Some((index, plan::steps(&note)))
+    } else {
+        None
+    };
     let mut asked = 0;
-    for (hash, at, subject, files, dir) in found.iter().rev() {
-        if !store::add_commit(&t.state, hash, *at, subject, dir)? {
+    for (commit, dir) in found.iter().rev() {
+        if !t.current_decision_policy() {
+            return Ok(false);
+        }
+        let crate::code::git::ScopedCommit { hash, at, subject, files } = commit;
+        if store::commit_seen(&t.state, hash)? {
             continue; // seen before
         }
-        // the candidates: (reference, what it says)
-        let mut items: Vec<(String, String)> = steps
-            .iter()
-            .filter(|s| !s.dropped && names(&s.text, subject))
-            .take(3)
-            .map(|s| (format!("step:{}", s.text), s.text.clone()))
-            .collect();
-        let stems: Vec<String> = files
-            .iter()
-            .filter_map(|f| f.rsplit('/').next().and_then(|n| n.split('.').next()).map(str::to_string))
-            .filter(|s| s.chars().count() >= 3)
-            .take(6)
-            .collect();
-        for query in [subject.clone(), stems.join(" ")] {
-            if query.trim().is_empty() {
-                continue;
+        let mut references = Vec::new();
+        if let Some((index, steps)) = &links
+            && asked < 20
+        {
+            if !code_and_notes(t) {
+                return Ok(false);
             }
-            for h in crate::search::find(&index, &query)?.into_iter().take(4) {
-                if matches!(h.kind, Kind::Note | Kind::Decision | Kind::Rule | Kind::Error)
-                    && !crate::project::skills::is_skill(t.project, &h.path)
-                    && !items.iter().any(|(r, _)| *r == h.id)
-                    && items.len() < 6
-                {
-                    items.push((h.id.clone(), clip(&h.text, 600)));
+            // the candidates: (reference, what it says)
+            let mut items: Vec<(String, String)> = steps
+                .iter()
+                .filter(|s| !s.dropped && names(&s.text, subject))
+                .take(3)
+                .map(|s| (format!("step:{}", s.text), s.text.clone()))
+                .collect();
+            let stems: Vec<String> = files
+                .iter()
+                .filter_map(|f| f.rsplit('/').next().and_then(|n| n.split('.').next()).map(str::to_string))
+                .filter(|s| s.chars().count() >= 3)
+                .take(6)
+                .collect();
+            for query in [subject.clone(), stems.join(" ")] {
+                if query.trim().is_empty() {
+                    continue;
+                }
+                for h in crate::search::find(index, &query)?.into_iter().take(4) {
+                    if matches!(h.kind, Kind::Note | Kind::Decision | Kind::Rule | Kind::Error)
+                        && !crate::project::skills::is_skill(t.project, &h.path)
+                        && !items.iter().any(|(r, _)| *r == h.id)
+                        && items.len() < 6
+                    {
+                        items.push((h.id.clone(), clip(&h.text, 600)));
+                    }
                 }
             }
-        }
-        let mut linked: Vec<String> = Vec::new();
-        if !items.is_empty() && asked < 20 {
-            let input = format!(
-                "Commit {}: {subject}\nFiles: {}\n\n{}",
-                &hash[..hash.len().min(8)],
-                files.iter().take(20).cloned().collect::<Vec<_>>().join(", "),
-                items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (_, x))| format!("Item {}: {x}", i + 1))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
-            let qs: Vec<_> = (1..=items.len()).map(|i| q::commit_about(&format!("c{i}"), i)).collect();
-            let Ok(a) = t.ask(&input, &qs) else { return Ok(false) };
-            asked += 1;
-            for (i, (reference, _)) in items.iter().enumerate() {
-                if a.get(&format!("c{}", i + 1)).is_some_and(|x| x.yes() >= t.settings.act) {
-                    store::link(&t.state, hash, reference)?;
-                    linked.push(reference.strip_prefix("step:").map_or(reference.clone(), |s| one_line(s, 40)));
-                    // an error record a commit is about: where it was fixed, copied
-                    if reference.starts_with('e')
-                        && let Some(row) = index.note_by_ref(reference)?
-                        && row.kind == Kind::Error
-                    {
-                        let value = format!("{} {}", &hash[..hash.len().min(8)], one_line(subject, 80));
-                        let action = json!({"op": "mark", "rel": row.path, "key": "fixed_in", "value": value});
-                        let p = Proposal::new("code", "fixed_in", 1.0, "yes", action)
-                            .evidence(true)
-                            .because("the model tied the commit to this error")
-                            .quiet();
-                        t.propose(p);
+            if !items.is_empty() {
+                let input = format!(
+                    "Commit {}: {subject}\nFiles: {}\n\n{}",
+                    &hash[..hash.len().min(8)],
+                    files.iter().take(20).cloned().collect::<Vec<_>>().join(", "),
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (_, x))| format!("Item {}: {x}", i + 1))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+                let qs: Vec<_> = (1..=items.len()).map(|i| q::commit_about(&format!("c{i}"), i)).collect();
+                let Ok(a) = t.ask(&input, &qs) else { return Ok(false) };
+                if !code_and_notes(t) {
+                    return Ok(false);
+                }
+                asked += 1;
+                for (i, (reference, _)) in items.iter().enumerate() {
+                    if a.get(&format!("c{}", i + 1)).is_some_and(|x| x.yes() >= t.settings.act) {
+                        references.push(reference.clone());
                     }
                 }
             }
         }
+        if !t.current_decision_policy() {
+            return Ok(false);
+        }
+        if !store::add_commit(&t.state, hash, *at, subject, dir)? {
+            continue;
+        }
+        let mut linked = Vec::new();
+        if let Some((index, _)) = &links {
+            for reference in &references {
+                if !code_and_notes(t) {
+                    return Ok(false);
+                }
+                store::link(&t.state, hash, reference)?;
+                linked.push(reference.strip_prefix("step:").map_or_else(|| reference.clone(), |s| one_line(s, 40)));
+                if reference.starts_with('e')
+                    && let Some(row) = index.note_by_ref(reference)?
+                    && row.kind == Kind::Error
+                {
+                    let value = format!("{} {}", &hash[..hash.len().min(8)], one_line(subject, 80));
+                    let action = json!({"op": "mark", "rel": row.path, "key": "fixed_in", "value": value});
+                    let p = Proposal::new("code", "fixed_in", 1.0, "yes", action)
+                        .evidence(true)
+                        .because("the model tied the commit to this error")
+                        .quiet();
+                    t.propose(p);
+                }
+            }
+        }
         if t.settings.commits_file {
+            if !t.current_decision_policy() {
+                return Ok(false);
+            }
+            let file = t.project.dir.join("changes.log");
+            // A history writer must never follow a redirected project log.
+            let _lock = crate::project::files::WriteLock::take(&t.project.meta_dir())?;
+            let safe = match std::fs::symlink_metadata(&file) {
+                Ok(m) => m.is_file(),
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
+            if !safe || !t.current_decision_policy() {
+                continue;
+            }
             let line = format!(
                 "{} {} {}{}\n",
                 crate::output::date(*at),
@@ -1201,8 +1237,21 @@ pub fn commits(t: &Tend) -> Result<bool> {
                 if linked.is_empty() { String::new() } else { format!(" -> {}", linked.join(", ")) }
             );
             use std::io::Write;
-            if let Ok(mut f) =
-                std::fs::OpenOptions::new().create(true).append(true).open(t.project.dir.join("changes.log"))
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+                opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            if let Ok(mut f) = opts.open(&file)
+                && f.metadata().is_ok_and(|m| m.is_file())
             {
                 let _ = f.write_all(line.as_bytes());
             }

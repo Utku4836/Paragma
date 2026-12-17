@@ -413,25 +413,143 @@ fn changed_permissions_during_local_catalogue_do_not_send_a_work_request() {
 }
 
 #[test]
-fn changed_permissions_while_a_review_runs_do_not_apply_its_reply() {
+fn changed_permissions_or_account_while_a_review_runs_do_not_apply_its_reply() {
+    for switch_account in [false, true] {
+        let (finish, done) = mpsc::channel();
+        let (cli, server) = serve_observed(
+            vec![
+                ("POST /decisions", 200, probe()),
+                ("POST /decisions", 200, work()),
+                ("POST /decisions", 200, approved()),
+            ],
+            move |i, root| {
+                if i == 2 {
+                    if switch_account {
+                        std::fs::write(root.join("paragma.env"), "GEMINI_API_KEY=fixture-other-account\n").unwrap();
+                    } else {
+                        revoke_writes(root);
+                    }
+                }
+            },
+            Some(done),
+        );
+        cli.layered();
+        cli.pg(WRITE);
+        assert_eq!(cli.stage(), "staged");
+        cli.pg(TEND);
+        assert_eq!(cli.stage(), "moot");
+        finish.send(()).unwrap();
+        assert_eq!(server.join().unwrap().len(), 3);
+        assert!(!cli.project().join("project.md").exists());
+        let n: i64 =
+            cli.state().query_row("SELECT COUNT(*) FROM events WHERE action='auto'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+    }
+}
+
+#[test]
+fn refreshed_models_receive_neutral_verification_before_project_input() {
+    for cap in [false, true] {
+        let first = json!({"models":[{"name":"models/gemini-decision-1"}]});
+        let refreshed = json!({"models":[{"name":"models/gemini-decision-2"},{"name":"models/gemini-decision-3"}]});
+        let neutral = json!({"answers":{"t":{"noul":0.99}},"usage":{"input_tokens":3}});
+        let mut steps = vec![
+            ("GET /models", 200, first),
+            ("POST /decisions", 200, probe()),
+            ("GET /models", 200, refreshed),
+            ("POST /decisions", 403, json!({})),
+            ("POST /decisions", 200, neutral),
+        ];
+        if !cap {
+            steps.push(("POST /decisions", 200, work()));
+        }
+        let (finish, done) = mpsc::channel();
+        let (cli, server) = serve_observed(steps, |_, _| {}, Some(done));
+        std::fs::create_dir_all(cli.project().join(".pg")).unwrap();
+        cli.pg(&["setup", "--autonomy-key", "-", "--autonomy", "dry", "--allow", "writes", "--job-off", "tidy,scan"]);
+        std::fs::remove_file(cli.tmp.path().join(".decision-gemini.json")).unwrap();
+        if cap {
+            cli.pg(&["setup", "--token-cap", "3"]);
+        }
+        cli.pg(WRITE);
+        finish.send(()).unwrap();
+        let calls = server.join().unwrap();
+        assert_eq!(calls[1]["model"], "gemini-decision-3");
+        assert_eq!(calls[2]["model"], "gemini-decision-2");
+        assert!(calls[..3].iter().all(|body| body["input"] == "ok"));
+        if cap {
+            assert_eq!(calls.len(), 3);
+        } else {
+            assert_eq!(calls[3]["model"], "gemini-decision-2");
+            assert!(calls[3]["input"].as_str().unwrap().contains(NOTE));
+            assert_eq!(cli.stage(), "dry");
+        }
+        let status = cli.pg(&["-p", "demo", "setup", "--autonomy", "status"]);
+        assert!(status.contains("verification gemini-decision-2: 1 reply, 3 reported input tokens"), "{status}");
+        assert!(!cli.project().join("project.md").exists());
+    }
+}
+
+#[test]
+fn code_only_commit_history_is_local_without_combining_project_notes() {
     let (finish, done) = mpsc::channel();
-    let (cli, server) = serve_observed(
-        vec![("POST /decisions", 200, probe()), ("POST /decisions", 200, work()), ("POST /decisions", 200, approved())],
-        |i, root| {
-            if i == 2 {
-                revoke_writes(root);
+    let (cli, server) = serve_observed(vec![("POST /decisions", 200, probe())], |_, _| {}, Some(done));
+    let work = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let mut git = Command::new("git");
+        git.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR", "PATHEXT", "COMSPEC"] {
+            if let Some(value) = std::env::var_os(key) {
+                git.env(key, value);
             }
-        },
-        Some(done),
-    );
-    cli.layered();
-    cli.pg(WRITE);
-    assert_eq!(cli.stage(), "staged");
+        }
+        let out = git
+            .env("HOME", cli.tmp.path())
+            .env("GIT_CONFIG_GLOBAL", cli.tmp.path().join("fixture-git-config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(work.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    std::fs::write(work.path().join("harbor-guide.txt"), "Ordinary sample documentation.\n").unwrap();
+    git(&["add", "harbor-guide.txt"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.org",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "Update harbor guide",
+    ]);
+    cli.pg(&["open", "demo", "--step", "Update harbor guide"]);
+    cli.pg(&["-p", "demo", "link", work.path().to_str().unwrap()]);
+    let plan = cli.project().join("project.md");
+    let previous = std::fs::read(&plan).unwrap();
+    cli.pg(&[
+        "setup",
+        "--autonomy-key",
+        "-",
+        "--model",
+        "fixture-decision",
+        "--autonomy",
+        "on",
+        "--allow",
+        "code",
+        "--commits-file",
+        "on",
+        "--job-off",
+        "tidy,scan",
+    ]);
     cli.pg(TEND);
-    assert_eq!(cli.stage(), "moot");
     finish.send(()).unwrap();
-    assert_eq!(server.join().unwrap().len(), 3);
-    assert!(!cli.project().join("project.md").exists());
-    let n: i64 = cli.state().query_row("SELECT COUNT(*) FROM events WHERE action='auto'", [], |r| r.get(0)).unwrap();
-    assert_eq!(n, 0);
+    assert_eq!(server.join().unwrap().len(), 1);
+    assert_eq!(std::fs::read(&plan).unwrap(), previous);
+    let log = std::fs::read_to_string(cli.project().join("changes.log")).unwrap();
+    assert!(log.contains("Update harbor guide") && !log.contains(" -> "), "{log}");
 }

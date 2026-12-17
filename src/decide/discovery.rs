@@ -149,14 +149,20 @@ pub fn known(home: &Home, s: &Settings, key: &str) -> Option<String> {
 #[derive(Clone, Copy)]
 pub enum Use<'a> {
     Setup,
-    Work(&'a dyn Fn() -> bool),
+    Work(WorkUse<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub struct WorkUse<'a> {
+    pub before_request: &'a dyn Fn() -> Result<(), Trouble>,
+    pub verified: &'a dyn Fn(&str, &Reply) -> Result<(), Trouble>,
 }
 
 impl Use<'_> {
     fn allow_request(self) -> Result<(), Trouble> {
         match self {
-            Self::Work(allowed) if !allowed() => Err(Trouble::PolicyChanged),
-            _ => Ok(()),
+            Self::Work(work) => (work.before_request)(),
+            Self::Setup => Ok(()),
         }
     }
 }
@@ -217,6 +223,24 @@ pub fn ask(
         .take(MAX_TRIES - usize::from(failed.is_some()))
         .enumerate()
     {
+        // The provider's list alone grants neither access nor confidence
+        // in a compatible response. Verify a new identity with no project
+        // payload, under the same account and request limits.
+        if let Use::Work(work) = kind
+            && old.as_ref().is_none_or(|cached| cached.id != id)
+        {
+            kind.allow_request()?;
+            let probe_settings = Settings { model: id.clone(), ..s.clone() };
+            let neutral = super::questions::only_ack("t");
+            match provider::ask_within(&probe_settings, key, "ok", &[neutral], left()?) {
+                Ok(reply) => {
+                    (work.verified)(&id, &reply)?;
+                    remember(home, &s.provider, key, &id, stale || failed.is_some() || rank > 0);
+                }
+                Err(Trouble::Model(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
         match send(&id) {
             Ok(r) => {
                 remember(home, &s.provider, key, &id, stale || failed.is_some() || rank > 0);
@@ -243,6 +267,7 @@ pub fn test_key(home: &crate::project::Home, s: &Settings, key: &str) -> (bool, 
     let message = match reply {
         Ok((model, _)) => format!("the key works ({model} answered)"),
         Err(Trouble::PolicyChanged) => "the Decision settings changed; run setup again".into(),
+        Err(Trouble::Budget) => "the project's Decision budget is exhausted".into(),
         Err(crate::decide::provider::Trouble::Model(e)) => format!("model not verified: {e}"),
         Err(crate::decide::provider::Trouble::Key(e)) => format!("the key does not work{dash}: {e}"),
         Err(crate::decide::provider::Trouble::Later(e)) => format!("could not test the key now: {e}"),
