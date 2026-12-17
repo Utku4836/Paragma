@@ -326,32 +326,34 @@ pub struct Connections {
 }
 
 impl Catalog {
-    /// Compare decision dates rather than timestamps from editing or sync.
-    /// The activity snapshot breaks same-day ties and dates legacy records
-    /// that otherwise lack a date. A later edit cannot move a dated decision
-    /// to a different day.
+    /// Compare recorded dates and known creation order. A write that
+    /// updates an existing decision cannot supply its date or make it new.
     fn choose_latest_decision(&mut self, journal: &[Entry]) {
-        let day = |at: i64| at.div_euclid(86_400) * 86_400;
-        let mut writes = HashMap::new();
-        let mut sequences = HashMap::new();
+        let mut created = HashMap::new();
         for event in journal {
-            if let Did::Write { kind, id, .. } = &event.did
+            if let Did::Write { kind, id, what } = &event.did
                 && kind == "decision"
+                && what == "created"
             {
-                let on = day(event.at);
-                writes.insert(id.as_str(), on);
-                sequences.insert((id.as_str(), on), event.seq);
+                let on = event.at.div_euclid(86_400) * 86_400;
+                created.entry(id.as_str()).or_insert((on, event.seq));
             }
         }
+        // For equally dated imports without journal evidence, the stable
+        // record ID breaks ties: editing or renaming the file is irrelevant.
+        let number = |item: &DecisionCard| item.id.strip_prefix('d').and_then(|id| id.parse::<u64>().ok());
         self.latest_decision = self
             .decisions
             .iter()
             .filter_map(|record| {
-                let on = record.date.or_else(|| writes.get(record.id.as_str()).copied())?;
-                let order = sequences.get(&(record.id.as_str(), on)).copied();
+                let creation = created.get(record.id.as_str()).copied();
+                let on = record.date.or_else(|| creation.map(|(on, _)| on))?;
+                let order = creation.filter(|(day, _)| *day == on).map(|(_, seq)| seq);
                 Some(((on, order), record))
             })
-            .max_by(|(a, left), (b, right)| a.cmp(b).then_with(|| left.path.cmp(&right.path)))
+            .max_by(|(a, left), (b, right)| {
+                a.cmp(b).then_with(|| number(left).cmp(&number(right))).then_with(|| left.id.cmp(&right.id))
+            })
             .map(|(_, record)| (record.path.clone(), record.title.clone(), record.id.clone()));
     }
 

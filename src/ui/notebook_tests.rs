@@ -686,16 +686,45 @@ fn home_latest_decision_uses_current_records_and_recorded_order() {
             .unwrap();
         db.execute("UPDATE events SET at=?1 WHERE rowid=?2", (day + i as i64, seq)).unwrap();
     }
-    // Editing a dated decision the next day must not erase its original
-    // journal ordering among decisions from the same recorded day.
-    journal.record(Did::Write { kind: "decision".into(), id: "d3".into(), what: "updated".into() }).unwrap();
+    // A same-day edit of an older decision is not a new decision.
+    let edit = journal
+        .record_numbered(Did::Write {
+            kind: "decision".into(),
+            id: "d2".into(),
+            what: "updated: the same decision as before".into(),
+        })
+        .unwrap();
+    db.execute("UPDATE events SET at=?1 WHERE rowid=?2", (day + 100, edit)).unwrap();
     app.reload();
     app.go(Section::Home);
     assert_eq!(app.catalog.latest_decision.as_ref().unwrap().2, "d3");
     assert!(screen(&mut app, 76, 23).contains("Use documented tide times"));
 
-    write("a-current.md", "d3", "Use documented tide times", &format!("date: {recorded_day}\n"), "status: stale\n");
+    // An edit on a later day cannot date an undated decision; its actual
+    // creation event remains the fallback. An edit-only record is undated.
     write("z-prior.md", "d2", "Keep the schedule local", "", "status: active\n");
+    for id in ["d2", "d6"] {
+        journal
+            .record(Did::Write {
+                kind: "decision".into(),
+                id: id.into(),
+                what: "updated: the same decision as before".into(),
+            })
+            .unwrap();
+    }
+    app.reload();
+    assert_eq!(app.catalog.latest_decision.as_ref().unwrap().2, "d3");
+
+    write("a-current.md", "d3", "Use documented tide times", &format!("date: {recorded_day}\n"), "status: stale\n");
     app.reload();
     assert_eq!(app.catalog.latest_decision.as_ref().unwrap().2, "d2");
+
+    let imported = format!("date: {}\n", crate::output::date(day + 86_400));
+    write("import-a.md", "d12", "Use printed calendars", &imported, "status: active\n");
+    write("import-z.md", "d11", "Use a listed time", &imported, "status: active\n");
+    app.reload();
+    assert_eq!(app.catalog.latest_decision.as_ref().unwrap().2, "d12");
+    std::fs::rename(project.dir.join("import-a.md"), project.dir.join("relabelled.md")).unwrap();
+    app.reload();
+    assert_eq!(app.catalog.latest_decision.as_ref().unwrap().2, "d12");
 }
