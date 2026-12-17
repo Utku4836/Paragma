@@ -1,6 +1,6 @@
 Paragma keeps this project's decisions, rules, open work, known fixes, skills and notes. Keep project work in the linked project; do not assume notes from another project apply.
 
-- Start or return with `pg open` in the working directory. Read the brief. Use `pg steps` to check the next open step.
+- Start a new project in its working directory with `pg open <name> --goal "..."` (add `--step` and `--decision` as needed). In an already linked project, resume with `pg open`. Read the brief and check the next open step.
 - On an error, open a matching project skill before retrying. Read its trigger and checks, apply only the relevant approved steps, then rerun the original check. If no skill matches, use `pg find "<error or symbol>"` for known fixes and verify your own diagnosis. `pg skill repair` shows the workflow.
 - Use `pg run -- <command>` for trusted builds and tests. `pg read <symbol>` shows callers and relevant tests before code changes. Parallelize independent lookups; preserve dependencies with `pg batch` and `--order`.
 - Save useful decisions, rules and verified fixes with `pg write`. Link the reason or evidence. For a recurring task or failure, update the matching project skill rather than making a copy. Project skills live in `<project>-skills/`.

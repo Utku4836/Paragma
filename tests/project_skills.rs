@@ -17,11 +17,16 @@ const NEED: &str = "no matching project skill for this error";
 struct Fixture(TempDir);
 
 impl Fixture {
-    fn new() -> Self {
+    fn unlinked() -> Self {
         let me = Self(tempfile::tempdir().unwrap());
         for dir in ["invoice", "other", "profile", "tmp"] {
             fs::create_dir(me.0.path().join(dir)).unwrap();
         }
+        me
+    }
+
+    fn new() -> Self {
+        let me = Self::unlinked();
         for project in ["invoice", "other"] {
             me.pg(project, "setup", &["open", project], true);
             fs::write(me.0.path().join(project).join("window.txt"), "outdated\n").unwrap();
@@ -216,4 +221,32 @@ fn retired_skills_are_not_recommended_as_current() {
     fs::write(path, format!("---\nstatus: superseded\n---\n{REPAIR}")).unwrap();
     let text = f.hook("invoice", "claude", "old", ERROR);
     assert!(text.contains(NEED) && !text.contains(SKILL), "{text}");
+}
+
+#[test]
+fn new_and_linked_project_instructions_match_the_real_open_paths() {
+    let f = Fixture::unlinked();
+    let guide = f.pg("invoice", "guide", &["skill"], true);
+    assert!(guide.contains("pg open <name> --goal") && guide.contains("already linked"), "{guide}");
+    f.pg("invoice", "first", &["open"], false);
+    let start = f.pg(
+        "invoice",
+        "first",
+        &[
+            "open",
+            "invoice",
+            "--goal",
+            "Review billing",
+            "--step",
+            "Verify the checks",
+            "--decision",
+            "Keep approval manual",
+        ],
+        true,
+    );
+    assert!(start.contains("Review billing") && start.contains("Verify the checks"), "{start}");
+    let next = f.pg("invoice", "second", &["open"], true);
+    assert!(next.contains("Review billing") && next.contains("Verify the checks"), "{next}");
+    let decision = f.pg("invoice", "second", &["find", "Keep approval manual"], true);
+    assert!(decision.contains("Keep approval manual"), "{decision}");
 }
