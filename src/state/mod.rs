@@ -16,6 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 pub struct State {
     db: Connection,
+    pub(crate) decision_tables_ready: std::cell::Cell<bool>,
 }
 
 /// Something a conversation did.
@@ -32,7 +33,7 @@ impl State {
         // set aside and a new one started
         crate::db::open_or_renew(&path, |mut db| {
             migrate::run(&mut db, &path)?;
-            Ok(State { db })
+            Ok(State { db, decision_tables_ready: Default::default() })
         })
     }
 
@@ -256,12 +257,17 @@ impl State {
 
     /// Earlier runs, newest first: of one command, or of any.
     pub fn runs(&self, command: Option<&str>, limit: usize) -> Result<Vec<Run>> {
+        self.read_runs(command, None, 0, limit)
+    }
+
+    fn read_runs(&self, command: Option<&str>, owner: Option<&str>, since: i64, limit: usize) -> Result<Vec<Run>> {
         let sql = "SELECT at, command, exit, seconds, failing, passed, errors, changed, symbols, code FROM runs
-                   WHERE ?1 IS NULL OR command = ?1 ORDER BY rowid DESC LIMIT ?2";
+                   WHERE (?1 IS NULL OR command = ?1) AND (?2 IS NULL OR conversation = ?2)
+                   AND at >= ?3 ORDER BY rowid DESC LIMIT ?4";
         let mut st = self.db.prepare_cached(sql)?;
         let lines = |s: String| -> Vec<String> { s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect() };
         let rows = st
-            .query_map(params![command, limit as i64], |r| {
+            .query_map(params![command, owner, since, limit as i64], |r| {
                 Ok(Run {
                     at: r.get(0)?,
                     command: r.get(1)?,
@@ -275,33 +281,30 @@ impl State {
                     code: r.get(9)?,
                 })
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
-    /// This conversation's last run since its last `pg finish`.
+    /// Look up the actual row. Another agent may have run the very same
+    /// command later, including within the same second.
     pub fn my_last_run(&self) -> Result<Option<Run>> {
+        let since = self.my_last("finish").unwrap_or(0);
         let me = conversation::key();
-        let since: i64 = self
-            .db
-            .query_row(
-                "SELECT COALESCE(MAX(at), 0) FROM events WHERE conversation = ?1 AND action = 'finish'",
+        let run = self.read_runs(None, Some(me), since, 1)?.pop();
+        // Wall clock timestamps have one-second precision. For a run and
+        // a handoff in that same second the event order is authoritative.
+        if since > 0 && run.as_ref().is_some_and(|r| r.at == since) {
+            let finished = self.db.query_row(
+                "SELECT action = 'finish' FROM events WHERE conversation = ?1
+                 AND action IN ('run','finish') ORDER BY rowid DESC LIMIT 1",
                 [me],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let command: Option<String> = self
-            .db
-            .query_row(
-                "SELECT command FROM runs WHERE conversation = ?1 AND at >= ?2 ORDER BY rowid DESC LIMIT 1",
-                params![me, since],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match command {
-            Some(c) => Ok(self.runs(Some(&c), 1)?.pop()),
-            None => Ok(None),
+                |r| r.get::<_, bool>(0),
+            )?;
+            if finished {
+                return Ok(None);
+            }
         }
+        Ok(run)
     }
 
     /// What this conversation did `action` to since `since`, each once, in

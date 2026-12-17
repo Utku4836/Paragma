@@ -66,27 +66,29 @@ async function install({ quiet = false } = {}) {
   const version = require("./package.json").version;
   const url = `https://github.com/${REPO}/releases/download/v${version}/${name}.gz`;
   if (!quiet) process.stderr.write(`paragma: downloading pg ${version} for ${process.platform}/${process.arch}...\n`);
-  const res = await get(url);
-  const tmp = `${dest}.${process.pid}.tmp`;
-  const hash = require("crypto").createHash("sha256");
-  await new Promise((resolve, reject) => {
-    const gunzip = require("zlib").createGunzip();
-    const out = fs.createWriteStream(tmp, { mode: 0o755 });
-    gunzip.on("data", (chunk) => hash.update(chunk));
-    res.on("error", reject);
-    gunzip.on("error", reject);
-    out.on("error", reject);
-    out.on("finish", resolve);
-    res.pipe(gunzip).pipe(out);
-  });
-  const sum = hash.digest("hex");
   const want = expectedSum(name);
-  if (want && sum !== want) {
-    fs.rmSync(tmp, { force: true });
-    throw new Error(`the downloaded ${name} does not match its checksum`);
+  if (!want || !/^[a-f0-9]{64}$/i.test(want)) {
+    throw new Error("missing or invalid checksum for " + name);
   }
-  fs.renameSync(tmp, dest);
-  if (process.platform !== "win32") fs.chmodSync(dest, 0o755);
+  // A failed stream must not leave an executable partial download behind.
+  // Two invocations in the same process also need distinct staging files.
+  const { createHash, randomUUID } = require("crypto");
+  const { pipeline } = require("stream/promises");
+  const tmp = dest + "." + randomUUID() + ".tmp";
+  const hash = createHash("sha256");
+  const gunzip = require("zlib").createGunzip();
+  gunzip.on("data", (chunk) => hash.update(chunk));
+  const res = await get(url);
+  try {
+    await pipeline(res, gunzip, fs.createWriteStream(tmp, { flags: "wx", mode: 0o600 }));
+    if (hash.digest("hex") !== want.toLowerCase()) {
+      throw new Error("the downloaded " + name + " does not match its checksum");
+    }
+    if (process.platform !== "win32") fs.chmodSync(tmp, 0o755);
+    fs.renameSync(tmp, dest);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
   if (!quiet) process.stderr.write("paragma: ready. Connect your coding agents with: pg setup\n");
   return dest;
 }

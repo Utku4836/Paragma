@@ -46,17 +46,105 @@ impl WriteLock {
     }
 }
 
+/// Identity and exact on-disk bytes of a note before an autonomous move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NoteStamp {
+    pub id: String,
+    pub digest: String,
+}
+
+impl NoteStamp {
+    /// Use the actual rendered buffer, not a later read of the file.
+    pub fn rendered(id: &str, bytes: &[u8]) -> Self {
+        Self { id: id.into(), digest: digest(bytes) }
+    }
+
+    pub fn read(path: &Path) -> Result<(crate::note::Note, Self)> {
+        // Do not normalize invalid UTF-8 or follow a non-note replacement.
+        if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+            bail!("{} is not a regular note", path.display());
+        }
+        let bytes = std::fs::read(path)?;
+        let note = crate::note::Note::parse(std::str::from_utf8(&bytes)?);
+        let id = note.id().filter(|v| !v.is_empty()).context("note has no id")?;
+        let stamp = Self::rendered(id, &bytes);
+        Ok((note, stamp))
+    }
+
+    /// Caller must hold the same write lock as the subsequent edit/rename.
+    pub fn verify(&self, path: &Path) -> Result<crate::note::Note> {
+        let (note, found) = Self::read(path)?;
+        if &found != self {
+            bail!("{} changed; inspect it before undoing or moving it", path.display());
+        }
+        Ok(note)
+    }
+}
+
+/// Bytes observed for a target (including verified absence). Used by
+/// reviewed note edits; the caller verifies it under the mutation lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileEvidence {
+    pub rel: String,
+    pub digest: Option<String>,
+}
+
+impl FileEvidence {
+    pub fn read(project: &super::Project, rel: &str) -> Result<Self> {
+        let data = regular_note_bytes(&project.note_file(rel))?;
+        Ok(Self { rel: rel.into(), digest: data.as_ref().map(|bytes| digest(bytes)) })
+    }
+
+    pub fn verify(&self, project: &super::Project, rel: &str) -> Result<()> {
+        if self.rel != rel || Self::read(project, rel)? != *self {
+            bail!("{rel} changed since review");
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn regular_note_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(std::fs::read(path)?)),
+        Ok(_) => bail!("{} is not a regular note", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 /// Replaces `path` with `data` in one step, creating missing folders.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().context("file has no folder")?;
     std::fs::create_dir_all(dir).with_context(|| format!("make the folder {}", dir.display()))?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("note");
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let written = (|| -> std::io::Result<()> {
-        let mut f = File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()
-    })();
+    // Threads of one process can write the same file concurrently, and a
+    // stale temp file can outlive its owner. Never truncate someone else's
+    // temp. Keep the trailing PID so clear_leftovers still recognises it.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if name.to_ascii_lowercase().ends_with(".env") {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Restrict at creation, including copies arriving through sync.
+        options.mode(0o600);
+    }
+    let (tmp, mut file) = loop {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = dir.join(format!(".{name}.{seq}.{}.tmp", std::process::id()));
+        match options.open(&p) {
+            Ok(file) => break (p, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("write {}", path.display())),
+        }
+    };
+    let written = file.write_all(data).and_then(|_| file.sync_all());
+    drop(file);
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("write {}", path.display()));
@@ -80,7 +168,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 /// The temporary file `write_atomic` writes before it replaces `path`:
-/// `.<name>.<pid>.tmp`, beside it.
+/// `.<name>.<sequence>.<pid>.tmp` (older: `.<name>.<pid>.tmp`), beside it.
 fn temporary(name: &str) -> Option<u32> {
     let rest = name.strip_prefix('.')?.strip_suffix(".tmp")?;
     rest.rsplit_once('.')?.1.parse().ok()
@@ -119,7 +207,9 @@ pub fn read_text(path: &Path) -> std::io::Result<String> {
     let mut tries = 0;
     loop {
         match std::fs::read(path) {
-            Ok(b) => return Ok(String::from_utf8_lossy(&b).into_owned()),
+            Ok(b) => {
+                return Ok(String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries < 50 => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(10));
@@ -133,3 +223,43 @@ pub fn read_text(path: &Path) -> std::io::Result<String> {
 #[rustfmt::skip]
 #[path = "../../unit/src/project/files.rs"]
 mod tests;
+
+#[cfg(test)]
+mod concurrent_io {
+    use super::*;
+
+    #[test]
+    fn simultaneous_replacements_are_whole_and_leave_no_temps() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("example.env");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for byte in b'a'..=b'h' {
+                let (p, gate) = (&path, &start);
+                scope.spawn(move || {
+                    gate.wait();
+                    write_atomic(p, &vec![byte; 16384]).unwrap();
+                    let data = std::fs::read(p).unwrap();
+                    assert_eq!(data.len(), 16384);
+                    assert!(data.iter().all(|x| x == &data[0]));
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+        assert_eq!(temporary(".example.env.12.tmp"), Some(12));
+        assert_eq!(temporary(".example.env.3.42.tmp"), Some(42));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
+    }
+
+    #[test]
+    fn invalid_sequences_are_still_lossy() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("example.md");
+        write_atomic(&p, b"z\xffx").unwrap();
+        assert_eq!(read_text(&p).unwrap(), "z\u{fffd}x");
+    }
+}

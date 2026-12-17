@@ -39,7 +39,9 @@ pub struct Editor {
     goal: Option<usize>,
     /// The first visual row shown.
     pub scroll: usize,
+    pub manual_scroll: bool,
     pub dirty: bool,
+    pub page: Option<super::markdown::Page>,
 }
 
 const UNDO: usize = 500;
@@ -49,7 +51,10 @@ fn len(s: &str) -> usize {
 }
 
 /// The byte place of a character column.
-fn byte(s: &str, col: usize) -> usize {
+pub(super) fn byte(s: &str, col: usize) -> usize {
+    if s.is_ascii() {
+        return col.min(s.len());
+    }
     s.char_indices().nth(col).map(|(i, _)| i).unwrap_or(s.len())
 }
 
@@ -72,7 +77,9 @@ impl Editor {
             last: Kind::Other,
             goal: None,
             scroll: 0,
+            manual_scroll: false,
             dirty: false,
+            page: None,
         }
     }
 
@@ -103,27 +110,33 @@ impl Editor {
         self.last = kind;
         self.redo.clear();
         self.dirty = true;
+        self.page = None;
+        self.manual_scroll = false;
     }
 
     pub fn undo(&mut self) -> bool {
         let Some(s) = self.undo.pop() else { return false };
-        self.redo.push(Snapshot { lines: self.lines.clone(), cur: self.cur });
-        self.lines = s.lines;
+        let lines = std::mem::replace(&mut self.lines, s.lines);
+        self.redo.push(Snapshot { lines, cur: self.cur });
         self.cur = self.clamp(s.cur);
         self.anchor = None;
         self.last = Kind::Other;
         self.dirty = true;
+        self.page = None;
+        self.manual_scroll = false;
         true
     }
 
     pub fn redo(&mut self) -> bool {
         let Some(s) = self.redo.pop() else { return false };
-        self.undo.push(Snapshot { lines: self.lines.clone(), cur: self.cur });
-        self.lines = s.lines;
+        let lines = std::mem::replace(&mut self.lines, s.lines);
+        self.undo.push(Snapshot { lines, cur: self.cur });
         self.cur = self.clamp(s.cur);
         self.anchor = None;
         self.last = Kind::Other;
         self.dirty = true;
+        self.page = None;
+        self.manual_scroll = false;
         true
     }
 
@@ -415,6 +428,7 @@ impl Editor {
 
     /// A click (or a drag, `select`) at a place of the text.
     pub fn click(&mut self, at: Pos, select: bool) {
+        self.manual_scroll = false;
         if select {
             if self.anchor.is_none() {
                 self.anchor = Some(self.cur);
@@ -612,27 +626,38 @@ impl Editor {
         if query.is_empty() {
             return false;
         }
-        let q = query.to_lowercase();
+        // Map match byte offsets back into the original string. Unicode
+        // lowercasing can expand a character (İ) and shift every later hit.
+        let Ok(pattern) = regex::RegexBuilder::new(&regex::escape(query)).case_insensitive(true).build() else {
+            return false;
+        };
         let n = self.lines.len();
         let start = self.selection().map(|(a, b)| if back { a } else { b }).unwrap_or(self.cur);
         for k in 0..=n {
-            let r = if back { (start.row + n * 2 - k) % n } else { (start.row + k) % n };
-            let low = self.lines[r].to_lowercase();
-            let chars: Vec<(usize, char)> = low.char_indices().collect();
-            let mut hits: Vec<usize> = Vec::new();
-            for (ci, (bi, _)) in chars.iter().enumerate() {
-                if low[*bi..].starts_with(&q) {
-                    hits.push(ci);
-                }
-            }
-            let pick = if back {
-                hits.into_iter().rev().find(|c| k > 0 || *c < start.col)
+            let r = if back { (start.row + n - k) % n } else { (start.row + k) % n };
+            let line = &self.lines[r];
+            let cutoff = if k == 0 {
+                byte(line, start.col)
+            } else if back {
+                line.len()
             } else {
-                hits.into_iter().find(|c| k > 0 || *c >= start.col)
+                0
             };
-            if let Some(c) = pick {
-                self.anchor = Some(Pos { row: r, col: c });
-                self.cur = Pos { row: r, col: c + len(query) };
+            let hit = if back {
+                // Include overlapping matches (e.g. "ana" in "banana").
+                let mut last = None;
+                let mut offset = 0;
+                while let Some(m) = pattern.find_at(line, offset).filter(|m| m.start() < cutoff) {
+                    offset = m.start() + m.as_str().chars().next().unwrap().len_utf8();
+                    last = Some(m);
+                }
+                last
+            } else {
+                pattern.find_at(line, cutoff)
+            };
+            if let Some(m) = hit {
+                self.anchor = Some(Pos { row: r, col: len(&line[..m.start()]) });
+                self.cur = Pos { row: r, col: len(&line[..m.end()]) };
                 return true;
             }
         }
@@ -644,26 +669,50 @@ impl Editor {
     /// The visual rows of the text at a width (long lines wrap at a space
     /// when they can): (line, first column, last column).
     pub fn rows(&self, width: usize) -> Vec<(usize, usize, usize)> {
-        let width = width.max(8);
+        let width = width.max(1);
         let mut out = Vec::new();
         for (r, line) in self.lines.iter().enumerate() {
-            let chars: Vec<char> = line.chars().collect();
-            if chars.len() <= width {
-                out.push((r, 0, chars.len()));
+            if line.is_ascii() && !line.contains('\t') {
+                let mut start = 0;
+                while line.len() - start > width {
+                    let stop = start + width;
+                    let end = line[start..stop].rfind(' ').filter(|i| *i > 0).map_or(stop, |i| start + i + 1);
+                    out.push((r, start, end));
+                    start = end;
+                }
+                out.push((r, start, line.len()));
                 continue;
             }
-            let mut start = 0;
-            while start < chars.len() {
-                let mut end = (start + width).min(chars.len());
-                if end < chars.len()
-                    && let Some(sp) = chars[start..end].iter().rposition(|c| *c == ' ')
-                    && sp > 0
-                {
-                    end = start + sp + 1;
-                }
-                out.push((r, start, end));
-                start = end;
+            if ratatui::text::Span::raw(line.as_str()).width() <= width {
+                out.push((r, 0, len(line)));
+                continue;
             }
+            let span = ratatui::text::Span::raw(line.as_str());
+            let mut start = 0;
+            let mut col = 0;
+            let mut used = 0;
+            let mut split = None;
+            for g in span.styled_graphemes(ratatui::style::Style::default()) {
+                let w = ratatui::text::Span::raw(g.symbol).width();
+                if used + w > width && col > start {
+                    let (end, cells) = split.take().unwrap_or((col, used));
+                    out.push((r, start, end));
+                    start = end;
+                    used -= cells;
+                    if used + w > width && col > start {
+                        out.push((r, start, col));
+                        start = col;
+                        used = 0;
+                    }
+                }
+                let space = g.symbol == " " && col > start;
+                used += w;
+                col += len(g.symbol);
+                if space {
+                    split = Some((col, used));
+                }
+            }
+            out.push((r, start, col));
         }
         out
     }
@@ -676,7 +725,9 @@ impl Editor {
                 && self.cur.col >= *a
                 && (self.cur.col < *b || (self.cur.col == *b && rows.get(i + 1).is_none_or(|n| n.0 != *r)))
             {
-                return (i, self.cur.col - a);
+                let line = &self.lines[*r];
+                let x = ratatui::text::Span::raw(&line[byte(line, *a)..byte(line, self.cur.col)]).width();
+                return (i, x);
             }
             if *r == self.cur.row {
                 best = i;
@@ -688,7 +739,20 @@ impl Editor {
     /// The text place of a visual row and column (a click).
     pub fn place(&self, rows: &[(usize, usize, usize)], vrow: usize, vcol: usize) -> Pos {
         match rows.get(vrow) {
-            Some((r, a, b)) => Pos { row: *r, col: (a + vcol).min(*b) },
+            Some((r, a, b)) => {
+                let line = &self.lines[*r];
+                let span = ratatui::text::Span::raw(&line[byte(line, *a)..byte(line, *b)]);
+                let mut col = *a;
+                let mut cells = 0;
+                for g in span.styled_graphemes(ratatui::style::Style::default()) {
+                    cells += ratatui::text::Span::raw(g.symbol).width();
+                    if cells > vcol {
+                        break;
+                    }
+                    col += len(g.symbol);
+                }
+                Pos { row: *r, col }
+            }
             None => {
                 let last = self.lines.len() - 1;
                 Pos { row: last, col: self.line_len(last) }
@@ -698,10 +762,14 @@ impl Editor {
 
     /// The scroll that keeps the cursor in view in `height` rows.
     pub fn follow(&mut self, rows: &[(usize, usize, usize)], height: usize) {
+        if self.manual_scroll {
+            self.scroll = self.scroll.min(rows.len().saturating_sub(height));
+            return;
+        }
         let (vr, _) = self.cursor_row(rows);
         if vr < self.scroll {
             self.scroll = vr;
-        } else if vr >= self.scroll + height.max(1) {
+        } else if vr >= self.scroll.saturating_add(height.max(1)) {
             self.scroll = vr + 1 - height.max(1);
         }
     }

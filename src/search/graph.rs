@@ -122,14 +122,24 @@ pub fn connected_by(
             add(&mut out, r, "a related error".to_string());
         }
     }
+    // A new error links to its older sibling, never the reverse.
+    // When reading the older one, show that same explicit relationship
+    // without rewriting either file or changing find's context.
+    if meaning && me.props["type"] == "error" {
+        for row in &rows {
+            if row.props["type"] == "error" && list(&row.props, "related").iter().any(|r| r == id) {
+                add(&mut out, row, "a related error".to_string());
+            }
+        }
+    }
     // [[links]] both ways: [[name]], [[folder/name]], [[name#Heading]],
     // [[name|label]], each to the one note it names
     crate::output::mark("connected: notes read");
-    let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+    let paths = WikiPaths::new(rows.iter().map(|r| r.path.as_str()));
     let text = std::fs::read_to_string(project.dir.join(&me.path)).unwrap_or_default();
     for target in wiki_links(&text) {
-        if let Some(p) = resolve(&target, &me.path, &paths)
-            && let Some(r) = at.get(p.as_str())
+        if let Some(p) = paths.resolve(&target, &me.path)
+            && let Some(r) = at.get(p)
         {
             add(&mut out, r, "linked from this".to_string());
         }
@@ -138,7 +148,7 @@ pub fn connected_by(
     let linking: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.flatten().collect();
     for (path, text) in linking {
         if path != me.path
-            && wiki_links(&text).iter().any(|t| resolve(t, &path, &paths).as_deref() == Some(me.path.as_str()))
+            && wiki_links(&text).iter().any(|t| paths.resolve(t, &path) == Some(me.path.as_str()))
             && let Some(r) = at.get(path.as_str())
         {
             add(&mut out, r, "links here".to_string());
@@ -153,7 +163,7 @@ pub fn connected_by(
             }
         }
     }
-    if !meaning {
+    if !meaning || out.len() >= max {
         out.truncate(max);
         return Ok(out);
     }
@@ -209,35 +219,61 @@ pub fn wiki_links(text: &str) -> Vec<String> {
     out
 }
 
-/// The note a link names, from the note at `from`: the note at that path
-/// (from the project's root, or the end of a path), else the one note with
-/// that name, else of the notes with that name the one nearest to `from`
-/// (then the one nearest the root). None when it names none, or several
-/// equally near.
-pub fn resolve(target: &str, from: &str, paths: &[&str]) -> Option<String> {
-    let t = target.trim_end_matches(".md").trim_start_matches("./").to_lowercase();
-    let stem = |p: &str| p.trim_end_matches(".md").to_lowercase();
-    if t.contains('/') {
-        let hits: Vec<&&str> = paths.iter().filter(|p| stem(p) == t || stem(p).ends_with(&format!("/{t}"))).collect();
-        return (hits.len() == 1).then(|| hits[0].to_string());
-    }
-    let named: Vec<&&str> = paths.iter().filter(|p| stem(p).rsplit('/').next() == Some(t.as_str())).collect();
-    match named.len() {
-        0 => None,
-        1 => Some(named[0].to_string()),
-        _ => {
-            // the nearest: the most folders in common with the linking note
-            let from_dirs: Vec<&str> = from.split('/').collect();
-            let common = |p: &str| p.split('/').zip(&from_dirs).take_while(|(a, b)| a == *b).count();
-            let best = named.iter().map(|p| common(p)).max()?;
-            let nearest: Vec<&&&str> = named.iter().filter(|p| common(p) == best).collect();
-            // then the one nearest the root, as Obsidian takes it
-            let depth = |p: &str| p.matches('/').count();
-            let top = nearest.iter().map(|p| depth(p)).min()?;
-            let shallow: Vec<&&&&str> = nearest.iter().filter(|p| depth(p) == top).collect();
-            (shallow.len() == 1).then(|| shallow[0].to_string())
+/// The same set of paths is used to resolve every [[link]] in a scan.
+/// Bucket by the last component: even a link with a directory must end in
+/// that name. Keep the actual paths (including case) for distance and I/O.
+pub struct WikiPaths<'a> {
+    named: HashMap<String, Vec<&'a str>>,
+}
+
+impl<'a> WikiPaths<'a> {
+    pub fn new(paths: impl Iterator<Item = &'a str>) -> Self {
+        let mut named: HashMap<String, Vec<&str>> = HashMap::with_capacity(paths.size_hint().0);
+        for path in paths {
+            let key = path.trim_end_matches(".md").rsplit('/').next().unwrap_or("").to_lowercase();
+            named.entry(key).or_default().push(path);
         }
+        Self { named }
     }
+
+    /// A qualified target matches a full path or suffix, but only when
+    /// unique. For a filename prefer the nearest common directory, then the
+    /// shallowest path. Never break a remaining tie by insertion order.
+    pub fn resolve(&self, target: &str, from: &str) -> Option<&'a str> {
+        let target = target.trim_end_matches(".md").trim_start_matches("./").to_lowercase();
+        let candidates = self.named.get(target.rsplit('/').next()?)?;
+        if target.contains('/') {
+            let suffix = format!("/{target}");
+            let mut matches = candidates.iter().copied().filter(|p| {
+                let stem = p.trim_end_matches(".md").to_lowercase();
+                stem == target || stem.ends_with(&suffix)
+            });
+            let found = matches.next()?;
+            return matches.next().is_none().then_some(found);
+        }
+        if let [only] = candidates[..] {
+            return Some(only);
+        }
+        let mut best = None;
+        let mut answer = None;
+        for &path in candidates {
+            let common = path.split('/').zip(from.split('/')).take_while(|(a, b)| a == b).count();
+            let score = (common, std::cmp::Reverse(path.matches('/').count()));
+            if best.is_none_or(|b| score > b) {
+                best = Some(score);
+                answer = Some(path);
+            } else if best == Some(score) {
+                answer = None;
+            }
+        }
+        answer
+    }
+}
+
+// Compatibility with the optional local single-link tests.
+#[cfg(all(test, paragma_local))]
+pub fn resolve(target: &str, from: &str, paths: &[&str]) -> Option<String> {
+    WikiPaths::new(paths.iter().copied()).resolve(target, from).map(str::to_owned)
 }
 
 /// "connected: d7 Refund window: replaced this · e4 Day 30 refused: same code (payments/)"
@@ -256,6 +292,33 @@ pub fn line(links: &[Link]) -> Option<String> {
         })
         .collect();
     Some(format!("connected: {}", parts.join(" · ")))
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn wiki_ambiguity_is_local_and_order_independent() {
+        let paths = ["a/leaf/n.md", "b/leaf/n.md", "a/n.md", "n.md", "b/leaf/Ödeme.md", "twin.md", "TWIN.md"];
+        let check = |items: &[&str]| {
+            let links = WikiPaths::new(items.iter().copied());
+            assert_eq!(links.resolve("N", "a/leaf/src.md"), Some("a/leaf/n.md"));
+            assert_eq!(links.resolve("n.md", "a/other.md"), Some("a/n.md"));
+            assert_eq!(links.resolve("n", "c/test.md"), Some("n.md"));
+            assert_eq!(links.resolve("leaf/n", "a/leaf/src.md"), None);
+            assert_eq!(links.resolve("./A/leaf/N.md", "c.md"), Some("a/leaf/n.md"));
+            assert_eq!(links.resolve("leaf/ödeme", "c.md"), Some("b/leaf/Ödeme.md"));
+            assert_eq!(links.resolve("af/Ödeme", "c.md"), None);
+            assert_eq!(links.resolve("ÖDEME", "c.md"), Some("b/leaf/Ödeme.md"));
+            assert_eq!(links.resolve("twin", "c.md"), None);
+            assert_eq!(links.resolve("missing", "c.md"), None);
+        };
+        check(&paths);
+        let mut reversed = paths;
+        reversed.reverse();
+        check(&reversed);
+    }
 }
 
 #[cfg(all(test, paragma_local))]

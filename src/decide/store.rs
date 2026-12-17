@@ -16,6 +16,10 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
 pub fn ensure(state: &State) -> Result<()> {
+    // One schema check per connection, not per label, action or answer.
+    if state.decision_tables_ready.get() {
+        return Ok(());
+    }
     state.conn().execute_batch(
         "CREATE TABLE IF NOT EXISTS decide_jobs(
              id INTEGER PRIMARY KEY, job TEXT NOT NULL, payload TEXT NOT NULL,
@@ -48,6 +52,18 @@ pub fn ensure(state: &State) -> Result<()> {
     for col in ["reason TEXT NOT NULL DEFAULT ''", "second REAL NOT NULL DEFAULT -1"] {
         let _ = state.conn().execute(&format!("ALTER TABLE decide_ledger ADD COLUMN {col}"), []);
     }
+    // Older verdicts and observed labels have no trustworthy resolved
+    // worker. Keep them for undo and the fuses, not for lowering a line.
+    for (table, column) in
+        [("decide_ledger", "worker_model"), ("decide_ledger", "calibration"), ("decide_work", "calibration")]
+    {
+        let _ = state.conn().execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"), []);
+    }
+    // A simultaneous migration may have added a column in the meantime.
+    // An incomplete migration, though, must never enable application.
+    state.conn().prepare("SELECT reason, second, worker_model, calibration FROM decide_ledger LIMIT 0")?;
+    state.conn().prepare("SELECT calibration FROM decide_work LIMIT 0")?;
+    state.decision_tables_ready.set(true);
     Ok(())
 }
 
@@ -63,15 +79,12 @@ pub struct Job {
 pub fn queue(state: &State, job: &str, payload: &serde_json::Value) -> Result<()> {
     ensure(state)?;
     let text = payload.to_string();
-    let there: Option<i64> = state
-        .conn()
-        .query_row("SELECT id FROM decide_jobs WHERE job = ?1 AND payload = ?2", params![job, text], |r| r.get(0))
-        .optional()?;
-    if there.is_none() {
-        state
-            .conn()
-            .execute("INSERT INTO decide_jobs(job, payload, at) VALUES (?1, ?2, ?3)", params![job, text, now()])?;
-    }
+    state.conn().execute(
+        "INSERT INTO decide_jobs(job, payload, at)
+         SELECT ?1, ?2, ?3 WHERE NOT EXISTS
+         (SELECT 1 FROM decide_jobs WHERE job = ?1 AND payload = ?2)",
+        params![job, text, now()],
+    )?;
     Ok(())
 }
 
@@ -95,6 +108,13 @@ pub fn count_waiting(state: &State) -> i64 {
         return 0;
     }
     state.conn().query_row("SELECT COUNT(*) FROM decide_jobs", [], |r| r.get(0)).unwrap_or(0)
+}
+
+pub fn count_staged(state: &State) -> i64 {
+    if ensure(state).is_err() {
+        return 0;
+    }
+    state.conn().query_row("SELECT COUNT(*) FROM decide_ledger WHERE status = 'staged'", [], |r| r.get(0)).unwrap_or(0)
 }
 
 pub fn done(state: &State, id: i64) -> Result<()> {
@@ -166,7 +186,7 @@ pub fn recent(state: &State, since: i64, limit: usize) -> Vec<(i64, String, Stri
         return Vec::new();
     }
     let Ok(mut st) = state.conn().prepare(
-        "SELECT at, action, target, sure, status FROM decide_log WHERE at >= ?1 AND status IN ('applied', 'dry', 'asked')
+        "SELECT at, action, target, sure, status FROM decide_log WHERE at >= ?1 AND status IN ('applied', 'dry', 'asked', 'asked by the reviewer', 'rolled_back', 'interrupted', 'failed')
          ORDER BY id DESC LIMIT ?2",
     ) else {
         return Vec::new();
@@ -273,7 +293,7 @@ pub struct Verdict {
     pub fp: String,
     pub job: String,
     pub question: String,
-    /// applying, applied, failed, interrupted, asked, refused, undone,
+    /// applying, applied, failed, rolled_back, interrupted, asked, refused, undone,
     /// left, dry, moot, expired
     pub status: String,
     /// model, or answer (a yes or no to a question pg asked)
@@ -292,6 +312,11 @@ pub struct Verdict {
     pub reason: String,
     /// The reviewer's or the second check's answer (-1: none).
     pub second: f64,
+    /// The actual worker, not the configured alias.
+    pub worker_model: String,
+    /// A versioned model/account/action scope, excluding the question
+    /// already stored on the row.
+    pub calibration: String,
     pub at: i64,
 }
 
@@ -300,7 +325,7 @@ pub fn verdict(state: &State, fp: &str) -> Option<Verdict> {
     state
         .conn()
         .query_row(
-            "SELECT fp, job, question, status, by, sure, seen, ask, target, action, at, reason, second FROM decide_ledger WHERE fp = ?1",
+            "SELECT fp, job, question, status, by, sure, seen, ask, target, action, at, reason, second, worker_model, calibration FROM decide_ledger WHERE fp = ?1",
             [fp],
             |r| {
                 Ok(Verdict {
@@ -317,6 +342,8 @@ pub fn verdict(state: &State, fp: &str) -> Option<Verdict> {
                     at: r.get(10)?,
                     reason: r.get(11)?,
                     second: r.get(12)?,
+                    worker_model: r.get(13)?,
+                    calibration: r.get(14)?,
                     ..Default::default()
                 })
             },
@@ -333,13 +360,13 @@ pub fn set_verdict(state: &State, v: &Verdict) -> Result<()> {
     let keep = matches!(v.status.as_str(), "applying" | "applied" | "asked");
     let cut = |s: &str, n: usize| s.chars().take(n).collect::<String>();
     state.conn().execute(
-        "INSERT INTO decide_ledger(fp, at, job, question, status, by, sure, seen, ask, target, action, input, instructions, reason, second)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+        "INSERT INTO decide_ledger(fp, at, job, question, status, by, sure, seen, ask, target, action, input, instructions, reason, second, worker_model, calibration)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          ON CONFLICT(fp) DO UPDATE SET at = ?2, job = ?3, question = ?4, status = ?5, by = ?6, sure = ?7, seen = ?8,
            ask = ?9, target = ?10, action = ?11,
            input = CASE WHEN ?12 = '' THEN input ELSE ?12 END,
            instructions = CASE WHEN ?13 = '' THEN instructions ELSE ?13 END,
-           reason = ?14, second = ?15",
+           reason = ?14, second = ?15, worker_model = ?16, calibration = ?17",
         params![
             v.fp,
             now(),
@@ -356,6 +383,8 @@ pub fn set_verdict(state: &State, v: &Verdict) -> Result<()> {
             if keep { v.instructions.clone() } else { String::new() },
             v.reason,
             v.second,
+            v.worker_model,
+            v.calibration,
         ],
     )?;
     Ok(())
@@ -397,17 +426,16 @@ fn count(state: &State, sql: &str, a: &str, since: i64) -> i64 {
     state.conn().query_row(sql, params![a, since], |r| r.get(0)).unwrap_or(0)
 }
 
-pub fn labels(state: &State, question: &str, since: i64) -> Labels {
-    if ensure(state).is_err() {
+pub fn labels(state: &State, question: &str, scope: &str, since: i64) -> Labels {
+    if scope.is_empty() || ensure(state).is_err() {
         return Labels::default();
     }
     let q = |cond: &str| {
-        count(
-            state,
-            &format!("SELECT COUNT(*) FROM decide_ledger WHERE question = ?1 AND at >= ?2 AND {cond}"),
-            question,
-            since,
-        )
+        state.conn().query_row(
+            &format!("SELECT COUNT(*) FROM decide_ledger WHERE question = ?1 AND at >= ?2 AND calibration = ?3 AND {cond}"),
+            params![question, since, scope],
+            |r| r.get(0),
+        ).unwrap_or(0)
     };
     Labels {
         applied: q("by = 'model' AND status IN ('applied', 'undone')"),
@@ -461,6 +489,16 @@ pub fn with_status(state: &State, status: &str, since: i64) -> Vec<(String, Stri
     st.query_map(params![status, since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .map(|r| r.flatten().collect())
         .unwrap_or_default()
+}
+
+/// Bind a staged row to its first verified reviewer without renewing its
+/// age or touching a verdict that another command already changed.
+pub(super) fn bind_reviewer(state: &State, fp: &str, before: &str, after: &str) -> Result<bool> {
+    ensure(state)?;
+    Ok(state.conn().execute(
+        "UPDATE decide_ledger SET action = ?3 WHERE fp = ?1 AND action = ?2 AND status = 'staged'",
+        params![fp, before, after],
+    )? == 1)
 }
 
 /// What each kind of work did since a time: (job, applied by itself, taken
@@ -546,11 +584,11 @@ pub fn label_rows(state: &State) -> Vec<serde_json::Value> {
 /// A label from an agent's own work (a step ticked, a decision superseded
 /// by hand): what pg's verdict on the same action was, and whether it was
 /// right. No one was asked.
-pub fn work_label(state: &State, fp: &str, question: &str, sure: f64, right: bool) -> Result<()> {
+pub fn work_label(state: &State, v: &Verdict, right: bool) -> Result<()> {
     ensure(state)?;
     state.conn().execute(
-        "INSERT OR REPLACE INTO decide_work(fp, at, question, sure, right) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![fp, now(), question, sure, right as i64],
+        "INSERT OR REPLACE INTO decide_work(fp, at, question, sure, right, calibration) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![v.fp, now(), v.question, v.sure, right as i64, v.calibration],
     )?;
     Ok(())
 }
@@ -558,15 +596,15 @@ pub fn work_label(state: &State, fp: &str, question: &str, sure: f64, right: boo
 /// Every label of a kind of question since a time: (how sure the model
 /// was, whether acting would have been right). From what it did and what
 /// was taken back, the answers given with a reason, and the agents' work.
-pub fn samples(state: &State, question: &str, since: i64) -> Vec<(f64, bool)> {
-    if ensure(state).is_err() {
+pub fn samples(state: &State, question: &str, scope: &str, since: i64) -> Vec<(f64, bool)> {
+    if scope.is_empty() || ensure(state).is_err() {
         return Vec::new();
     }
     let mut out: Vec<(f64, bool)> = Vec::new();
     let mut take = |sql: &str| {
         if let Ok(mut st) = state.conn().prepare(sql) {
             out.extend(
-                st.query_map(params![question, since], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, i64>(1)? != 0)))
+                st.query_map(params![question, since, scope], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, i64>(1)? != 0)))
                     .map(|r| r.flatten().collect::<Vec<_>>())
                     .unwrap_or_default(),
             );
@@ -574,9 +612,9 @@ pub fn samples(state: &State, question: &str, since: i64) -> Vec<(f64, bool)> {
     };
     take(
         "SELECT sure, status = 'applied' FROM decide_ledger
-         WHERE question = ?1 AND at >= ?2 AND by IN ('model', 'answer') AND status IN ('applied', 'undone', 'refused')",
+         WHERE question = ?1 AND at >= ?2 AND calibration = ?3 AND by IN ('model', 'answer') AND status IN ('applied', 'undone', 'refused')",
     );
-    take("SELECT sure, right FROM decide_work WHERE question = ?1 AND at >= ?2");
+    take("SELECT sure, right FROM decide_work WHERE question = ?1 AND at >= ?2 AND calibration = ?3");
     out
 }
 

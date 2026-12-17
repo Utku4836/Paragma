@@ -14,6 +14,7 @@
 
 pub mod act;
 pub mod context;
+pub mod discovery;
 pub mod gate;
 pub mod jobs;
 pub mod provider;
@@ -40,6 +41,9 @@ pub struct Tend<'a> {
     pub settings: Settings,
     pub key: String,
     pub state: State,
+    /// The resolved worker is pinned for one tend. Several answers can
+    /// support one action, and must not mix model versions.
+    worker: std::cell::OnceCell<String>,
     /// The values that must never be sent.
     secrets: Vec<String>,
     /// What this run's actions are about (the gate: one thing at a time).
@@ -60,6 +64,13 @@ pub enum TroubleKind {
     Key,
     Later,
     Bad,
+}
+
+enum Request {
+    Work,
+    Fresh,
+    Hook(u32),
+    Review,
 }
 
 /// What came of a proposal (gate.rs).
@@ -105,6 +116,7 @@ impl<'a> Tend<'a> {
             settings,
             key,
             state,
+            worker: Default::default(),
             secrets,
             touched: Default::default(),
             trouble: Default::default(),
@@ -129,7 +141,7 @@ impl<'a> Tend<'a> {
         input: &str,
         questions: &[Question],
     ) -> Result<std::collections::HashMap<String, Answer>, Trouble> {
-        self.ask_kept(input, questions, true)
+        self.ask_as(&self.settings, &self.key, input, questions, Request::Work)
     }
 
     /// Asks the model anew, never from the answers kept (the weekly test).
@@ -138,26 +150,70 @@ impl<'a> Tend<'a> {
         input: &str,
         questions: &[Question],
     ) -> Result<std::collections::HashMap<String, Answer>, Trouble> {
-        self.ask_kept(input, questions, false)
+        self.ask_as(&self.settings, &self.key, input, questions, Request::Fresh)
     }
 
-    fn ask_kept(
+    fn worker_model(&self) -> &str {
+        self.worker.get().map(String::as_str).unwrap_or(&self.settings.model)
+    }
+
+    fn calibration(&self, job: &str, op: &str) -> String {
+        let Some(model) = self.worker.get().filter(|id| discovery::concrete(id)) else {
+            return String::new();
+        };
+        gate::hash(&format!(
+            "{:?}",
+            (
+                "calibration-v1",
+                questions::VERSION,
+                discovery::scope(&self.settings.provider, &self.key),
+                model,
+                job,
+                op,
+            )
+        ))
+    }
+
+    fn ask_as(
         &self,
+        settings: &Settings,
+        provider_key: &str,
         input: &str,
         questions: &[Question],
-        kept: bool,
+        request: Request,
     ) -> Result<std::collections::HashMap<String, Answer>, Trouble> {
+        if questions.is_empty() {
+            return Ok(Default::default());
+        }
         let input = self.clean(input);
-        // the same questions on the same input lately: the answers kept, no request
-        let key = gate::hash(&provider::body(&self.settings.model, &input, questions).to_string());
+        let pinned = (!matches!(request, Request::Review) && settings.model == "auto")
+            .then(|| self.worker.get().filter(|id| discovery::concrete(id)))
+            .flatten()
+            .map(|model| Settings { model: model.clone(), ..settings.clone() });
+        let settings = pinned.as_ref().unwrap_or(settings);
+        let cache_key = |model: &str| {
+            gate::hash(&format!(
+                "{}:{}:{}",
+                discovery::scope(&settings.provider, provider_key),
+                questions::VERSION,
+                provider::body(model, &input, questions)
+            ))
+        };
+        let kept = matches!(request, Request::Work | Request::Hook(_));
         if kept
-            && let Some(kept) = store::cached(&self.state, &key, crate::output::now() - 3 * 86_400)
+            && let Some(model) = discovery::known(self.home, settings, provider_key)
+            && let Some(kept) = store::cached(&self.state, &cache_key(&model), crate::output::now() - 3 * 86_400)
             && let Ok(v) = serde_json::from_str::<Value>(&kept)
         {
             let r = provider::parse(&v, questions);
             if r.answers.len() == questions.len() {
+                let _ = self.worker.set(model);
                 return Ok(r.answers);
             }
+        }
+        if paused(&self.state) {
+            self.trouble.set(Some(TroubleKind::Later));
+            return Err(Trouble::Later("provider paused".into()));
         }
         // the day's cap on tokens sent
         let day = format!("decide:tokens:{}", crate::output::date(crate::output::now()));
@@ -169,16 +225,33 @@ impl<'a> Tend<'a> {
             self.trouble.set(Some(TroubleKind::Later));
             return Err(Trouble::Later("the day's token cap is reached".into()));
         }
-        match provider::ask(&self.settings, &self.key, &input, questions) {
-            Ok(r) => {
-                let day = format!("decide:tokens:{}", crate::output::date(crate::output::now()));
-                let had = self.state.get(&day).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-                let _ = self.state.set(&day, &(had + r.tokens).to_string());
+        let (secs, kind) = match request {
+            Request::Hook(secs) => (secs, discovery::Use::Hook),
+            _ => (60, discovery::Use::Work),
+        };
+        match discovery::ask(self.home, settings, provider_key, &input, questions, secs, kind) {
+            Ok((model, r)) => {
+                // Hooks can run concurrently with a tend. Do not lose
+                // their tokens in a read/modify/write race.
+                self.state
+                    .conn()
+                    .execute(
+                        "INSERT INTO meta(key,value) VALUES (?1,?2)
+                     ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+?2",
+                        rusqlite::params![day, r.tokens.min(i64::MAX as u64) as i64],
+                    )
+                    .map_err(|_| Trouble::Later("cannot record decision usage".into()))?;
+                if !matches!(request, Request::Review) {
+                    let _ = self.worker.set(model.clone());
+                }
                 let _ = self.state.set("decide:trouble", "");
                 let _ = self.state.set("decide:last", &crate::output::now().to_string());
                 let _ = self.state.set(PAUSE, "");
                 self.trouble.set(None);
-                let _ = store::cache(&self.state, &key, &provider::answers_json(&r.answers).to_string());
+                if kept {
+                    let _ =
+                        store::cache(&self.state, &cache_key(&model), &provider::answers_json(&r.answers).to_string());
+                }
                 Ok(r.answers)
             }
             Err(t) => {
@@ -186,7 +259,7 @@ impl<'a> Tend<'a> {
                 // (tries are not used up meanwhile, jobs.rs)
                 let (kind, wait) = match &t {
                     Trouble::Key(_) => (TroubleKind::Key, 15 * 60),
-                    Trouble::Later(_) => (TroubleKind::Later, 5 * 60),
+                    Trouble::Later(_) | Trouble::Model(_) => (TroubleKind::Later, 5 * 60),
                     Trouble::Bad(_) => (TroubleKind::Bad, 0),
                 };
                 self.trouble.set(Some(kind));
@@ -197,6 +270,7 @@ impl<'a> Tend<'a> {
                     Trouble::Key(e) => format!("the key was refused ({e}): pg setup --autonomy-key <key>"),
                     Trouble::Later(e) => format!("the model did not answer, tried again later ({e})"),
                     Trouble::Bad(e) => format!("a request was refused ({e})"),
+                    Trouble::Model(e) => format!("model unavailable: {e}"),
                 };
                 let _ = self.state.set("decide:trouble", &said);
                 Err(t)
@@ -209,13 +283,13 @@ impl<'a> Tend<'a> {
     /// often it was right when it said that much: gate::calibrated, at
     /// most 0.2 under the action's own line), else from the undos and
     /// answers (gate::learnt).
-    pub fn act_for(&self, question: &str, op: &str) -> f64 {
+    fn act_for(&self, question: &str, op: &str, scope: &str) -> f64 {
         let base = self.settings.base_line(op);
         let now = crate::output::now();
-        let samples = store::samples(&self.state, question, now - 90 * 86_400);
+        let samples = store::samples(&self.state, question, scope, now - 90 * 86_400);
         gate::calibrated(&samples)
             .map(|c| c.max(((base - 0.2) * 100.0).round() / 100.0))
-            .unwrap_or_else(|| gate::learnt(base, &store::labels(&self.state, question, now - 60 * 86_400)))
+            .unwrap_or_else(|| gate::learnt(base, &store::labels(&self.state, question, scope, now - 60 * 86_400)))
     }
 
     pub fn may(&self, job: &str, source: &str) -> bool {
@@ -226,7 +300,7 @@ impl<'a> Tend<'a> {
     pub fn note(&self, job: &str, question: &str, sure: f64, answer: &str, target: &str, status: &str) {
         let _ = store::log(
             &self.state,
-            &store::Logged { job, question, model: &self.settings.model, sure, answer, action: "say", target, status },
+            &store::Logged { job, question, model: self.worker_model(), sure, answer, action: "say", target, status },
         );
     }
 }
@@ -273,23 +347,44 @@ pub fn tend(home: &Home, project: &Project) -> Result<()> {
     }
     keep_asks(project, &t.state);
     interrupted(&t.state);
+    t.resume_reviews()?;
+    t.review()?; // finish interrupted work before making any new proposals
+    if paused(&t.state) {
+        return Ok(());
+    }
     if t.may("listen", "conversations") {
         talk::listen(&t)?;
     }
-    jobs::run_queue(&t)?;
-    if t.may("code", "code") {
+    if !paused(&t.state) {
+        jobs::run_queue(&t)?;
+    }
+    if !paused(&t.state) && t.may("code", "code") {
         jobs::commits(&t)?;
     }
-    if jobs::tidy_due(&t) {
+    if !paused(&t.state) && jobs::tidy_due(&t) {
         jobs::tidy(&t)?;
     }
     // layered orchestration: what the jobs staged, approved or not
-    t.review()?;
+    if !paused(&t.state) {
+        t.review()?;
+    }
     Ok(())
 }
 
 fn paused(state: &State) -> bool {
     state.get(PAUSE).and_then(|v| v.parse::<i64>().ok()).is_some_and(|until| until > crate::output::now())
+}
+
+// A deferred answer is not approval to modify a different note revision.
+// An existing question with no stamp keeps its original applicability rules.
+fn ask_applies(project: &Project, action: &Value) -> std::result::Result<(), String> {
+    act::applicable(project, action)?;
+    if let Some(expected) = action.get("_review_subject")
+        && act::review_subject(project, action).as_ref() != Some(expected)
+    {
+        return Err("the reviewed subject changed".into());
+    }
+    Ok(())
 }
 
 /// The questions kept right: one whose action can no longer be done goes
@@ -300,7 +395,7 @@ pub fn keep_asks(project: &Project, state: &State) {
     let old: Vec<i64> =
         store::asks_before(state, now - gate::ASK_DAYS * 86_400).into_iter().map(|(id, _)| id).collect();
     for a in store::open_asks(state) {
-        let status = if act::applicable(project, &a.action).is_err() {
+        let status = if ask_applies(project, &a.action).is_err() {
             "moot"
         } else if old.contains(&a.id) {
             "expired"
@@ -329,7 +424,7 @@ fn interrupted(state: &State) {
 /// last one was a while ago (`PARAGMA_AUTONOMY=now`: at once, here).
 pub fn start(home: &Home, project: &Project) {
     let settings = Settings::load(home);
-    if settings.mode == Mode::Off {
+    if settings.mode == Mode::Off || settings.projects_off.contains(&project.name) {
         return;
     }
     // at once, here: tests, and measuring dry mode (PARAGMA_TEND_INLINE)
@@ -364,7 +459,8 @@ pub fn start(home: &Home, project: &Project) {
 /// Work for the model, from a command (a write, a failing run): queued,
 /// done by the next tend. Nothing when the mode is off.
 pub fn queue(home: &Home, project: &Project, job: &str, payload: Value) {
-    if Settings::load(home).mode == Mode::Off {
+    let settings = Settings::load(home);
+    if settings.mode == Mode::Off || settings.projects_off.contains(&project.name) {
         return;
     }
     if let Ok(state) = State::open(project) {
@@ -439,7 +535,13 @@ pub fn brief_lines(home: &Home, project: &Project, state: &State) -> Vec<String>
         ));
     }
     let asks = store::open_asks(state);
-    if !asks.is_empty() {
+    let reviewing = store::count_staged(state);
+    let waiting = store::count_waiting(state);
+    if reviewing + waiting > 0 && !paused(state) && asks.len() < gate::ASKS {
+        // Choices remain available by number in status, but ordinary
+        // briefings don't interrupt a batch whose reviewer is still busy.
+        out.push(format!("autonomy: {waiting} queued, {reviewing} awaiting review (pg setup --autonomy status)"));
+    } else if !asks.is_empty() {
         let mut shown: Vec<String> = asks.iter().take(2).map(|a| format!("p{}. {}", a.id, a.text)).collect();
         if asks.len() > 2 {
             shown.push(format!("and {} more: pg setup --autonomy status lists them", asks.len() - 2));
@@ -459,7 +561,14 @@ pub fn brief_lines(home: &Home, project: &Project, state: &State) -> Vec<String>
         out.push(format!("upkeep: {text}"));
     }
     out.extend(weekly_line(state));
-    let did = store::applied_since(state, now - 86_400);
+    let did = state
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM decide_ledger WHERE status='applied' AND by='model' AND at >= ?1",
+            [now - 86_400],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or_default();
     if did > 0 {
         out.push(format!("pg did {did} thing(s) by itself in the last day (pg undo lists them, and takes any back)"));
     }
@@ -483,7 +592,7 @@ pub fn answer(home: &Home, project: &Project, id: i64, yes: bool, why: Option<&s
         }
     };
     // asked a while ago: the step may have been closed meanwhile
-    if let Err(why) = act::applicable(project, &ask.action) {
+    if let Err(why) = ask_applies(project, &ask.action) {
         store::close_ask(&state, id, "moot")?;
         if let Some(fp) = &fp {
             let _ = store::mark_verdict(&state, fp, "moot", None);
@@ -511,12 +620,25 @@ pub fn answer(home: &Home, project: &Project, id: i64, yes: bool, why: Option<&s
         logged("refused");
         return Ok(format!("ok p{id}: left as it is, and not asked again"));
     }
-    // done first, the question closed after: a failure leaves it open
-    act::apply(project, &ask.action)?;
+    // A failure before mutation leaves the question open. A known
+    // partial mutation must not be blindly attempted a second time.
+    let undo = match act::apply(project, &ask.action) {
+        Err(e) if matches!(e.downcast_ref::<act::Recovery>(), Some(act::Recovery::Incomplete(_))) => {
+            mark("interrupted");
+            logged("interrupted");
+            store::close_ask(&state, id, "interrupted")?;
+            return Err(e);
+        }
+        result => result?,
+    };
     store::answer(&state, id, true)?;
     mark("applied");
     logged("applied");
-    Ok(format!("ok p{id}: {}", act::describe(&ask.action)))
+    let mut result = format!("ok p{id}: {}", act::describe(&ask.action));
+    if let Some(recovery) = undo["recovery"].as_str() {
+        result.push_str(&format!("; recovery: {}", crate::output::one_line(recovery, 300)));
+    }
+    Ok(result)
 }
 
 /// What an agent did by hand that pg had a verdict on (a step ticked or
@@ -526,7 +648,7 @@ fn observe(state: &State, fp: &str, right: bool) {
         && v.by == "model"
         && !matches!(v.status.as_str(), "applied" | "undone" | "applying" | "interrupted")
     {
-        let _ = store::work_label(state, fp, &v.question, v.sure, right);
+        let _ = store::work_label(state, &v, right);
     }
 }
 
@@ -894,5 +1016,110 @@ pub fn remove_timer() {
             );
         }
         let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    use super::*;
+
+    #[test]
+    fn migrated_votes_only_lower_the_line_for_the_resolved_model_and_discipline() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = Home { root: tmp.path().to_path_buf() };
+        let project = home.create_project("decision-fixture")?;
+        let state = State::open(&project)?;
+        store::ensure(&state)?;
+        // Simulate a DB whose previous executable wrote votes without any
+        // model provenance, including manually observed work labels.
+        state.conn().execute_batch(
+            "ALTER TABLE decide_ledger DROP COLUMN worker_model;
+             ALTER TABLE decide_ledger DROP COLUMN calibration;
+             ALTER TABLE decide_work DROP COLUMN calibration;",
+        )?;
+        for i in 0..12 {
+            let fp = format!("legacy-{i}");
+            state.conn().execute(
+                "INSERT INTO decide_ledger(fp,at,job,question,status,by,sure) VALUES(?1,?2,'tidy','pair','applied','answer',0.9)",
+                rusqlite::params![fp, crate::output::now()],
+            )?;
+            state.conn().execute(
+                "INSERT INTO decide_work(fp,at,question,sure,right) VALUES(?1,?2,'pair',0.9,1)",
+                rusqlite::params![fp, crate::output::now()],
+            )?;
+        }
+        drop(state);
+        let state = State::open(&project)?;
+        store::ensure(&state)?;
+        let t = Tend {
+            home: &home,
+            project: &project,
+            settings: Settings::load(&home),
+            key: "synthetic-fixture-key".into(),
+            state,
+            worker: Default::default(),
+            secrets: Vec::new(),
+            touched: Default::default(),
+            trouble: Default::default(),
+            staged: Default::default(),
+            bursts: Default::default(),
+            taken: Default::default(),
+        };
+        let base = t.settings.base_line("close_step");
+        let line = |job, op, q| t.act_for(q, op, &t.calibration(job, op));
+        assert!(t.calibration("tidy", "close_step").is_empty());
+        assert_eq!(line("tidy", "close_step", "pair"), base);
+        assert_eq!(store::verdict(&t.state, "legacy-0").unwrap().calibration, "");
+
+        // Synthetic replies, no endpoint or live credentials needed.
+        t.worker.set("gemini-decision-1".into()).unwrap();
+        let scope = t.calibration("tidy", "close_step");
+        assert_eq!(line("tidy", "close_step", "pair"), base);
+        for i in 0..12 {
+            let v = store::Verdict {
+                fp: format!("resolved-{i}"),
+                job: "tidy".into(),
+                question: "pair".into(),
+                status: "applied".into(),
+                by: "answer".into(),
+                sure: 0.9,
+                worker_model: t.worker_model().into(),
+                calibration: scope.clone(),
+                ..Default::default()
+            };
+            if i < 6 {
+                store::set_verdict(&t.state, &v)?;
+            } else {
+                store::work_label(&t.state, &v, true)?;
+            }
+        }
+        assert!(line("tidy", "close_step", "pair") < base);
+        assert_eq!(line("sort", "close_step", "pair"), base);
+        assert_eq!(line("tidy", "archive", "pair"), t.settings.base_line("archive"));
+        assert_eq!(line("tidy", "close_step", "different"), base);
+        for i in 0..4 {
+            store::set_verdict(
+                &t.state,
+                &store::Verdict {
+                    fp: format!("fuse-{i}"),
+                    job: "tidy".into(),
+                    status: "undone".into(),
+                    worker_model: t.worker_model().into(),
+                    calibration: scope.clone(),
+                    ..Default::default()
+                },
+            )?;
+        }
+        t.state.set(gate::TEST, "fail fixture")?;
+
+        let t = Tend { worker: std::cell::OnceCell::from("gemini-decision-2".to_owned()), ..t };
+        let new_scope = t.calibration("tidy", "close_step");
+        assert_ne!(new_scope, scope);
+        assert_eq!(t.act_for("pair", "close_step", &new_scope), base);
+        assert!(t.fused("tidy") && t.failed_test());
+
+        let t = Tend { worker: std::cell::OnceCell::from("auto".to_owned()), ..t };
+        assert!(t.calibration("tidy", "close_step").is_empty());
+        Ok(())
     }
 }

@@ -40,10 +40,11 @@ pub fn run_queue(t: &Tend) -> Result<()> {
             Ok(false) | Err(_) => {
                 // the model down or the key refused: the job waits, its
                 // tries kept for real failures
-                if !matches!(t.trouble.get(), Some(TroubleKind::Later | TroubleKind::Key)) {
-                    store::tried(&t.state, job.id)?;
+                if matches!(t.trouble.get(), Some(TroubleKind::Later | TroubleKind::Key)) {
+                    break;
                 }
-                break;
+                // A bad payload or local failure must not starve unrelated jobs.
+                store::tried(&t.state, job.id)?;
             }
         }
     }
@@ -266,7 +267,11 @@ fn sort_plain(
     match t.propose(p) {
         // written before and recorded then: this copy is not needed
         Outcome::Known(s) if s == "applied" => {
-            crate::cli::rm::take_out(t.project, inbox, false)?;
+            let (note, expected) = crate::project::files::NoteStamp::read(&t.project.dir.join(inbox))?;
+            if note.body.trim() != text.trim() {
+                return Ok(());
+            }
+            crate::cli::rm::archive_note(t.project, inbox, &expected)?;
             let _ = crate::cli::look::say_later(
                 &t.state,
                 conv,

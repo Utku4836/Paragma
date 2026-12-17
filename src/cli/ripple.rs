@@ -58,6 +58,19 @@ pub fn changes(cx: &Context) -> Result<()> {
             b.add(&format!("changed inside, no test reaches them: {}", untested.join(", ")));
         }
     }
+    // Static reachability is not coverage. Keep historical regressions
+    // separate; they can surface integration tests with no direct call edge.
+    let changed = super::run::changed_files(&code);
+    if !changed.is_empty() {
+        let history = State::open(project)?.runs(None, 100)?;
+        let past = crate::testrun::broken_by(&history, &changed);
+        if !past.is_empty() {
+            b.add(&format!(
+                "tests that broke before with these files: {}",
+                past.iter().take(CALLERS).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
     print!("{}", b.out);
     Ok(())
 }

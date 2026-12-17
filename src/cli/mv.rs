@@ -101,23 +101,72 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     Ok(())
 }
 
-/// Moves a note inside its project (pg's autonomous mode, and its undo):
-/// links to it follow, the index catches up. `to` must be free.
-pub(crate) fn move_note(project: &Project, rel: &str, to: &str) -> Result<()> {
-    if project.dir.join(to).exists() {
-        anyhow::bail!("{to} already exists");
+/// The rename crossed its commit point, but the final evidence could not
+/// be recovered. Callers must not treat this as a failure before mutation.
+#[derive(Debug)]
+pub(crate) struct IncompleteMove {
+    pub detail: String,
+}
+
+impl std::fmt::Display for IncompleteMove {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.detail.fmt(f)
     }
-    {
+}
+
+impl std::error::Error for IncompleteMove {}
+
+pub(crate) struct Motion {
+    pub stamp: files::NoteStamp,
+    pub warning: Option<String>,
+}
+
+impl Motion {
+    pub fn note(&self) -> String {
+        self.warning.as_ref().map(|warning| format!(" ({warning})")).unwrap_or_default()
+    }
+}
+
+/// Move and verify evidence under the project lock. Once rename succeeds,
+/// derivative bookkeeping failures cannot erase the committed move or undo.
+pub(crate) fn move_note_checked(project: &Project, rel: &str, to: &str, expected: &files::NoteStamp) -> Result<Motion> {
+    let state = State::open(project)?;
+    let mut warnings = Vec::new();
+    let moved = {
         let _lock = files::WriteLock::take(&project.meta_dir())?;
+        match std::fs::symlink_metadata(project.dir.join(to)) {
+            Ok(_) => anyhow::bail!("{to} already exists"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         let before: Vec<String> = scan::notes(&project.dir).into_iter().map(|f| f.rel).collect();
-        std::fs::create_dir_all(project.dir.join(to).parent().unwrap_or(&project.dir))?;
-        rename(&project.dir.join(rel), &project.dir.join(to))?;
-        follow_links(project, &before, &[(rel.to_string(), to.to_string())])?;
+        let from = project.dir.join(rel);
+        let dest = project.dir.join(to);
+        expected.verify(&from)?;
+        std::fs::create_dir_all(dest.parent().unwrap_or(&project.dir))?;
+        rename(&from, &dest)?;
+        if let Err(error) = follow_links(project, &before, &[(rel.to_string(), to.to_string())]) {
+            warnings.push(format!("link updates were incomplete: {error}"));
+        }
         super::rm::prune_empty(&project.dir, rel);
+        let (_, stamp) = files::NoteStamp::read(&dest).map_err(|error| IncompleteMove {
+            detail: format!("moved {rel} to {to}, but could not verify the destination: {error}"),
+        })?;
+        if stamp.id != expected.id {
+            return Err(
+                IncompleteMove { detail: format!("moved {rel} to {to}, but the destination id changed") }.into()
+            );
+        }
+        stamp
+    };
+    if let Err(error) = Index::open(project) {
+        warnings.push(format!("search index refresh failed: {error}"));
     }
-    Index::open(project)?;
-    State::open(project)?.record(crate::state::journal::Did::Mv { from: rel.to_string(), to: to.to_string() })?;
-    Ok(())
+    if let Err(error) = state.record(crate::state::journal::Did::Mv { from: rel.to_string(), to: to.to_string() }) {
+        warnings.push(format!("move breadcrumb was not written: {error}"));
+    }
+    let warning = (!warnings.is_empty()).then(|| format!("moved {rel} to {to}; {}", warnings.join("; ")));
+    Ok(Motion { stamp: moved, warning })
 }
 
 /// The project and path a destination names: "billing/notes/x" is in the
@@ -164,7 +213,7 @@ fn rename_project(cx: &Context, p: &Project, to: &str) -> Result<()> {
 /// |label stays. What a link names is worked out as it was before the move
 /// (search/graph.rs resolve). Runs under the project's write lock.
 fn follow_links(project: &Project, before: &[String], moved: &[(String, String)]) -> Result<()> {
-    let paths: Vec<&str> = before.iter().map(String::as_str).collect();
+    let paths = crate::search::graph::WikiPaths::new(before.iter().map(String::as_str));
     for f in scan::notes(&project.dir) {
         let path = project.dir.join(&f.rel);
         let Ok(text) = files::read_text(&path) else { continue };
@@ -182,8 +231,9 @@ fn follow_links(project: &Project, before: &[String], moved: &[(String, String)]
             let inner = &after[..j];
             let cut = inner.find(['|', '#', '^']).unwrap_or(inner.len());
             let (target, tail) = inner.split_at(cut);
-            let new_target = crate::search::graph::resolve(target.trim(), was, &paths)
-                .and_then(|p| moved.iter().find(|(old, _)| *old == p))
+            let new_target = paths
+                .resolve(target.trim(), was)
+                .and_then(|p| moved.iter().find(|(old, _)| old == p))
                 .map(|(_, new)| {
                     let new = new.trim_end_matches(".md");
                     if target.contains('/') {

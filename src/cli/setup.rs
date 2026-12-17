@@ -79,6 +79,10 @@ struct Options {
     #[arg(long, conflicts_with_all = ["list", "hooks", "no_hooks", "mcp", "no_mcp", "global", "dir"])]
     update: bool,
 
+    /// Allow explicit local maintenance facts for this project: on, off or status (default: off)
+    #[arg(long, value_parser = ["on", "off", "status"])]
+    local_facts: Option<String>,
+
     /// The autonomous mode: on, off, dry (decides and logs, changes nothing) or status
     #[arg(long, value_name = "MODE")]
     autonomy: Option<String>,
@@ -90,6 +94,10 @@ struct Options {
     /// The decision model's provider: gemini or openrouter
     #[arg(long, value_name = "NAME")]
     provider: Option<String>,
+
+    /// Decision model: auto to rediscover the latest accessible model, or pin an ID
+    #[arg(long, value_name = "ID|auto")]
+    model: Option<String>,
 
     /// What may be sent to the decision model: writes, conversations, code, all or none (comma separated)
     #[arg(long, value_name = "SOURCES")]
@@ -152,10 +160,18 @@ pub(super) fn show_guide(a: &Args) -> Result<bool> {
 }
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
-    let Args { agent, options: a } = a;
+    let Args { agent, options: mut a } = a;
+    if let Some(mode) = a.local_facts.take() {
+        if agent.is_some() || a != Options::default() {
+            return Err(fail(USAGE, "run pg setup --local-facts separately"));
+        }
+        println!("{}", super::doctor::configure_facts(cx.need_project()?, &mode)?);
+        return Ok(());
+    }
     if a.autonomy.is_some()
         || a.autonomy_key.is_some()
         || a.provider.is_some()
+        || a.model.is_some()
         || !a.allow.is_empty()
         || !a.job_off.is_empty()
         || !a.job_on.is_empty()
@@ -169,6 +185,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 mode: a.autonomy.as_deref(),
                 key: a.autonomy_key.as_deref(),
                 provider: a.provider.as_deref(),
+                model: a.model.as_deref(),
                 allow: &a.allow,
                 job_off: &a.job_off,
                 job_on: &a.job_on,

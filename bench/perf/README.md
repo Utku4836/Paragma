@@ -2,12 +2,20 @@
 
 Python 3, standard library only; run every script with `python -I`. All of it runs on generated data, with `PARAGMA_HOME` set to a temporary folder, never on a real memory.
 
+Benchmark processes inherit only executable lookup variables. Home, Git configuration and provider routing are isolated: the performance suite runs without keys and points at loopback only. `--gen` is for the output of `gen.py`, not a user's profile; a generated home with a provider key file is rejected before running pg. The separate `autonomy.py` comparison uses a synthetic key and its own loopback HTTP fixture. Run `python -I bench/perf/test_isolation.py` to check the boundary with non-secret markers.
+
 | Script | What it does |
 | --- | --- |
 | `gen.py` | Makes a reproducible memory and code folders (fixed seed, same bytes every run). |
 | `run.py` | Times pg: p50 and p95 of each command, cold and warm, maintenance, change detection. |
 | `quality.py` | Search quality: top1, top5, MRR on labelled queries, and the fact checks of `bench/quality.py`. Short enough for CI (about a minute). |
-| `golden.py` | Behaviour check: about 65 commands, outputs saved and compared between two binaries. |
+| `golden.py` | Behaviour check: 65 commands, outputs saved and compared between two binaries. |
+| `protocol.py` | Negotiate two MCP versions and check existing tools, required fields and input properties. |
+| `autonomy.py` | Compare worker/reviewer outcomes and timings against a loopback server. |
+| `paired.py` | Interleave two Linux binaries and report foreground wall time and peak RSS. |
+| `gate.py` | Check retrieval, recovery and timing regressions against a same-runner baseline. |
+| `replay.py` | Offline ranking and context simulation only; see [replay](REPLAY.md). |
+| `evidence.py` | Related errors, exact repeat timings and drift labels; see [evidence](EVIDENCE.md). |
 | `baseline-0.8.0-linux-fx6300.json` | The numbers of v0.8.0 on the machine named in the file. |
 
 ## The generated memory (`gen.py`)
@@ -75,7 +83,7 @@ python -I bench/perf/golden.py <pg binary> <out dir>
 python -I bench/perf/golden.py --compare <dir A> <dir B>     # exit 1 if any output differs
 ```
 
-Runs the same ~65 commands (open, find, read, ls, steps, doctor, run of a passing and failing command, write, undo, finish) in the same order on a fresh generated memory with a fixed environment, and saves each command's exit code, stdout and stderr in `<out dir>/NN-name.txt`. Dates, times, durations and temporary paths are replaced by placeholders, so two runs of the same binary are byte-identical (checked). A speed change must give `0 differ`.
+Runs the same ~65 commands (open, find, read, ls, steps, doctor, run of a passing and failing command, write, undo, finish) in the same order on a fresh generated memory with a fixed environment, and saves each command's exit code, stdout and stderr in `<out dir>/NN-name.txt`. Dates, times, durations and temporary paths are replaced by placeholders, so two runs of the same binary are byte-identical (checked). There is a pause before the step claim so the last named and anonymous journal entries do not tie on second-resolution timestamps; their order is still compared. A speed change must give `0 differ`.
 
 ## Baseline: v0.8.0 on an AMD FX-6300 (Linux)
 
@@ -105,3 +113,27 @@ Runs the same ~65 commands (open, find, read, ls, steps, doctor, run of a passin
 Brief size: 660 tokens (big), 920 tokens (small). All change-detection checks pass; with autonomy off nothing is archived; `pg doctor` flags exactly the 125 labelled outdated records and none of the 125 current ones.
 
 Search quality (1000 notes, 195 labelled queries): top1 163, top5 167, MRR 0.848; the weak spot is a query in the other language than the note (top1 1 of 30). Facts: 151/168, held-out 29/35, nothing found for 8 of 9 absent questions.
+
+## Linux PR gate
+
+After both versions have been built, run the candidate's harness for *both*
+executables on the same machine, isolation and number of runs. For example:
+
+```sh
+python -I bench/perf/run.py /path/to/base/pg --runs 3 --heavy 2 --out /tmp/base.json
+python -I bench/perf/run.py target/release/pg --runs 3 --heavy 2 --out /tmp/new.json
+python -I bench/perf/quality.py target/release/pg --json /tmp/quality.json
+python -I bench/perf/gate.py /tmp/base.json /tmp/new.json /tmp/quality.json
+```
+
+This small PR smoke test is a **regression alarm**, not a statistical
+performance claim. The allowances are 1.5× + 35 ms for p50 and 2.5× +
+100 ms for p95 to absorb clock noise on shared hosts. Inspect full runs
+before tuning. It also enforces the 0.8.1 retrieval and fact floors,
+brief size, unchanged-code detection, stale labels, cold recovery and
+no archiving in off mode. A crashed operation is not a fast timing.
+
+`python -I bench/perf/paired.py /path/to/base/pg target/release/pg` reports
+interleaved wall time and peak resident memory on Linux. Its repeated write
+updates a single warm note. The main harness instead times creation from a
+fresh copy and includes more scenarios. Do not mix the two sets of numbers.

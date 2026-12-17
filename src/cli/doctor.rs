@@ -1,5 +1,8 @@
 //! pg doctor: the state of a project's notes, its code and their indexes.
 
+mod maintenance;
+pub(super) use maintenance::configure_facts;
+
 use super::Context;
 use crate::index::Index;
 use crate::output::count;
@@ -18,6 +21,18 @@ pub struct Args {
     /// Which commands were used on this computer, how often (the last 30 days; never sent anywhere)
     #[arg(long, conflicts_with_all = ["rebuild", "experts"])]
     usage: bool,
+
+    /// Show a local review since the last checkpoint (first time: last 30 days)
+    #[arg(long, conflicts_with_all = ["rebuild", "experts", "usage"])]
+    maintenance: bool,
+
+    /// With --maintenance: save this review's baseline, without changing notes
+    #[arg(long, requires = "maintenance")]
+    checkpoint: bool,
+
+    /// Count structured facts in an explicitly chosen agent export (.jsonl or .md); local opt-in only
+    #[arg(long, value_name = "FILE", requires = "maintenance")]
+    facts_from: Vec<std::path::PathBuf>,
 }
 
 /// The commands used on this computer in the last 30 days, the most used
@@ -99,9 +114,11 @@ fn unread(project: &crate::project::Project) -> Result<()> {
     Ok(())
 }
 
+mod evidence;
+
 /// What each expert said, how often the conversations acted on it and how
 /// that weighs it now (kernel/adapt.rs), and what pg did by itself.
-fn experts(project: &crate::project::Project) -> Result<()> {
+fn experts(cx: &Context, project: &crate::project::Project) -> Result<()> {
     let state = crate::state::State::open(project)?;
     let facts = super::perceive::facts(project, &state, false)?;
     let usage = crate::kernel::adapt::usage(&facts, &facts.said_log);
@@ -142,7 +159,7 @@ fn experts(project: &crate::project::Project) -> Result<()> {
         for (kind, n) in kinds {
             let learned = match usage.get(kind) {
                 Some(&(s, acted)) if s >= crate::kernel::adapt::LEARN_AFTER => {
-                    let rate = (acted as f64 + 1.0) / (s as f64 + 2.0);
+                    let rate = crate::kernel::adapt::beta(acted, s);
                     format!("acted on {acted} of {s}; weighs ×{:.2} now", 0.5 + rate)
                 }
                 Some(&(s, acted)) => {
@@ -155,7 +172,8 @@ fn experts(project: &crate::project::Project) -> Result<()> {
     }
     let auto = super::undo::undoable(&state)?;
     let all_auto = state.journal_of("auto", crate::output::now() - 30 * 86_400)?;
-    let undone = all_auto.len() - auto.len();
+    // The two reads can straddle the 30-day boundary.
+    let undone = all_auto.len().saturating_sub(auto.len());
     let count_of = |what: &str| {
         all_auto
             .iter()
@@ -184,6 +202,9 @@ fn experts(project: &crate::project::Project) -> Result<()> {
     if !off.is_empty() {
         println!("turned off: {}", off.join(", "));
     }
+    if std::env::var_os("PG_EXPLAIN").is_some() {
+        evidence::report(cx, project, &state, facts.now, &usage)?;
+    }
     Ok(())
 }
 
@@ -192,8 +213,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         return usage(cx);
     }
     let project = cx.need_project()?;
+    if a.maintenance {
+        return maintenance::run(cx, project, a.checkpoint, &a.facts_from);
+    }
     if a.experts {
-        return experts(project);
+        return experts(cx, project);
     }
     let t = std::time::Instant::now();
     // damage deep inside a file shows only when that part is read: looked
@@ -328,7 +352,12 @@ fn not_notes(dir: &std::path::Path) -> (usize, Vec<String>) {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let path = e.path();
-            if path.is_dir() {
+            // Follow neither links out of memory nor loops back into it.
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
                 if !name.starts_with('.') {
                     stack.push((path, if top.is_empty() { format!("{name}/") } else { top.clone() }));
                 }
@@ -359,4 +388,17 @@ fn leftovers(dir: &std::path::Path) -> usize {
         }
     }
     n
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn non_notes_do_not_traverse_links() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let memory = dir.path().join("memory");
+    std::fs::create_dir(&memory)?;
+    std::fs::write(memory.join("local.txt"), "here")?;
+    std::fs::write(dir.path().join("outside.txt"), "not in memory")?;
+    std::os::unix::fs::symlink(dir.path(), memory.join("up"))?;
+    assert_eq!(not_notes(&memory), (1, vec!["./".to_string()]));
+    Ok(())
 }

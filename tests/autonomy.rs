@@ -1,0 +1,343 @@
+//! Real CLI and curl, synthetic API and disposable project. A broken
+//! request never falls back to an external endpoint or the user's keys.
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+const KEY: &str = "synthetic-local-test-key";
+
+struct Harness {
+    tmp: TempDir,
+    endpoint: String,
+}
+
+fn serve(steps: Vec<(&'static str, u16, Value)>) -> (Harness, std::thread::JoinHandle<Vec<Value>>) {
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/decisions", socket.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut bodies = Vec::new();
+        for (prefix, status, answer) in steps {
+            let start = Instant::now();
+            let mut stream = loop {
+                if let Ok((stream, _)) = socket.accept() {
+                    break stream;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "missing {prefix}");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            // Windows may inherit the listener's nonblocking mode on accept.
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut input = BufReader::new(&stream);
+            let mut header = String::new();
+            while !header.ends_with("\r\n\r\n") {
+                assert!(input.read_line(&mut header).unwrap() > 0);
+            }
+            assert!(header.starts_with(prefix), "{header}");
+            assert!(header.contains(KEY));
+            let len = header.lines().find_map(|s| s.strip_prefix("Content-Length: ")).unwrap_or("0").parse().unwrap();
+            let mut body = vec![0; len];
+            input.read_exact(&mut body).unwrap();
+            if !body.is_empty() {
+                bodies.push(serde_json::from_slice(&body).unwrap());
+            }
+            let data = answer.to_string();
+            write!(stream, "HTTP/1.1 {status} Reply\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",data.len()).unwrap();
+        }
+        bodies
+    });
+    (Harness { tmp: tempfile::tempdir().unwrap(), endpoint }, server)
+}
+
+impl Harness {
+    fn pg(&self, args: &[&str]) -> String {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pg"));
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR", "PATHEXT", "COMSPEC"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.current_dir(self.tmp.path())
+            .env("PARAGMA_NO_SYNC", "1")
+            .env("USERPROFILE", self.tmp.path())
+            .env("TEMP", self.tmp.path())
+            .env("TMP", self.tmp.path())
+            .env("PARAGMA_HOME", self.tmp.path())
+            .env("PARAGMA_LOOK", "off")
+            .env("PARAGMA_TEND_INLINE", "1")
+            .env("PARAGMA_DECIDE_URL", &self.endpoint)
+            .env("HOME", self.tmp.path())
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1");
+        let mut child =
+            cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        if args.contains(&"--autonomy-key") {
+            writeln!(child.stdin.take().unwrap(), "{KEY}").unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        let msg = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!msg.contains(KEY));
+        assert!(out.status.success(), "{msg}");
+        msg
+    }
+}
+
+fn probe() -> Value {
+    json!({"answers":{"t":{"noul":0.99},"kind":{"probabilities":{"note":0.95,"step":0.05}}}})
+}
+
+#[test]
+fn setup_selects_newest_verified_not_newest_listed_and_status_is_local() {
+    let (cli, server) = serve(vec![
+        (
+            "GET /models?pageSize=1000",
+            200,
+            json!({"models":[{"name":"models/gemini-decision-1"},{"name":"models/gemini-decision-2"},{"name":"models/gemini-decision-10"}]}),
+        ),
+        ("POST /decisions", 403, json!({"error":KEY})),
+        ("POST /decisions", 200, probe()),
+    ]);
+    let msg = cli.pg(&["setup", "--autonomy-key", "-", "--provider", "gemini"]);
+    assert!(msg.contains("gemini-decision-2 answered"), "{msg}");
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies[0]["model"], "gemini-decision-10");
+    assert_eq!(bodies[1]["model"], "gemini-decision-2");
+    assert_eq!(bodies[1]["input"], "ok");
+    let msg = cli.pg(&["setup", "--autonomy", "status"]);
+    assert!(msg.contains("gemini-decision-2 (auto, newer model declined"), "{msg}");
+}
+
+#[test]
+fn setup_preserves_pin_and_rejects_malformed_answers() {
+    let (cli, server) = serve(vec![
+        ("POST /decisions", 200, probe()),
+        ("POST /decisions", 200, json!({"answers":{"t":{"noul":2.0},"kind":{"probabilities":{"unknown":0.9}}}})),
+    ]);
+    cli.pg(&["setup", "--autonomy-key", "-", "--model", "gemini-decision-1"]);
+    let msg = cli.pg(&["setup", "--autonomy-key", "-", "--provider", "gemini"]);
+    assert!(msg.contains("invalid Decision answer"), "{msg}");
+    assert!(msg.contains("gemini-decision-1 (pinned)"));
+    for body in server.join().unwrap() {
+        assert_eq!(body["model"], "gemini-decision-1");
+    }
+}
+
+#[test]
+fn openrouter_uses_decision_catalogue_and_state() {
+    let (cli, server) = serve(vec![
+        ("GET /models?output_modalities=decisions", 200, json!({"data":[{"id":"typesafe/jev-1.14"}]})),
+        ("POST /decisions", 200, probe()),
+    ]);
+    let msg = cli.pg(&["setup", "--provider", "openrouter", "--autonomy-key", "-"]);
+    assert!(msg.contains("typesafe/jev-1.14 answered"), "{msg}");
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies[0]["state"], "ok");
+    assert!(bodies[0].get("input").is_none());
+}
+
+#[test]
+fn denied_catalogue_does_not_guess_or_echo_provider_errors() {
+    let (cli, server) = serve(vec![("GET /models", 401, json!({"error":KEY}))]);
+    let msg = cli.pg(&["setup", "--autonomy-key", "-"]);
+    assert!(msg.contains("HTTP 401") && msg.contains("not verified yet"), "{msg}");
+    assert!(server.join().unwrap().is_empty());
+}
+
+const NOTE: &str = "Collect nightly metrics";
+const WRITE: &[&str] = &["-p", "demo", "write", NOTE];
+const TEND: &[&str] = &["-p", "demo", "tend"];
+
+impl Harness {
+    fn project(&self) -> std::path::PathBuf {
+        self.tmp.path().join("projects/demo")
+    }
+
+    fn layered(&self) {
+        std::fs::create_dir_all(self.project().join(".pg")).unwrap();
+        self.pg(&[
+            "setup",
+            "--autonomy-key",
+            "-",
+            "--model",
+            "test-worker",
+            "--autonomy",
+            "on",
+            "--allow",
+            "writes",
+            "--orchestration",
+            "on",
+            "--job-off",
+            "tidy,scan",
+        ]);
+        let config = self.tmp.path().join("config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(config, text.replace("review_model = \"\"", "review_model = \"test-reviewer\"")).unwrap();
+    }
+
+    fn state(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.project().join(".pg/state.db")).unwrap()
+    }
+
+    fn stage(&self) -> String {
+        self.state().query_row("SELECT status FROM decide_ledger WHERE job = 'sort'", [], |r| r.get(0)).unwrap()
+    }
+
+    fn clear_pause(&self) {
+        self.state().execute("DELETE FROM meta WHERE key='decide:pause'", []).unwrap();
+    }
+}
+
+fn work() -> Value {
+    json!({"answers":{"kind":{"probabilities":{"step":0.99,"note":0.01}}},"usage":{"total_input_tokens":17}})
+}
+
+fn approved() -> Value {
+    json!({"answers":{"a1":{"noul":0.97},"m1":{"noul":0.01}},"usage":{"input_tokens":23}})
+}
+
+#[test]
+fn interrupted_reviewer_resumes_without_repeating_the_worker_and_applies_once() {
+    let (cli, server) = serve(vec![
+        ("POST /decisions", 200, probe()),
+        ("POST /decisions", 200, work()),
+        ("POST /decisions", 503, json!({})),
+        ("POST /decisions", 200, approved()),
+    ]);
+    cli.layered();
+    let clock = Instant::now();
+    cli.pg(WRITE);
+    assert_eq!(cli.stage(), "staged");
+    cli.pg(TEND);
+    assert_eq!(cli.stage(), "staged");
+    cli.clear_pause();
+    cli.pg(TEND);
+    assert_eq!(cli.stage(), "applied");
+    cli.pg(TEND);
+    assert_eq!(std::fs::read_to_string(cli.project().join("project.md")).unwrap().matches(NOTE).count(), 1);
+    let n: i64 = cli.state().query_row("SELECT COUNT(*) FROM events WHERE action='auto'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
+    let used: String =
+        cli.state().query_row("SELECT value FROM meta WHERE key LIKE 'decide:tokens:%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(used, "40");
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies[1]["model"], "test-worker");
+    assert_eq!(bodies[2]["model"], "test-reviewer");
+    assert_eq!(bodies[2], bodies[3]);
+    eprintln!(
+        "write, paused tend, resumed tend, idle tend in {:?}: 1 worker + 2 reviewer requests, 1 applied action",
+        clock.elapsed()
+    );
+}
+
+#[test]
+fn changed_inbox_or_revoked_permission_prevents_reviewer_retry() {
+    for revoke in [true, false] {
+        let (cli, server) = serve(vec![
+            ("POST /decisions", 200, probe()),
+            ("POST /decisions", 200, work()),
+            ("POST /decisions", 503, json!({})),
+        ]);
+        cli.layered();
+        cli.pg(WRITE);
+        assert_eq!(cli.stage(), "staged");
+        assert_eq!(server.join().unwrap().len(), 3);
+        if revoke {
+            cli.pg(&["setup", "--allow", "none"]);
+        } else {
+            let inbox = std::fs::read_dir(cli.project().join("inbox")).unwrap().next().unwrap().unwrap().path();
+            std::fs::write(inbox, "User's edited note.").unwrap();
+        }
+        cli.clear_pause();
+        cli.pg(TEND);
+        assert_eq!(cli.stage(), "moot");
+        assert!(!cli.project().join("project.md").exists());
+        assert_eq!(std::fs::read_dir(cli.project().join("inbox")).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn token_cap_stops_review_without_losing_the_proposal() {
+    let (cli, server) = serve(vec![
+        ("POST /decisions", 200, probe()),
+        ("POST /decisions", 200, work()),
+        ("POST /decisions", 200, approved()),
+    ]);
+    cli.layered();
+    cli.pg(&["setup", "--token-cap", "17"]);
+    cli.pg(WRITE);
+    assert_eq!(cli.stage(), "staged");
+    assert!(!cli.project().join("project.md").exists());
+    // Emulate the next day. Only the reviewer should run now.
+    cli.state().execute("DELETE FROM meta WHERE key LIKE 'decide:tokens:%'", []).unwrap();
+    cli.pg(TEND);
+    assert_eq!(cli.stage(), "applied");
+    let calls = server.join().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2]["model"], "test-reviewer");
+}
+
+#[test]
+fn uncertain_reviewer_keeps_the_action_as_an_open_question() {
+    let (cli, server) = serve(vec![
+        ("POST /decisions", 200, probe()),
+        ("POST /decisions", 200, work()),
+        ("POST /decisions", 200, json!({"answers":{"a1":{"noul":0.5},"m1":{"noul":0.5}}})),
+    ]);
+    cli.layered();
+    cli.pg(WRITE);
+    cli.pg(TEND);
+    assert_eq!(cli.stage(), "asked");
+    assert_eq!(server.join().unwrap().len(), 3);
+    let n: i64 =
+        cli.state().query_row("SELECT COUNT(*) FROM decide_asks WHERE status='open'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
+    assert!(!cli.project().join("project.md").exists());
+}
+
+#[test]
+fn a_failed_journal_is_reported_as_rolled_back_not_applied_or_undone() {
+    let (cli, server) = serve(vec![
+        ("POST /decisions", 200, probe()),
+        ("POST /decisions", 200, work()),
+        ("POST /decisions", 200, approved()),
+    ]);
+    cli.layered();
+    cli.pg(&["-p", "demo", "setup", "--autonomy", "status"]);
+    cli.state()
+        .execute_batch(
+            "CREATE TRIGGER fail_auto BEFORE INSERT ON events WHEN NEW.action = 'auto'
+            BEGIN SELECT RAISE(FAIL,'journal unavailable'); END;",
+        )
+        .unwrap();
+    cli.pg(WRITE);
+    assert_eq!(cli.stage(), "rolled_back");
+    assert_eq!(server.join().unwrap().len(), 3);
+    let msg = cli.pg(&["-p", "demo", "setup", "--autonomy", "status"]);
+    assert!(msg.contains("rolled back:"), "{msg}");
+    assert_eq!(std::fs::read_dir(cli.project().join("inbox")).unwrap().count(), 1);
+}
+
+#[test]
+fn discovery_is_cached_for_work_and_a_throttle_does_not_trigger_fallback() {
+    let (cli, server) = serve(vec![
+        ("GET /models", 200, json!({"models":[{"name":"models/gemini-decision-2"}]})),
+        ("POST /decisions", 200, probe()),
+        ("POST /decisions", 200, work()),
+        ("GET /models", 429, json!({"error":KEY})),
+    ]);
+    std::fs::create_dir_all(cli.project().join(".pg")).unwrap();
+    cli.pg(&["setup", "--autonomy-key", "-", "--autonomy", "dry", "--allow", "writes", "--job-off", "tidy,scan"]);
+    cli.pg(WRITE);
+    assert_eq!(cli.stage(), "dry");
+    let msg = cli.pg(&["setup", "--model", "auto"]);
+    assert!(msg.contains("HTTP 429"), "{msg}");
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[1]["model"], "gemini-decision-2");
+    assert!(!cli.project().join("project.md").exists());
+}

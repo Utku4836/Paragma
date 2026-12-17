@@ -70,11 +70,14 @@ pub fn by_meaning(index: &Index, query: &str) -> Result<Meaning> {
         return Ok(m);
     }
     let mut st = index.db.prepare_cached("SELECT rowid, vec FROM chunks")?;
-    let mut scored: Vec<(i64, f32)> = st
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?
-        .flatten()
-        .map(|(id, v)| (id, embed::similarity(&q, &embed::from_bytes(&v))))
-        .collect();
+    // Borrow SQLite's row buffer until the next step. Avoid allocating
+    // and copying both a byte buffer and a float vector for every chunk.
+    let mut scored = Vec::new();
+    let mut rows = st.query([])?;
+    while let Some(row) = rows.next()? {
+        let rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(1)? else { continue };
+        scored.push((row.get(0)?, embed::similarity_le(&q, bytes)));
+    }
     if !scored.is_empty() {
         let n = scored.len() as f32;
         let mean = scored.iter().map(|s| s.1).sum::<f32>() / n;
@@ -82,9 +85,31 @@ pub fn by_meaning(index: &Index, query: &str) -> Result<Meaning> {
         m.top = scored.iter().map(|s| s.1).fold(f32::MIN, f32::max);
         m.top_z = (m.top - mean) / sd.max(1e-6);
     }
-    scored.retain(|s| s.1 >= MIN_SIMILARITY);
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-    scored.truncate(CANDIDATES);
+    truncate_candidates(&mut scored);
     m.ranked = scored;
     Ok(m)
+}
+
+fn truncate_candidates(scored: &mut Vec<(i64, f32)>) {
+    scored.retain(|s| s.1 >= MIN_SIMILARITY);
+    embed::top_rows(scored, CANDIDATES);
+}
+
+#[cfg(test)]
+mod cutoff {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn ties_and_cutoff_match_stable_sort(scores in prop::collection::vec(0u8..=10, 0..1024)) {
+            let mut top: Vec<_> = scores.iter().enumerate().map(|(i, s)| (i as i64, f32::from(*s) / 10.0)).collect();
+            let mut expected = top.clone();
+            expected.retain(|s| s.1 >= MIN_SIMILARITY);
+            expected.sort_by(|a,b| b.1.total_cmp(&a.1));
+            expected.truncate(CANDIDATES);
+            truncate_candidates(&mut top);
+            prop_assert_eq!(top, expected);
+        }
+    }
 }

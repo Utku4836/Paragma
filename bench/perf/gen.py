@@ -30,6 +30,8 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from isolation import child_env
 ROOT = os.path.dirname(os.path.dirname(HERE))
 FIXTURE = os.path.join(ROOT, "bench", "fixture", "shopkit")
 SEED = 20260816
@@ -184,7 +186,7 @@ class Gen:
     def __init__(self, out, pg, notes=5000, errors=1000, decisions=150):
         self.sizes = (notes, errors, decisions)
         self.out = os.path.abspath(out)
-        self.pg = pg
+        self.pg = os.path.abspath(pg)
         self.home = os.path.join(self.out, "home")
         self.rng = random.Random(SEED)
         self.written = []  # (relative path, bytes) for the digest
@@ -259,12 +261,12 @@ class Gen:
             )
             with open(os.path.join(p, f"f{k}.go"), "w", newline="\n") as f:
                 f.write(text)
-        env = dict(os.environ, GIT_AUTHOR_NAME="bench", GIT_AUTHOR_EMAIL="bench@example.invalid",
+        env = child_env(self.home, GIT_AUTHOR_NAME="bench", GIT_AUTHOR_EMAIL="bench@example.invalid",
                    GIT_COMMITTER_NAME="bench", GIT_COMMITTER_EMAIL="bench@example.invalid",
                    GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
         for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "bench code"]):
             subprocess.run(["git"] + args, cwd=d, env=env, check=True)
-        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=d, capture_output=True, text=True, check=True).stdout.strip()
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=d, env=env, capture_output=True, text=True, check=True).stdout.strip()
         return d, sha[:12]
 
     # ---- one project's memory
@@ -459,7 +461,7 @@ class Gen:
         return h.hexdigest()
 
     def run_pg(self, args, cwd):
-        env = dict(os.environ, PARAGMA_HOME=self.home, PARAGMA_AUTONOMY="off", PARAGMA_NO_SYNC="1")
+        env = child_env(self.home)
         p = subprocess.run([self.pg] + args, cwd=cwd, env=env, capture_output=True, text=True)
         if p.returncode != 0:
             sys.exit(f"pg {' '.join(args)} failed ({p.returncode}): {p.stdout}{p.stderr}")

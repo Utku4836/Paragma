@@ -11,12 +11,13 @@
 //! - an error seen again and again is said to be worth a lesson (a skill in
 //!   the project's skills folder).
 
+pub mod related;
 pub mod secrets;
 pub mod signature;
 pub mod upkeep;
 
 use crate::embed;
-use crate::index::{Index, Piece, update_note};
+use crate::index::{Index, NoteGuard, Piece, update_note, update_note_selected};
 use crate::note::{Kind, Note, Value, rule_line};
 use crate::output::{date, now, one_line};
 use crate::project::Project;
@@ -169,158 +170,225 @@ pub fn rule_replacing(project: &Project, text: &str, group: Option<&str>, old: &
 }
 
 pub fn rule(project: &Project, text: &str, group: Option<&str>) -> Result<Written> {
+    write_rule(project, text, group, true)
+}
+
+// A proposal is allowed to add a rule, not rewrite the closest existing
+// one and then report a duplicate. Explicit writes still update in place.
+pub(crate) fn add_rule(project: &Project, text: &str) -> Result<Written> {
+    write_rule(project, text, None, false)
+}
+
+fn write_rule(project: &Project, text: &str, group: Option<&str>, update: bool) -> Result<Written> {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" "); // a rule is one line
-    let near = nearest(&Index::open(project)?, Kind::Rule, &text)?;
-    // never "the same" when one says no where the other does not
-    let same = near.as_ref().filter(|p| p.1 >= SAME_RULE && !contradicts(&p.0.text, &text));
-    let mut notes = Vec::new();
-    if let Some((piece, _)) = near.as_ref().filter(|p| p.1 >= SAME_SUBJECT && contradicts(&p.0.text, &text)) {
-        notes.push(format!(
-            "may contradict {} ({}); if this one replaces it: pg rm {}",
-            piece.id,
-            one_line(&piece.text, 70),
-            piece.id
-        ));
-    }
-    if same.is_none()
-        && let Some((piece, _)) = near.as_ref().filter(|p| p.1 >= NEARLY_SAME && !contradicts(&p.0.text, &text))
+    let (_, _, written, _) = update_note_selected(
+        project,
+        |index| {
+            let near = nearest(index, Kind::Rule, &text)?;
+            // An explicit writer that started before an automatic writer
+            // may still lose the lock race. Use only this fresh match.
+            let same = near.as_ref().is_some_and(|p| p.1 >= SAME_RULE && !contradicts(&p.0.text, &text));
+            if let Some((piece, _)) = near.as_ref().filter(|_| same) {
+                if !update {
+                    bail!("already a rule: {}", piece.id);
+                }
+                Ok((piece.path.clone(), NoteGuard::Any, (near, same)))
+            } else {
+                Ok((RULES_FILE.to_string(), NoteGuard::Any, (near, same)))
+            }
+        },
+        |n, exists, index, (near, same)| {
+            let mut notes = Vec::new();
+            if let Some((piece, _)) = near.as_ref().filter(|p| p.1 >= SAME_SUBJECT && contradicts(&p.0.text, &text)) {
+                notes.push(format!(
+                    "may contradict {} ({}); if this one replaces it: pg rm {}",
+                    piece.id,
+                    one_line(&piece.text, 70),
+                    piece.id
+                ));
+            }
+            if !same
+                && let Some((piece, _)) = near.as_ref().filter(|p| p.1 >= NEARLY_SAME && !contradicts(&p.0.text, &text))
+            {
+                notes.push(format!(
+                    "nearly the same as {} ({}): if it is that rule, keep one (pg rm {} or this one)",
+                    piece.id,
+                    one_line(&piece.text, 70),
+                    piece.id
+                ));
+            }
+            if let Some((piece, _)) = near.filter(|_| same) {
+                replace_rule_line(n, exists, &piece, &text)?;
+                return Ok(Written { id: piece.id, what: "updated: the same rule as before".into(), notes });
+            }
+            if !exists {
+                n.props.set_text("type", Kind::Rule.as_str());
+                n.props.set_text("title", "Rules");
+            }
+            let id = index.next_id(Kind::Rule)?;
+            let group = group.unwrap_or(DEFAULT_GROUP);
+            let section = n.section(group).unwrap_or_default();
+            let line = format!("- {id}: {text}");
+            n.set_section(group, &if section.is_empty() { line } else { format!("{section}\n{line}") });
+            Ok(Written { id, what: "created".into(), notes })
+        },
+    )?;
+    Ok(written)
+}
+
+fn replace_rule_line(n: &mut Note, exists: bool, piece: &Piece, text: &str) -> Result<()> {
+    let mut lines: Vec<&str> = n.body.lines().collect();
+    let mut matches = lines.iter().enumerate().filter(|(_, l)| rule_line(l).is_some_and(|(id, _)| id == piece.id));
+    let Some((pos, line)) = matches.next() else {
+        bail!("{} changed; review it before writing again", piece.id);
+    };
+    if !exists
+        || n.props.text("status") == Some("superseded")
+        || matches.next().is_some()
+        || !rule_line(line).is_some_and(|(_, before)| before.trim() == piece.text)
     {
-        notes.push(format!(
-            "nearly the same as {} ({}): if it is that rule, keep one (pg rm {} or this one)",
-            piece.id,
-            one_line(&piece.text, 70),
-            piece.id
-        ));
+        bail!("{} changed; review it before writing again", piece.id);
     }
-    if let Some((piece, _)) = same {
-        update_note(project, &piece.path, |n, _, _| {
-            let lines: Vec<String> = n
-                .body
-                .lines()
-                .map(|l| match rule_line(l) {
-                    Some((id, _)) if id == piece.id => format!("- {id}: {text}"),
-                    _ => l.to_string(),
-                })
-                .collect();
-            n.body = lines.join("\n");
-            Ok(())
-        })?;
-        return Ok(Written { id: piece.id.clone(), what: "updated: the same rule as before".into(), notes });
-    }
-    let group = group.unwrap_or(DEFAULT_GROUP);
-    let (_, id) = update_note(project, RULES_FILE, |n, exists, index| {
-        if !exists {
-            n.props.set_text("type", Kind::Rule.as_str());
-            n.props.set_text("title", "Rules");
-        }
-        let id = index.next_id(Kind::Rule)?;
-        let section = n.section(group).unwrap_or_default();
-        let line = format!("- {id}: {text}");
-        n.set_section(group, &if section.is_empty() { line } else { format!("{section}\n{line}") });
-        Ok(id)
-    })?;
-    Ok(Written { id, what: "created".into(), notes })
+    let replacement = format!("- {}: {text}", piece.id);
+    lines[pos] = &replacement;
+    n.body = lines.join("\n");
+    Ok(())
 }
 
 pub fn decision(project: &Project, d: &DecisionInput) -> Result<Written> {
-    let index = Index::open(project)?;
-    // (id, path, whether it is in an archive: edited there, not indexed)
-    let old = match d.supersedes {
-        Some(old) => match index.note_by_ref(old)? {
-            Some(row) if row.kind == Kind::Decision => Some((old.to_string(), row.path, false)),
-            _ => match archived_decision(project, old) {
-                Some(path) => Some((old.to_string(), path, true)),
-                None => bail!("no decision {old:?} to supersede (pg find lists decisions)"),
-            },
-        },
-        None => None,
-    };
+    Ok(write_decision(project, d, None)?.0)
+}
+
+pub(crate) fn add_decision(
+    project: &Project,
+    d: &DecisionInput,
+    rejected: bool,
+) -> Result<(Written, String, crate::project::files::NoteStamp)> {
+    let (written, created) = write_decision(project, d, Some(rejected))?;
+    let (rel, stamp) = created.ok_or_else(|| anyhow::anyhow!("missing created decision evidence"))?;
+    Ok((written, rel, stamp))
+}
+
+type CreatedDecision = (String, crate::project::files::NoteStamp);
+
+fn write_decision(
+    project: &Project,
+    d: &DecisionInput,
+    auto_rejected: Option<bool>,
+) -> Result<(Written, Option<CreatedDecision>)> {
     let title = d.title.map(str::to_string).unwrap_or_else(|| title_of(d.text));
-    let near = nearest(&index, Kind::Decision, d.text)?;
-    let fill = |n: &mut Note| {
-        if let Some(c) = &d.commit {
-            n.props.set_text("commit", c.clone());
-        }
-        n.set_section("Decision", d.text);
-        if let Some(why) = d.why {
-            n.set_section("Why", why);
-        }
-        if let Some(alt) = d.alternatives {
-            n.set_section("Alternatives", alt);
-        }
+    let same_decision = |piece: &Piece, score: f32, current_title: Option<&str>| {
+        (score >= SAME_DECISION && !contradicts(&piece.text, d.text))
+            || (score >= SAME_TITLED_DECISION && current_title.is_some_and(|t| t.eq_ignore_ascii_case(&title)))
     };
-    // the same decision written again (also when it says it replaces
-    // another one): that one is updated, not a second one made
-    let same_title = |path: &str| {
-        std::fs::read_to_string(project.dir.join(path))
-            .ok()
-            .and_then(|t: String| Note::parse(&t).props.text("title").map(|x| x.eq_ignore_ascii_case(&title)))
-            .unwrap_or(false)
-    };
-    if let Some((piece, _)) = near.as_ref().filter(|p| {
-        // the same title and this close: the same decision rewritten (the
-        // newer text replaces the older, even where they differ)
-        old.as_ref().is_none_or(|(o, _, _)| *o != p.0.id)
-            && ((p.1 >= SAME_DECISION && !contradicts(&p.0.text, d.text))
-                || (p.1 >= SAME_TITLED_DECISION && same_title(&p.0.path)))
-    }) {
-        update_note(project, &piece.path, |n, _, _| {
-            fill(n);
-            if let Some((o, _, _)) = &old {
-                n.props.set_text("supersedes", o.clone());
+    let (rel, saved_id, (updated, old, mut notes), rendered) = update_note_selected(
+        project,
+        |index| {
+            // (id, path, whether it is stored in the archive)
+            let old = match d.supersedes {
+                Some(old) => match index.note_by_ref(old)? {
+                    Some(row) if row.kind == Kind::Decision => Some((old.to_string(), row.path, false)),
+                    _ => match archived_decision(project, old) {
+                        Some(path) => Some((old.to_string(), path, true)),
+                        None => bail!("no decision {old:?} to supersede (pg find lists decisions)"),
+                    },
+                },
+                None => None,
+            };
+            let near = nearest(index, Kind::Decision, d.text)?;
+            if let Some((piece, score)) = near
+                .as_ref()
+                .filter(|(p, score)| *score >= SAME_TITLED_DECISION && old.as_ref().is_none_or(|(o, _, _)| *o != p.id))
+            {
+                let selected = crate::project::files::read_text(&project.note_file(&piece.path))?;
+                let n = Note::parse(&selected);
+                if same_decision(piece, *score, n.props.text("title")) {
+                    let fallback = piece.path.trim_end_matches(".md");
+                    if n.kind() != Kind::Decision
+                        || n.props.text("status") == Some("superseded")
+                        || n.id().unwrap_or(fallback) != piece.id
+                    {
+                        bail!("{} changed; review it before writing again", piece.id);
+                    }
+                    if auto_rejected.is_some() {
+                        bail!("already a decision: {}", piece.id);
+                    }
+                    return Ok((piece.path.clone(), NoteGuard::Text(selected), (old, Some(piece.id.clone()), near)));
+                }
             }
-            Ok(())
-        })?;
-        let mut notes = Vec::new();
-        if let Some((o, path, archived)) = &old {
-            supersede(project, path, *archived, &piece.id)?;
-            notes.push(format!("{o} is now superseded by {}", piece.id));
-        }
-        return Ok(Written { id: piece.id.clone(), what: "updated: the same decision as before".into(), notes });
-    }
-    let mut notes = Vec::new();
-    if old.is_none()
-        && let Some((piece, _)) = near.as_ref().filter(|p| p.1 >= NEARLY_SAME && !contradicts(&p.0.text, d.text))
-    {
-        notes.push(format!(
-            "nearly the same as {} ({}): if this one replaces it: pg write --decision \"...\" --supersedes {}",
-            piece.id,
-            one_line(&piece.text, 70),
-            piece.id
-        ));
-    }
-    if old.is_none()
-        && let Some((piece, _)) = near.as_ref().filter(|p| p.1 >= SAME_SUBJECT && contradicts(&p.0.text, d.text))
-    {
-        notes.push(format!(
-            "may contradict {} ({}); if this one replaces it: pg write --decision \"...\" --supersedes {}",
-            piece.id,
-            one_line(&piece.text, 70),
-            piece.id
-        ));
-    }
-    let rel = free_path(project, "decisions", &title);
-    let (id, _) = update_note(project, &rel, |n, _, _| {
-        n.props.set_text("type", Kind::Decision.as_str());
-        n.props.set_text("title", title.clone());
-        n.props.set_text("status", "active");
-        n.props.set_text("date", date(now()));
-        if let Some((old, _, _)) = &old {
-            n.props.set_text("supersedes", old.clone());
-        }
-        fill(n);
-        Ok(())
-    })?;
+            Ok((free_path(project, "decisions", &title), NoteGuard::Missing, (old, None, near)))
+        },
+        |n, _exists, _index, (old, updated, near)| {
+            let mut notes = Vec::new();
+            if updated.is_none() {
+                if old.is_none()
+                    && let Some((piece, _)) =
+                        near.as_ref().filter(|p| p.1 >= NEARLY_SAME && !contradicts(&p.0.text, d.text))
+                {
+                    notes.push(format!(
+                        "nearly the same as {} ({}): if this one replaces it: pg write --decision \"...\" --supersedes {}",
+                        piece.id,
+                        one_line(&piece.text, 70),
+                        piece.id
+                    ));
+                }
+                if old.is_none()
+                    && let Some((piece, _)) =
+                        near.as_ref().filter(|p| p.1 >= SAME_SUBJECT && contradicts(&p.0.text, d.text))
+                {
+                    notes.push(format!(
+                        "may contradict {} ({}); if this one replaces it: pg write --decision \"...\" --supersedes {}",
+                        piece.id,
+                        one_line(&piece.text, 70),
+                        piece.id
+                    ));
+                }
+                if let Some(rejected) = auto_rejected {
+                    n.props.set_text("from", "the user");
+                    n.props.set_text("by", "pg");
+                    if rejected {
+                        n.props.set_text("rejected", "true");
+                    }
+                }
+                n.props.set_text("type", Kind::Decision.as_str());
+                n.props.set_text("title", title.clone());
+                n.props.set_text("status", "active");
+                n.props.set_text("date", date(now()));
+            }
+            if let Some((superseded, _, _)) = &old {
+                n.props.set_text("supersedes", superseded.clone());
+            }
+            if let Some(c) = &d.commit {
+                n.props.set_text("commit", c.clone());
+            }
+            n.set_section("Decision", d.text);
+            if let Some(why) = d.why {
+                n.set_section("Why", why);
+            }
+            if let Some(alt) = d.alternatives {
+                n.set_section("Alternatives", alt);
+            }
+            Ok((updated, old, notes))
+        },
+    )?;
+    let id = updated.clone().unwrap_or_else(|| saved_id.clone());
+    let created = auto_rejected.map(|_| {
+        let stamp = crate::project::files::NoteStamp::rendered(&saved_id, rendered.as_bytes());
+        (rel, stamp)
+    });
     if let Some((old, path, archived)) = old {
         supersede(project, &path, archived, &id)?;
-        crate::decide::observe_superseded(project, &old);
-        notes.push(if archived {
+        if updated.is_none() {
+            crate::decide::observe_superseded(project, &old);
+        }
+        notes.push(if archived && updated.is_none() {
             format!("{old} (in {path}) is now superseded by {id}")
         } else {
             format!("{old} is now superseded by {id}")
         });
     }
-    Ok(Written { id, what: "created".into(), notes })
+    let what = if updated.is_some() { "updated: the same decision as before" } else { "created" };
+    Ok((Written { id, what: what.into(), notes }, created))
 }
 
 /// A decision marked superseded by another; one in an archive is changed
@@ -377,8 +445,15 @@ pub fn error(project: &Project, e: &ErrorInput) -> Result<Written> {
         bail!("give the error line: pg write --error \"<the error as printed>\" --cause \"...\" --fix \"...\"");
     }
     let index = Index::open(project)?;
-    let near = nearest(&index, Kind::Error, &signature::message(&signature))?;
-    let same = match same_signature(&index, &signature)? {
+    let exact = same_signature(&index, &signature)?;
+    // Exact repeats already have their target. Avoid re-encoding every
+    // error unless the user explicitly asked for the nearest explanation.
+    let near = if exact.is_none() || std::env::var_os("PG_EXPLAIN").is_some() {
+        nearest(&index, Kind::Error, &signature::message(&signature))?
+    } else {
+        None
+    };
+    let same = match exact {
         Some(path) => Some(path),
         // pg's own drafts are one a thing, by their line: "flaky test: TestA"
         // and "... TestB" are close in words, not the same
@@ -435,7 +510,7 @@ pub fn error(project: &Project, e: &ErrorInput) -> Result<Written> {
                 fill(n);
                 return Ok((0, None, true));
             }
-            let seen = n.props.text("seen").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1) + 1;
+            let seen = n.props.text("seen").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1).saturating_add(1);
             n.props.set_text("seen", seen.to_string());
             n.props.set_text("last_seen", today.clone());
             merge_files(n);
@@ -617,7 +692,7 @@ fn promotion(index: &Index, n: &Note, project: &str) -> Result<Option<String>> {
         if other == id || !(linked || mine.contains(&other)) {
             continue;
         }
-        seen += props["seen"].as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(1);
+        seen = seen.saturating_add(props["seen"].as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(1));
     }
     if seen < PROMOTE_SEEN {
         return Ok(None);
@@ -656,72 +731,114 @@ pub fn plain(kind: Kind, text: &str) -> String {
 /// mode found it): a decision gets status superseded, its end and its
 /// successor; a rule's line moves to rules-replaced.md. Undone by
 /// `unretire`. Returns what to say.
-pub fn retire(project: &Project, old: &str, new: &str) -> Result<String> {
+pub(crate) fn retire(
+    project: &Project,
+    old: &str,
+    new: &str,
+    expected: Option<&(crate::project::files::FileEvidence, crate::project::files::FileEvidence)>,
+) -> Result<String> {
+    use crate::project::files::{WriteLock, write_atomic};
+    use std::io::ErrorKind;
+    let _lock = WriteLock::take(&project.meta_dir())?;
     let index = Index::open(project)?;
     let Some(row) = index.note_by_ref(old)? else { bail!("no record {old:?}") };
+    let Some(replacement) = index.note_by_ref(new)? else { bail!("no record {new:?}") };
+    if old == new {
+        bail!("a record cannot replace itself");
+    }
+    if let Some((first, second)) = expected {
+        first.verify(project, &row.path)?;
+        second.verify(project, &replacement.path)?;
+    }
+    let primary = project.note_file(&row.path);
+    let original = std::fs::read(&primary)?;
+    let mut note = Note::parse(std::str::from_utf8(&original)?);
+    let secondary;
+    let mut other;
+    let said = format!("{old} is now superseded by {new}");
     if row.kind == Kind::Decision {
-        update_note(project, &row.path, |n, _, _| {
-            n.props.set_text("status", "superseded");
-            n.props.set_text("superseded_by", new.to_string());
-            n.props.set_text("until", date(now()));
-            Ok(())
-        })?;
-        if let Some(r) = index.note_by_ref(new)? {
-            update_note(project, &r.path, |n, _, _| {
-                n.props.set_text("supersedes", old.to_string());
-                Ok(())
-            })?;
+        if row.path == replacement.path || note.id() != Some(old) || note.props.text("status") == Some("superseded") {
+            bail!("{old} is no longer an active decision");
         }
-        return Ok(format!("{old} is now superseded by {new}"));
-    }
-    if row.path != RULES_FILE {
-        bail!("{old} is neither a decision nor a rule");
-    }
-    let mut gone = String::new();
-    update_note(project, RULES_FILE, |n, _, _| {
-        let lines: Vec<String> = n
+        secondary = project.note_file(&replacement.path);
+        other = Note::parse(std::str::from_utf8(&std::fs::read(&secondary)?)?);
+        if other.id() != Some(new) || other.props.text("status") == Some("superseded") {
+            bail!("{new} is no longer an active decision");
+        }
+        note.props.set_text("status", "superseded");
+        note.props.set_text("superseded_by", new);
+        note.props.set_text("until", date(now()));
+        other.props.set_text("supersedes", old);
+    } else {
+        if row.path != RULES_FILE || replacement.path != RULES_FILE {
+            bail!("{old} and {new} must both be active rules");
+        }
+        let mut removed = None;
+        let mut found_replacement = false;
+        let kept: Vec<_> = note
             .body
             .lines()
             .filter(|l| match rule_line(l) {
-                Some((rid, t)) if rid == old => {
-                    gone = t.to_string();
+                Some((id, text)) if id == old => {
+                    removed = Some(text);
                     false
+                }
+                Some((id, _)) if id == new => {
+                    found_replacement = true;
+                    true
                 }
                 _ => true,
             })
-            .map(str::to_string)
             .collect();
-        n.body = lines.join(
-            "
-",
-        );
-        Ok(())
-    })?;
-    if gone.is_empty() {
-        bail!("no rule {old:?} in force");
-    }
-    update_note(project, RULES_REPLACED_FILE, |n, exists, _| {
-        if !exists {
-            n.props.set_text("type", Kind::Rule.as_str());
-            n.props.set_text("title", "Rules replaced");
-            n.props.set_text("status", "superseded");
+        let gone =
+            removed.filter(|text| !text.is_empty()).ok_or_else(|| anyhow::anyhow!("no rule {old:?} in force"))?;
+        if !found_replacement {
+            bail!("no rule {new:?} in force");
         }
-        let section = n.section(DEFAULT_GROUP).unwrap_or_default();
+        secondary = project.note_file(RULES_REPLACED_FILE);
+        other = match std::fs::read(&secondary) {
+            Ok(bytes) => Note::parse(std::str::from_utf8(&bytes)?),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let mut n = Note::default();
+                n.props.set_text("type", Kind::Rule.as_str());
+                n.props.set_text("title", "Rules replaced");
+                n.props.set_text("status", "superseded");
+                n
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let section = other.section(DEFAULT_GROUP).unwrap_or_default();
         let line = format!("- {old}: {gone} (until {}, replaced by {new})", date(now()));
-        n.set_section(
-            DEFAULT_GROUP,
-            &if section.is_empty() {
-                line
-            } else {
-                format!(
-                    "{section}
-{line}"
-                )
-            },
-        );
-        Ok(())
-    })?;
-    Ok(format!("{old} is now replaced by {new}"))
+        other.set_section(DEFAULT_GROUP, &if section.is_empty() { line } else { format!("{section}\n{line}") });
+        note.body = kept.join("\n");
+    }
+    // Both snapshots were verified under the one writer lock. If the
+    // second write fails, put the original bytes back before releasing it.
+    write_atomic(&primary, note.render().as_bytes())?;
+    if let Err(error) = write_atomic(&secondary, other.render().as_bytes()) {
+        if let Err(restore) = write_atomic(&primary, &original) {
+            let detail = format!(
+                "changed {}, could not update {} or restore {} ({restore})",
+                row.path,
+                project.rel(&secondary),
+                row.path
+            );
+            return Err(error.context(RetireIncomplete(detail)));
+        }
+        return Err(error.context("record replacement was rolled back"));
+    }
+    // Derived index opens resync the files; their failure cannot turn the
+    // completed pair of writes into an unreported mutation.
+    Ok(said)
+}
+
+#[derive(Debug)]
+pub(crate) struct RetireIncomplete(pub String);
+
+impl std::fmt::Display for RetireIncomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 /// `retire` taken back: the decision in force again, or the rule's line
@@ -731,7 +848,10 @@ pub fn unretire(project: &Project, old: &str) -> Result<String> {
     if let Some(row) = index.note_by_ref(old)?
         && row.kind == Kind::Decision
     {
-        update_note(project, &row.path, |n, _, _| {
+        update_note(project, &row.path, |n, exists, _| {
+            if !exists || n.id() != Some(old) {
+                bail!("{old} is no longer at {}", row.path);
+            }
             n.props.set_text("status", "active");
             n.props.remove("superseded_by");
             n.props.remove("until");
@@ -740,7 +860,10 @@ pub fn unretire(project: &Project, old: &str) -> Result<String> {
         return Ok(format!("{old} is in force again"));
     }
     let mut text = String::new();
-    update_note(project, RULES_REPLACED_FILE, |n, _, _| {
+    update_note(project, RULES_REPLACED_FILE, |n, exists, _| {
+        if !exists {
+            bail!("{old} is not among the replaced rules");
+        }
         let lines: Vec<String> = n
             .body
             .lines()
@@ -753,15 +876,12 @@ pub fn unretire(project: &Project, old: &str) -> Result<String> {
             })
             .map(str::to_string)
             .collect();
-        n.body = lines.join(
-            "
-",
-        );
+        if text.is_empty() {
+            bail!("{old} is not among the replaced rules");
+        }
+        n.body = lines.join("\n");
         Ok(())
     })?;
-    if text.is_empty() {
-        bail!("{old} is not among the replaced rules");
-    }
     update_note(project, RULES_FILE, |n, _, _| {
         let section = n.section(DEFAULT_GROUP).unwrap_or_default();
         let line = format!("- {old}: {text}");
@@ -818,7 +938,7 @@ fn what_it_says(kind: Kind, text: &str) -> String {
 }
 
 /// A text's words: lower case, accents off (kuruş = kurus).
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     use unicode_normalization::UnicodeNormalization;
     let folded: String = text
         .to_lowercase()
@@ -842,7 +962,7 @@ fn overlap(a: &[String], b: &[String]) -> f32 {
 
 /// Two texts on the same subject that seem to say different things: other
 /// numbers, or one says no where the other does not.
-fn contradicts(a: &str, b: &str) -> bool {
+pub(crate) fn contradicts(a: &str, b: &str) -> bool {
     let numbers = |s: &str| -> Vec<String> {
         let mut n: Vec<String> =
             s.split(|c: char| !c.is_ascii_digit()).filter(|w| !w.is_empty()).map(str::to_string).collect();
@@ -850,13 +970,32 @@ fn contradicts(a: &str, b: &str) -> bool {
         n.dedup();
         n
     };
+    let (na, nb) = (numbers(a), numbers(b));
+    if !na.is_empty() && !nb.is_empty() && na != nb {
+        return true;
+    }
     let negative = |s: &str| {
         const NO: &[&str] =
             &["not", "never", "no", "don't", "dont", "without", "değil", "asla", "yok", "hiçbir", "olmadan"];
-        s.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '\'').any(|w| NO.contains(&w))
+        s.split(|c: char| !c.is_alphanumeric() && c != '\'').any(|w| NO.contains(&w))
     };
-    let (na, nb) = (numbers(a), numbers(b));
-    (!na.is_empty() && !nb.is_empty() && na != nb) || negative(a) != negative(b)
+    // A pair of opposite settings is stronger evidence than just
+    // a different word. Don't infer a direction for text naming both.
+    let directions = |text: &str| {
+        let words: Vec<_> = text.split(|c: char| !c.is_alphanumeric()).collect();
+        [
+            ("enable", "disable"),
+            ("enabled", "disabled"),
+            ("allow", "deny"),
+            ("allowed", "forbidden"),
+            ("true", "false"),
+            ("açık", "kapalı"),
+            ("zorunlu", "yasak"),
+        ]
+        .map(|(yes, no)| i8::from(words.contains(&yes)) - i8::from(words.contains(&no)))
+    };
+    let (left, right) = (a.to_lowercase(), b.to_lowercase());
+    negative(&left) != negative(&right) || directions(&left).into_iter().zip(directions(&right)).any(|(x, y)| x * y < 0)
 }
 
 /// A short title: the first sentence, cut at a word near 60 characters.
@@ -928,3 +1067,128 @@ fn free_path(project: &Project, folder: &str, title: &str) -> String {
 #[rustfmt::skip]
 #[path = "../../unit/src/record/mod.rs"]
 mod tests;
+
+#[cfg(test)]
+mod locked_record_tests {
+    use super::*;
+    use crate::project::{Home, files::WriteLock};
+
+    fn test_project(temp: &tempfile::TempDir) -> Result<Project> {
+        Home { root: temp.path().to_path_buf() }.create_project("records")
+    }
+
+    fn input<'a>(text: &'a str, title: Option<&'a str>) -> DecisionInput<'a> {
+        DecisionInput { text, title, why: None, alternatives: None, supersedes: None, commit: None }
+    }
+
+    #[test]
+    fn a_waiting_explicit_rule_write_uses_the_rule_already_inserted_under_lock() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = test_project(&temp)?;
+        let file = project.note_file(RULES_FILE);
+        let lock = WriteLock::take(&project.meta_dir())?;
+        let text = "Reconcile every invoice in UTC before settlement";
+        let ready = std::sync::Barrier::new(2);
+        let written = std::thread::scope(|scope| {
+            let p = &project;
+            let ready = &ready;
+            // Use the same advisory lock as the other write operation.
+            let writer = scope.spawn(move || {
+                ready.wait();
+                rule(p, text, Some("Another group"))
+            });
+            ready.wait();
+            std::fs::write(&file, format!("---\ntype: rule\n---\n## Billing\n- r1: {text}\n"))?;
+            drop(lock);
+            writer.join().expect("rule writer")
+        })?;
+        assert_eq!(written.id, "r1");
+        assert!(written.what.starts_with("updated"));
+        let saved = std::fs::read_to_string(file)?;
+        assert_eq!(saved.lines().filter_map(rule_line).count(), 1);
+        assert!(saved.contains("## Billing"));
+        assert!(!saved.contains("Another group"));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_current_rule_line_can_be_replaced() {
+        let piece = Piece { id: "r1".into(), path: RULES_FILE.into(), text: "Always review invoices".into() };
+        for live in [
+            "- r1: Never review invoices",
+            "- r2: Always review invoices",
+            "- r1: Always review invoices\n- r1: Another statement",
+        ] {
+            let mut n = Note::parse(live);
+            assert!(replace_rule_line(&mut n, true, &piece, "Review every invoice").is_err());
+            assert_eq!(n.body, live);
+        }
+        let mut n = Note::parse("- r1: Always review invoices\n- r2: Prefer the old report");
+        replace_rule_line(&mut n, true, &piece, "Review every invoice").unwrap();
+        assert_eq!(n.body, "- r1: Review every invoice\n- r2: Prefer the old report");
+    }
+
+    #[test]
+    fn parallel_writers_select_decision_match_and_free_path_under_the_lock() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = test_project(&temp)?;
+        let a = "Render prepared invoices in landscape PDF orientation";
+        let b = "Schedule greenhouse irrigation before sunrise and plant beans";
+        let title = "Shared title";
+        let lock = WriteLock::take(&project.meta_dir())?;
+        let same = std::sync::Barrier::new(3);
+        let written = std::thread::scope(|scope| {
+            let p = &project;
+            let barrier = &same;
+            let left = scope.spawn(move || {
+                barrier.wait();
+                decision(p, &input(a, Some(title)))
+            });
+            let right = scope.spawn(move || {
+                barrier.wait();
+                decision(p, &input(b, Some(title)))
+            });
+            barrier.wait();
+            let file = project.note_file("decisions/shared-title");
+            let original = format!("---\nid: d1\ntype: decision\ntitle: {title}\n---\n## Decision\n{a}\n");
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            std::fs::write(file, original)?;
+            drop(lock);
+            let updated = left.join().expect("first decision writer")?;
+            let created = right.join().expect("second decision writer")?;
+            Ok::<_, anyhow::Error>((updated, created))
+        })?;
+        assert_eq!(written.0.id, "d1");
+        assert!(written.0.what.starts_with("updated"));
+        assert_ne!(written.1.id, "d1");
+        assert_eq!(written.1.what, "created");
+        assert!(std::fs::read_to_string(project.note_file("decisions/shared-title"))?.contains(a));
+        assert!(std::fs::read_to_string(project.note_file("decisions/shared-title-2"))?.contains(b));
+        assert_eq!(Index::open(&project)?.notes_of(Kind::Decision)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_adds_cannot_edit_an_existing_match_and_stamp_names_the_created_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = test_project(&temp)?;
+        let rule_text = "Reconcile the billing report before settlement";
+        add_rule(&project, rule_text)?;
+        let rules_file = project.note_file(RULES_FILE);
+        let before = std::fs::read(&rules_file)?;
+        assert!(add_rule(&project, rule_text).is_err());
+        assert_eq!(std::fs::read(rules_file)?, before);
+
+        let decision_text = input("Send the audit summary once each month", None);
+        let (d, path, stamp) = add_decision(&project, &decision_text, true)?;
+        let file = project.note_file(&path);
+        assert_eq!(stamp.verify(&file)?.id(), Some(d.id.as_str()));
+        let before = std::fs::read(&file)?;
+        assert!(add_decision(&project, &decision_text, false).is_err());
+        assert_eq!(std::fs::read(&file)?, before);
+        let saved = decision(&project, &decision_text)?;
+        assert_eq!(saved.id, d.id);
+        assert_eq!(Index::open(&project)?.notes_of(Kind::Decision)?.len(), 1);
+        Ok(())
+    }
+}

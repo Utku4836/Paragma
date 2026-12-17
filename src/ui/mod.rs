@@ -122,3 +122,6 @@ pub fn run(home: crate::project::Home, project: Option<crate::project::Project>)
     app.finish_jobs();
     result
 }
+
+#[cfg(test)]
+mod notebook_tests;

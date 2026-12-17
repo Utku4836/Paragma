@@ -30,6 +30,11 @@ pub enum How {
     Renamed {
         to: String,
     },
+    /// Same declaration and name in another file of this Git checkout.
+    Moved {
+        path: String,
+        line: usize,
+    },
     Removed,
     /// Only its body: what calls it still fits, its tests should run.
     Body,
@@ -87,6 +92,12 @@ impl Ripple {
     pub fn breaks(&self) -> bool {
         match self.how {
             How::Body => false,
+            How::Moved { ref path, .. }
+                if matches!(Lang::of(path), Some(Lang::Go | Lang::Java | Lang::Kotlin))
+                    && path.rsplit_once('/').map(|x| x.0) == self.path.rsplit_once('/').map(|x| x.0) =>
+            {
+                false
+            }
             How::Fields { .. } => !self.users.is_empty(),
             _ => self.callers.iter().any(|c| !c.updated) || !self.named.is_empty(),
         }
@@ -239,37 +250,47 @@ pub fn of_changes(code: &CodeIndex, only: Option<&[(String, String)]>) -> Result
             files.push((f.key.clone(), f.dir.clone(), path));
         }
     }
-    // what the changed and new files hold now: a symbol gone from one file
-    // and found in another of its folder moved, it was not removed
-    let mut moved_to: Vec<(String, String, parse::Symbol)> = Vec::new();
+    // Only newly introduced symbols can be destinations. A pre-existing
+    // namesake, or two helpers with the same body, is not proof of a move.
+    // Parse each revision once, then resolve unique pairs across files.
+    #[derive(Default)]
+    struct Pair {
+        gone: Vec<usize>,
+        added: Vec<(String, String, usize)>,
+    }
+    let mut pairs = HashMap::<_, Pair>::new();
     for (folder, dir, path) in &files {
-        if let Some(lang) = Lang::of(path)
-            && let Ok(now) = std::fs::read_to_string(dir.join(path))
-        {
-            let parent = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("").to_string();
-            for sym in parse::symbols(lang, &now) {
-                moved_to.push((format!("{folder}:{parent}"), path.clone(), sym));
+        let Some(lang) = Lang::of(path) else { continue };
+        let head = git::at_head(dir, path).unwrap_or_default();
+        let now = std::fs::read_to_string(dir.join(path)).unwrap_or_default();
+        let before = parse::for_diff(lang, &head);
+        let after = parse::for_diff(lang, &now);
+        let key = |s: &parse::Symbol| (folder.as_str(), family(lang), s.kind, s.body_hash);
+        let mut declarations = HashMap::new();
+        for a in after.iter().filter(|s| shaped(s.kind)) {
+            declarations.entry((&a.qualified, a.kind)).or_insert_with(Vec::new).push(a);
+        }
+        // Consume each declaration at most once. Match unchanged
+        // overloads first, then same-signature edits, then shape edits.
+        let mut pending = Vec::new();
+        for b in before.iter().filter(|s| shaped(s.kind)) {
+            let group = declarations.entry((&b.qualified, b.kind)).or_default();
+            if let Some(i) = group.iter().position(|a| a.body_hash == b.body_hash && a.signature == b.signature) {
+                group.swap_remove(i);
+            } else {
+                pending.push(b);
             }
         }
-    }
-    for (folder, dir, path) in &files {
-        if only.is_some_and(|o| !o.iter().any(|(fk, p)| fk == folder && p == path)) {
-            continue;
+        let mut matched = Vec::new();
+        for b in pending {
+            let group = declarations.get_mut(&(&b.qualified, b.kind)).unwrap();
+            let same = group.iter().position(|a| a.signature == b.signature).map(|i| group.swap_remove(i));
+            matched.push((b, same));
         }
-        let Some(lang) = Lang::of(path) else { continue };
-        let Some(head) = git::at_head(dir, path) else { continue }; // a new file breaks nothing
-        let now = std::fs::read_to_string(dir.join(path)).unwrap_or_default();
-        let before = parse::symbols(lang, &head);
-        let after = parse::symbols(lang, &now);
-        let here = format!("{folder}:{}", path.rsplit_once('/').map(|(p, _)| p).unwrap_or(""));
-        let elsewhere = |b: &parse::Symbol| {
-            moved_to
-                .iter()
-                .find(|(at, p, s)| *at == here && p != path && s.qualified == b.qualified && s.kind == b.kind)
-        };
-        for b in before.iter().filter(|s| shaped(s.kind)) {
+        for (b, same) in matched {
+            let current = same.or_else(|| declarations.get_mut(&(&b.qualified, b.kind))?.pop());
             let schema = schema_kind(lang, path, b);
-            let how = match after.iter().find(|a| a.qualified == b.qualified && a.kind == b.kind) {
+            let how = match current {
                 Some(a) if schema.is_some() && a.body_hash != b.body_hash => {
                     let f = schema.unwrap_or(lang);
                     let was = fields(f, &head, b);
@@ -283,26 +304,13 @@ pub fn of_changes(code: &CodeIndex, only: Option<&[(String, String)]>) -> Result
                 }
                 Some(a) if a.body_hash != b.body_hash => How::Body,
                 Some(_) => continue,
-                None => match after.iter().find(|a| a.body_hash == b.body_hash && a.kind == b.kind && a.name != b.name)
-                {
-                    Some(a) => How::Renamed { to: a.qualified.clone() },
-                    None => match elsewhere(b) {
-                        // moved to another file of its folder: as it is there
-                        Some((_, _, a)) if norm(&a.signature) != norm(&b.signature) => {
-                            How::Signature { was: norm(&b.signature), now: norm(&a.signature) }
-                        }
-                        Some(_) => continue,
-                        None => How::Removed,
-                    },
-                },
+                None => {
+                    pairs.entry(key(b)).or_default().gone.push(out.len());
+                    How::Removed
+                }
             };
-            // where it is now: under its new name when renamed
-            let now_at = match &how {
-                How::Renamed { to } => after.iter().find(|a| a.qualified == *to),
-                _ => after.iter().find(|a| a.qualified == b.qualified),
-            };
-            let line = now_at.map(|a| a.start).unwrap_or(b.start);
-            let mut r = Ripple {
+            let line = current.map(|a| a.start).unwrap_or(b.start);
+            out.push(Ripple {
                 folder: folder.clone(),
                 path: path.clone(),
                 name: b.name.clone(),
@@ -315,15 +323,33 @@ pub fn of_changes(code: &CodeIndex, only: Option<&[(String, String)]>) -> Result
                 common: 0,
                 named: Vec::new(),
                 private: rust_private(lang, &before, &b.qualified, &b.signature),
-            };
-            fill(code, &mut r, &changed_lines)?;
-            if let How::Fields { removed, .. } = &r.how {
-                r.users = users(code, &r, removed, &changed_lines);
+            });
+        }
+        for a in declarations.into_values().flatten() {
+            pairs.entry(key(a)).or_default().added.push((path.clone(), a.qualified.clone(), a.start));
+        }
+    }
+    for pair in pairs.values() {
+        if let ([i], [(path, to, line)]) = (&pair.gone[..], &pair.added[..]) {
+            let r = &mut out[*i];
+            if path == &r.path {
+                r.line = *line;
+                r.how = How::Renamed { to: to.clone() };
+            } else if to == &r.qualified {
+                r.how = How::Moved { path: path.clone(), line: *line };
             }
-            if matches!(r.how, How::Signature { .. } | How::Renamed { .. } | How::Removed) {
-                r.named = named_at(code, &r, &changed_lines);
-            }
-            out.push(r);
+        }
+    }
+    if let Some(only) = only {
+        out.retain(|r| only.iter().any(|(folder, path)| *folder == r.folder && *path == r.path));
+    }
+    for r in &mut out {
+        fill(code, r, &changed_lines)?;
+        if let How::Fields { removed, .. } = &r.how {
+            r.users = users(code, r, removed, &changed_lines);
+        }
+        if matches!(r.how, How::Signature { .. } | How::Renamed { .. } | How::Removed) {
+            r.named = named_at(code, r, &changed_lines);
         }
     }
     // what breaks first, then what only needs its tests run
@@ -639,7 +665,11 @@ fn named_as_code(line: &str, name: &str, gone: bool) -> bool {
 
 /// The callers and tests of a changed symbol.
 fn fill(code: &CodeIndex, r: &mut Ripple, changed: &HashMap<(String, String), Vec<(usize, usize)>>) -> Result<()> {
-    let itself = |s: &Sym| s.folder == r.folder && s.path == r.path && s.qualified == r.qualified;
+    let itself = |s: &Sym| {
+        s.folder == r.folder
+            && s.qualified == r.qualified
+            && (s.path == r.path || matches!(&r.how, How::Moved { path, .. } if *path == s.path))
+    };
     let mut texts: HashMap<(String, String), String> = HashMap::new();
     let definer_stem = r.path.rsplit('/').next().unwrap_or(&r.path).split('.').next().unwrap_or("").to_string();
     let definer_dir = r.path.rsplit_once('/').map(|p| p.0.to_string()).unwrap_or_default();
@@ -711,6 +741,9 @@ pub fn show(code: &CodeIndex, r: &Ripple, max_callers: usize) -> Vec<String> {
     let mut out = vec![match &r.how {
         How::Signature { .. } => format!("{} ({at}): signature changed", r.qualified),
         How::Renamed { to } => format!("{} ({at}): renamed to {to}", r.qualified),
+        How::Moved { path, line } => {
+            format!("{} ({at}): moved to {}:{line}", r.qualified, code.display(&r.folder, path))
+        }
         How::Removed => format!("{} ({at}): removed", r.qualified),
         How::Body => format!("{} ({at})", r.qualified),
         How::Fields { .. } => format!("{} ({at}): its fields changed", r.qualified),
@@ -728,8 +761,8 @@ pub fn show(code: &CodeIndex, r: &Ripple, max_callers: usize) -> Vec<String> {
         }
     }
     if let How::Signature { was, now } = &r.how {
-        out.push(format!("  was: {was}"));
-        out.push(format!("  now: {now}"));
+        out.push(format!("  was: {}", crate::output::one_line(was, 300)));
+        out.push(format!("  now: {}", crate::output::one_line(now, 300)));
     }
     let name =
         |c: &Caller| format!("{}#{} (line {})", code.display(&c.sym.folder, &c.sym.path), c.sym.qualified, c.sym.start);
@@ -807,6 +840,7 @@ pub fn warning(code: &CodeIndex, r: &Ripple) -> Option<String> {
     let what = match &r.how {
         How::Signature { .. } => "its signature changed",
         How::Renamed { .. } => "it was renamed",
+        How::Moved { .. } => "it moved to another file",
         How::Removed => "it was removed",
         How::Body => return None,
         How::Fields { removed, .. } => {
@@ -851,3 +885,7 @@ pub fn warning(code: &CodeIndex, r: &Ripple) -> Option<String> {
     };
     Some(format!("{}: {what}; {said} (pg read {})", r.qualified, r.name))
 }
+
+#[cfg(test)]
+#[path = "../../bench/lsp_references.rs"]
+mod lsp_references;

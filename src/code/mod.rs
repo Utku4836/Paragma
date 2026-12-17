@@ -18,7 +18,7 @@ use crate::project::{Home, Project};
 use crate::state::links::Links;
 use anyhow::Result;
 use lang::Lang;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -108,6 +108,10 @@ impl CodeIndex {
     /// folder is linked to the project. Renamed symbols found on the way
     /// are returned so notes can follow them.
     pub fn open(home: &Home, project: &Project) -> Result<Option<(CodeIndex, Vec<Rename>)>> {
+        Self::open_for(home, project, false)
+    }
+
+    fn open_for(home: &Home, project: &Project, preview: bool) -> Result<Option<(CodeIndex, Vec<Rename>)>> {
         let folders: Vec<Folder> = Links::load(home)
             .folders_of(&project.name)
             .into_iter()
@@ -124,7 +128,7 @@ impl CodeIndex {
         crate::db::open_or_renew(&project.meta_dir().join("code.db"), |db| {
             let mut index = CodeIndex { db, folders: folders.clone() };
             index.ensure_schema()?;
-            let renames = index.sync()?;
+            let renames = index.sync(preview)?;
             Ok(Some((index, renames)))
         })
     }
@@ -175,7 +179,7 @@ impl CodeIndex {
     }
 
     /// Reads again the files that changed since the last look.
-    fn sync(&mut self) -> Result<Vec<Rename>> {
+    fn sync(&mut self, preview: bool) -> Result<Vec<Rename>> {
         let mut changed: Vec<Stale> = Vec::new(); // folder, path, now (None: gone)
         for f in &self.folders {
             let mut known: HashMap<String, (i64, u64)> = HashMap::new();
@@ -211,7 +215,7 @@ impl CodeIndex {
         }
         crate::output::mark("code: changed found");
         let parsed = parse_all(&self.folders, &changed);
-        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut removed: Vec<(String, String, String, i64)> = Vec::new(); // folder, path, qualified, hash
         for (folder, path, _) in &changed {
             let mut st =
@@ -253,8 +257,20 @@ impl CodeIndex {
                 added.push((folder.clone(), path.clone(), s.qualified, s.body_hash as i64));
             }
         }
-        tx.commit()?;
-        Ok(renames(&removed, &added))
+        if !preview {
+            tx.commit()?;
+            return Ok(renames(&removed, &added));
+        }
+        let found = renames(&removed, &added);
+        if !found.is_empty() {
+            // A maintenance report must not rewrite notes OR consume the
+            // renames needed by the next normal open. Only this connection
+            // sees the changes. Closing it rolls back SQLite's transaction.
+            tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
+        } else {
+            tx.commit()?;
+        }
+        Ok(found)
     }
 
     /// How a file is called in output: its path, after its folder's name
@@ -278,16 +294,28 @@ impl CodeIndex {
     /// (when only one file ends so): (folder, path).
     pub fn file(&self, given: &str) -> Result<Option<(String, String)>> {
         let given = given.trim().trim_start_matches("./").replace('\\', "/");
-        let all = self.files()?;
-        if let Some((f, p, _)) = all.iter().find(|(f, p, _)| *p == given || self.display(f, p) == given) {
-            return Ok(Some((f.clone(), p.clone())));
+        // A display name can outrank a later literal match. Keep the
+        // original sorted scan, borrowing SQLite strings and stopping at
+        // the first exact match. A unique suffix is only a fallback.
+        let mut st = self.db.prepare_cached("SELECT folder, path FROM files ORDER BY folder, path")?;
+        let mut rows = st.query([])?;
+        let mut suffix = None;
+        let mut ambiguous = false;
+        while let Some(row) = rows.next()? {
+            let folder = row.get_ref(0)?.as_str()?;
+            let path = row.get_ref(1)?.as_str()?;
+            if path == given || (given.ends_with(path) && self.display(folder, path) == given) {
+                return Ok(Some((folder.to_string(), path.to_string())));
+            }
+            if path.ends_with(&given) {
+                if suffix.is_some() {
+                    ambiguous = true;
+                } else {
+                    suffix = Some((folder.to_string(), path.to_string()));
+                }
+            }
         }
-        let ends: Vec<_> =
-            all.iter().filter(|(_, p, _)| p.ends_with(&format!("/{given}")) || p.ends_with(&given)).collect();
-        Ok(match ends.as_slice() {
-            [(f, p, _)] => Some((f.clone(), p.clone())),
-            _ => None,
-        })
+        Ok(if ambiguous { None } else { suffix })
     }
 
     /// A file named in tool output: its path may be absolute or relative to
@@ -310,11 +338,11 @@ impl CodeIndex {
                 .map(|rest| rest.trim_start_matches('/').to_string())
                 .or_else(|| f.dir.join(&given).is_file().then(|| given.trim_start_matches("./").to_string()));
             if let Some(rel) = inside {
-                return Ok(self
-                    .files()?
-                    .iter()
-                    .find(|(k, p, _)| *k == f.key && *p == rel)
-                    .map(|(k, p, _)| (k.clone(), p.clone())));
+                // A path known to be inside a linked folder must match
+                // its primary key exactly, or no file at all.
+                let mut st =
+                    self.db.prepare_cached("SELECT folder, path FROM files WHERE folder = ?1 AND path = ?2")?;
+                return Ok(st.query_row(params![f.key, rel], |r| Ok((r.get(0)?, r.get(1)?))).optional()?);
             }
         }
         let parts: Vec<&str> = given.split('/').filter(|p| !p.is_empty()).collect();
@@ -355,6 +383,21 @@ impl CodeIndex {
         self.query(&format!("{SELECT} WHERE lower(name) = lower(?1) OR lower(qualified) = lower(?1)"), params![name])
     }
 
+    /// A literal fragment, never a LIKE pattern. Used only by the
+    /// explicitly requested substring search, not by code resolution.
+    pub fn containing_name(&self, needle: &str) -> Result<Vec<Sym>> {
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.query(
+            &format!(
+                "{SELECT} WHERE instr(lower(qualified), lower(?1)) > 0
+            ORDER BY lower(name) = lower(?1) DESC, length(name), qualified, folder, path, start LIMIT 3"
+            ),
+            params![needle],
+        )
+    }
+
     /// The innermost symbol around a line of a file.
     pub fn at(&self, folder: &str, path: &str, line: usize) -> Result<Option<Sym>> {
         Ok(self
@@ -377,8 +420,10 @@ impl CodeIndex {
     }
 
     pub fn callers(&self, name: &str) -> Result<Vec<Sym>> {
-        let like = format!("% {name} %");
-        let rows = self.query(&format!("{SELECT} WHERE ' ' || calls || ' ' LIKE ?1"), params![like])?;
+        // A literal underscore in a symbol is not a SQL LIKE wildcard.
+        let literal = name.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+        let like = format!("% {literal} %");
+        let rows = self.query(&format!("{SELECT} WHERE ' ' || calls || ' ' LIKE ?1 ESCAPE '!'"), params![like])?;
         Ok(rows)
     }
 
@@ -426,12 +471,14 @@ impl CodeIndex {
     fn nearest_where(&self, text: &str, n: usize, filter: &str) -> Result<Vec<(Sym, f32)>> {
         let q = embed::encoder().encode(text);
         let mut st = self.db.prepare(&format!("SELECT rowid, vec FROM symbols WHERE {filter}"))?;
-        let mut scored: Vec<(i64, f32)> = st
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?
-            .filter_map(|r| r.ok())
-            .map(|(id, v)| (id, embed::similarity(&q, &embed::from_bytes(&v))))
-            .collect();
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut scored = Vec::new();
+        let mut rows = st.query([])?;
+        while let Some(row) = rows.next()? {
+            let rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(1)? else { continue };
+            scored.push((row.get::<_, i64>(0)?, embed::similarity_le(&q, bytes)));
+        }
+        // On ties keep the original scan order; only the first n are read.
+        embed::top_rows(&mut scored, n);
         let mut out = Vec::new();
         for (id, s) in scored.into_iter().take(n) {
             if let Some(sym) = self.query(&format!("{SELECT} WHERE rowid = ?1"), params![id])?.pop() {
@@ -523,15 +570,103 @@ fn parse_all(folders: &[Folder], changed: &[Stale]) -> Vec<Vec<(parse::Symbol, V
 /// Symbols gone from one place whose body showed up under another name or
 /// in another file.
 fn renames(removed: &[(String, String, String, i64)], added: &[(String, String, String, i64)]) -> Vec<Rename> {
+    // The index refreshes whole files. A namesake that was already
+    // there, a symbol in another checkout, or a many-to-one match must
+    // never silently retarget a user's note.
+    use std::collections::HashSet;
+    if removed.is_empty() || added.is_empty() {
+        return Vec::new();
+    }
+    let old: HashSet<_> = removed.iter().map(|(f, p, q, _)| (f, p, q)).collect();
+    let new: HashSet<_> = added.iter().map(|(f, p, q, _)| (f, p, q)).collect();
+    let mut destinations = HashMap::new();
+    for (f, p, q, h) in added {
+        if !old.contains(&(f, p, q)) {
+            destinations.entry((f, h)).and_modify(|v| *v = None).or_insert(Some((p, q)));
+        }
+    }
+    let mut origins = HashMap::new();
+    for (f, p, q, h) in removed {
+        if !new.contains(&(f, p, q)) {
+            *origins.entry((f, h)).or_insert(0usize) += 1;
+        }
+    }
     let mut out = Vec::new();
     for (f, p, q, h) in removed {
-        if added.iter().any(|(f2, p2, q2, _)| f2 == f && p2 == p && q2 == q) {
-            continue; // still there
-        }
-        let same: Vec<_> = added.iter().filter(|(_, _, _, h2)| h2 == h).collect();
-        if let [(_, p2, q2, _)] = same.as_slice() {
+        if !new.contains(&(f, p, q))
+            && origins.get(&(f, h)) == Some(&1)
+            && let Some(&Some((p2, q2))) = destinations.get(&(f, h))
+        {
             out.push(Rename { old_path: p.clone(), old: q.clone(), new_path: p2.clone(), new: q2.clone() });
         }
     }
     out
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn note_follows_only_an_unambiguous_new_definition_in_the_same_checkout() {
+        let symbol = |folder: &str, path: &str, name: &str| (folder.to_owned(), path.to_owned(), name.to_owned(), 42);
+        let old = symbol("a", "gone.rs", "pay");
+        let other = symbol("b", "other.rs", "refund");
+        let existing = symbol("a", "here.rs", "refund");
+        let new = symbol("a", "moved.rs", "pay");
+        assert!(renames(std::slice::from_ref(&old), &[other]).is_empty());
+        assert!(renames(&[old.clone(), existing.clone()], std::slice::from_ref(&existing)).is_empty());
+        assert!(renames(&[old.clone(), existing.clone()], std::slice::from_ref(&new)).is_empty());
+        let found = renames(&[old, existing.clone()], &[existing, new]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].new_path, "moved.rs");
+    }
+}
+
+#[cfg(test)]
+mod file_lookup {
+    use super::*;
+
+    #[test]
+    fn exact_and_suffix_matches_preserve_folder_precedence() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = |name: &str| Folder { key: name.into(), dir: dir.path().join(name), name: name.into() };
+        let idx = CodeIndex { db: Connection::open_in_memory()?, folders: vec![folder("a"), folder("b")] };
+        idx.db.execute_batch(SCHEMA)?;
+        for (key, path) in [("a", "cart/mod.rs"), ("a", "data_ğ.rs"), ("b", "a/cart/mod.rs"), ("b", "shop/mod.rs")] {
+            idx.db.execute("INSERT INTO files(folder,path,lang) VALUES (?1,?2,'rust')", params![key, path])?;
+        }
+        // Display name in the first folder before a literal in the next.
+        let id = |k: &str, p: &str| Some((k.to_string(), p.to_string()));
+        assert_eq!(idx.file("a/cart/mod.rs")?, id("a", "cart/mod.rs"));
+        assert_eq!(idx.file("mod.rs")?, None);
+        assert_eq!(idx.file("ğ.rs")?, id("a", "data_ğ.rs"));
+        assert_eq!(idx.file(" ./shop\\mod.rs ")?, id("b", "shop/mod.rs"));
+        let absolute = |p: &str| dir.path().join(p).to_string_lossy().into_owned();
+        assert_eq!(idx.locate(&absolute("a/cart/mod.rs"))?, id("a", "cart/mod.rs"));
+        assert_eq!(idx.locate(&absolute("a/shop/mod.rs"))?, None);
+        assert_eq!(idx.locate(&absolute("b/shop/mod.rs"))?, id("b", "shop/mod.rs"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod literal_search {
+    use super::*;
+    #[test]
+    fn underscore_and_percent_are_not_wildcards() -> Result<()> {
+        let index = CodeIndex { db: Connection::open_in_memory()?, folders: vec![] };
+        index.db.execute_batch(SCHEMA)?;
+        for s in ["pay_now", "payXnow", "pay%now", "pay!now"] {
+            index.db.execute("INSERT INTO symbols(folder,path,name,qualified,kind,start,end,signature,doc,calls,body_hash) VALUES('', 'x', ?1, 'T.'||?1,'fn',1,1,'','',?1,0)", [s])?;
+        }
+        for q in ["pay_now", "pay%now", "pay!now"] {
+            let rows = index.callers(q)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, q);
+            assert_eq!(index.containing_name(&q[3..])?.len(), 1);
+        }
+        assert!(index.containing_name("")?.is_empty());
+        Ok(())
+    }
 }

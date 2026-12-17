@@ -37,15 +37,14 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 BENCH = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+from isolation import child_env
 sys.path.insert(0, BENCH)
 
 HEAD = re.compile(r"^\[([a-z]+\d+) [a-z]+\]", re.M)
 
 
 def env_for(home, session, project=None):
-    e = dict(os.environ, PARAGMA_HOME=home, PARAGMA_AUTONOMY="off", PARAGMA_NO_SYNC="1", PARAGMA_SESSION=session,
-             PARAGMA_LOOK="off", PARAGMA_SLEEP="off", TZ="UTC", LC_ALL="C.UTF-8")
-    e.pop("PARAGMA_PROJECT", None)
+    e = child_env(home, PARAGMA_SESSION=session, PARAGMA_LOOK="off", PARAGMA_SLEEP="off")
     if project:
         e["PARAGMA_PROJECT"] = project
     return e
@@ -94,7 +93,7 @@ def facts_set(pg, budget, tmp):
     spec.loader.exec_module(old)  # bench/quality.py: only its QUESTIONS and FACTS are used
     import to_v2
     mem = os.path.join(tmp, "memory-big")
-    subprocess.run([sys.executable, "-I", os.path.join(BENCH, "genmem_big.py"), mem], check=True,
+    subprocess.run([sys.executable, "-I", os.path.join(BENCH, "genmem_big.py"), mem], check=True, env=child_env(tmp),
                    capture_output=True)
     home = os.path.join(tmp, "facts-home")
     to_v2.convert(mem, home, "shopkit")
@@ -134,7 +133,7 @@ def main():
     try:
         errors, decisions = max(20, a.notes // 5), max(10, a.notes // 20)
         rows = ids_set(pg, a.notes, errors, decisions, a.budget, tmp)
-        res = {"version": subprocess.run([pg, "--version"], capture_output=True, text=True).stdout.strip(),
+        res = {"version": subprocess.run([pg, "--version"], env=child_env(tmp), capture_output=True, text=True).stdout.strip(),
                "ids": {"notes": a.notes, "errors": errors, "decisions": decisions, "budget": a.budget,
                        "summary": summarize(rows),
                        "ms_p50": round(sorted(r["ms"] for r in rows)[len(rows) // 2], 1)}}

@@ -48,6 +48,9 @@ pub struct Settings {
     pub mode: Mode,
     pub provider: String,
     pub model: String,
+    /// Optional independent reviewer on the same provider. Empty keeps
+    /// the existing other-provider (or the same model) behaviour.
+    pub review_model: String,
     /// Sources the user allowed.
     pub allowed: Vec<String>,
     /// Jobs turned off.
@@ -91,8 +94,8 @@ pub const ASK: f64 = 0.6;
 
 pub const PROVIDERS: &[(&str, &str, &str)] = &[
     // name, default model, key variable
-    ("gemini", "gemini-decision-1", "GEMINI_API_KEY"),
-    ("openrouter", "typesafe/jev-1.14", "OPENROUTER_API_KEY"),
+    ("gemini", "auto", "GEMINI_API_KEY"),
+    ("openrouter", "auto", "OPENROUTER_API_KEY"),
 ];
 
 /// Every setting of Paragma in one file pg reads on every run; the pg
@@ -177,6 +180,7 @@ fn from_json(v: &Value) -> Settings {
         },
         provider,
         model,
+        review_model: String::new(),
         allowed: list("allowed"),
         jobs_off: list("jobs_off"),
         projects_off: list("projects_off"),
@@ -187,7 +191,7 @@ fn from_json(v: &Value) -> Settings {
         token_cap: v["token_cap"].as_u64().filter(|c| *c > 0),
         theme: "auto".into(),
         icons: "auto".into(),
-        notes_split: 48,
+        notes_split: 34,
         home_split: 55,
         problems: Vec::new(),
     }
@@ -257,10 +261,23 @@ impl Settings {
                 "gemini".to_string()
             }
         };
-        let model = get("autonomy.model")
+        let mut model = get("autonomy.model")
             .filter(|m| !m.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| default_model(&provider));
+        // Only migrate the old generated defaults (including their exact
+        // comment), not a hand-written model pin. These IDs are migration
+        // markers, never a list of models to call.
+        if matches!(
+            (provider.as_str(), model.as_str()),
+            ("gemini", "gemini-decision-1") | ("openrouter", "typesafe/jev-1.14")
+        ) && text.lines().any(|line| {
+            line.split_once('#').is_some_and(|(key, comment)| {
+                key.trim() == format!("model = \"{model}\"") && comment.trim() == "the decision model"
+            })
+        }) {
+            model = default_model(&provider);
+        }
         let number = |k: &str,
                       range: std::ops::RangeInclusive<f64>,
                       default: f64,
@@ -334,12 +351,13 @@ impl Settings {
                 }
             },
         };
-        let notes_split = split("screen.notes_split", 48, &mut bad);
+        let notes_split = split("screen.notes_split", 34, &mut bad);
         let home_split = split("screen.home_split", 55, &mut bad);
         let s = Settings {
             mode,
             provider,
             model,
+            review_model: get("autonomy.review_model").unwrap_or_default().to_string(),
             allowed,
             jobs_off,
             projects_off,
@@ -392,7 +410,16 @@ impl Settings {
             format!("\"{}\"", self.provider),
             "gemini | openrouter: the decision model's provider",
         ));
-        t.push_str(&line("model", format!("\"{}\"", self.model), "the decision model"));
+        t.push_str(&line(
+            "model",
+            format!("\"{}\"", self.model),
+            "auto discovers a compatible decision model; an ID pins it",
+        ));
+        t.push_str(&line(
+            "review_model",
+            format!("\"{}\"", self.review_model),
+            "same-provider review ID; empty keeps the default reviewer",
+        ));
         t.push_str(&line(
             "layered",
             oo(self.layered).into(),
@@ -466,6 +493,9 @@ impl Settings {
     /// The other provider, when its key is there too: the action reviewer
     /// is then the model that did not do the work. (provider, model, key)
     pub fn second(&self, home: &Home) -> Option<Settings> {
+        if !self.review_model.is_empty() {
+            return Some(Settings { model: self.review_model.clone(), ..self.clone() });
+        }
         let (name, model, var) = PROVIDERS.iter().find(|(n, _, _)| *n != self.provider)?;
         key(home, var)?;
         Some(Settings { provider: name.to_string(), model: model.to_string(), ..self.clone() })
@@ -513,6 +543,7 @@ fn stored_key(home: &Home, var: &str) -> Option<String> {
 
 /// Keeps the key in this computer's `paragma.env` (replacing the one there).
 pub fn set_key(home: &Home, var: &str, value: &str) -> Result<()> {
+    anyhow::ensure!(!value.chars().any(char::is_control), "a key must be a single line");
     let path = key_file(home);
     let old = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -570,4 +601,20 @@ pub fn secret_values(home: &Home, project: Option<&crate::project::Project>) -> 
     }
     out.retain(|v| v.len() >= 6);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_only_updates_a_legacy_generated_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home { root: tmp.path().to_owned() };
+        let pin = "[autonomy]\nprovider = \"gemini\"\nmodel = \"gemini-decision-1\"";
+        assert_eq!(Settings::from_text(&home, pin).model, "gemini-decision-1");
+        assert_eq!(Settings::from_text(&home, &format!("{pin} # the decision model")).model, "auto");
+        let saved = Settings::from_text(&home, pin).text(&home);
+        assert_eq!(Settings::from_text(&home, &saved).model, "gemini-decision-1");
+    }
 }

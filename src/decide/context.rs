@@ -82,15 +82,14 @@ pub fn for_message(home: &Home, project: &Project, message: &str) -> Option<Stri
     }
     let mut qs = vec![q::only_ack("ack")];
     qs.extend((1..=items.len()).map(|i| q::helps(&format!("h{i}"), i)));
-    let input = t.clean(&input);
-    let reply = super::provider::ask_within(&t.settings, &t.key, &input, &qs, WAIT).ok()?;
-    if reply.answers.get("ack").is_some_and(|a| a.yes() >= t.settings.act) {
+    let answers = t.ask_as(&t.settings, &t.key, &input, &qs, super::Request::Hook(WAIT)).ok()?;
+    if answers.get("ack").is_some_and(|a| a.yes() >= t.settings.act) {
         return None;
     }
     let mut chosen: Vec<(&Item, f64)> = items
         .iter()
         .enumerate()
-        .filter_map(|(i, h)| reply.answers.get(&format!("h{}", i + 1)).map(|a| (h, a.yes())))
+        .filter_map(|(i, h)| answers.get(&format!("h{}", i + 1)).map(|a| (h, a.yes())))
         .filter(|(_, p)| *p >= HELPS)
         .collect();
     chosen.sort_by(|a, b| b.1.total_cmp(&a.1));

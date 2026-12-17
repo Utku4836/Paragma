@@ -104,6 +104,7 @@ pub struct Meta {
     pub due: Option<String>,
     /// The notes it links to ([[name]]), as written.
     pub links: Vec<String>,
+    pub aliases: Vec<String>,
     pub cards: Vec<crate::project::attach::Card>,
 }
 
@@ -115,15 +116,16 @@ pub struct Cache {
 
 impl Cache {
     /// The note's meta, read again only when the file changed.
-    pub fn meta(&mut self, p: &Project, f: &crate::project::scan::FileState) -> Meta {
-        let path = p.dir.join(&f.rel);
-        if let Some((m, s, meta)) = self.notes.get(&path)
-            && *m == f.mtime
-            && *s == f.size
-        {
-            return meta.clone();
-        }
-        let text = files::read_text(&path).unwrap_or_default();
+    pub fn meta(&mut self, p: &Project, f: &crate::project::scan::FileState) -> &Meta {
+        use std::collections::hash_map::Entry;
+        let entry = match self.notes.entry(p.dir.join(&f.rel)) {
+            Entry::Occupied(found) if found.get().0 == f.mtime && found.get().1 == f.size => {
+                return &found.into_mut().2;
+            }
+            entry => entry,
+        };
+        let path = entry.key();
+        let text = files::read_text(path).unwrap_or_default();
         let note = Note::parse(&text);
         let meta = Meta {
             id: note.id().unwrap_or("-").to_string(),
@@ -131,10 +133,10 @@ impl Cache {
             title: note.props.text("title").map(str::to_string),
             due: note.props.text("due").map(str::to_string),
             links: links_in(&note.body),
+            aliases: note.props.list("aliases"),
             cards: if text.contains("## Attachments") { crate::project::attach::cards(&note) } else { Vec::new() },
         };
-        self.notes.insert(path, (f.mtime, f.size, meta.clone()));
-        meta
+        &entry.insert_entry((f.mtime, f.size, meta)).into_mut().2
     }
 }
 
@@ -152,22 +154,6 @@ pub fn links_in(body: &str) -> Vec<String> {
         }
         rest = &after[e + 2..];
     }
-    out
-}
-
-/// The notes right in a folder ("errors/"), for its preview: title and id,
-/// by title.
-pub fn folder_notes(p: &Project, cache: &mut Cache, folder: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = crate::project::scan::notes(&p.dir)
-        .iter()
-        .filter(|n| n.rel.strip_prefix(folder).is_some_and(|rest| !rest.contains('/')))
-        .map(|n| {
-            let meta = cache.meta(p, n);
-            let stem = n.rel.rsplit('/').next().unwrap_or(&n.rel).trim_end_matches(".md").to_string();
-            (meta.title.unwrap_or(stem), meta.id)
-        })
-        .collect();
-    out.sort_by_key(|(t, _)| t.to_lowercase());
     out
 }
 
@@ -198,58 +184,88 @@ pub fn conflict_of(rel: &str) -> Option<String> {
 /// `synced`: when the last sync ended well (0: not connected).
 pub fn tree(p: &Project, open: &HashSet<String>, cache: &mut Cache, synced: i64) -> Vec<TreeRow> {
     let notes = crate::project::scan::notes(&p.dir);
-    let mut folders: Vec<String> = crate::project::scan::folders(&p.dir);
-    folders.sort();
-    let with_slash: Vec<String> = folders.iter().map(|f| f.trim_end_matches('/').to_string()).collect();
-    let mut out = Vec::new();
+    tree_from(p, open, cache, synced, &notes, &crate::project::scan::folders(&p.dir))
+}
+
+pub fn tree_from(
+    p: &Project,
+    open: &HashSet<String>,
+    cache: &mut Cache,
+    synced: i64,
+    notes: &[crate::project::scan::FileState],
+    folders: &[String],
+) -> Vec<TreeRow> {
+    // Group by parent once. Re-filtering every file for each folder makes
+    // an expanded tree quadratic in the size of a large Obsidian vault.
+    #[derive(Default)]
+    struct Children<'a> {
+        dirs: Vec<&'a str>,
+        notes: Vec<&'a crate::project::scan::FileState>,
+        count: usize,
+        unsent: bool,
+        conflict: bool,
+    }
+    let mut by_parent: HashMap<&str, Children<'_>> = HashMap::new();
     let synced_ns = synced.saturating_mul(1_000_000_000);
-    // depth first, folders before notes, as a file explorer shows them
-    #[allow(clippy::too_many_arguments)]
-    fn add(
-        p: &Project,
-        prefix: &str,
-        depth: usize,
-        folders: &[String],
-        notes: &[crate::project::scan::FileState],
-        open: &HashSet<String>,
-        cache: &mut Cache,
-        synced_ns: i64,
-        out: &mut Vec<TreeRow>,
-    ) {
-        for f in folders
-            .iter()
-            .filter(|f| f.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && !rest.contains('/')))
-        {
-            let rel = format!("{f}/");
-            let inside: Vec<&crate::project::scan::FileState> =
-                notes.iter().filter(|n| n.rel.starts_with(&rel)).collect();
-            let name = f.rsplit('/').next().unwrap_or(f).to_string();
+    for f in folders {
+        let rel = f.trim_end_matches('/');
+        let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
+        by_parent.entry(parent).or_default().dirs.push(rel);
+    }
+    for n in notes {
+        if n.rel == plan::FILE {
+            continue;
+        }
+        let mut parent = "";
+        for (slash, _) in n.rel.match_indices('/') {
+            parent = &n.rel[..slash];
+            let folder = by_parent.entry(parent).or_default();
+            folder.count += 1;
+            folder.unsent |= synced_ns > 0 && n.mtime > synced_ns;
+            folder.conflict |= conflict_of(&n.rel).is_some();
+        }
+        by_parent.entry(parent).or_default().notes.push(n);
+    }
+    let mut out = Vec::new();
+    // Directory and note scans are already sorted. Keep folders before
+    // notes, and never load collapsed children to build their tree rows.
+    let mut stack = vec![("", 0usize, false)];
+    while let Some((folder, depth, notes_only)) = stack.pop() {
+        let group = by_parent.get(folder);
+        if !notes_only && !folder.is_empty() {
+            let rel = format!("{folder}/");
+            let expanded = open.contains(&rel);
             out.push(TreeRow {
-                rel: rel.clone(),
-                depth,
+                rel,
+                depth: depth - 1,
                 folder: true,
-                title: name,
+                title: folder.rsplit('/').next().unwrap_or(folder).to_string(),
                 tag: String::new(),
-                count: inside.len(),
-                unsent: synced_ns > 0 && inside.iter().any(|n| n.mtime > synced_ns),
-                conflict: inside.iter().any(|n| conflict_of(&n.rel).is_some()),
+                count: group.map_or(0, |c| c.count),
+                unsent: group.is_some_and(|c| c.unsent),
+                conflict: group.is_some_and(|c| c.conflict),
             });
-            if open.contains(&rel) {
-                add(p, &rel, depth + 1, folders, notes, open, cache, synced_ns, out);
+            if !expanded {
+                continue;
             }
         }
-        // the project note is the plan (its own section)
-        for n in notes
-            .iter()
-            .filter(|n| n.rel != plan::FILE && n.rel.strip_prefix(prefix).is_some_and(|rest| !rest.contains('/')))
-        {
+        let Some(group) = group else { continue };
+        if !notes_only && !group.dirs.is_empty() {
+            stack.push((folder, depth, true));
+            stack.extend(group.dirs.iter().rev().map(|f| (*f, depth + 1, false)));
+            continue;
+        }
+        for n in &group.notes {
             let meta = cache.meta(p, n);
-            let stem = n.rel.rsplit('/').next().unwrap_or(&n.rel).trim_end_matches(".md").to_string();
+            let title = meta
+                .title
+                .clone()
+                .unwrap_or_else(|| n.rel.rsplit('/').next().unwrap_or(&n.rel).trim_end_matches(".md").to_string());
             out.push(TreeRow {
                 rel: n.rel.clone(),
                 depth,
                 folder: false,
-                title: meta.title.clone().unwrap_or(stem),
+                title,
                 tag: format!("{} {}", meta.id, meta.kind),
                 count: 0,
                 unsent: synced_ns > 0 && n.mtime > synced_ns,
@@ -257,88 +273,135 @@ pub fn tree(p: &Project, open: &HashSet<String>, cache: &mut Cache, synced: i64)
             });
         }
     }
-    add(p, "", 0, &with_slash, &notes, open, cache, synced_ns, &mut out);
     out
 }
 
-/// Every note of the project: its path (no .md) and title, for the palette
-/// and links.
-pub fn all_notes(p: &Project, cache: &mut Cache) -> Vec<(String, String)> {
-    crate::project::scan::notes(&p.dir)
-        .iter()
-        .filter(|n| n.rel != plan::FILE)
-        .map(|n| {
-            let m = cache.meta(p, n);
-            let rel = n.rel.trim_end_matches(".md").to_string();
-            let title = m.title.unwrap_or_else(|| rel.rsplit('/').next().unwrap_or(&rel).to_string());
-            (rel, title)
-        })
-        .collect()
+/// A snapshot per reload, shared by browsing, the picker and link completion.
+/// Following a note should cost one read, not a recursive directory scan.
+/// Store links by relative path, never by an arbitrary path from Markdown.
+#[derive(Default)]
+pub struct Catalog {
+    pub notes: Vec<Listing>,
+    pub due: Vec<(String, String, i64)>,
+    pub folders: HashMap<String, Vec<(String, String)>>,
+    links: HashMap<String, Connections>,
 }
 
-/// The notes that link to `rel` ([[its path]], [[its name]] or [[its
-/// title]]), and the notes `rel` links to that exist.
+/// Lowercase once per refresh instead of allocating path/name copies for
+/// every keystroke. YAML aliases work for completion as well as browsing.
+pub struct Listing {
+    pub rel: String,
+    pub title: String,
+    pub terms: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct Connections {
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+}
+
+impl Catalog {
+    pub fn build(p: &Project, notes: &[crate::project::scan::FileState], cache: &mut Cache) -> Self {
+        let mut out = Self::default();
+        let mut paths = HashMap::with_capacity(notes.len());
+        let mut names = HashMap::new();
+        let mut sources = Vec::new();
+        out.notes.reserve(notes.len());
+        for n in notes {
+            let m = cache.meta(p, n);
+            let rel = n.rel.trim_end_matches(".md");
+            if let Some(d) = m.due.clone()
+                && let Some(left) = crate::project::items::days_left(&d)
+            {
+                out.due.push((rel.to_string(), d, left));
+            }
+            let file = rel.rsplit('/').next().unwrap_or(rel);
+            let title = m.title.clone().unwrap_or_else(|| file.to_string());
+            paths.insert(rel.to_lowercase(), rel);
+            if file != rel {
+                names.entry(file.to_lowercase()).or_insert(rel);
+            }
+            if title != file {
+                names.entry(title.to_lowercase()).or_insert(rel);
+            }
+            for alias in &m.aliases {
+                names.entry(alias.to_lowercase()).or_insert(rel);
+            }
+            if !m.links.is_empty() {
+                sources.push((rel, m.links.clone()));
+            }
+            if n.rel != plan::FILE {
+                if let Some((folder, _)) = rel.rsplit_once('/') {
+                    out.folders.entry(format!("{folder}/")).or_default().push((title.clone(), m.id.clone()));
+                }
+                let mut terms = vec![rel.to_lowercase()];
+                if title != rel {
+                    terms.push(title.to_lowercase());
+                }
+                terms.extend(m.aliases.iter().map(|a| a.to_lowercase()));
+                out.notes.push(Listing { rel: rel.to_string(), title, terms });
+            }
+        }
+        for (src, links) in sources {
+            let mut seen = HashSet::with_capacity(links.len());
+            for target in links {
+                let key = target.trim_end_matches(".md").to_lowercase();
+                let Some(&dest) = paths.get(&key).or_else(|| names.get(&key)) else { continue };
+                if seen.insert(dest) {
+                    out.links.entry(src.to_string()).or_default().to.push(dest.to_string());
+                    if src != dest {
+                        out.links.entry(dest.to_string()).or_default().from.push(src.to_string());
+                    }
+                }
+            }
+        }
+        for items in out.folders.values_mut() {
+            items.sort_by_cached_key(|(title, _)| title.to_lowercase());
+        }
+        out.due.sort_by_key(|x| x.2);
+        out
+    }
+
+    pub fn connections(&self, rel: &str) -> Option<&Connections> {
+        self.links.get(rel.trim_end_matches(".md"))
+    }
+}
+
+#[cfg(all(test, paragma_local))]
 pub fn links_of(p: &Project, cache: &mut Cache, rel: &str) -> (Vec<String>, Vec<String>) {
-    let all = crate::project::scan::notes(&p.dir);
-    let me = rel.trim_end_matches(".md");
-    let name = me.rsplit('/').next().unwrap_or(me).to_lowercase();
-    let mut title = String::new();
-    let mut mine = Vec::new();
-    let mut metas = Vec::with_capacity(all.len());
-    for n in &all {
-        let m = cache.meta(p, n);
-        if n.rel == rel {
-            title = m.title.clone().unwrap_or_default().to_lowercase();
-            mine = m.links.clone();
-        }
-        metas.push((n.rel.trim_end_matches(".md").to_string(), m));
-    }
-    let names_me = |l: &str| {
-        let l = l.trim_end_matches(".md").to_lowercase();
-        l == me.to_lowercase() || l == name || (!title.is_empty() && l == title)
-    };
-    let from: Vec<String> =
-        metas.iter().filter(|(r, m)| r != me && m.links.iter().any(|l| names_me(l))).map(|(r, _)| r.clone()).collect();
-    // what it links to, found by path, name or title
-    let mut to = Vec::new();
-    for l in mine {
-        let ll = l.trim_end_matches(".md").to_lowercase();
-        if let Some((r, _)) = metas.iter().find(|(r, m)| {
-            r.to_lowercase() == ll
-                || r.rsplit('/').next().is_some_and(|n| n.to_lowercase() == ll)
-                || m.title.as_deref().is_some_and(|t| t.to_lowercase() == ll)
-        }) && !to.contains(r)
-        {
-            to.push(r.clone());
-        }
-    }
-    (from, to)
+    let catalog = Catalog::build(p, &crate::project::scan::notes(&p.dir), cache);
+    catalog.connections(rel).map(|links| (links.from.clone(), links.to.clone())).unwrap_or_default()
 }
 
-/// Notes with a due date: path (no .md), the date, days left; soonest first.
+#[cfg(all(test, paragma_local))]
+pub fn all_notes(p: &Project, cache: &mut Cache) -> Vec<(String, String)> {
+    Catalog::build(p, &crate::project::scan::notes(&p.dir), cache).notes.into_iter().map(|n| (n.rel, n.title)).collect()
+}
+
+#[cfg(all(test, paragma_local))]
+pub fn folder_notes(p: &Project, cache: &mut Cache, folder: &str) -> Vec<(String, String)> {
+    Catalog::build(p, &crate::project::scan::notes(&p.dir), cache).folders.remove(folder).unwrap_or_default()
+}
+
+#[cfg(all(test, paragma_local))]
 pub fn due(p: &Project, cache: &mut Cache) -> Vec<(String, String, i64)> {
-    let mut out: Vec<(String, String, i64)> = crate::project::scan::notes(&p.dir)
-        .iter()
-        .filter_map(|n| {
-            let m = cache.meta(p, n);
-            let d = m.due?;
-            let left = crate::project::items::days_left(&d)?;
-            Some((n.rel.trim_end_matches(".md").to_string(), d, left))
-        })
-        .collect();
-    out.sort_by_key(|x| x.2);
-    out
+    Catalog::build(p, &crate::project::scan::notes(&p.dir), cache).due
 }
 
 /// A signature of what the project's files and pg's state are now: when it
 /// changes, the interface reads again (an agent wrote, a sync came in).
 pub fn signature(p: &Project) -> u64 {
+    signature_from(p, &crate::project::scan::notes(&p.dir), &crate::project::scan::folders(&p.dir))
+}
+
+pub fn signature_from(p: &Project, notes: &[crate::project::scan::FileState], folders: &[String]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for n in crate::project::scan::notes(&p.dir) {
-        (n.rel, n.mtime, n.size).hash(&mut h);
+    for n in notes {
+        (&n.rel, n.mtime, n.size).hash(&mut h);
     }
-    for f in crate::project::scan::folders(&p.dir) {
+    for f in folders {
         f.hash(&mut h);
     }
     if let Ok(entries) = std::fs::read_dir(p.meta_dir()) {
@@ -370,15 +433,20 @@ pub struct FileRow {
     pub versions: usize,
 }
 
+#[cfg(all(test, paragma_local))]
 pub fn kept_files(p: &Project, cache: &mut Cache) -> Vec<FileRow> {
+    kept_files_from(p, cache, &crate::project::scan::notes(&p.dir))
+}
+
+pub fn kept_files_from(p: &Project, cache: &mut Cache, notes: &[crate::project::scan::FileState]) -> Vec<FileRow> {
     let mut out = Vec::new();
-    for n in crate::project::scan::notes(&p.dir) {
-        let meta = cache.meta(p, &n);
+    for n in notes {
+        let meta = cache.meta(p, n);
         if meta.cards.is_empty() {
             continue;
         }
         let folder = Path::new(&n.rel).parent().map(|f| f.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-        for c in meta.cards {
+        for c in &meta.cards {
             let rel = if folder.is_empty() { c.name.clone() } else { format!("{folder}/{}", c.name) };
             out.push(FileRow {
                 rel,
@@ -492,6 +560,75 @@ pub fn activity(p: &Project) -> Vec<ActRow> {
         .collect();
     out.reverse();
     out
+}
+
+/// A local, copyable review of agent writes. Derive it from typed events
+/// rather than matching human-readable strings (or copying commands,
+/// prompts, secret titles and other activity into a shareable summary).
+pub fn recent_changes(p: &Project) -> Vec<String> {
+    let now = crate::output::now();
+    let Ok(state) = crate::state::State::open(p) else { return vec!["Could not read the activity journal.".into()] };
+    let Ok(events) = state.journal(now - 14 * 86_400) else {
+        return vec!["Could not read the activity journal.".into()];
+    };
+    change_lines(&events, &state.folders(now - 30 * 86_400).unwrap_or_default(), now)
+}
+
+pub(super) fn change_lines(events: &[Entry], folders: &HashMap<String, String>, now: i64) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut conversations = HashSet::new();
+    for event in events.iter().rev() {
+        if event.conversation.is_empty() || event.conversation == "interface" {
+            continue;
+        }
+        let what = match &event.did {
+            Did::Write { .. } | Did::Edit { .. } | Did::Mv { .. } | Did::Rm { .. } | Did::Step { .. } => {
+                let Some(what) = describe(event) else { continue };
+                what
+            }
+            _ => continue,
+        };
+        conversations.insert(&event.conversation);
+        lines.push(format!(
+            "{}  ·  {}  ·  {}",
+            crate::output::ago(event.at, now),
+            who(event, folders),
+            crate::output::one_line(&what, 180)
+        ));
+    }
+    let count = lines.len();
+    if count == 0 {
+        return vec!["No agent writes recorded in the last 14 days.".into()];
+    }
+    lines.insert(
+        0,
+        format!(
+            "{} in {} · last 14 days",
+            crate::output::count(count as i64, "change"),
+            crate::output::count(conversations.len() as i64, "conversation")
+        ),
+    );
+    lines
+}
+
+/// Only completed steps for the most recent version named by a completed
+/// step. A copyable draft, not a claim that any version was released.
+pub fn release_draft(note: &Note) -> (String, Vec<String>) {
+    let steps: Vec<_> = plan::steps(note).into_iter().filter(|s| s.done && !s.dropped && !s.deferred).collect();
+    let Some(version) = plan::latest_done(&steps) else {
+        return ("Release draft".into(), vec!["No completed steps starting with a version number yet.".into()]);
+    };
+    let mut title = String::new();
+    let mut lines = Vec::new();
+    for step in steps.into_iter().filter(|s| plan::version(&s.text).as_ref() == Some(&version)) {
+        let name = plan::version_name(&step.text).unwrap_or_default();
+        title = format!("Release draft · {name}");
+        let text = step.text.trim();
+        let short = text.trim_start_matches(&name).trim_start_matches([' ', ':', ',', ';']);
+        let bullet = if short.is_empty() || short.starts_with('-') { text } else { short };
+        lines.push(format!("- {bullet}"));
+    }
+    (title, lines)
 }
 
 /// A conversation that worked on the project lately.
@@ -654,6 +791,7 @@ pub enum SetupRow {
     AutoKey {
         set: bool,
         provider: String,
+        model: String,
     },
     /// What may be sent to the model.
     AutoSource {
@@ -723,7 +861,12 @@ pub fn setup_rows(home: &Home, project: Option<&Project>) -> Vec<SetupRow> {
     };
     out.push(SetupRow::AutoMode { mode });
     out.push(SetupRow::AutoLayered { on: s.layered });
-    out.push(SetupRow::AutoKey { set: settings::key(home, s.key_var()).is_some(), provider: s.provider.clone() });
+    let key = settings::key(home, s.key_var());
+    out.push(SetupRow::AutoKey {
+        set: key.is_some(),
+        provider: s.provider.clone(),
+        model: crate::decide::discovery::status(home, &s, key.as_deref()),
+    });
     for (name, about) in SOURCES {
         out.push(SetupRow::AutoSource { name, about, on: s.allowed.iter().any(|a| a == name) });
     }

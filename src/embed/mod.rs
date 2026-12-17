@@ -84,7 +84,7 @@ impl Encoder {
             total += w;
         }
         if total == 0.0 {
-            return vec![0f32; self.dim];
+            return v;
         }
         normalize(&mut v);
         v
@@ -167,6 +167,23 @@ pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// Compare directly to a borrowed database blob. Preserve the original
+/// f32 accumulation order, even when the blob is only partially present.
+pub fn similarity_le(query: &[f32], bytes: &[u8]) -> f32 {
+    query.iter().zip(bytes.as_chunks::<4>().0).map(|(x, chunk)| x * f32::from_le_bytes(*chunk)).sum()
+}
+
+/// The nearest rows without sorting every vector in the project.
+pub fn top_rows(scored: &mut Vec<(i64, f32)>, limit: usize) {
+    // Preserve SQLite rowid scan order on ties, including the cutoff.
+    let cmp = |a: &(i64, f32), b: &(i64, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    if scored.len() > limit {
+        scored.select_nth_unstable_by(limit, cmp);
+        scored.truncate(limit);
+    }
+    scored.sort_unstable_by(cmp);
+}
+
 /// Vectors are stored as little-endian f32 bytes.
 pub fn to_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
@@ -180,3 +197,21 @@ pub fn from_bytes(b: &[u8]) -> Vec<f32> {
 #[rustfmt::skip]
 #[path = "../../unit/src/embed/mod.rs"]
 mod tests;
+
+#[cfg(test)]
+mod borrowed {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn same_order_with_truncated_or_unequal_vectors(
+            bytes in prop::collection::vec(any::<u8>(), 0..513),
+            query in prop::collection::vec(-1.0_f32..1.0, 0..129),
+        ) {
+            let copied = similarity(&query, &from_bytes(&bytes));
+            let borrowed = similarity_le(&query, &bytes);
+            prop_assert!(copied.to_bits() == borrowed.to_bits() || (copied.is_nan() && borrowed.is_nan()));
+        }
+    }
+}

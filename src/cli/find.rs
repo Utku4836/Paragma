@@ -27,6 +27,10 @@ pub struct Args {
     #[arg(long)]
     all: bool,
 
+    /// Also list code symbols containing this literal fragment (one project)
+    #[arg(long, conflicts_with = "all")]
+    contains: bool,
+
     /// Send the MCP adapter the displayed records alongside the CLI answer.
     #[arg(long, hide = true)]
     mcp_result: bool,
@@ -70,7 +74,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     crate::output::mark("find: notes searched");
     let mut code = if several { Vec::new() } else { secret_lines(&projects[0], &query) };
     if !several {
-        code.extend(code_lines(cx, &projects[0], &query)?);
+        code.extend(code_lines(cx, &projects[0], &query, a.contains)?);
         crate::output::mark("find: code lines");
         code.extend(doc_lines(cx, &projects[0], &query));
         crate::output::mark("find: doc lines");
@@ -89,7 +93,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let top = hits.first().map(|h| h.1.score).unwrap_or(0.0);
     hits.retain(|h| h.1.score >= top * KEEP_RATIO);
     // what another record replaced: named in a line, not shown as if it held
-    let mut replaced: Vec<(String, Option<String>)> = Vec::new();
+    let mut replaced = Vec::new();
     hits.retain(|(p, h)| {
         let props = indexes.iter().find(|i| i.0 == *p).map(|i| i.1.props_at(&h.path)).unwrap_or_default();
         if props["status"].as_str() != Some("superseded") {
@@ -102,19 +106,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 .filter(|_| h.text.contains("replaced by "))
                 .map(|r| r.trim_end_matches(')').trim().to_string())
         });
-        let id = if several { format!("{p}:{}", h.id) } else { h.id.clone() };
-        replaced.push((id, by));
+        replaced.push((p.clone(), h.id.clone(), by));
         false
     });
-    // the one that replaced it among the results says so already
-    let replaced: Vec<String> = replaced
-        .into_iter()
-        .filter(|(_, by)| by.as_ref().is_none_or(|b| !hits.iter().any(|(_, h)| h.id == *b)))
-        .map(|(id, by)| match by {
-            Some(b) => format!("{id} (replaced by {b})"),
-            None => id,
-        })
-        .collect();
+    // IDs are local: another project's d2 cannot supersede this project's d1.
+    let replaced = replacement_lines(replaced, &hits, several);
 
     let scope = if several { "all projects".to_string() } else { format!("project {}", projects[0].name) };
     let mut b = Budget::new(cx.budget);
@@ -260,6 +256,24 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     Ok(())
 }
 
+fn replacement_lines(
+    replaced: Vec<(String, String, Option<String>)>,
+    hits: &[(String, Hit)],
+    several: bool,
+) -> Vec<String> {
+    replaced
+        .into_iter()
+        .filter(|(p, _, by)| by.as_ref().is_none_or(|b| !hits.iter().any(|(project, h)| p == project && h.id == *b)))
+        .map(|(p, id, by)| {
+            let prefix = if several { format!("{p}:") } else { String::new() };
+            match by {
+                Some(b) => format!("{prefix}{id} (replaced by {prefix}{b})"),
+                None => format!("{prefix}{id}"),
+            }
+        })
+        .collect()
+}
+
 /// Library items the query names (`tree_sitter Parser new`), at the
 /// version the project uses: the first ones in full.
 fn lib_lines(cx: &Context, project: &Project, query: &str) -> Vec<String> {
@@ -340,13 +354,13 @@ fn secret_lines(project: &Project, query: &str) -> Vec<String> {
 
 /// The project's code a query names: a file, file#Symbol, or a symbol
 /// ("Refund", "Cart.Total"), each with the notes about it.
-fn code_lines(cx: &Context, project: &Project, query: &str) -> Result<Vec<String>> {
+fn code_lines(cx: &Context, project: &Project, query: &str, contains: bool) -> Result<Vec<String>> {
     let q = query.trim();
     let single_name = !q.contains(' ')
         && q.chars().next().is_some_and(char::is_uppercase)
         && q.chars().all(|c| c.is_alphanumeric() || c == '.');
     let codey = search::classify(q) == QueryKind::Code || Lang::of(q).is_some() || single_name;
-    if !codey || q.split_whitespace().count() > 2 {
+    if !contains && (!codey || q.split_whitespace().count() > 2) {
         return Ok(Vec::new());
     }
     let Some(code) = crate::code::notes::open(&cx.home, project)? else { return Ok(Vec::new()) };
@@ -357,7 +371,9 @@ fn code_lines(cx: &Context, project: &Project, query: &str) -> Result<Vec<String
         None => (None, Some(q)),
     };
     let mut symbols = Vec::new();
-    if let Some(f) = file {
+    if contains {
+        symbols = code.containing_name(q)?;
+    } else if let Some(f) = file {
         let Some((folder, path)) = code.file(f)? else { return Ok(Vec::new()) };
         match symbol {
             Some(s) => {
@@ -408,4 +424,29 @@ fn full(id: &str, h: &Hit) -> String {
 /// "  (+3 similar)" when near duplicates were folded into the result.
 fn similar(h: &Hit) -> String {
     if h.similar == 0 { String::new() } else { format!("  (+{} similar)", h.similar) }
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    use super::*;
+
+    #[test]
+    fn another_projects_id_does_not_hide_a_superseded_decision() {
+        let old = || vec![("api".into(), "d1".into(), Some("d2".into()))];
+        let replacement = Hit {
+            id: "d2".into(),
+            path: "decisions/new.md".into(),
+            kind: crate::note::Kind::Decision,
+            heading: String::new(),
+            text: String::new(),
+            score: 1.0,
+            vec: Vec::new(),
+            similar: 0,
+        };
+        let mut hits = [("web".into(), replacement)];
+        assert_eq!(replacement_lines(old(), &hits, true), ["api:d1 (replaced by api:d2)"]);
+        assert_eq!(replacement_lines(old(), &[], false), ["d1 (replaced by d2)"]);
+        hits[0].0 = "api".into();
+        assert!(replacement_lines(old(), &hits, true).is_empty());
+    }
 }

@@ -86,8 +86,8 @@ pub type Lines = Option<Vec<(usize, usize)>>;
 /// What changed in a folder: files with their changed lines.
 pub type Changed = Vec<(String, Lines)>;
 
-/// Finding what changed, started early for a `changed` later in this run
-/// of pg: git runs while the code index is brought up to date.
+/// Finding what changed, started early for a Changed result later in this
+/// run: git runs while the code index is brought up to date.
 static AHEAD: std::sync::Mutex<Vec<(std::path::PathBuf, std::thread::JoinHandle<Changed>)>> =
     std::sync::Mutex::new(Vec::new());
 
@@ -131,21 +131,46 @@ fn find_changed(dir: &Path) -> Changed {
     }
     // the two run side by side
     let (diff, untracked) = std::thread::scope(|s| {
-        let untracked = s.spawn(|| git(dir, &["ls-files", "--others", "--exclude-standard"]));
-        let diff = git(dir, &["diff", "HEAD", "-U0", "--no-color", "--no-ext-diff"]);
+        let untracked = s.spawn(|| git(dir, &["ls-files", "-z", "--others", "--exclude-standard"]));
+        // Request both sides even for a staged rename with no line edits.
+        // Raw paths also cover binary/empty files without patch headers.
+        let diff = git(
+            dir,
+            &[
+                "diff",
+                "HEAD",
+                "-U0",
+                "--no-color",
+                "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--no-renames",
+                "--raw",
+                "-z",
+                "--patch",
+            ],
+        );
         (diff, untracked.join().ok().flatten())
     });
     let mut out: Vec<(String, Lines)> = Vec::new();
     if let Some(diff) = diff {
+        let (raw, diff) = diff.split_once("\0\0").unwrap_or(("", &diff));
         let mut file: Option<String> = None;
         let mut was: Option<String> = None;
+        let mut header = false;
         for line in diff.lines() {
-            if let Some(f) = line.strip_prefix("--- ").and_then(|f| diff_path(f, "a/")) {
+            if line.starts_with("diff --git ") {
+                header = true;
+                file = None;
+                was = None;
+            } else if header && let Some(f) = line.strip_prefix("--- ").and_then(|f| diff_path(f, "a/")) {
                 was = Some(f);
-            } else if let Some(f) = line.strip_prefix("+++ ").and_then(|f| diff_path(f, "b/")) {
+            } else if header && let Some(f) = line.strip_prefix("+++ ").and_then(|f| diff_path(f, "b/")) {
+                header = false;
                 file = Some(f.clone());
                 out.push((f, Some(Vec::new())));
-            } else if line.starts_with("+++ /dev/null") {
+            } else if header && line.starts_with("+++ /dev/null") {
+                header = false;
                 // deleted: all of it is a change
                 file = None;
                 if let Some(f) = was.take() {
@@ -159,11 +184,91 @@ fn find_changed(dir: &Path) -> Changed {
                 ranges.push(range);
             }
         }
+        let mut paths = raw.split('\0');
+        let mut seen: std::collections::HashSet<String> = out.iter().map(|(p, _)| p.clone()).collect();
+        while let (Some(meta), Some(path)) = (paths.next(), paths.next()) {
+            if seen.insert(path.to_string()) {
+                let ranges = (!meta.ends_with(['A', 'D'])).then(Vec::new);
+                out.push((path.to_string(), ranges));
+            }
+        }
     }
     if let Some(untracked) = untracked {
-        out.extend(untracked.lines().filter(|l| !l.is_empty()).map(|l| (l.to_string(), None)));
+        out.extend(untracked.split_terminator('\0').map(|l| (l.to_string(), None)));
     }
     out
+}
+
+/// A canonical worktree root, including when the command runs in a
+/// subdirectory. A nested repository has its own root.
+pub fn worktree_root(dir: &Path) -> Option<std::path::PathBuf> {
+    let root = git(dir, &["rev-parse", "--show-toplevel"])?;
+    let root = root.strip_suffix('\n')?;
+    if root.contains(char::REPLACEMENT_CHARACTER) || !Path::new(root).is_absolute() {
+        return None;
+    }
+    Path::new(root).canonicalize().ok()
+}
+
+pub struct CheckoutStatus {
+    pub identity: Vec<String>,
+    pub paths: Vec<String>,
+    pub branch: Option<String>,
+}
+
+/// A fresh, fail-closed sample for test evidence, not the cached line diff.
+/// Status v2 gives us the full commit, branch, index state and every changed
+/// path in one call. Ignored build artifacts are outside this sample.
+pub fn checkout_status(dir: &Path) -> Option<CheckoutStatus> {
+    if !is_repo(dir) {
+        return None;
+    }
+    let status = git(
+        dir,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--no-ahead-behind",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--untracked-files=all",
+            "-z",
+        ],
+    )?;
+    let mut identity = Vec::new();
+    let mut paths = Vec::new();
+    let (mut head, mut branch) = (false, None);
+    for entry in status.split_terminator('\0') {
+        if let Some(oid) = entry.strip_prefix("# branch.oid ") {
+            if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            head = true;
+        } else if let Some(name) = entry.strip_prefix("# branch.head ") {
+            if name.is_empty() || name.contains(char::REPLACEMENT_CHARACTER) {
+                return None;
+            }
+            branch = Some((name != "(detached)").then(|| name.to_owned()));
+        } else if entry.starts_with("# ") {
+            continue; // upstream counters do not describe the checkout
+        } else {
+            let path = if entry.starts_with("1 ") {
+                entry.splitn(9, ' ').nth(8)?
+            } else {
+                entry.strip_prefix("? ")? // unmerged/unrecognised status: not evidence
+            };
+            if path.is_empty() || path.contains(char::REPLACEMENT_CHARACTER) {
+                return None;
+            }
+            paths.push(path.to_owned());
+        }
+        identity.push(entry.to_owned());
+    }
+    identity.sort_unstable();
+    paths.sort_unstable();
+    head.then_some(CheckoutStatus { identity, paths, branch: branch? })
 }
 
 /// A path in a diff's ---/+++ line: after its "a/" or "b/", without the
@@ -216,6 +321,12 @@ fn hunk(h: &str) -> Option<(usize, usize)> {
     };
     // a pure deletion still touches the line it happened at
     Some((start.max(1), (start + len.max(1) - 1).max(1)))
+}
+
+/// None for a detached HEAD or a folder outside a repository.
+pub fn branch(dir: &Path) -> Option<String> {
+    let name = git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    Some(name.trim().to_string()).filter(|name| !name.is_empty())
 }
 
 /// The commit checked out (its first 12 characters).
