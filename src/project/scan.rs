@@ -17,12 +17,13 @@ pub struct FileState {
 /// and the archive folder (`<project>-archive/`) are left out.
 pub fn notes(dir: &Path) -> Vec<FileState> {
     let mut out = Vec::new();
-    walk(dir, "", &mut out);
+    let private = super::personal::ProjectBoundary::for_project(dir);
+    walk(dir, "", &mut out, private.as_ref());
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     out
 }
 
-fn walk(dir: &Path, prefix: &str, out: &mut Vec<FileState>) {
+fn walk(dir: &Path, prefix: &str, out: &mut Vec<FileState>, private: Option<&super::personal::ProjectBoundary>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -38,8 +39,9 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<FileState>) {
             if prefix.is_empty() && name.ends_with("-archive") {
                 continue;
             }
-            walk(&e.path(), &rel, out);
-        } else if name.ends_with(".md") {
+            walk(&e.path(), &rel, out, private);
+        } else if name.ends_with(".md") && !private.is_some_and(|scope| scope.excludes_with_metadata(&e.path(), &meta))
+        {
             let mtime = meta
                 .modified()
                 .ok()

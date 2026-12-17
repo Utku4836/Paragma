@@ -83,6 +83,88 @@ fn path(home: &Home) -> std::path::PathBuf {
     home.root.join("preferences.md")
 }
 
+/// Owner storage is not a project file, even when Paragma's data home is
+/// below a linked checkout. Compare filesystem location, not basename.
+#[derive(Clone)]
+pub(crate) struct ProjectBoundary {
+    root: std::path::PathBuf,
+    resolved_root: Option<std::path::PathBuf>,
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
+}
+
+impl ProjectBoundary {
+    pub(crate) fn new(root: &Path) -> Self {
+        let resolved_root = root.canonicalize().ok();
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(root.join("preferences.md"))
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| (m.dev(), m.ino()))
+        };
+        Self {
+            root: root.to_path_buf(),
+            resolved_root,
+            #[cfg(unix)]
+            identity,
+        }
+    }
+
+    pub(crate) fn for_project(dir: &Path) -> Option<Self> {
+        let projects = dir.parent()?;
+        if projects.file_name()? != "projects" {
+            return None;
+        }
+        projects.parent().map(Self::new)
+    }
+
+    fn reserved(&self, file: &Path) -> bool {
+        let Some(name) = file.file_name().and_then(|n| n.to_str()) else { return false };
+        #[cfg(windows)]
+        let normalized = name.to_ascii_lowercase();
+        #[cfg(windows)]
+        let name = normalized.as_str();
+        if name != "preferences.md" && !(name.starts_with(".preferences.md.") && name.ends_with(".tmp")) {
+            return false;
+        }
+        file.parent().is_some_and(|parent| {
+            parent == self.root
+                || self
+                    .resolved_root
+                    .as_ref()
+                    .is_some_and(|root| parent == root || parent.canonicalize().is_ok_and(|present| present == *root))
+        })
+    }
+
+    pub(crate) fn excludes(&self, file: &Path) -> bool {
+        if self.reserved(file) {
+            return true;
+        }
+        std::fs::symlink_metadata(file).is_ok_and(|meta| self.excludes_with_metadata(file, &meta))
+    }
+
+    pub(crate) fn excludes_with_metadata(&self, file: &Path, meta: &std::fs::Metadata) -> bool {
+        self.reserved(file)
+            || (meta.is_symlink() && file.canonicalize().is_ok_and(|actual| self.reserved(&actual)))
+            || self.same_owner_file(meta)
+    }
+
+    fn same_owner_file(&self, meta: &std::fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            meta.is_file() && meta.nlink() > 1 && self.identity == Some((meta.dev(), meta.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            false
+        }
+    }
+}
+
 pub fn fold(s: &str) -> String {
     s.trim().nfkc().flat_map(char::to_lowercase).collect()
 }

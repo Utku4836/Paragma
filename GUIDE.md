@@ -85,7 +85,16 @@ the old short shared cue. New entries are not added to project search,
 briefs, sync or backups, or exposed through project MCP. Save your own
 private backup of `preferences.md` if you need it elsewhere. This is an
 application data boundary, not an operating-system restriction on a client
-you have authorized to read local files or run commands.
+you have authorized to read local files or run commands. Project file reads,
+imports and code/document indexing do not treat the owner store as a project
+source, even when Paragma home sits inside a checkout.
+
+Versions before 0.9.1 do not understand structured `preferences.md`: they
+may show its format marker rather than your cue, or skip it. Keep all
+clients sharing one data home on 0.9.1 or newer. If you must use an older
+client, give it a separate data home and copy only a non-sensitive plain
+text cue (read it with `pg personal cue` on the newer client). Do not point
+an older binary at the structured store or overwrite the private original.
 
 ```sh
 pg personal category add Writing

@@ -184,6 +184,27 @@ fn one_file_preserves_legacy_cue_and_excludes_structured_preferences_from_projec
 }
 
 #[test]
+fn workspace_documents_keep_their_normal_name_and_local_personal_commands_stay_explicit() {
+    let f = Fixture::new();
+    let doc = f.0.path().join("harbor/preferences.md");
+    fs::write(&doc, "# Project document\n\nReview the harbor's map layer choices.\n").unwrap();
+    f.add(ORIGINAL);
+    let found = f.pg("harbor", &["read", "preferences.md"], true);
+    assert!(found.contains("Review the harbor's map layer choices"));
+    let local = f.pg("harbor", &["personal", "show", "p1"], true);
+    assert!(local.contains(ORIGINAL));
+}
+
+#[test]
+fn core_uses_scoped_explicit_personal_commands() {
+    let f = Fixture::new();
+    let core = f.pg("harbor", &["skill"], true);
+    assert!(core.contains("pg personal find") && core.contains("pg personal show"));
+    assert!(core.contains("not project records") && core.contains("only at the owner's request"));
+    assert!(core.contains("do not collect, preload, or disclose"));
+}
+
+#[test]
 fn malformed_personal_file_is_not_replaced() {
     let f = Fixture::new();
     let text = "<!-- paragma:personal 1 -->\nnot valid data";

@@ -43,7 +43,8 @@ pub struct Skill {
 /// The project's skills, by path.
 pub fn list(project: &Project) -> Vec<Skill> {
     let mut out = Vec::new();
-    walk(&dir(project), &folder(project), &mut out, false);
+    let private = super::personal::ProjectBoundary::for_project(&project.dir);
+    walk(&dir(project), &folder(project), &mut out, false, private.as_ref());
     out.sort_by_key(|s| s.path.to_lowercase());
     out
 }
@@ -51,12 +52,13 @@ pub fn list(project: &Project) -> Vec<Skill> {
 /// Only ordinary files in this project may be published as MCP prompts.
 pub fn local(project: &Project) -> Vec<Skill> {
     let mut out = Vec::new();
-    walk(&dir(project), &folder(project), &mut out, true);
+    let private = super::personal::ProjectBoundary::for_project(&project.dir);
+    walk(&dir(project), &folder(project), &mut out, true, private.as_ref());
     out.sort_by_key(|s| s.path.to_lowercase());
     out
 }
 
-fn walk(dir: &Path, rel: &str, out: &mut Vec<Skill>, local: bool) {
+fn walk(dir: &Path, rel: &str, out: &mut Vec<Skill>, local: bool, private: Option<&super::personal::ProjectBoundary>) {
     if local && dir.is_symlink() {
         return;
     }
@@ -72,8 +74,10 @@ fn walk(dir: &Path, rel: &str, out: &mut Vec<Skill>, local: bool) {
         let path = e.path();
         let here = format!("{rel}/{name}");
         if path.is_dir() {
-            walk(&path, &here, out, local);
-        } else if let Some(stem) = name.strip_suffix(".md") {
+            walk(&path, &here, out, local, private);
+        } else if let Some(stem) = name.strip_suffix(".md")
+            && !private.is_some_and(|scope| scope.excludes(&path))
+        {
             let text = super::files::read_text(&path).unwrap_or_default();
             out.push(Skill { path: format!("{rel}/{stem}"), about: about(&text, stem) });
         }

@@ -133,6 +133,10 @@ fn prepare_all(project: &Project, rels: &[String]) -> Vec<Prepared> {
 
 fn prepare(project: &Project, rel: &str) -> Option<Prepared> {
     let path = project.dir.join(rel);
+    let private = crate::project::personal::ProjectBoundary::for_project(&project.dir);
+    if private.as_ref().is_some_and(|scope| scope.excludes(&path)) {
+        return None;
+    }
     let meta = std::fs::metadata(&path).ok()?;
     let text = files::read_text(&path).ok()?;
     let mut n = Note::parse(&text);
@@ -166,7 +170,7 @@ fn prepare(project: &Project, rel: &str) -> Option<Prepared> {
     let folder = std::path::Path::new(rel).parent().map(|p| project.dir.join(p)).unwrap_or_else(|| project.dir.clone());
     for card in crate::project::attach::cards(&n) {
         let file = folder.join(&card.name);
-        if crate::docs::Kind::of(&file).is_none() {
+        if crate::docs::Kind::of(&file).is_none() || private.as_ref().is_some_and(|scope| scope.excludes(&file)) {
             continue;
         }
         for part in crate::docs::parts(&file).unwrap_or_default().into_iter().take(50) {

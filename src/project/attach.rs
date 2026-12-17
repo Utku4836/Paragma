@@ -139,6 +139,9 @@ pub enum Kept {
 
 /// Keeps a copy of `source` next to the note `rel` (made when not there).
 pub fn keep(project: &Project, rel: &str, source: &Path) -> Result<Kept> {
+    if super::personal::ProjectBoundary::for_project(&project.dir).is_some_and(|scope| scope.excludes(source)) {
+        bail!("Personal Brain storage is local; use pg personal instead");
+    }
     let bytes = std::fs::read(source).map_err(|e| anyhow::anyhow!("cannot read {}: {e}", source.display()))?;
     // a key or a password in it: not kept (memory may go to GitHub)
     let (_, found) = crate::record::secrets::mask(&text_of(source, &bytes));
