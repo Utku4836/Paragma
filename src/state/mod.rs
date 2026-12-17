@@ -167,6 +167,15 @@ impl State {
         self.shown(&keys.iter().map(|k| format!("hint:{k}")).collect::<Vec<_>>())
     }
 
+    /// Records the first delivery of an exact hint in this conversation.
+    /// A simultaneous CLI or hook call cannot deliver it again.
+    pub fn say_once(&self, key: &str) -> Result<bool> {
+        Ok(self.db.execute(
+            "INSERT INTO shown(conversation, ref, at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+            params![conversation::key(), format!("hint:{key}"), now()],
+        )? == 1)
+    }
+
     /// Remembers that results were shown to this conversation as one line.
     pub fn shown(&self, refs: &[String]) -> Result<()> {
         let mut st = self.db.prepare_cached(

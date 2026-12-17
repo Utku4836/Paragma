@@ -1,6 +1,6 @@
 //! pg skill: the instructions for agents. Without a name, Paragma's core
 //! (what pg setup writes), its skills and the project's own skills; with a
-//! name, that skill: Paragma's (coding, projects, knowledge, maintenance) or one of the
+//! name, that skill: Paragma's (coding, projects, knowledge, maintenance, repair) or one of the
 //! project's (`<project>-skills/`, by its name or path).
 
 use super::{Context, NOT_FOUND, fail};
@@ -9,7 +9,7 @@ use anyhow::Result;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// coding, projects, knowledge or maintenance; or one of the project's own skills (its name or path)
+    /// coding, projects, knowledge, maintenance or repair; or one of the project's own skills (its name or path)
     name: Option<String>,
 }
 
@@ -73,4 +73,120 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             ))
         }
     }
+}
+
+/// A bounded, local-only suggestion shared by both run entry points.
+/// The note is an instruction for the agent to inspect, not an action for
+/// pg to execute. The key identifies the exact source revision.
+pub(super) struct ErrorHint {
+    key: String,
+    text: String,
+}
+
+impl ErrorHint {
+    pub(super) fn is_new(&self, shown: &std::collections::HashSet<String>) -> bool {
+        !shown.contains(&self.key)
+    }
+
+    pub(super) fn deliver(&self, state: &crate::state::State, budget: &mut crate::output::Budget) -> Result<bool> {
+        if budget.fits(&self.text) && state.say_once(&self.key)? {
+            return Ok(budget.add(&self.text));
+        }
+        Ok(false)
+    }
+}
+
+pub(super) fn for_error(
+    index: &crate::index::Index,
+    project: &crate::project::Project,
+    line: &str,
+) -> Option<ErrorHint> {
+    use sha2::{Digest, Sha256};
+    let words = crate::search::query::words(line);
+    if words.is_empty() {
+        return None;
+    }
+    let folder = crate::project::skills::folder(project);
+    // "/" and "0" are adjacent ASCII characters. Bounding the path prefix
+    // uses the existing notes primary key and avoids vector work when the
+    // project has no indexed skills.
+    let has_skills = index
+        .db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE path >= ?1 AND path < ?2)",
+            [format!("{folder}/"), format!("{folder}0")],
+            |row| row.get::<_, bool>(0),
+        )
+        .ok()?;
+    let hits = if has_skills { crate::search::find(index, line).ok()? } else { Vec::new() };
+    // Semantic closeness by itself is not enough to recommend an action.
+    // Keep the same top-three cutoff as the original CLI.
+    for hit in hits.into_iter().take(3) {
+        if !crate::project::skills::is_skill(project, &hit.path) {
+            continue;
+        }
+        let Some(stem) = hit.path.strip_suffix(".md") else { continue };
+        let Some(text) = local_skill(project, &hit.path) else { continue };
+        let note = crate::note::Note::parse(&text);
+        if note.props.text("superseded_by").is_some()
+            || matches!(note.props.text("status"), Some("superseded" | "archived" | "draft"))
+        {
+            continue;
+        }
+        if crate::search::query::words(&hit.text).iter().filter(|w| words.contains(w)).count() < 2
+            || crate::search::query::words(&text).iter().filter(|w| words.contains(w)).count() < 2
+        {
+            continue;
+        }
+        let revision = Sha256::digest(text.as_bytes());
+        // Give an exact target without constructing a shell command from
+        // a user-controlled filename. The agent can pass it as an argument.
+        let quoted = serde_json::to_string(stem).ok()?;
+        let (masked, found) = crate::record::secrets::mask(&quoted);
+        if !found.is_empty() || masked != quoted {
+            continue;
+        }
+        return Some(ErrorHint {
+            key: format!("project-skill:{revision:x}:{stem}"),
+            text: format!(
+                "  project skill: {quoted} (open with pg read or pg_read; if applicable, follow it and rerun the failing check)"
+            ),
+        });
+    }
+    let sig = crate::record::signature::normalize(line);
+    Some(ErrorHint {
+        key: format!("project-skill-miss:{:x}", Sha256::digest(sig.as_bytes())),
+        text: "  no matching project skill for this error".into(),
+    })
+}
+
+/// Read only bounded regular files in this project's own skill folder.
+/// A symlink anywhere below the project is not an automatic suggestion.
+fn local_skill(project: &crate::project::Project, rel: &str) -> Option<String> {
+    use std::io::Read;
+    use std::path::{Component, Path};
+    const MAX_BYTES: u64 = 64 * 1024;
+    if rel.len() > 200 || rel.chars().any(char::is_control) {
+        return None;
+    }
+    let mut path = project.dir.clone();
+    for part in Path::new(rel).components() {
+        let Component::Normal(name) = part else { return None };
+        path.push(name);
+        if std::fs::symlink_metadata(&path).ok()?.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let before = std::fs::symlink_metadata(&path).ok()?;
+    if !before.is_file() || before.len() > MAX_BYTES {
+        return None;
+    }
+    let f = std::fs::File::open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    f.take(MAX_BYTES + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= MAX_BYTES).then_some(text)
 }

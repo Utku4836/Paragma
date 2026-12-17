@@ -87,6 +87,14 @@ Each project has a `<project>-skills/` folder. Keep one procedure per file, grou
 
 The project brief lists skills. `pg find` searches them with other notes, and `pg skill <name>` opens the full procedure.
 
+Failed tests and builds can suggest a matching project skill through either
+the normal hook or `pg run`. Open the named skill with `pg read`, check that
+its trigger fits, then rerun the original check after any change. A
+suggestion is not a repair or a passing test. The same skill revision is not
+repeated in the same conversation, and skills in other projects are not
+suggested by this path. When no skill matches, use `pg find` to look for a
+known fix. `pg skill repair` explains the workflow.
+
 ## Commands
 
 Run `pg <command> --help` for every option. The built-in guides `pg skill coding`, `pg skill projects`, `pg skill knowledge` and `pg skill maintenance` are also available under `~/.paragma/skills/`.

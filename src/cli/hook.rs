@@ -9,7 +9,7 @@
 //! SessionStart            the brief of the project linked to the folder
 //! PreToolUse, an edit     nothing: finds the rules, decisions and notes about
 //!                         the code it touches, for after it
-//! PostToolUse, a command  a failing test or build: the fix memory has for it
+//! PostToolUse, a command  a failing test or build: its known fix or project skill
 //! PostToolUse, an edit    those rules and notes, another conversation at work
 //!                         in the file, callers left as they were; and
 //!                         remembers the files changed
@@ -637,21 +637,32 @@ fn after_tool(cx: &Context, project: &crate::project::Project, event: &Value) ->
         lines.push(format!("flaky (fails now and then, also without a change): {}", verdict.flaky.join(", ")));
     }
     let since = now() - SHOWN_AGAIN;
+    let mut secrets = None;
     for line in run.errors.iter().take(EXPLAINED) {
         let known = match super::run::known(&index, project, line)? {
             Some(k) => Some(k),
             None => super::run::known_elsewhere(cx, project, line)?,
         };
-        let Some(k) = known else { continue };
-        let id = k.split([' ', ':']).next().unwrap_or("").to_string();
-        if state.shown_to_me(&id, since)? {
-            continue;
+        let mut details = crate::output::Budget::new(180);
+        if let Some(k) = known {
+            let id = k.split([' ', ':']).next().unwrap_or("").to_string();
+            if !state.shown_to_me(&id, since)? {
+                state.shown(&[id])?;
+                if let Some(own) = super::run::known_id(&k) {
+                    state.fix_shown(own, &run.command, &run.failing)?;
+                }
+                details.add(&format!("  known: {k}"));
+            }
         }
-        state.shown(std::slice::from_ref(&id))?;
-        if let Some(own) = super::run::known_id(&k) {
-            state.fix_shown(own, &run.command, &run.failing)?;
+        if let Some(hint) = super::skill::for_error(&index, project, line) {
+            hint.deliver(&state, &mut details)?;
         }
-        lines.push(format!("{line}\n  known: {k}"));
+        if !details.out.is_empty() {
+            let secrets = secrets.get_or_insert_with(|| crate::project::env::load(project));
+            let safe = crate::project::env::hide(line, secrets);
+            let (safe, _) = crate::record::secrets::mask(&safe);
+            lines.push(format!("{}\n{}", one_line(&safe, 200), details.out.trim_end()));
+        }
     }
     if lines.is_empty() {
         return Ok(None);

@@ -16,6 +16,11 @@ impl Budget {
         Budget { left: tokens, out: String::new() }
     }
 
+    /// Whether a block fits without consuming its budget.
+    pub fn fits(&self, block: &str) -> bool {
+        tokens(block) <= self.left
+    }
+
     /// Adds the block if it fits; false when it does not.
     pub fn add(&mut self, block: &str) -> bool {
         let t = tokens(block);

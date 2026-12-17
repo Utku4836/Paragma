@@ -15,6 +15,7 @@ pub const SKILLS: &[(&str, &str)] = &[
     ("projects", include_str!("projects.md")),
     ("knowledge", include_str!("knowledge.md")),
     ("maintenance", include_str!("maintenance.md")),
+    ("repair", include_str!("repair.md")),
 ];
 
 const START: &str = "<!-- paragma:start -->";
