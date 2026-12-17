@@ -477,6 +477,7 @@ mod replacement_tests {
             signal: search::MatchSignal::default(),
             status: RecordStatus::Active,
             props: None,
+            decision: None,
             vec: Vec::new(),
             similar: 0,
         };

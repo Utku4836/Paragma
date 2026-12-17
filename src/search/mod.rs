@@ -17,7 +17,7 @@ use crate::embed;
 use crate::index::Index;
 use crate::note::Kind;
 use anyhow::Result;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 /// The RRF constant: how quickly lower ranks stop counting.
 const RRF_K: f64 = 60.0;
@@ -93,6 +93,12 @@ impl RecordStatus {
     }
 }
 
+// For the index's notes table (aliased as n). Legacy replacements carry
+// this property even when the ordinary sort status is still "active".
+const INDEX_STATUS: &str = "CASE WHEN n.kind = 'decision' AND
+    json_type(CASE WHEN json_valid(n.props) THEN n.props ELSE '{}' END, '$.superseded_by') = 'text'
+    THEN 'superseded' ELSE n.status END";
+
 #[derive(Clone, Debug)]
 pub struct Hit {
     /// Where the note is, in the project.
@@ -107,6 +113,8 @@ pub struct Hit {
     pub status: RecordStatus,
     /// Requested by user-facing search only; from the same snapshot as text.
     pub props: Option<serde_json::Value>,
+    /// Only a complete indexed Decision section, never the matched excerpt.
+    pub decision: Option<Arc<str>>,
     /// The piece's meaning vector.
     pub vec: Vec<f32>,
     /// Near duplicates folded into this result.
@@ -125,6 +133,11 @@ fn find_impl(index: &Index, query: &str, with_evidence: bool) -> Result<Vec<Hit>
     // every query below reads one snapshot: a parallel write replacing a
     // note's pieces meanwhile must not make a found piece vanish
     let _snapshot = index.db.unchecked_transaction()?;
+    find_in_snapshot(index, query, with_evidence)
+}
+
+/// Search within a read transaction already held by the caller.
+pub(crate) fn find_in_snapshot(index: &Index, query: &str, with_evidence: bool) -> Result<Vec<Hit>> {
     let qk = classify(query);
     let (w_words, w_meaning) = match qk {
         QueryKind::ErrorLine | QueryKind::Code => (1.5, 0.6),
@@ -175,14 +188,12 @@ fn find_impl(index: &Index, query: &str, with_evidence: bool) -> Result<Vec<Hit>
         signal.meaning = true;
     }
     let mut hits = Vec::with_capacity(score.len());
-    let mut st = index.db.prepare_cached(
+    let mut st = index.db.prepare_cached(&format!(
         "SELECT c.path, c.ref, c.kind, c.heading, c.text,
-                CASE WHEN c.kind = 'decision' AND
-                    json_type(CASE WHEN json_valid(n.props) THEN n.props ELSE '{}' END, '$.superseded_by') = 'text'
-                THEN 'superseded' ELSE n.status END,
+                {INDEX_STATUS},
                 c.vec, CASE WHEN ?2 THEN n.props ELSE NULL END
-         FROM chunks c JOIN notes n ON n.path = c.path WHERE c.rowid = ?1",
-    )?;
+         FROM chunks c JOIN notes n ON n.path = c.path WHERE c.rowid = ?1"
+    ))?;
     for (rowid, (s, signal)) in score {
         let h = st.query_row(rusqlite::params![rowid, with_evidence], |r| {
             let kind = Kind::parse(&r.get::<_, String>(2)?);
@@ -197,6 +208,7 @@ fn find_impl(index: &Index, query: &str, with_evidence: bool) -> Result<Vec<Hit>
                 signal,
                 status,
                 props: r.get::<_, Option<String>>(7)?.and_then(|p| serde_json::from_str(&p).ok()),
+                decision: None,
                 vec: embed::from_bytes(&r.get::<_, Vec<u8>>(6)?),
                 similar: 0,
             })
@@ -204,8 +216,43 @@ fn find_impl(index: &Index, query: &str, with_evidence: bool) -> Result<Vec<Hit>
         hits.push(h?);
     }
     hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+    fill_decisions(index, &mut hits)?;
     crate::output::mark("search: hits read");
     Ok(dedup::fold(hits))
+}
+
+fn fill_decisions(index: &Index, hits: &mut [Hit]) -> Result<()> {
+    let mut statements: HashMap<String, Option<Arc<str>>> = HashMap::new();
+    let mut st = index.db.prepare_cached(
+        "SELECT heading, text FROM chunks WHERE path = ?1 AND ref = ?2 AND kind = 'decision'
+         AND (heading = '' OR heading = 'decision' COLLATE NOCASE) ORDER BY rowid",
+    )?;
+    for hit in hits.iter_mut().filter(|h| h.kind == Kind::Decision) {
+        hit.decision = match statements.entry(hit.path.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut picked = None;
+                let mut rows = st.query(rusqlite::params![hit.path, hit.id])?;
+                while let Some(row) = rows.next()? {
+                    let heading: String = row.get(0)?;
+                    let body: String = row.get(1)?;
+                    // Short notes carry the whole body; long notes carry
+                    // full sections and may also have a preamble.
+                    let statement = if heading.is_empty() {
+                        crate::note::Note { body, ..Default::default() }.section("Decision")
+                    } else {
+                        Some(body)
+                    };
+                    if let Some(statement) = statement.filter(|s| !s.trim().is_empty()) {
+                        picked = Some(Arc::from(statement));
+                        break;
+                    }
+                }
+                entry.insert(picked).clone()
+            }
+        };
+    }
+    Ok(())
 }
 
 /// What a pick says at most: a record read right after a search for the

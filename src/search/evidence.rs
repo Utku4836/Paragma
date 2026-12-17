@@ -1,6 +1,6 @@
 //! Evidence of what the local search actually returned. Rank support does
 //! not verify source claims, resolve conflicts, or assert that a note was read.
-use super::{Hit, dedup::decision_statement};
+use super::Hit;
 use crate::note::Kind;
 
 pub struct Evidence<'a> {
@@ -68,14 +68,15 @@ impl<'a> Evidence<'a> {
 /// Flag limited, same-project same-subject decisions. Do not guess that
 /// the newer one takes precedence; the owner may have chosen separate scopes.
 pub fn possible_conflicts<'a>(shown: impl Iterator<Item = (&'a String, &'a Hit)>) -> Vec<(&'a str, &'a str, &'a str)> {
-    let mut candidates: Vec<(&str, &Hit, Vec<String>, String)> = Vec::new();
+    let mut candidates: Vec<(&str, &Hit, Vec<String>, &str)> = Vec::new();
     for (project, hit) in shown.filter(|(_, h)| h.kind == Kind::Decision && h.status.is_current()) {
+        let Some(statement) = hit.decision.as_deref() else { continue };
         if candidates.iter().any(|(p, h, _, _)| *p == project && h.id == hit.id) {
             continue;
         }
         let topic = hit.props.as_ref().and_then(|p| p["title"].as_str()).unwrap_or("");
         let topic = crate::record::words(topic).into_iter().filter(|w| w.chars().any(char::is_alphabetic)).collect();
-        candidates.push((project, hit, topic, decision_statement(&hit.text)));
+        candidates.push((project, hit, topic, statement));
         if candidates.len() == 12 {
             break;
         }

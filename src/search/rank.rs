@@ -52,9 +52,8 @@ pub fn concept_matches(index: &Index, text: &str) -> Result<Vec<i64>> {
     if !(2..=5).contains(&groups.len()) {
         return Ok(Vec::new());
     }
-    // A direct two-term title is stronger than a translated match in
-    // prose. Body mentions alone should not disqualify translation; a
-    // large memory can mention the same words without answering the query.
+    // A direct two-term current title is stronger than a translated
+    // match in prose. Body mentions or inactive records cannot veto it.
     if (2..=8).contains(&words.len()) {
         let terms: Vec<_> = words.iter().filter(|w| w.chars().count() >= 3).map(|w| format!("\"{w}\"*")).collect();
         let matches: Vec<_> = terms
@@ -65,7 +64,14 @@ pub fn concept_matches(index: &Index, text: &str) -> Result<Vec<i64>> {
         if !matches.is_empty() {
             let bound = format!("title:({})", matches.join(" OR "));
             let literal: bool = index.db.query_row(
-                "SELECT EXISTS (SELECT 1 FROM chunks_fts WHERE chunks_fts MATCH ?1)",
+                &format!(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM chunks_fts
+                         JOIN chunks c ON c.rowid = chunks_fts.rowid JOIN notes n ON n.path = c.path
+                         WHERE chunks_fts MATCH ?1 AND COALESCE(({}), '') NOT IN ('superseded', 'archived', 'stale', 'draft')
+                     )",
+                    super::INDEX_STATUS
+                ),
                 [&bound],
                 |r| r.get(0),
             )?;

@@ -22,10 +22,12 @@ pub fn fold(hits: Vec<Hit>) -> Vec<Hit> {
                 // History must not hide a current result, or disappear into one.
                 && (k.status == h.status || (k.status.is_current() && h.status.is_current()))
                 && embed::similarity(&k.vec, &h.vec) >= SAME_THING
-                // A near-identical decision can reverse a number or a direction.
+                // Rationale similarity cannot establish that two decisions
+                // agree. Compare their statements, or keep both when unknown.
                 && (k.kind != crate::note::Kind::Decision
                     || k.path == h.path
-                    || !crate::record::contradicts(&decision_statement(&k.text), &decision_statement(&h.text)))
+                    || k.decision.as_deref().zip(h.decision.as_deref())
+                        .is_some_and(|(a, b)| !crate::record::contradicts(a, b)))
         });
         match twin {
             Some(k) => k.similar += 1,
@@ -33,10 +35,6 @@ pub fn fold(hits: Vec<Hit>) -> Vec<Hit> {
         }
     }
     kept
-}
-
-pub(super) fn decision_statement(text: &str) -> String {
-    crate::note::Note::parse(text).section("Decision").unwrap_or_else(|| text.trim().to_string())
 }
 
 #[cfg(all(test, paragma_local))]
