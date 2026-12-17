@@ -130,6 +130,17 @@ pub fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
             event["prompt"].as_str(),
         );
     }
+    // Some native Codex shell hooks carry only output, not the exit
+    // status. A narrow advisory is not a run, recovery, or auto trigger.
+    if agent == Agent::Codex
+        && name == "PostToolUse"
+        && !session.is_empty()
+        && let Some(message) = statusless_diagnostic(&event)
+    {
+        let hint = codex_statusless_advisory(project, message)?;
+        crate::decide::hook_seen(project, agent.id(), name, started.elapsed().as_millis() as u64);
+        return Ok(hint.map(|text| reply(name, &text)));
+    }
     let text = match name {
         "SessionStart" => Some(session_start(&cx, project, event["source"].as_str().unwrap_or(""))?),
         "PreToolUse" => {
@@ -533,6 +544,74 @@ pub fn is_document(path: &str) -> bool {
     )
 }
 
+/// Latest Codex may serialize only the output string to a Bash hook.
+/// With no status, ordinary file reads / printed examples are not errors.
+fn statusless_diagnostic(event: &Value) -> Option<&str> {
+    if event["tool_name"].as_str() != Some("Bash")
+        || ["exit_code", "exitCode", "status", "error"].iter().any(|key| !event[key].is_null())
+    {
+        return None;
+    }
+    let command = event["tool_input"]["command"].as_str()?.trim();
+    if !direct_check(command) {
+        return None;
+    }
+    let text = event["tool_response"].as_str()?;
+    if text.len() > 240 {
+        return None;
+    }
+    let line = text.trim_end_matches(['\r', '\n']);
+    let message = line.strip_prefix("error: ")?;
+    if message.chars().any(char::is_control)
+        || message != message.trim()
+        || crate::search::query::words(message).len() < 3
+    {
+        return None;
+    }
+    Some(message)
+}
+
+/// A simple recognized check, not a pipeline, shell snippet, quoted text,
+/// source-print operation, or a command line interpreting code from flags.
+fn direct_check(command: &str) -> bool {
+    if command.len() > 256 || !command.bytes().all(|b| b.is_ascii_alphanumeric() || b" /._-:=@".contains(&b)) {
+        return false;
+    }
+    let mut words = command.split_ascii_whitespace();
+    let Some(program) = words.next() else { return false };
+    let arguments: Vec<_> = words.collect();
+    if arguments.iter().any(|word| matches!(*word, "-c" | "-e" | "-h" | "-V" | "--eval" | "--help" | "--version"))
+        || arguments.iter().any(|word| word.starts_with("--eval="))
+    {
+        return false;
+    }
+    let task = arguments.first().copied();
+    match program {
+        "cargo" => matches!(task, Some("test" | "check" | "build" | "clippy" | "nextest")),
+        "go" => matches!(task, Some("test" | "build" | "vet")),
+        "npm" | "pnpm" | "bun" | "yarn" => matches!(task, Some("test" | "lint" | "build" | "check")),
+        "pytest" | "ctest" | "rustc" | "tsc" | "ruff" | "clippy" => true,
+        p if p.starts_with("./") => {
+            let p = &p[2..];
+            !p.split('/').any(|piece| matches!(piece, "" | "." | ".."))
+                && p.rsplit('/').next().is_some_and(|base| {
+                    let stem = base.split('.').next().unwrap_or("");
+                    matches!(stem, "test" | "check" | "build" | "lint")
+                })
+        }
+        _ => false,
+    }
+}
+
+fn codex_statusless_advisory(project: &crate::project::Project, message: &str) -> Result<Option<String>> {
+    let index = Index::open(project)?;
+    let Some(hint) = super::skill::for_statusless_diagnostic(&index, project, message) else { return Ok(None) };
+    let state = State::open(project)?;
+    let mut budget = crate::output::Budget::new(180);
+    budget.add("Paragma: Codex did not report an exit status. If this diagnostic was a real failure, review the existing project skill:");
+    Ok(hint.deliver(&state, &mut budget)?.then(|| budget.out.trim_end().to_string()))
+}
+
 /// After a tool: an edit is remembered, a failing test run is explained.
 fn after_tool(cx: &Context, project: &crate::project::Project, event: &Value) -> Result<Option<String>> {
     let tool = event["tool_name"].as_str().unwrap_or("");
@@ -891,3 +970,27 @@ fn log(line: &str) {
 #[rustfmt::skip]
 #[path = "../../unit/src/cli/hook.rs"]
 mod tests;
+
+#[cfg(test)]
+mod statusless_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_status_never_uses_advisory_fallback() {
+        let mut event = json!({
+            "hook_event_name":"PostToolUse",
+            "session_id":"fixture-session",
+            "turn_id":"fixture-turn",
+            "tool_name":"Bash",
+            "tool_use_id":"fixture-tool",
+            "cwd":"/fixture",
+            "tool_input":{"command":"./check"},
+            "tool_response":"error: refund window policy mismatch\n",
+        });
+        assert_eq!(statusless_diagnostic(&event), Some("refund window policy mismatch"));
+        event["exit_code"] = json!(0);
+        assert_eq!(statusless_diagnostic(&event), None);
+        event["exit_code"] = json!(9);
+        assert_eq!(statusless_diagnostic(&event), None);
+    }
+}

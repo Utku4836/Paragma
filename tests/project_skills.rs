@@ -97,13 +97,19 @@ impl Fixture {
     }
 
     fn hook(&self, project: &str, agent: &str, session: &str, error: &str) -> String {
+        self.hook_response(project, agent, session, "test refund window", json!({"exit_code": 1, "stderr": error}))
+    }
+
+    fn hook_response(&self, project: &str, agent: &str, session: &str, command: &str, response: Value) -> String {
         let input = json!({
             "hook_event_name":"PostToolUse",
             "session_id": session,
+            "turn_id": "fixture-turn",
+            "tool_use_id": "fixture-tool",
             "cwd": self.0.path().join(project),
             "tool_name": "Bash",
-            "tool_input": {"command": "test refund window"},
-            "tool_response": {"exit_code": 1, "stderr": error},
+            "tool_input": {"command": command},
+            "tool_response": response,
         });
         let mut child = self
             .cli(project, "ignored")
@@ -269,4 +275,46 @@ fn new_and_linked_project_instructions_match_the_real_open_paths() {
     assert!(next.contains("Review billing") && next.contains("Verify the checks"), "{next}");
     let decision = f.pg("invoice", "second", &["find", "Keep approval manual"], true);
     assert!(decision.contains("Keep approval manual"), "{decision}");
+}
+
+#[test]
+fn codex_statusless_bash_reports_only_an_exact_local_skill_as_advice() {
+    let f = Fixture::new();
+    f.add_skill();
+    let text = f.hook_response("invoice", "codex", "advice", "./check", json!(format!("{ERROR}\n")));
+    assert!(text.contains(SKILL), "{text}");
+    assert!(text.contains("did not report an exit status") && text.contains("If this diagnostic was a real failure"));
+    assert!(f.hook_response("invoice", "codex", "advice", "./check", json!(ERROR)).is_empty());
+    f.pg("invoice", "codex:advice", &["read", SKILL], true);
+
+    let db = rusqlite::Connection::open(f.home().join("projects/invoice/.pg/state.db")).unwrap();
+    let n: u32 = db.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0, "advisory must not invent a run or a test outcome");
+    let n: u32 = db
+        .query_row("SELECT COUNT(*) FROM events WHERE action IN ('run','fixed','fix-shown','auto')", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[test]
+fn statusless_advice_rejects_examples_near_matches_other_projects_and_success() {
+    let f = Fixture::new();
+    f.add_skill();
+    for (case, command, response) in [
+        ("file", "cat policy.md", json!(ERROR)),
+        ("print", "echo error: refund window policy mismatch", json!(ERROR)),
+        ("flag", "cargo test --help", json!(ERROR)),
+        ("pipeline", "cargo test | cat", json!(ERROR)),
+        ("quoted", "./check", json!(format!("{ERROR:?}"))),
+        ("fenced", "./check", json!(format!("output example:\n{ERROR}\n"))),
+        ("indented", "./check", json!(format!("  {ERROR}"))),
+        ("near", "./check", json!("error: refund window policy statement")),
+        ("known-success", "./check", json!({"exit_code": 0, "stdout": ERROR})),
+        ("success-header", "./check", json!(format!("Process exited with code 0\n{ERROR}"))),
+    ] {
+        let text = f.hook_response("invoice", "codex", case, command, response);
+        assert!(!text.contains(SKILL), "{case}: {text}");
+    }
+    assert!(f.hook_response("invoice", "claude", "statusless", "./check", json!(ERROR)).is_empty());
+    assert!(f.hook_response("other", "codex", "outside", "./check", json!(ERROR)).is_empty());
 }

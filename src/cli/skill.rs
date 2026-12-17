@@ -101,6 +101,25 @@ pub(super) fn for_error(
     project: &crate::project::Project,
     line: &str,
 ) -> Option<ErrorHint> {
+    matching_skill(index, project, line, None)
+}
+
+/// A statusless hook is evidence only of text. Require the procedure to
+/// name that diagnostic exactly rather than trusting a near search hit.
+pub(super) fn for_statusless_diagnostic(
+    index: &crate::index::Index,
+    project: &crate::project::Project,
+    message: &str,
+) -> Option<ErrorHint> {
+    matching_skill(index, project, message, Some(message))
+}
+
+fn matching_skill(
+    index: &crate::index::Index,
+    project: &crate::project::Project,
+    line: &str,
+    exact_title: Option<&str>,
+) -> Option<ErrorHint> {
     use sha2::{Digest, Sha256};
     let words = crate::search::query::words(line);
     if words.is_empty() {
@@ -138,6 +157,13 @@ pub(super) fn for_error(
         {
             continue;
         }
+        if let Some(title) = exact_title {
+            let heading =
+                note.body.lines().find(|line| !line.trim().is_empty()).and_then(|line| line.strip_prefix("# "));
+            if !heading.is_some_and(|heading| heading.trim_end().eq_ignore_ascii_case(title)) {
+                continue;
+            }
+        }
         let revision = Sha256::digest(text.as_bytes());
         // Give an exact target without constructing a shell command from
         // a user-controlled filename. The agent can pass it as an argument.
@@ -152,6 +178,9 @@ pub(super) fn for_error(
                 "  project skill: {quoted} (open with pg read or pg_read; if applicable, follow it and rerun the failing check)"
             ),
         });
+    }
+    if exact_title.is_some() {
+        return None; // never turn ambiguous output into an unmet-skill report
     }
     let sig = crate::record::signature::normalize(line);
     Some(ErrorHint {
