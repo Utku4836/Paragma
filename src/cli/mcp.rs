@@ -248,7 +248,7 @@ fn instructions(cx: &Context, hooked: bool) -> String {
 /// Runs pg itself with these arguments, in the folder the server was
 /// started in: its exit code and what it printed.
 fn pg(cwd: &std::path::Path, argv: &[String]) -> (i32, String) {
-    super::batch::pg(cwd, argv)
+    super::batch::pg_for_project_mcp(cwd, argv)
 }
 
 fn valid_order(args: &Value) -> bool {
@@ -433,7 +433,8 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
         "pg" => {
             v = list(a, "args");
             // the server is not started again from inside itself
-            if super::batch::command_args(&v).first().is_none_or(|c| matches!(c.as_str(), "mcp" | "hook")) {
+            if super::batch::command_args(&v).first().is_none_or(|c| matches!(c.as_str(), "mcp" | "hook" | "personal"))
+            {
                 return None;
             }
         }

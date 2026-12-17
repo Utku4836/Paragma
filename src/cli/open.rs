@@ -247,12 +247,7 @@ fn linkable(cx: &Context) -> bool {
 }
 
 fn local_preferences(home: &Path) -> Option<String> {
-    let path = home.join("preferences.md");
-    let meta = path.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > 16 * 1024 {
-        return None;
-    }
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = crate::project::personal::legacy_cue(home)?;
     let (safe, _) = crate::record::secrets::mask(&text);
     let line = one_line(safe.trim(), 240);
     (!line.is_empty()).then(|| format!("local preferences (preferences.md): {line}"))

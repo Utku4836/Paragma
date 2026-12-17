@@ -1,0 +1,348 @@
+//! Owner-local preferences. The original preferences.md remains the single
+//! source; project indexes, hooks and providers do not index these entries.
+
+use super::{Home, files};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    path::Path,
+};
+use unicode_normalization::UnicodeNormalization;
+
+const MAGIC: &str = "<!-- paragma:personal 1 -->";
+const BODY: &str = "# Personal Brain\n\n```json\n";
+const END: &str = "\n```\n";
+const MAX_FILE: u64 = 1024 * 1024;
+const MAX_CUE: u64 = 16 * 1024;
+pub const DEFAULT_CATEGORY: &str = "General";
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    Stated,
+    Inferred,
+}
+
+impl Origin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stated => "stated by the user",
+            Self::Inferred => "agent inference",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preference {
+    pub id: u64,
+    pub text: String,
+    pub category: String,
+    pub tags: Vec<String>,
+    pub origin: Origin,
+    pub source: String,
+    pub reason: Option<String>,
+    pub example: Option<String>,
+    pub created: i64,
+    pub updated: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Personal {
+    next: u64,
+    pub records: Vec<Preference>,
+    pub categories: Vec<String>,
+    pub tags: Vec<String>,
+    #[serde(skip)]
+    pub cue: String,
+}
+
+impl Default for Personal {
+    fn default() -> Self {
+        Self {
+            next: 1,
+            records: Vec::new(),
+            categories: vec![DEFAULT_CATEGORY.into()],
+            tags: Vec::new(),
+            cue: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Label {
+    Category,
+    Tag,
+}
+
+fn path(home: &Home) -> std::path::PathBuf {
+    home.root.join("preferences.md")
+}
+
+pub fn fold(s: &str) -> String {
+    s.trim().nfkc().flat_map(char::to_lowercase).collect()
+}
+
+fn regular(path: &Path) -> Result<Option<(File, u64)>> {
+    let m = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("read preferences.md metadata"),
+    };
+    ensure!(m.is_file(), "preferences.md is not a regular file");
+    ensure!(m.len() <= MAX_FILE, "preferences.md exceeds the 1 MiB limit");
+    let file = File::open(path).context("open preferences.md")?;
+    let now = file.metadata()?;
+    ensure!(now.is_file() && now.len() <= MAX_FILE, "preferences.md is not a bounded regular file");
+    Ok(Some((file, now.len())))
+}
+
+fn raw(home: &Home) -> Result<Option<String>> {
+    let Some((file, _)) = regular(&path(home))? else { return Ok(None) };
+    let mut text = String::new();
+    file.take(MAX_FILE + 1).read_to_string(&mut text).context("read UTF-8 preferences.md")?;
+    ensure!(text.len() as u64 <= MAX_FILE, "preferences.md exceeds the 1 MiB limit");
+    Ok(Some(text))
+}
+
+impl Personal {
+    fn decode(text: Option<&str>) -> Result<Self> {
+        let Some(text) = text else { return Ok(Self::default()) };
+        if !text.starts_with("<!-- paragma:personal") {
+            return Ok(Self { cue: text.into(), ..Self::default() });
+        }
+        // Editors may normalize line endings. Do not normalize the cue
+        // itself, whose original bytes are escaped on a single JSON line.
+        let normalized = text.replace("\r\n", "\n");
+        let (header, tail) = normalized.split_once('\n').context("incomplete Personal Brain header")?;
+        ensure!(header == MAGIC, "unknown Personal Brain file format");
+        let (cue, tail) = tail.split_once('\n').context("missing shared cue")?;
+        let body = tail.strip_prefix(BODY).and_then(|t| t.strip_suffix(END)).context("invalid Personal Brain block")?;
+        let mut this: Self = serde_json::from_str(body).context("invalid Personal Brain records")?;
+        this.cue = serde_json::from_str(cue).context("invalid shared cue")?;
+        this.validate()?;
+        Ok(this)
+    }
+
+    pub fn load(home: &Home) -> Result<Self> {
+        Self::decode(raw(home)?.as_deref())
+    }
+
+    pub fn change<T>(home: &Home, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let _lock = files::WriteLock::take(&home.root.join(".personal"))?;
+        let before = raw(home)?;
+        let mut this = Self::decode(before.as_deref())?;
+        let out = change(&mut this)?;
+        this.validate()?;
+        let next = format!(
+            "{MAGIC}\n{}\n{BODY}{}{END}",
+            serde_json::to_string(&this.cue)?,
+            serde_json::to_string_pretty(&this)?
+        );
+        ensure!(next.len() as u64 <= MAX_FILE, "Personal Brain exceeds the 1 MiB limit; remove or shorten a record");
+        // Coordinate pg writers, and do not overwrite a change already
+        // saved by another editor while this mutation was prepared.
+        ensure!(raw(home)? == before, "preferences.md changed; reread it before saving");
+        if before.as_deref() != Some(&next) {
+            files::write_private_atomic(&path(home), next.as_bytes())?;
+        }
+        Ok(out)
+    }
+
+    fn validate(&self) -> Result<()> {
+        for names in [&self.categories, &self.tags] {
+            ensure!(names.len() <= 256, "too many labels");
+            let mut keys = HashSet::new();
+            for name in names {
+                label(name)?;
+                ensure!(keys.insert(fold(name)), "a Personal Brain label is duplicated");
+            }
+        }
+        let categories: HashSet<_> = self.categories.iter().map(String::as_str).collect();
+        let tags: HashSet<_> = self.tags.iter().map(String::as_str).collect();
+        let mut ids = HashSet::new();
+        ensure!(self.next > 0, "invalid next preference ID");
+        for r in &self.records {
+            ensure!(r.id > 0 && r.id < self.next && ids.insert(r.id), "invalid or duplicate preference ID");
+            ensure!(categories.contains(r.category.as_str()), "unknown record category");
+            ensure!(
+                r.tags.len() <= 32
+                    && r.tags.iter().all(|t| tags.contains(t.as_str()))
+                    && r.tags.iter().collect::<HashSet<_>>().len() == r.tags.len(),
+                "unknown or duplicate record tag"
+            );
+            field(&r.text, 4096, "text")?;
+            field(&r.source, 400, "source")?;
+            for v in [&r.example, &r.reason].into_iter().flatten() {
+                field(v, 4096, "reason or example")?;
+            }
+            ensure!(r.created > 0 && r.updated >= r.created, "invalid preference dates");
+        }
+        Ok(())
+    }
+
+    pub fn add(&mut self, mut record: Preference) -> Result<u64> {
+        record.id = self.next;
+        self.next = self.next.checked_add(1).context("no further preference IDs")?;
+        self.records.push(record);
+        Ok(self.next - 1)
+    }
+
+    pub fn get(&self, id: u64) -> Result<&Preference> {
+        self.records.iter().find(|r| r.id == id).with_context(|| format!("no preference p{id}"))
+    }
+
+    pub fn get_mut(&mut self, id: u64) -> Result<&mut Preference> {
+        self.records.iter_mut().find(|r| r.id == id).with_context(|| format!("no preference p{id}"))
+    }
+
+    pub fn remove(&mut self, id: u64) -> Result<()> {
+        self.get(id)?;
+        self.records.retain(|r| r.id != id);
+        Ok(())
+    }
+
+    pub fn labels(&self, axis: Label) -> &[String] {
+        match axis {
+            Label::Category => &self.categories,
+            Label::Tag => &self.tags,
+        }
+    }
+
+    fn labels_mut(&mut self, axis: Label) -> &mut Vec<String> {
+        match axis {
+            Label::Category => &mut self.categories,
+            Label::Tag => &mut self.tags,
+        }
+    }
+
+    pub fn resolve(&self, axis: Label, name: &str) -> Result<String> {
+        let key = fold(name);
+        self.labels(axis).iter().find(|n| fold(n) == key).cloned().context("no such label")
+    }
+
+    pub fn add_label(&mut self, axis: Label, name: &str) -> Result<String> {
+        let name = label(name)?;
+        ensure!(self.resolve(axis, &name).is_err(), "that label already exists");
+        self.labels_mut(axis).push(name.clone());
+        Ok(name)
+    }
+
+    pub fn tags_for(&self, names: &[String]) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for name in names {
+            let tag = self.resolve(Label::Tag, name)?;
+            if !out.contains(&tag) {
+                out.push(tag);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn reassign_label(&mut self, axis: Label, old: &str, new: &str, merge: bool) -> Result<usize> {
+        let old = self.resolve(axis, old)?;
+        let new = if merge {
+            let to = self.resolve(axis, new)?;
+            ensure!(old != to, "select two different labels to merge");
+            to
+        } else {
+            let to = label(new)?;
+            if let Ok(existing) = self.resolve(axis, &to) {
+                ensure!(existing == old, "that label already exists; use merge");
+            }
+            to
+        };
+        let labels = self.labels_mut(axis);
+        if merge {
+            labels.retain(|n| n != &old);
+        } else if let Some(it) = labels.iter_mut().find(|n| **n == old) {
+            *it = new.clone();
+        }
+        Ok(self.replace_label(axis, &old, Some(&new)))
+    }
+
+    pub fn remove_label(&mut self, axis: Label, name: &str) -> Result<usize> {
+        let old = self.resolve(axis, name)?;
+        if matches!(axis, Label::Category) {
+            ensure!(
+                self.records.iter().all(|r| r.category != old),
+                "move these preferences or merge the category before removing it"
+            );
+        }
+        self.labels_mut(axis).retain(|n| n != &old);
+        Ok(self.replace_label(axis, &old, None))
+    }
+
+    fn replace_label(&mut self, axis: Label, old: &str, new: Option<&str>) -> usize {
+        let mut count = 0;
+        for r in &mut self.records {
+            let changed = match axis {
+                Label::Category if r.category == old => {
+                    if let Some(new) = new {
+                        r.category = new.into();
+                    }
+                    true
+                }
+                Label::Tag if r.tags.iter().any(|t| t == old) => {
+                    r.tags.retain(|t| t != old);
+                    if let Some(new) = new
+                        && !r.tags.iter().any(|t| t == new)
+                    {
+                        r.tags.push(new.into());
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if changed {
+                r.updated = crate::output::now().max(r.updated);
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+fn label(value: &str) -> Result<String> {
+    let value = value.trim();
+    ensure!(
+        !value.is_empty() && value.chars().count() <= 64 && !value.chars().any(char::is_control),
+        "labels contain 1 to 64 characters and no control characters"
+    );
+    Ok(value.into())
+}
+
+fn field(value: &str, max: usize, name: &str) -> Result<()> {
+    ensure!(
+        !value.trim().is_empty()
+            && value.len() <= max
+            && !value.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')),
+        "invalid {name}: use nonempty text up to {max} UTF-8 bytes"
+    );
+    Ok(())
+}
+
+/// Only the old, explicitly saved shared cue may appear in a project brief.
+/// Read at most the original cue limit or its JSON-escaped header, never
+/// search or deliver the Personal Brain records automatically.
+pub fn legacy_cue(root: &Path) -> Option<String> {
+    let (file, len) = regular(&root.join("preferences.md")).ok()??;
+    let mut reader = BufReader::new(file.take(MAX_CUE * 6 + 256));
+    let mut header = String::new();
+    reader.read_line(&mut header).ok()?;
+    if header.trim_end_matches(['\r', '\n']) == MAGIC {
+        let mut cue = String::new();
+        reader.read_line(&mut cue).ok()?;
+        let cue: String = serde_json::from_str(&cue).ok()?;
+        return (cue.len() as u64 <= MAX_CUE).then_some(cue);
+    }
+    if header.starts_with("<!-- paragma:personal") || len > MAX_CUE {
+        return None;
+    }
+    reader.read_to_string(&mut header).ok()?;
+    (header.len() as u64 <= MAX_CUE).then_some(header)
+}

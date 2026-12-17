@@ -20,6 +20,7 @@ pub(crate) mod mv;
 mod open;
 mod order;
 pub(crate) mod perceive;
+mod personal;
 mod read;
 mod ripple;
 pub(crate) mod rm;
@@ -50,6 +51,7 @@ const HELP: &str = "{about}
 {usage-heading} {usage}
 
 Work:
+  personal  Find or edit the owner's local preferences, separate from project memory
   open    Start or continue a project's work here and get its brief: goal, steps, last handoff, skills, matching rules
   finish  End this conversation's work: tick off its steps, save its handoff for the next one
   steps   The project's steps with their numbers, and the questions waiting on the user; --take, --defer, --drop, --edit one
@@ -121,6 +123,8 @@ enum Command {
     Answer(Gone),
     /// Search memory: a topic, a question, an error line, a file or a code name
     Find(find::Args),
+    /// Find or edit owner-local preferences, separate from project memory
+    Personal(personal::Args),
     /// Print a note (id, path), one rule, or code: file#Function, file:10-20
     Read(read::Args),
     /// Write a note or folder/, a rule, decision or error (--rule, --decision, --error), or a secret (--secret)
@@ -333,6 +337,9 @@ fn dispatch(cli: Cli) -> Result<()> {
     {
         return Ok(());
     }
+    if let Command::Personal(args) = command {
+        return personal::run(&Home::locate(), cli.budget, args);
+    }
     let cli = Parsed { project: cli.project, budget: cli.budget, command };
     let home = Home::locate();
     crate::upgrade::run(&home);
@@ -397,6 +404,7 @@ fn usage_of(c: &Command, project: Option<&Project>) -> Option<String> {
         Command::Ask(_) => "ask (gone)",
         Command::Answer(_) => "answer (gone)",
         Command::Find(_) => "find",
+        Command::Personal(_) => return None,
         Command::Read(_) => "read",
         Command::Write(a) => return Some(format!("write {}", a.kind(project))),
         Command::Run(_) => "run",
@@ -426,6 +434,7 @@ fn run_command(cx: &Context, command: Command, explicit_project: bool) -> Result
         Command::Ask(_) => Err(gone("ask")),
         Command::Answer(_) => Err(gone("answer")),
         Command::Find(a) => find::run(cx, a),
+        Command::Personal(a) => personal::run(&cx.home, cx.budget, a),
         Command::Read(a) => read::run(cx, a),
         Command::Write(a) => write::run(cx, *a),
         Command::Run(a) => run::run(cx, a),

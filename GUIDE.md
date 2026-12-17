@@ -74,7 +74,35 @@ To provide a short cue in every project, put non-sensitive text in
 `preferences.md` directly under your Paragma home. The brief uses up to 240
 characters from this regular, non-symlink file (16 KiB limit). It does not
 load other projects' preferences. As with every brief, an agent reading it
-may share it with its model provider. Remove the file to opt out.
+may share it with its model provider. Use `pg personal cue --clear` to stop
+including the cue without removing saved preferences.
+
+### Personal Brain
+
+Use `pg personal` locally for owner preferences that should be available from
+any project. Look up only the owner preference relevant to the task, and save or change an entry only at the owner’s request. It uses the existing `preferences.md` as its source and preserves
+the old short shared cue. New entries are not added to project search,
+briefs, sync or backups, or exposed through project MCP. Save your own
+private backup of `preferences.md` if you need it elsewhere. This is an
+application data boundary, not an operating-system restriction on a client
+you have authorized to read local files or run commands.
+
+```sh
+pg personal category add Writing
+pg personal tag add docs
+pg personal add "Use concrete examples" --origin stated --source "Documentation feedback"   --category Writing --tag docs --reason "Readers need to see the format"
+pg personal find examples --category Writing
+pg personal show p1
+```
+
+Use `edit` to correct an entry without changing its ID, `move` for its
+category, `retag` for its tags, and `remove` to delete it from current memory.
+`category` and `tag` can list, add, rename, merge or remove labels. Move or
+merge the entries before removing a nonempty category. Removing a tag removes
+that label, not its entries. Use `--origin inferred` to keep an inference
+distinct from something the user said. An explicit local lookup may be
+sent to a model by the client that asked for it. Keep credentials out of
+these notes.
 
 `pg find --contains refund_` adds up to three literal matches in qualified
 symbol names in one project. It does not change the default query policy.
