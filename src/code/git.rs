@@ -1,6 +1,7 @@
 //! What git knows about a code folder: what changed since the last commit
 //! (by line), and which files usually change together.
 
+use crate::project::personal::ProjectBoundary;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
@@ -93,7 +94,8 @@ static AHEAD: std::sync::Mutex<Vec<(std::path::PathBuf, std::thread::JoinHandle<
 
 /// Starts finding what changed in these folders. Only where `changed` is
 /// sure to follow, and after anything that could change the files.
-pub fn changed_ahead<P: AsRef<Path>>(dirs: impl IntoIterator<Item = P>) {
+pub fn changed_ahead<P: AsRef<Path>>(dirs: impl IntoIterator<Item = P>, home: &crate::project::Home) {
+    let scope = ProjectBoundary::new(&home.root);
     let Ok(mut ahead) = AHEAD.lock() else { return };
     for d in dirs {
         let d = d.as_ref().to_path_buf();
@@ -101,7 +103,8 @@ pub fn changed_ahead<P: AsRef<Path>>(dirs: impl IntoIterator<Item = P>) {
             continue;
         }
         let dir = d.clone();
-        ahead.push((d, std::thread::spawn(move || find_changed(&dir))));
+        let scope = scope.clone();
+        ahead.push((d, std::thread::spawn(move || find_changed(&dir, &scope))));
     }
 }
 
@@ -110,14 +113,14 @@ pub fn changed_ahead<P: AsRef<Path>>(dirs: impl IntoIterator<Item = P>) {
 static FOUND: std::sync::Mutex<Vec<(std::path::PathBuf, Changed)>> = std::sync::Mutex::new(Vec::new());
 
 /// Files changed since the last commit, with their changed lines.
-pub fn changed(dir: &Path) -> Changed {
+pub fn changed(dir: &Path, scope: &ProjectBoundary) -> Changed {
     if let Some(known) = FOUND.lock().ok().and_then(|f| f.iter().find(|(d, _)| d == dir).map(|(_, c)| c.clone())) {
         return known;
     }
     let started = AHEAD.lock().ok().and_then(|mut a| a.iter().position(|(x, _)| x == dir).map(|i| a.swap_remove(i).1));
     let found = match started.map(|h| h.join()) {
         Some(Ok(found)) => found,
-        _ => find_changed(dir),
+        _ => find_changed(dir, scope),
     };
     if let Ok(mut f) = FOUND.lock() {
         f.push((dir.to_path_buf(), found.clone()));
@@ -125,7 +128,53 @@ pub fn changed(dir: &Path) -> Changed {
     found
 }
 
-fn find_changed(dir: &Path) -> Changed {
+/// Enumerate names before asking Git for text. No excluded path is passed
+/// to a patch-producing command, including the optional provider context.
+fn allowed_diff_paths(dir: &Path, scope: &ProjectBoundary) -> Vec<String> {
+    let names = git(dir, &["diff", "HEAD", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--", "."])
+        .unwrap_or_default();
+    names
+        .split('\0')
+        .filter(|path| !path.is_empty() && !scope.excludes_checkout(&dir.join(path)))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn checkout_patches(dir: &Path, scope: &ProjectBoundary, args: &[&str], most: usize) -> Vec<String> {
+    let paths = allowed_diff_paths(dir, scope);
+    let mut out = Vec::new();
+    // Bound argument length conservatively for Windows and Unix shells.
+    // Each literal batch is a separate diff, never a wildcard or a root.
+    let mut batch = Vec::new();
+    let mut units = 0;
+    let mut add = |batch: &mut Vec<&str>| {
+        if !batch.is_empty() {
+            let argv = [["--literal-pathspecs", "diff", "HEAD"].as_slice(), args, &["--"], batch.as_slice()].concat();
+            if let Some(diff) = git(dir, &argv) {
+                out.push(diff);
+            }
+            batch.clear();
+        }
+    };
+    for path in paths.iter().take(most) {
+        let len = path.encode_utf16().count().saturating_mul(2) + 3;
+        if units + len > 12_000 {
+            add(&mut batch);
+            units = 0;
+        }
+        batch.push(path.as_str());
+        units += len;
+    }
+    add(&mut batch);
+    out
+}
+
+pub(crate) fn outbound_diff(dir: &Path, scope: &ProjectBoundary) -> String {
+    checkout_patches(dir, scope, &["--unified=1", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"], 96)
+        .concat()
+}
+
+fn find_changed(dir: &Path, scope: &ProjectBoundary) -> Changed {
     if !is_repo(dir) {
         return Vec::new();
     }
@@ -134,14 +183,14 @@ fn find_changed(dir: &Path) -> Changed {
         let untracked = s.spawn(|| git(dir, &["ls-files", "-z", "--others", "--exclude-standard"]));
         // Request both sides even for a staged rename with no line edits.
         // Raw paths also cover binary/empty files without patch headers.
-        let diff = git(
+        let diff = checkout_patches(
             dir,
+            scope,
             &[
-                "diff",
-                "HEAD",
                 "-U0",
                 "--no-color",
                 "--no-ext-diff",
+                "--no-textconv",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
                 "--no-renames",
@@ -149,11 +198,12 @@ fn find_changed(dir: &Path) -> Changed {
                 "-z",
                 "--patch",
             ],
+            usize::MAX,
         );
         (diff, untracked.join().ok().flatten())
     });
     let mut out: Vec<(String, Lines)> = Vec::new();
-    if let Some(diff) = diff {
+    for diff in diff {
         let (raw, diff) = diff.split_once("\0\0").unwrap_or(("", &diff));
         let mut file: Option<String> = None;
         let mut was: Option<String> = None;
@@ -194,7 +244,12 @@ fn find_changed(dir: &Path) -> Changed {
         }
     }
     if let Some(untracked) = untracked {
-        out.extend(untracked.split_terminator('\0').map(|l| (l.to_string(), None)));
+        out.extend(
+            untracked
+                .split_terminator('\0')
+                .filter(|file| !scope.excludes_checkout(&dir.join(file)))
+                .map(|l| (l.to_string(), None)),
+        );
     }
     out
 }
@@ -384,6 +439,51 @@ pub fn changed_together(dir: &Path, commits: usize) -> HashMap<String, Vec<(Stri
         })
         .filter(|(_, v)| !v.is_empty())
         .collect()
+}
+
+#[cfg(test)]
+mod source_scope_tests {
+    use super::*;
+
+    #[test]
+    fn checkout_context_respects_the_configured_source_tree() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let code = temp.path().join("checkout");
+        let home = code.join("data-home");
+        let notes = home.join("projects/orchard");
+        std::fs::create_dir_all(&notes)?;
+        let source = code.join("README.md");
+        let note = notes.join("overview.md");
+        std::fs::write(&source, "Original checkout documentation.\n")?;
+        std::fs::write(&note, "Ordinary memory fixture.\n")?;
+        let ok = |args: &[&str]| assert!(git(&code, args).is_some(), "git {args:?}");
+        ok(&["init", "-q"]);
+        ok(&["add", "."]);
+        ok(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "base",
+        ]);
+        std::fs::write(&source, "Updated checkout documentation.\n")?;
+        std::fs::write(&note, "Updated memory fixture.\n")?;
+        let scope = ProjectBoundary::new(&home);
+        assert_eq!(allowed_diff_paths(&code, &scope), ["README.md"]);
+        assert_eq!(
+            find_changed(&code, &scope).iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
+            ["README.md"]
+        );
+        let outbound = outbound_diff(&code, &scope);
+        assert!(outbound.contains("Updated checkout documentation"));
+        assert!(!outbound.contains("overview.md"));
+        assert_eq!(std::fs::read_to_string(&note)?, "Updated memory fixture.\n");
+        Ok(())
+    }
 }
 
 #[cfg(all(test, paragma_local))]

@@ -38,7 +38,7 @@ fn look(cx: &Context, project: &Project) -> Result<()> {
     if conv.is_empty() {
         return Ok(());
     }
-    crate::code::git::changed_ahead(cx.code_dirs(project));
+    crate::code::git::changed_ahead(cx.code_dirs(project), &cx.home);
     changed_code(cx, project, conv);
     let Some(code) = crate::code::notes::open(&cx.home, project)? else { return Ok(()) };
     let lines = super::ripple::warnings(project, &code, None, false);
@@ -64,13 +64,9 @@ fn changed_code(cx: &Context, project: &Project, conv: &str) {
         return;
     }
     let mut diff = String::new();
+    let private = crate::project::personal::ProjectBoundary::new(&cx.home.root);
     for dir in cx.code_dirs(project) {
-        let out = std::process::Command::new("git")
-            .args(["-C", &dir.to_string_lossy(), "diff", "HEAD", "--unified=1", "--no-color"])
-            .output();
-        if let Ok(o) = out {
-            diff.push_str(&String::from_utf8_lossy(&o.stdout));
-        }
+        diff.push_str(&crate::code::git::outbound_diff(&dir, &private));
         if diff.len() > 20_000 {
             break;
         }
@@ -85,7 +81,16 @@ fn changed_code(cx: &Context, project: &Project, conv: &str) {
     }
     let _ = state.set("decide:diff", &hash);
     let cut: String = diff.chars().take(12_000).collect();
-    crate::decide::queue(&cx.home, project, "change", serde_json::json!({"diff": cut, "conversation": conv}));
+    crate::decide::queue(
+        &cx.home,
+        project,
+        "change",
+        serde_json::json!({
+            "diff": cut,
+            "conversation": conv,
+            "source_scope": private.source_scope_key(),
+        }),
+    );
 }
 
 /// After a command: a look in the background, when the project has code

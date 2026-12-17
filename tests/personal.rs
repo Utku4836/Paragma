@@ -201,7 +201,7 @@ fn core_uses_scoped_explicit_personal_commands() {
     let core = f.pg("harbor", &["skill"], true);
     assert!(core.contains("pg personal find") && core.contains("pg personal show"));
     assert!(core.contains("not project records") && core.contains("only at the owner's request"));
-    assert!(core.contains("do not collect, preload, or disclose"));
+    assert!(core.contains("do not collect or preload") && core.contains("Honor existing outbound sharing permissions"));
 }
 
 #[test]

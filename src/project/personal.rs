@@ -83,8 +83,8 @@ fn path(home: &Home) -> std::path::PathBuf {
     home.root.join("preferences.md")
 }
 
-/// Owner storage is not a project file, even when Paragma's data home is
-/// below a linked checkout. Compare filesystem location, not basename.
+/// Distinguish Paragma-owned storage from the checkout source tree. Internal
+/// project readers separately use the narrower owner-file boundary.
 #[derive(Clone)]
 pub(crate) struct ProjectBoundary {
     root: std::path::PathBuf,
@@ -118,6 +118,71 @@ impl ProjectBoundary {
             return None;
         }
         projects.parent().map(Self::new)
+    }
+
+    /// Whether a checkout path belongs to the active data tree (or could
+    /// not be resolved safely). A missing tracked file is checked using its
+    /// first real ancestor so ordinary deleted source history still works.
+    pub(crate) fn data_path(&self, path: &Path) -> bool {
+        self.data_location(path).unwrap_or(true)
+    }
+
+    pub(crate) fn data_location(&self, path: &Path) -> Option<bool> {
+        let root = self.resolved_root.as_ref()?;
+        let mut last = path;
+        let actual = loop {
+            match last.canonicalize() {
+                Ok(value) => break value,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && std::fs::symlink_metadata(last).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    last = last.parent().filter(|p| !p.as_os_str().is_empty())?;
+                }
+                Err(_) => return None,
+            }
+        };
+        if actual.starts_with(root) || path.starts_with(root) || path.starts_with(&self.root) {
+            return Some(true);
+        }
+        #[cfg(windows)]
+        {
+            // Canonical Win32 paths may retain differences in letter case.
+            // Compare at component boundaries, never by a string prefix.
+            let mut a = actual.components();
+            if root.components().all(|r| {
+                a.next().is_some_and(|c| {
+                    c.as_os_str().to_string_lossy().to_uppercase() == r.as_os_str().to_string_lossy().to_uppercase()
+                })
+            }) {
+                return Some(true);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // APFS may be configured case-insensitive. Compare directory
+            // identity as well rather than guessing one folding policy.
+            use std::os::unix::fs::MetadataExt;
+            let root_meta = std::fs::metadata(root).ok()?;
+            for parent in actual.ancestors() {
+                let meta = std::fs::metadata(parent).ok()?;
+                if meta.dev() == root_meta.dev() && meta.ino() == root_meta.ino() {
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
+    }
+
+    pub(crate) fn excludes_checkout(&self, file: &Path) -> bool {
+        self.data_path(file) || self.excludes(file)
+    }
+
+    /// Only a local cache key: moving the data home invalidates its derived
+    /// checkout index even when the index files moved with it.
+    pub(crate) fn source_scope_key(&self) -> String {
+        let root = self.resolved_root.as_ref().unwrap_or(&self.root);
+        files::digest(root.as_os_str().as_encoded_bytes())
     }
 
     fn reserved(&self, file: &Path) -> bool {

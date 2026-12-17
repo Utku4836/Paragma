@@ -305,7 +305,7 @@ mod tests {
     fn inspection_neither_rewrites_notes_nor_consumes_a_rename() -> Result<()> {
         use crate::state::links::Links;
         let dir = tempfile::tempdir()?;
-        let home = Home { root: dir.path().to_path_buf() };
+        let home = Home { root: dir.path().join("memory") };
         let project = home.create_project("test")?;
         let src = dir.path().join("code");
         std::fs::create_dir(&src)?;

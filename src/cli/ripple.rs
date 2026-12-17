@@ -17,7 +17,7 @@ const CALLERS: usize = 6;
 /// What changed since the last commit and what it reaches (pg ls --changed).
 pub fn changes(cx: &Context) -> Result<()> {
     let project = cx.need_project()?;
-    crate::code::git::changed_ahead(cx.code_dirs(project));
+    crate::code::git::changed_ahead(cx.code_dirs(project), &cx.home);
     let Some(code) = crate::code::notes::open(&cx.home, project)? else {
         return Err(fail(NOT_FOUND, "no code folder linked to this project: pg open in the code's folder"));
     };

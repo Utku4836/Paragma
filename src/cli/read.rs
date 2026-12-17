@@ -193,13 +193,19 @@ fn read_document(cx: &Context, target: &str) -> Result<Option<String>> {
         .project
         .as_ref()
         .map(|p| (p.dir.join(path), p.dir.clone()))
-        .filter(|(f, d)| f.starts_with(d) && !scope.excludes(f) && f.is_file())
+        .filter(|(f, d)| {
+            f.starts_with(d)
+                && !scope.excludes(f)
+                && f.is_file()
+                && f.canonicalize().is_ok_and(|f| d.canonicalize().is_ok_and(|d| f.starts_with(&d)))
+        })
         .map(|(f, _)| f);
     let outside = in_memory.is_none();
-    let file = match in_memory.or_else(|| Some(cx.cwd.join(path)).filter(|f| !scope.excludes(f) && f.is_file())) {
-        Some(f) => f,
-        None => return Err(fail(NOT_FOUND, format!("no file {path} in the notes or here"))),
-    };
+    let file =
+        match in_memory.or_else(|| Some(cx.cwd.join(path)).filter(|f| !scope.excludes_checkout(f) && f.is_file())) {
+            Some(f) => f,
+            None => return Err(fail(NOT_FOUND, format!("no file {path} in the notes or here"))),
+        };
     // read from outside memory: remembered (kernel/watch.rs keep_file)
     if outside && let Some(p) = &cx.project {
         let abs = std::path::absolute(&file).unwrap_or_else(|_| file.clone());
@@ -405,8 +411,8 @@ fn print_lines(
 ) -> Result<()> {
     let dir = code.folders.iter().find(|f| f.key == folder).map(|f| f.dir.clone()).unwrap_or_default();
     let file = dir.join(path);
-    if code.is_owner_file(&file) {
-        return Err(fail(NOT_FOUND, "Personal Brain storage is local; use pg personal instead"));
+    if code.excludes_source(&file) {
+        return Err(fail(NOT_FOUND, "not a checkout source; use project memory commands for Paragma data"));
     }
     let text = files::read_text(&file)?;
     let lines: Vec<&str> = text.lines().collect();

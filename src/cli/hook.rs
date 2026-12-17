@@ -384,7 +384,7 @@ fn edit_targets(
     private: &crate::project::personal::ProjectBoundary,
 ) -> Vec<Target> {
     let read = |p: &Path| {
-        if private.excludes(p) { String::new() } else { std::fs::read_to_string(p).unwrap_or_default() }
+        if private.excludes_checkout(p) { String::new() } else { std::fs::read_to_string(p).unwrap_or_default() }
     };
     let abs = |p: &str| {
         let p = PathBuf::from(p);
@@ -464,7 +464,7 @@ fn edit_targets(
         }
         _ => Vec::new(),
     };
-    targets.retain(|t| !private.excludes(&t.file));
+    targets.retain(|t| !private.excludes_checkout(&t.file));
     targets
 }
 
@@ -627,7 +627,7 @@ fn after_tool(cx: &Context, project: &crate::project::Project, event: &Value) ->
     let tool = event["tool_name"].as_str().unwrap_or("");
     let mut edited = edited_files(tool, &event["tool_input"]);
     let private = crate::project::personal::ProjectBoundary::new(&cx.home.root);
-    edited.retain(|f| !private.excludes(&cx.cwd.join(f)));
+    edited.retain(|f| !private.excludes_checkout(&cx.cwd.join(f)));
     if !edited.is_empty() {
         let state = State::open(project)?;
         let success = event["hook_event_name"] != "PostToolUseFailure";
@@ -667,7 +667,7 @@ fn after_tool(cx: &Context, project: &crate::project::Project, event: &Value) ->
         if let Some(f) = event["tool_input"]["file_path"].as_str()
             && is_document(f)
             && !std::path::Path::new(f).starts_with(&project.dir)
-            && !private.excludes(&cx.cwd.join(f))
+            && !private.excludes_checkout(&cx.cwd.join(f))
         {
             State::open(project)?.record(Did::ReadFile { file: f.to_string() })?;
         }
@@ -696,7 +696,7 @@ fn after_tool(cx: &Context, project: &crate::project::Project, event: &Value) ->
     }
     // one history for `go test ./...`, `cd app && go test ./... 2>&1 | head`
     let command = &testrun::normalized(command);
-    crate::code::git::changed_ahead(Links::load(&cx.home).folders_of(&project.name));
+    crate::code::git::changed_ahead(cx.code_dirs(project), &cx.home);
     let code = crate::code::notes::open(&cx.home, project)?;
     let run = Run {
         at: now(),

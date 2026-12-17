@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 /// Bumped whenever the tables, the parsing or the files read change
 /// (4: files marked linguist-vendored or -generated are left out; 5: Rust
 /// constants, statics and macros; 6: `new X()`, struct literals and
-/// generic calls `f::<T>()` are calls; 7: exclude owner-local storage).
-const SCHEMA_VERSION: &str = "7";
+/// generic calls `f::<T>()` are calls; 8: exclude the active data tree).
+const SCHEMA_VERSION: &str = "8";
 
 const SCHEMA: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
@@ -130,7 +130,8 @@ impl CodeIndex {
             let mut index = CodeIndex { db, folders: folders.clone(), private: ProjectBoundary::new(&home.root) };
             index.ensure_schema()?;
             let renames = index.sync(preview)?;
-            Ok(Some((index, renames)))
+            index.folders.retain(|f| !index.private.data_path(&f.dir));
+            Ok((!index.folders.is_empty()).then_some((index, renames)))
         })
     }
 
@@ -151,25 +152,31 @@ impl CodeIndex {
                 Folder { key, dir, name }
             })
             .collect();
-        let wanted = format!("{SCHEMA_VERSION}/{}", embed::fingerprint());
+        let private = ProjectBoundary::new(&home.root);
         crate::db::open_or_renew(&path, |db| {
             // a damaged file shows here, not as a missing table
             db.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))?;
             let have: Option<String> =
                 db.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| r.get(0)).ok();
-            let mut index = CodeIndex { db, folders: folders.clone(), private: ProjectBoundary::new(&home.root) };
+            let mut index = CodeIndex { db, folders: folders.clone(), private: private.clone() };
+            let wanted = index.schema_key();
             // Never return old derived contents under a new scope policy.
             // Rebuild from normal project sources without touching a note.
             if have.as_deref() != Some(wanted.as_str()) {
                 index.ensure_schema()?;
                 index.sync(false)?;
             }
-            Ok(Some(index))
+            index.folders.retain(|f| !index.private.data_path(&f.dir));
+            Ok((!index.folders.is_empty()).then_some(index))
         })
     }
 
+    fn schema_key(&self) -> String {
+        format!("{SCHEMA_VERSION}/{}/{}", embed::fingerprint(), self.private.source_scope_key())
+    }
+
     fn ensure_schema(&mut self) -> Result<()> {
-        let wanted = format!("{SCHEMA_VERSION}/{}", embed::fingerprint());
+        let wanted = self.schema_key();
         let version = |db: &Connection| -> Option<String> {
             db.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| r.get(0)).ok()
         };
@@ -200,12 +207,20 @@ impl CodeIndex {
                 known.insert(p, (m, s as u64));
             }
             crate::output::mark("code: listing");
-            let listed = files::list(&f.dir);
+            let listed = if self.private.data_path(&f.dir) { Vec::new() } else { files::list(&f.dir) };
             crate::output::mark("code: listed");
+            let mut parents = HashMap::new();
             for path in listed {
                 let source = f.dir.join(&path);
                 let Ok(meta) = std::fs::symlink_metadata(&source) else { continue };
-                if self.private.excludes_with_metadata(&source, &meta) {
+                let managed = if meta.is_symlink() {
+                    self.private.data_path(&source)
+                } else if let Some(parent) = source.parent() {
+                    *parents.entry(parent.to_path_buf()).or_insert_with(|| self.private.data_path(parent))
+                } else {
+                    true
+                };
+                if managed || self.private.excludes_with_metadata(&source, &meta) {
                     continue;
                 }
                 let meta = if meta.is_symlink() {
@@ -292,8 +307,27 @@ impl CodeIndex {
         Ok(found)
     }
 
-    pub(crate) fn is_owner_file(&self, source: &Path) -> bool {
-        self.private.excludes(source)
+    pub(crate) fn excludes_source(&self, source: &Path) -> bool {
+        self.private.excludes_checkout(source)
+    }
+
+    pub(crate) fn read_source(&self, source: &Path) -> std::io::Result<String> {
+        if self.excludes_source(source) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not a checkout source"));
+        }
+        std::fs::read_to_string(source)
+    }
+
+    pub(crate) fn source_scope(&self) -> &ProjectBoundary {
+        &self.private
+    }
+
+    pub(crate) fn changed(&self, folder: &Folder) -> git::Changed {
+        git::changed(&folder.dir, &self.private)
+    }
+
+    pub(crate) fn allows_path(&self, folder: &str, rel: &str) -> bool {
+        self.folders.iter().find(|f| f.key == folder).is_some_and(|f| !self.excludes_source(&f.dir.join(rel)))
     }
 
     /// How a file is called in output: its path, after its folder's name
@@ -559,7 +593,7 @@ fn parse_all(folders: &[Folder], changed: &[Stale], private: &ProjectBoundary) -
     let one = |(folder, path, now): &Stale| -> Vec<(parse::Symbol, Vec<f32>)> {
         let (Some(_), Some(lang), Some(dir)) = (now, Lang::of(path), dir_of(folder)) else { return Vec::new() };
         let source = dir.join(path);
-        if private.excludes(&source) {
+        if private.excludes_checkout(&source) {
             return Vec::new();
         }
         match std::fs::read_to_string(source) {
@@ -665,6 +699,8 @@ mod file_lookup {
         // Ordinary documentation with this basename is still a project source.
         let public = "# Harbor interface\n\nNormal documentation about map layers.\n";
         std::fs::write(checkout.join("docs/preferences.md"), public)?;
+        let orchard = home.create_project("orchard")?;
+        std::fs::write(orchard.dir.join("records.md"), "# Orchard operations\n\nNormal orchard notes.\n")?;
         std::fs::write(home.root.join("preferences.md"), "# Owner-local fixture\n\nPlaceholder.\n")?;
         let old_path = project.meta_dir().join("code.db");
         let old = Connection::open(&old_path)?;
@@ -680,7 +716,8 @@ mod file_lookup {
         let index = CodeIndex::open_as_is(&home, &project)?.expect("existing derived index");
         let files = index.files()?;
         assert!(files.iter().any(|(_, p, _)| p == "docs/preferences.md"));
-        assert!(files.iter().all(|(_, p, _)| p != "data-home/preferences.md"));
+        assert!(files.iter().all(|(_, p, _)| !p.starts_with("data-home/")));
+        assert!(crate::index::Index::open(&orchard)?.note_by_path("records.md")?.is_some());
         assert!(index.symbols_of(&key, "data-home/preferences.md")?.is_empty());
         assert_eq!(std::fs::read_to_string(checkout.join("docs/preferences.md"))?, public);
         assert_eq!(

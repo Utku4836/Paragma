@@ -86,8 +86,11 @@ briefs, sync or backups, or exposed through project MCP. Save your own
 private backup of `preferences.md` if you need it elsewhere. This is an
 application data boundary, not an operating-system restriction on a client
 you have authorized to read local files or run commands. Project file reads,
-imports and code/document indexing do not treat the owner store as a project
-source, even when Paragma home sits inside a checkout.
+and imports do not read the owner store. Checkout-based code and document
+search exclude the active Paragma data tree, even when a custom data home
+sits inside a checkout. Only checkout-source changes are eligible for
+optional model review. Use the memory commands to read project notes in
+their own scope.
 
 Versions before 0.9.1 do not understand structured `preferences.md`: they
 may show its format marker rather than your cue, or skip it. Keep all

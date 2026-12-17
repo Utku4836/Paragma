@@ -548,11 +548,12 @@ pub fn mask_all<'a>(texts: impl IntoIterator<Item = &'a mut String>) -> Option<S
 impl Context {
     /// The code folders linked to a project.
     pub fn code_dirs(&self, project: &Project) -> Vec<PathBuf> {
+        let private = crate::project::personal::ProjectBoundary::new(&self.home.root);
         Links::load(&self.home)
             .folders_of(&project.name)
             .into_iter()
             .map(PathBuf::from)
-            .filter(|d| d.is_dir())
+            .filter(|d| d.is_dir() && !private.data_path(d))
             .collect()
     }
 

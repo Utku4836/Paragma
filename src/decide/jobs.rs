@@ -398,11 +398,18 @@ fn changed_names(diff: &str) -> Vec<String> {
     out
 }
 
-/// The code changed since the last look. Payload: `{"diff",
-/// "conversation"}`: changes against a rule or a decision are said; notes
+/// The scoped code change since the last look. Changes against a rule or
+/// a decision are said; notes
 /// the change made wrong are marked (when they name a changed file).
 fn change(t: &Tend, p: &Value) -> Result<bool> {
     if !t.may("code", "code") {
+        return Ok(true);
+    }
+    // An old advisory job could have been captured before the checkout
+    // privacy boundary existed. Do not send it to a provider after upgrade
+    // or after the active data home moves.
+    let scope = crate::project::personal::ProjectBoundary::new(&t.home.root).source_scope_key();
+    if p["source_scope"].as_str() != Some(scope.as_str()) {
         return Ok(true);
     }
     let diff = p["diff"].as_str().unwrap_or("");

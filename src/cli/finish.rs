@@ -82,7 +82,7 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     // the steps this conversation took: those it leaves open are named in
     // its handoff as worked on, and asked about (cli/act.rs)
     let taken = super::act::taken_open(project, &state, last_finish)?;
-    crate::code::git::changed_ahead(crate::state::links::Links::load(&cx.home).folders_of(&project.name));
+    crate::code::git::changed_ahead(cx.code_dirs(project), &cx.home);
     let code = crate::code::notes::open(&cx.home, project)?;
     let changes = match &code {
         Some(c) => work::changed(c)?,

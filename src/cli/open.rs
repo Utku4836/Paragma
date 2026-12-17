@@ -265,9 +265,9 @@ fn brief(
     crate::output::mark("brief: start");
     // git takes a while to start (about 0.1 s on Windows): what the brief
     // will ask it runs from now on, side by side, while the rest is read
-    let folders = Links::load(&cx.home).folders_of(&project.name);
+    let folders = cx.code_dirs(project);
     crate::code::files::list_ahead(&folders);
-    crate::code::git::changed_ahead(&folders);
+    crate::code::git::changed_ahead(&folders, &cx.home);
     let last_finish = state.last_finish();
     for f in &folders {
         crate::code::git::together_ahead(Path::new(f), TOGETHER_COMMITS);
@@ -621,7 +621,7 @@ fn central(
 }
 
 fn code_part(b: &mut Budget, code: &CodeIndex, state: &State, query: &str) -> Result<()> {
-    let stack: Vec<String> = code.folders.iter().flat_map(|f| work::stack(&f.dir)).collect();
+    let stack: Vec<String> = code.folders.iter().flat_map(|f| work::stack(code, &f.dir)).collect();
     if !stack.is_empty() {
         b.add(&format!("stack: {}", stack.join("; ")));
     }
@@ -630,7 +630,7 @@ fn code_part(b: &mut Budget, code: &CodeIndex, state: &State, query: &str) -> Re
     let last_tests = state.runs(None, 30)?.into_iter().find(|r| r.passed > 0 || !r.failing.is_empty());
     match last_tests {
         Some(r) => b.add(&format!("tests: {} (again: pg run -- {})", testrun::describe(&r), r.command)),
-        None => match code.folders.iter().find_map(|f| work::test_command(&f.dir)) {
+        None => match code.folders.iter().find_map(|f| work::test_command(code, &f.dir)) {
             Some(cmd) => b.add(&format!("tests: pg run -- {cmd}")),
             None => true,
         },
@@ -681,7 +681,7 @@ fn code_part(b: &mut Budget, code: &CodeIndex, state: &State, query: &str) -> Re
     docs_part(b, code, query);
     let first = best.first().map(|(f, p, _, _)| (code.folders.iter().find(|x| x.key == *f), p.as_str()));
     if let Some((Some(folder), path)) = first
-        && let Some(cmd) = work::test_command(&folder.dir)
+        && let Some(cmd) = work::test_command(code, &folder.dir)
         && let Some(narrow) = work::narrow_test(cmd, &folder.dir, path)
     {
         b.add(&format!("its tests first: pg run -- {narrow}"));
@@ -695,8 +695,11 @@ fn code_part(b: &mut Budget, code: &CodeIndex, state: &State, query: &str) -> Re
         && let Some(f) = code.folders.iter().find(|f| f.key == *folder)
         && let Some(with) = git::changed_together(&f.dir, TOGETHER_COMMITS).remove(path)
     {
-        let with: Vec<String> = with.into_iter().take(3).map(|(p, _)| p).collect();
-        b.add(&format!("{} usually changes with: {}", code.display(folder, path), with.join(", ")));
+        let with: Vec<String> =
+            with.into_iter().filter(|(p, _)| code.allows_path(folder, p)).take(3).map(|(p, _)| p).collect();
+        if !with.is_empty() {
+            b.add(&format!("{} usually changes with: {}", code.display(folder, path), with.join(", ")));
+        }
     }
     Ok(())
 }
