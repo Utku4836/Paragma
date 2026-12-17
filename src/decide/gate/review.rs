@@ -4,10 +4,7 @@
 //! to apply. A later review still passes the gates and writes its intent.
 
 use super::{ASKS, DAY, FACTS, Mode, Proposal, REVIEW, REVIEW_ASK, Tend, Verdict, act, hash, now, store};
-use crate::decide::{
-    Request, ask_text, discovery, questions,
-    settings::{self, Settings},
-};
+use crate::decide::{Request, ask_text, discovery, questions, settings::Settings};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
@@ -24,19 +21,18 @@ pub struct Staged {
 struct Policy {
     signature: String,
     reviewer: Settings,
-    key: String,
     model: Option<String>,
 }
 
 // Changes in the worker, reviewer, data permissions, thresholds or keys
-// invalidate old evidence. Neither key is stored in the row.
-fn policy(s: &Settings, key: &str, worker: &str, reviewer: &Settings, other_key: &str) -> String {
+// invalidate old evidence. The configured account key is not stored in the row.
+fn policy(s: &Settings, key: &str, worker: &str, reviewer: &Settings) -> String {
     hash(&format!(
         "{:?}",
         (
-            "review-v4",
+            "review-v5",
             (discovery::scope(&s.provider, key), &s.model, worker),
-            (discovery::scope(&reviewer.provider, other_key), &reviewer.model),
+            (&reviewer.provider, &reviewer.model),
             &s.allowed,
             &s.jobs_off,
             &s.projects_off,
@@ -74,39 +70,29 @@ fn reviewed_action(action: &Value, review: &Value) -> Result<Value> {
 }
 
 impl Tend<'_> {
-    fn reviewer(&self, s: &Settings) -> (Settings, String) {
-        let reviewer = s.second(self.home).unwrap_or_else(|| s.clone());
-        let key = settings::key(self.home, reviewer.key_var()).unwrap_or_default();
-        (reviewer, key)
-    }
-
     fn current_policy(&self) -> Option<Policy> {
-        let s = Settings::load(self.home);
-        if !s.layered || !matches!(s.mode, Mode::On | Mode::Now) || s.projects_off.contains(&self.project.name) {
+        let s = &self.settings;
+        if !self.current_decision_policy() || !s.layered || !matches!(s.mode, Mode::On | Mode::Now) {
             return None;
         }
-        let (reviewer, key) = self.reviewer(&s);
-        if key.is_empty() {
-            return None;
-        }
-        let worker_key = settings::key(self.home, s.key_var())?;
-        let worker = discovery::resolved(self.home, &s, &worker_key)?;
-        let signature = policy(&s, &worker_key, &worker, &reviewer, &key);
-        let model = discovery::resolved(self.home, &reviewer, &key);
-        Some(Policy { signature, reviewer, key, model })
+        let reviewer = s.reviewer();
+        let worker = discovery::resolved(self.home, s, &self.key)?;
+        let signature = policy(s, &self.key, &worker, &reviewer);
+        let model = discovery::resolved(self.home, &reviewer, &self.key);
+        Some(Policy { signature, reviewer, model })
     }
 
     pub(super) fn stage(&self, mut v: Verdict, action: Value, p: &Proposal) -> Result<()> {
-        let (reviewer, key) = self.reviewer(&self.settings);
+        let reviewer = self.settings.reviewer();
         let evidence = act::review_subject(self.project, &action);
         ensure!(evidence.is_some(), "action subject is unavailable");
         ensure!(
-            !key.is_empty() && !v.calibration.is_empty() && discovery::concrete(&v.worker_model),
+            self.current_decision_policy() && !v.calibration.is_empty() && discovery::concrete(&v.worker_model),
             "cannot certify the worker or reviewer for this proposal"
         );
         let review = json!({
-            "policy":policy(&self.settings,&self.key,&v.worker_model,&reviewer,&key),
-            "reviewer":discovery::resolved(self.home,&reviewer,&key),
+            "policy":policy(&self.settings,&self.key,&v.worker_model,&reviewer),
+            "reviewer":discovery::resolved(self.home,&reviewer,&self.key),
             "subject":evidence,
             "conversation":p.conversation,
             "say":p.say.as_deref().map(|s|self.clean(s)),
@@ -200,7 +186,7 @@ impl Tend<'_> {
                 // Establish its identity without any project material. This
                 // obeys the same pause and token cap as an actual review.
                 let q = questions::only_ack("reviewer");
-                if self.ask_as(&p.reviewer, &p.key, "ok", &[q], Request::Review).is_err() {
+                if self.ask_as(&p.reviewer, "ok", &[q], Request::Review).is_err() {
                     break; // the unbound rows remain durable
                 }
                 current = self.current_policy();
@@ -247,7 +233,7 @@ impl Tend<'_> {
             }
             let mut qs: Vec<_> = (1..=chunk.len()).map(|i| questions::action_right(&format!("a{i}"), i)).collect();
             qs.extend((1..=chunk.len()).map(|i| questions::action_mistake(&format!("m{i}"), i)));
-            let Ok(answers) = self.ask_as(&settings, &p.key, &input, &qs, Request::Review) else {
+            let Ok(answers) = self.ask_as(&settings, &input, &qs, Request::Review) else {
                 break;
             };
             // A person or another session may have edited the note, taken
@@ -366,11 +352,10 @@ mod tests {
         let project = home.create_project("review-fixture")?;
         let state = State::open(&project)?;
         let worker = Settings { model: "auto".into(), ..Settings::load(&home) };
-        let reviewer = Settings { provider: "openrouter".into(), ..worker.clone() };
+        let reviewer = worker.reviewer();
         let policies = |worker_id, reviewer_id: Option<&str>| Policy {
-            signature: policy(&worker, "worker-fixture", worker_id, &reviewer, "review-fixture"),
+            signature: policy(&worker, "worker-fixture", worker_id, &reviewer),
             reviewer: reviewer.clone(),
-            key: "review-fixture".into(),
             model: reviewer_id.map(str::to_owned),
         };
         let original = policies("gemini-decision-1", Some("typesafe/jev-1.1"));

@@ -45,7 +45,11 @@ pub fn ensure(state: &State) -> Result<()> {
          CREATE TABLE IF NOT EXISTS decide_links(
              hash TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY(hash, ref));
          CREATE TABLE IF NOT EXISTS decide_cache(
-             key TEXT PRIMARY KEY, at INTEGER NOT NULL, answers TEXT NOT NULL);",
+             key TEXT PRIMARY KEY, at INTEGER NOT NULL, answers TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS decide_meter(
+             day INTEGER NOT NULL, scope TEXT NOT NULL, model TEXT NOT NULL, role TEXT NOT NULL,
+             calls INTEGER NOT NULL, tokens INTEGER NOT NULL, millis INTEGER NOT NULL,
+             PRIMARY KEY(day, scope, model, role));",
     )?;
     // 0.7.3: why an action was staged, and the reviewer's (or the second
     // check's) answer; added to a 0.7.2 table where missing
@@ -65,6 +69,55 @@ pub fn ensure(state: &State) -> Result<()> {
     state.conn().prepare("SELECT calibration FROM decide_work LIMIT 0")?;
     state.decision_tables_ready.set(true);
     Ok(())
+}
+
+/// Successful uncached responses. No prompts, answers, service credentials
+/// or note references are stored by this performance counter.
+pub fn observe_reply(state: &State, scope: &str, model: &str, role: &str, tokens: u64, millis: u64) -> Result<()> {
+    ensure(state)?;
+    let day = now().div_euclid(86_400);
+    state.conn().execute(
+        "INSERT INTO decide_meter(day,scope,model,role,calls,tokens,millis)
+         VALUES (?1,?2,?3,?4,1,?5,?6)
+         ON CONFLICT(day,scope,model,role) DO UPDATE SET
+             calls = calls + 1, tokens = tokens + excluded.tokens, millis = millis + excluded.millis",
+        params![day, scope, model, role, tokens.min(i64::MAX as u64) as i64, millis.min(i64::MAX as u64) as i64],
+    )?;
+    Ok(())
+}
+
+pub fn trim_meter(state: &State) -> Result<()> {
+    ensure(state)?;
+    state.conn().execute("DELETE FROM decide_meter WHERE day < ?1", [now().div_euclid(86_400) - 30])?;
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Meter {
+    pub model: String,
+    pub role: String,
+    pub calls: i64,
+    pub tokens: i64,
+    pub mean_ms: i64,
+}
+
+pub fn meters(state: &State, scope: &str) -> Vec<Meter> {
+    if ensure(state).is_err() {
+        return Vec::new();
+    }
+    let day = now().div_euclid(86_400);
+    let Ok(mut st) = state.conn().prepare(
+        "SELECT model, role, SUM(calls), SUM(tokens), SUM(millis) / SUM(calls)
+         FROM decide_meter WHERE scope = ?1 AND day BETWEEN ?2 AND ?3
+         GROUP BY model, role ORDER BY MAX(day) DESC, SUM(calls) DESC, model, role LIMIT 8",
+    ) else {
+        return Vec::new();
+    };
+    st.query_map(params![scope, day - 6, day], |r| {
+        Ok(Meter { model: r.get(0)?, role: r.get(1)?, calls: r.get(2)?, tokens: r.get(3)?, mean_ms: r.get(4)? })
+    })
+    .map(|r| r.flatten().collect())
+    .unwrap_or_default()
 }
 
 #[derive(Clone, Debug)]
@@ -711,6 +764,36 @@ mod review_samples {
         };
         assert_eq!(inputs(false), ["Explicit note sorting fixture".into()].into());
         assert_eq!(inputs(true), ["Explicit note sorting fixture".into(), "Scoped source fixture".into()].into());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod observed_metrics {
+    use super::*;
+
+    #[test]
+    fn meter_keeps_models_roles_and_configuration_scopes_separate() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = crate::project::Home { root: tmp.path().into() };
+        let project = home.create_project("meter-fixture")?;
+        let state = State::open(&project)?;
+        observe_reply(&state, "mock-a", "decision-two", "worker", 11, 30)?;
+        observe_reply(&state, "mock-a", "decision-two", "worker", 19, 70)?;
+        observe_reply(&state, "mock-a", "decision-two", "reviewer", 7, 12)?;
+        observe_reply(&state, "mock-b", "decision-two", "worker", 100, 110)?;
+        let a = meters(&state, "mock-a");
+        assert_eq!(a.len(), 2);
+        assert_eq!(
+            a[0],
+            Meter { model: "decision-two".into(), role: "worker".into(), calls: 2, tokens: 30, mean_ms: 50 }
+        );
+        assert_eq!(
+            a[1],
+            Meter { model: "decision-two".into(), role: "reviewer".into(), calls: 1, tokens: 7, mean_ms: 12 }
+        );
+        assert_eq!(meters(&state, "mock-b")[0].tokens, 100);
+        assert!(meters(&state, "unused").is_empty());
         Ok(())
     }
 }

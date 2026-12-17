@@ -77,6 +77,8 @@ pub fn answers_json(answers: &std::collections::HashMap<String, Answer>) -> Valu
 /// Why a request did not get answers.
 #[derive(Debug)]
 pub enum Trouble {
+    /// Local permission or routing changed; a fresh run must reconsider it.
+    PolicyChanged,
     /// No key, or the key was refused: nothing to do until the user acts.
     Key(String),
     /// Busy (429), down (5xx), no network: try again later.

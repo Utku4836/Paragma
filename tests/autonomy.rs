@@ -3,7 +3,9 @@
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -15,12 +17,22 @@ struct Harness {
 }
 
 fn serve(steps: Vec<(&'static str, u16, Value)>) -> (Harness, std::thread::JoinHandle<Vec<Value>>) {
+    serve_observed(steps, |_, _| {}, None)
+}
+
+fn serve_observed(
+    steps: Vec<(&'static str, u16, Value)>,
+    observe: impl Fn(usize, &Path) + Send + 'static,
+    done: Option<mpsc::Receiver<()>>,
+) -> (Harness, std::thread::JoinHandle<Vec<Value>>) {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     socket.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}/decisions", socket.local_addr().unwrap());
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
     let server = std::thread::spawn(move || {
         let mut bodies = Vec::new();
-        for (prefix, status, answer) in steps {
+        for (i, (prefix, status, answer)) in steps.into_iter().enumerate() {
             let start = Instant::now();
             let mut stream = loop {
                 if let Ok((stream, _)) = socket.accept() {
@@ -45,12 +57,26 @@ fn serve(steps: Vec<(&'static str, u16, Value)>) -> (Harness, std::thread::JoinH
             if !body.is_empty() {
                 bodies.push(serde_json::from_slice(&body).unwrap());
             }
+            observe(i, &root);
             let data = answer.to_string();
             write!(stream, "HTTP/1.1 {status} Reply\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",data.len()).unwrap();
         }
+        if let Some(done) = done {
+            let start = Instant::now();
+            loop {
+                assert!(socket.accept().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock));
+                match done.try_recv() {
+                    Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        assert!(start.elapsed() < Duration::from_secs(10), "command did not finish");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+        }
         bodies
     });
-    (Harness { tmp: tempfile::tempdir().unwrap(), endpoint }, server)
+    (Harness { tmp, endpoint }, server)
 }
 
 impl Harness {
@@ -200,6 +226,13 @@ fn approved() -> Value {
     json!({"answers":{"a1":{"noul":0.97},"m1":{"noul":0.01}},"usage":{"input_tokens":23}})
 }
 
+fn revoke_writes(root: &Path) {
+    let config = root.join("config.toml");
+    let old = std::fs::read_to_string(&config).unwrap();
+    assert!(old.contains("writes = on"));
+    std::fs::write(config, old.replace("writes = on", "writes = off")).unwrap();
+}
+
 #[test]
 fn interrupted_reviewer_resumes_without_repeating_the_worker_and_applies_once() {
     let (cli, server) = serve(vec![
@@ -228,6 +261,17 @@ fn interrupted_reviewer_resumes_without_repeating_the_worker_and_applies_once() 
     assert_eq!(bodies[1]["model"], "test-worker");
     assert_eq!(bodies[2]["model"], "test-reviewer");
     assert_eq!(bodies[2], bodies[3]);
+    let status = cli.pg(&["-p", "demo", "setup", "--autonomy", "status"]);
+    let meter: Vec<_> = status.lines().filter(|line| line.contains("reported input tokens")).collect();
+    assert!(
+        meter.iter().any(|line| line.contains("worker test-worker: 1 reply, 17 reported input tokens")),
+        "{status}"
+    );
+    assert!(
+        meter.iter().any(|line| line.contains("reviewer test-reviewer: 1 reply, 23 reported input tokens")),
+        "{status}"
+    );
+    assert!(meter.iter().all(|line| !line.contains(NOTE)), "{status}");
     eprintln!(
         "write, paused tend, resumed tend, idle tend in {:?}: 1 worker + 2 reviewer requests, 1 applied action",
         clock.elapsed()
@@ -340,4 +384,54 @@ fn discovery_is_cached_for_work_and_a_throttle_does_not_trigger_fallback() {
     assert_eq!(bodies.len(), 2);
     assert_eq!(bodies[1]["model"], "gemini-decision-2");
     assert!(!cli.project().join("project.md").exists());
+}
+
+#[test]
+fn changed_permissions_during_local_catalogue_do_not_send_a_work_request() {
+    let models = json!({"models":[{"name":"models/gemini-decision-2"}]});
+    let (finish, done) = mpsc::channel();
+    let (cli, server) = serve_observed(
+        vec![("GET /models", 200, models.clone()), ("POST /decisions", 200, probe()), ("GET /models", 200, models)],
+        |i, root| {
+            if i == 2 {
+                revoke_writes(root);
+            }
+        },
+        Some(done),
+    );
+    std::fs::create_dir_all(cli.project().join(".pg")).unwrap();
+    cli.pg(&["setup", "--autonomy-key", "-", "--autonomy", "on", "--allow", "writes", "--job-off", "tidy,scan"]);
+    std::fs::remove_file(cli.tmp.path().join(".decision-gemini.json")).unwrap();
+    cli.pg(WRITE);
+    finish.send(()).unwrap();
+    let calls = server.join().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["input"], "ok");
+    assert!(!cli.project().join("project.md").exists());
+    let n: i64 = cli.state().query_row("SELECT COUNT(*) FROM events WHERE action='auto'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0);
+}
+
+#[test]
+fn changed_permissions_while_a_review_runs_do_not_apply_its_reply() {
+    let (finish, done) = mpsc::channel();
+    let (cli, server) = serve_observed(
+        vec![("POST /decisions", 200, probe()), ("POST /decisions", 200, work()), ("POST /decisions", 200, approved())],
+        |i, root| {
+            if i == 2 {
+                revoke_writes(root);
+            }
+        },
+        Some(done),
+    );
+    cli.layered();
+    cli.pg(WRITE);
+    assert_eq!(cli.stage(), "staged");
+    cli.pg(TEND);
+    assert_eq!(cli.stage(), "moot");
+    finish.send(()).unwrap();
+    assert_eq!(server.join().unwrap().len(), 3);
+    assert!(!cli.project().join("project.md").exists());
+    let n: i64 = cli.state().query_row("SELECT COUNT(*) FROM events WHERE action='auto'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0);
 }

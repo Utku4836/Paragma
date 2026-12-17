@@ -506,6 +506,7 @@ pub fn tidy_due(t: &Tend) -> bool {
 }
 
 pub fn tidy(t: &Tend) -> Result<()> {
+    let _ = store::trim_meter(&t.state);
     act::ensure_archive(t.project);
     // what needs no model first
     settled(t)?;

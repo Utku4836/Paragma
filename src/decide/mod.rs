@@ -30,6 +30,12 @@ use provider::{Answer, Question, Trouble};
 use serde_json::Value;
 use settings::{Mode, Settings};
 
+/// Status can read its own aggregate meter without exposing the internal
+/// account-matching helper or contacting the provider.
+pub(crate) fn decision_metrics(state: &State, provider: &str, key: &str) -> Vec<store::Meter> {
+    store::meters(state, &discovery::scope(provider, key))
+}
+
 /// A tend for the same project starts at most this often (seconds).
 pub const EVERY: i64 = 20;
 
@@ -139,7 +145,7 @@ impl<'a> Tend<'a> {
         input: &str,
         questions: &[Question],
     ) -> Result<std::collections::HashMap<String, Answer>, Trouble> {
-        self.ask_as(&self.settings, &self.key, input, questions, Request::Work)
+        self.ask_as(&self.settings, input, questions, Request::Work)
     }
 
     /// Asks the model anew, never from the answers kept (the weekly test).
@@ -148,7 +154,7 @@ impl<'a> Tend<'a> {
         input: &str,
         questions: &[Question],
     ) -> Result<std::collections::HashMap<String, Answer>, Trouble> {
-        self.ask_as(&self.settings, &self.key, input, questions, Request::Fresh)
+        self.ask_as(&self.settings, input, questions, Request::Fresh)
     }
 
     fn worker_model(&self) -> &str {
@@ -172,10 +178,17 @@ impl<'a> Tend<'a> {
         ))
     }
 
+    /// Recheck before an outbound decision request and before applying
+    /// one that arrived while the owner was editing Settings.
+    fn current_decision_policy(&self) -> bool {
+        let current = Settings::load(self.home);
+        self.settings.same_decision_policy(&current)
+            && settings::key(self.home, current.key_var()).as_deref() == Some(self.key.as_str())
+    }
+
     fn ask_as(
         &self,
         settings: &Settings,
-        provider_key: &str,
         input: &str,
         questions: &[Question],
         request: Request,
@@ -183,6 +196,11 @@ impl<'a> Tend<'a> {
         if questions.is_empty() {
             return Ok(Default::default());
         }
+        if settings.provider != self.settings.provider || !self.current_decision_policy() {
+            self.trouble.set(Some(TroubleKind::Later));
+            return Err(Trouble::PolicyChanged);
+        }
+        let provider_key = &self.key;
         let input = self.clean(input);
         let pinned = (!matches!(request, Request::Review) && settings.model == "auto")
             .then(|| self.worker.get().filter(|id| discovery::concrete(id)))
@@ -223,7 +241,8 @@ impl<'a> Tend<'a> {
             self.trouble.set(Some(TroubleKind::Later));
             return Err(Trouble::Later("the day's token cap is reached".into()));
         }
-        match discovery::ask(self.home, settings, provider_key, &input, questions, 60, discovery::Use::Work) {
+        let allowed = || self.current_decision_policy();
+        match discovery::ask(self.home, settings, provider_key, &input, questions, 60, discovery::Use::Work(&allowed)) {
             Ok((model, r)) => {
                 // Hooks can run concurrently with a tend. Do not lose
                 // their tokens in a read/modify/write race.
@@ -235,6 +254,17 @@ impl<'a> Tend<'a> {
                         rusqlite::params![day, r.tokens.min(i64::MAX as u64) as i64],
                     )
                     .map_err(|_| Trouble::Later("cannot record decision usage".into()))?;
+                let role = match request {
+                    Request::Work => "worker",
+                    Request::Fresh => "calibration",
+                    Request::Review => "reviewer",
+                };
+                let scope = discovery::scope(&settings.provider, provider_key);
+                let _ = store::observe_reply(&self.state, &scope, &model, role, r.tokens, r.ms);
+                if !self.current_decision_policy() {
+                    self.trouble.set(Some(TroubleKind::Later));
+                    return Err(Trouble::PolicyChanged);
+                }
                 if !matches!(request, Request::Review) {
                     let _ = self.worker.set(model.clone());
                 }
@@ -248,6 +278,10 @@ impl<'a> Tend<'a> {
                 }
                 Ok(r.answers)
             }
+            Err(Trouble::PolicyChanged) => {
+                self.trouble.set(Some(TroubleKind::Later));
+                Err(Trouble::PolicyChanged)
+            }
             Err(t) => {
                 // the model down or the key refused: no tend for a while
                 // (tries are not used up meanwhile, jobs.rs)
@@ -255,6 +289,7 @@ impl<'a> Tend<'a> {
                     Trouble::Key(_) => (TroubleKind::Key, 15 * 60),
                     Trouble::Later(_) | Trouble::Model(_) => (TroubleKind::Later, 5 * 60),
                     Trouble::Bad(_) => (TroubleKind::Bad, 0),
+                    Trouble::PolicyChanged => unreachable!("handled before provider backoff"),
                 };
                 self.trouble.set(Some(kind));
                 if wait > 0 {
@@ -265,6 +300,7 @@ impl<'a> Tend<'a> {
                     Trouble::Later(e) => format!("the model did not answer, tried again later ({e})"),
                     Trouble::Bad(e) => format!("a request was refused ({e})"),
                     Trouble::Model(e) => format!("model unavailable: {e}"),
+                    Trouble::PolicyChanged => unreachable!("handled before provider backoff"),
                 };
                 let _ = self.state.set("decide:trouble", &said);
                 Err(t)

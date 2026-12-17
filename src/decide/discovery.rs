@@ -147,9 +147,18 @@ pub fn known(home: &Home, s: &Settings, key: &str) -> Option<String> {
 }
 
 #[derive(Clone, Copy)]
-pub enum Use {
+pub enum Use<'a> {
     Setup,
-    Work,
+    Work(&'a dyn Fn() -> bool),
+}
+
+impl Use<'_> {
+    fn allow_request(self) -> Result<(), Trouble> {
+        match self {
+            Self::Work(allowed) if !allowed() => Err(Trouble::PolicyChanged),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Use a single deadline for catalogue + candidate calls. On a busy or
@@ -161,7 +170,7 @@ pub fn ask(
     input: &str,
     qs: &[Question],
     secs: u32,
-    kind: Use,
+    kind: Use<'_>,
 ) -> Result<(String, Reply), Trouble> {
     if !valid_id(&s.model) {
         return Err(Trouble::Bad("invalid model ID; pg setup --model auto or a model ID".into()));
@@ -172,6 +181,7 @@ pub fn ask(
         if remaining == 0 { Err(Trouble::Later("decision request timed out".into())) } else { Ok(remaining as u32) }
     };
     let send = |id: &str| {
+        kind.allow_request()?;
         let mut selected = s.clone();
         selected.model = id.into();
         provider::ask_within(&selected, key, input, qs, left()?)
@@ -190,7 +200,10 @@ pub fn ask(
             r => return r.map(|r| (c.id.clone(), r)),
         }
     }
-    let catalogue = available(&s.provider, |page| provider::catalogue(&s.provider, key, page, left()?.min(8)));
+    let catalogue = available(&s.provider, |page| {
+        kind.allow_request()?;
+        provider::catalogue(&s.provider, key, page, left()?.min(8))
+    });
     let (ids, stale) = match catalogue {
         Ok(ids) if !ids.is_empty() => (ids, false),
         // In particular, never turn a rate limit into an extra POST.
@@ -229,6 +242,7 @@ pub fn test_key(home: &crate::project::Home, s: &Settings, key: &str) -> (bool, 
     let ok = reply.is_ok();
     let message = match reply {
         Ok((model, _)) => format!("the key works ({model} answered)"),
+        Err(Trouble::PolicyChanged) => "the Decision settings changed; run setup again".into(),
         Err(crate::decide::provider::Trouble::Model(e)) => format!("model not verified: {e}"),
         Err(crate::decide::provider::Trouble::Key(e)) => format!("the key does not work{dash}: {e}"),
         Err(crate::decide::provider::Trouble::Later(e)) => format!("could not test the key now: {e}"),

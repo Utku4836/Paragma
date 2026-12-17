@@ -48,8 +48,8 @@ pub struct Settings {
     pub mode: Mode,
     pub provider: String,
     pub model: String,
-    /// Optional independent reviewer on the same provider. Empty keeps
-    /// the existing other-provider (or the same model) behaviour.
+    /// Optional independent model on the chosen provider. Empty reuses
+    /// the selected worker model for a separate review pass.
     pub review_model: String,
     /// Sources the user allowed.
     pub allowed: Vec<String>,
@@ -490,15 +490,28 @@ impl Settings {
         PROVIDERS.iter().find(|(n, _, _)| *n == self.provider).map(|(_, _, k)| *k).unwrap_or("GEMINI_API_KEY")
     }
 
-    /// The other provider, when its key is there too: the action reviewer
-    /// is then the model that did not do the work. (provider, model, key)
-    pub fn second(&self, home: &Home) -> Option<Settings> {
-        if !self.review_model.is_empty() {
-            return Some(Settings { model: self.review_model.clone(), ..self.clone() });
+    /// Merely having a second provider key is not permission to route
+    /// project material to another service.
+    pub fn reviewer(&self) -> Settings {
+        if self.review_model.is_empty() {
+            self.clone()
+        } else {
+            Settings { model: self.review_model.clone(), ..self.clone() }
         }
-        let (name, model, var) = PROVIDERS.iter().find(|(n, _, _)| *n != self.provider)?;
-        key(home, var)?;
-        Some(Settings { provider: name.to_string(), model: model.to_string(), ..self.clone() })
+    }
+
+    pub(super) fn same_decision_policy(&self, current: &Self) -> bool {
+        self.mode == current.mode
+            && self.provider == current.provider
+            && self.model == current.model
+            && self.review_model == current.review_model
+            && self.allowed == current.allowed
+            && self.jobs_off == current.jobs_off
+            && self.projects_off == current.projects_off
+            && self.act == current.act
+            && self.ask == current.ask
+            && self.layered == current.layered
+            && self.token_cap == current.token_cap
     }
 
     /// The line to act at for a kind of action, before anything is learnt:
@@ -616,5 +629,32 @@ mod tests {
         assert_eq!(Settings::from_text(&home, &format!("{pin} # the decision model")).model, "auto");
         let saved = Settings::from_text(&home, pin).text(&home);
         assert_eq!(Settings::from_text(&home, &saved).model, "gemini-decision-1");
+    }
+}
+
+#[cfg(test)]
+mod active_decision_scope {
+    use super::*;
+
+    #[test]
+    fn selecting_a_reviewer_never_implies_a_different_provider() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = Home { root: tmp.path().into() };
+        // Merely storing any key for a second service is not an instruction
+        // to use it. These are disposable strings, never provider access.
+        set_key(&home, "OPENROUTER_API_KEY", "fixture-only")?;
+        let a = Settings::load(&home);
+        assert_eq!(a.reviewer().provider, a.provider);
+        assert_eq!(a.reviewer().model, a.model);
+        let review = Settings { review_model: "synthetic-reviewer".into(), ..a.clone() };
+        assert_eq!(review.reviewer().provider, a.provider);
+        assert_eq!(review.reviewer().model, "synthetic-reviewer");
+        assert!(!a.same_decision_policy(&review));
+        let permit = Settings { mode: Mode::On, allowed: vec!["writes".into()], ..a.clone() };
+        let revoked = Settings { allowed: Vec::new(), ..permit.clone() };
+        let cosmetic = Settings { theme: "light".into(), ..permit.clone() };
+        assert!(!permit.same_decision_policy(&revoked));
+        assert!(permit.same_decision_policy(&cosmetic));
+        Ok(())
     }
 }

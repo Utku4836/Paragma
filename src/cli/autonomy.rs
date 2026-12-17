@@ -182,7 +182,7 @@ pub fn status(cx: &Context, s: &Settings) {
         .iter()
         .map(|(n, what)| format!("{} {n} ({what})", if s.allowed.iter().any(|a| a == n) { "[x]" } else { "[ ]" }))
         .collect();
-    println!("sent to the model, only what is allowed (--allow writes,conversations,code):");
+    println!("model sources (--allow writes,code; the legacy conversations value is inactive):");
     for a in allowed {
         println!("  {a}");
     }
@@ -207,14 +207,12 @@ pub fn status(cx: &Context, s: &Settings) {
         "orchestration: {} (--orchestration on|off)",
         if !s.layered {
             "one model decides and acts".to_string()
-        } else if let Some(o) = s.second(&cx.home) {
-            format!(
-                "layered: the jobs stage, an action reviewer ({}) approves",
-                discovery::status(&cx.home, &o, settings::key(&cx.home, o.key_var()).as_deref())
-            )
         } else {
-            "layered: the jobs stage, an action reviewer approves (the same model; a second key makes it another)"
-                .to_string()
+            let reviewer = s.reviewer();
+            format!(
+                "layered: the jobs stage, then a separate review pass ({}, same chosen provider)",
+                discovery::status(&cx.home, &reviewer, key.as_deref())
+            )
         }
     );
     println!(
@@ -229,6 +227,22 @@ pub fn status(cx: &Context, s: &Settings) {
         && let Ok(state) = crate::state::State::open(p)
     {
         let week = now() - 7 * 86_400;
+        if let Some(key) = key.as_deref() {
+            let meter = crate::decide::decision_metrics(&state, &s.provider, key);
+            if !meter.is_empty() {
+                println!("recent successful Decision replies (7 days, excluding cache):");
+                for row in meter {
+                    println!(
+                        "  {} {}: {}, {} reported input tokens, {} ms mean",
+                        row.role,
+                        row.model,
+                        if row.calls == 1 { "1 reply".to_string() } else { format!("{} replies", row.calls) },
+                        row.tokens,
+                        row.mean_ms
+                    );
+                }
+            }
+        }
         let tally = crate::decide::store::tally(&state, week);
         if !tally.is_empty() {
             let t: Vec<String> = tally.iter().map(|(st, n)| format!("{st} {n}")).collect();
