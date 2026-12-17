@@ -1,0 +1,305 @@
+//! A User scope is not a project. Keep readable per-record Markdown files
+//! and commit their small manifest last. Interrupted edits cannot make a
+//! partly written category or an unreferenced note visible to a reader.
+
+use super::{Home, MAX_FILE, Personal, Preference, files, fold, raw};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs::{self, File},
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+const MARK: &str = "<!-- paragma:user-note 1\n";
+const NOTE_LIMIT: u64 = 20 * 1024;
+const MANIFEST: &str = ".manifest.json";
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Ref {
+    id: u64,
+    category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    revision: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    format: u8,
+    next: u64,
+    #[serde(default = "super::default_name")]
+    display_name: String,
+    categories: Vec<String>,
+    tags: Vec<String>,
+    cue: String,
+    legacy_digest: Option<String>,
+    files: Vec<Ref>,
+}
+
+fn directory(path: &Path, create: bool) -> Result<bool> {
+    let check = || -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                ensure!(meta.is_dir(), "User storage requires a real directory");
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    ensure!(meta.file_attributes() & 0x400 == 0, "User storage cannot use junctions or reparse points");
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).context("inspect User storage"),
+        }
+    };
+    if !check()? && create {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).context("create User directory"),
+        }
+    }
+    check()
+}
+
+fn single(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.is_file() && meta.nlink() == 1
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.is_file() && meta.file_attributes() & 0x400 == 0
+    }
+    #[cfg(not(any(unix, windows)))]
+    meta.is_file()
+}
+
+fn read(path: &Path, limit: u64) -> Result<Option<String>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("inspect User file"),
+    };
+    ensure!(single(&meta) && meta.len() <= limit, "User file is not a bounded regular file");
+    let file = File::open(path).context("open User file")?;
+    ensure!(single(&file.metadata()?), "User file changed");
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text).context("read User Markdown")?;
+    ensure!(text.len() as u64 <= limit, "User file exceeds its limit");
+    Ok(Some(text))
+}
+
+fn slug(label: &str) -> String {
+    let slug: String = fold(label).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(30).collect();
+    slug.trim_matches('-').to_owned()
+}
+
+fn component(label: &str) -> String {
+    format!("c-{}-{}", slug(label), &files::digest(fold(label).as_bytes())[..10])
+}
+
+impl Ref {
+    fn path(&self, root: &Path, create: bool) -> Result<PathBuf> {
+        ensure!(
+            self.id > 0
+                && self.revision.len() == 20
+                && self.revision.as_bytes().iter().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "invalid User note reference"
+        );
+        let mut dir = root.join("notes");
+        ensure!(directory(&dir, create)?, "User notes directory is missing");
+        for segment in self.category.split('/').take(8) {
+            dir.push(component(segment));
+            ensure!(directory(&dir, create)?, "User category directory is missing");
+        }
+        let title =
+            self.title.as_deref().map(slug).filter(|s| !s.is_empty()).map(|s| format!("-{s}")).unwrap_or_default();
+        Ok(dir.join(format!("p{}{title}-{}.md", self.id, self.revision)))
+    }
+}
+
+fn encode(note: &Preference) -> Result<String> {
+    let mut meta = note.clone();
+    meta.text.clear();
+    // A JSON-string '>' could otherwise terminate the metadata comment.
+    let metadata = serde_json::to_string(&meta)?.replace('>', "\\u003e");
+    Ok(format!("{MARK}{metadata}\n-->\n\n{}", note.text))
+}
+
+fn parse(text: &str) -> Result<Preference> {
+    let text = text.strip_prefix(MARK).context("invalid User note header")?;
+    let (head, content) = text.split_once("\n-->\n\n").context("invalid User note metadata")?;
+    let mut note: Preference = serde_json::from_str(head)?;
+    note.text = content.to_owned();
+    Ok(note)
+}
+
+struct Snapshot {
+    personal: Personal,
+    manifest: Option<String>,
+    legacy_digest: Option<String>,
+    disk: HashMap<PathBuf, String>,
+}
+
+fn snapshot(home: &Home, root: &Path, manifest: Option<String>) -> Result<Snapshot> {
+    let Some(text) = manifest else {
+        let legacy = raw(home)?;
+        return Ok(Snapshot {
+            personal: Personal::decode(legacy.as_deref())?,
+            manifest: None,
+            legacy_digest: legacy.as_ref().map(|s| files::digest(s.as_bytes())),
+            disk: HashMap::new(),
+        });
+    };
+    let loaded: Manifest = serde_json::from_str(&text).context("read User manifest")?;
+    ensure!(loaded.format == 1 && loaded.files.len() <= 4096, "unsupported User manifest");
+    let mut disk = HashMap::new();
+    let mut notes = Vec::new();
+    let mut total = 0;
+    for entry in &loaded.files {
+        let file = entry.path(root, false)?;
+        let bytes = read(&file, NOTE_LIMIT)?.context("a User note is missing")?;
+        total += bytes.len();
+        ensure!(total as u64 <= MAX_FILE, "User notes exceed 1 MiB");
+        let record = parse(&bytes)?;
+        ensure!(
+            record.id == entry.id && record.category == entry.category && record.title == entry.title,
+            "User note metadata disagrees with its manifest"
+        );
+        ensure!(disk.insert(file, files::digest(bytes.as_bytes())).is_none(), "duplicated User note path");
+        notes.push(record);
+    }
+    let personal = Personal {
+        next: loaded.next,
+        records: notes,
+        categories: loaded.categories,
+        tags: loaded.tags,
+        display_name: loaded.display_name,
+        cue: loaded.cue,
+    };
+    personal.validate()?;
+    Ok(Snapshot { personal, manifest: Some(text), legacy_digest: loaded.legacy_digest, disk })
+}
+
+pub(super) fn load(home: &Home) -> Result<Personal> {
+    let root = home.root.join("user");
+    if !directory(&root, false)? {
+        return Personal::decode(raw(home)?.as_deref());
+    }
+    let manifest = root.join(MANIFEST);
+    // A concurrent writer may retire the notes in the previously observed
+    // manifest. Repeat on a changed manifest instead of using partial data.
+    for _ in 0..4 {
+        let before = read(&manifest, MAX_FILE)?;
+        let loaded = snapshot(home, &root, before.clone());
+        if read(&manifest, MAX_FILE)? == before {
+            return loaded.map(|state| state.personal);
+        }
+    }
+    anyhow::bail!("User memory changed repeatedly; retry the command")
+}
+
+pub(super) fn change<T>(home: &Home, edit: impl FnOnce(&mut Personal) -> Result<T>) -> Result<T> {
+    fs::create_dir_all(&home.root)?;
+    let root = home.root.join("user");
+    directory(&root, true)?;
+    let lock = root.join("lock");
+    if let Ok(meta) = fs::symlink_metadata(&lock) {
+        ensure!(single(&meta), "User lock is not a regular file");
+    }
+    let _lock = files::WriteLock::take(&root)?;
+    let manifest_file = root.join(MANIFEST);
+    let before = read(&manifest_file, MAX_FILE)?;
+    // Also honour the legacy writer's lock during the one-time import.
+    // The old file is never edited by this binary.
+    let legacy_lock = if before.is_none() && raw(home)?.is_some() {
+        let legacy = home.root.join(".personal");
+        directory(&legacy, true)?;
+        if let Ok(meta) = fs::symlink_metadata(legacy.join("lock")) {
+            ensure!(single(&meta), "legacy preference lock is not a regular file");
+        }
+        Some(files::WriteLock::take(&legacy)?)
+    } else {
+        None
+    };
+    let Snapshot { mut personal, manifest, legacy_digest, disk } = snapshot(home, &root, before)?;
+    let answer = edit(&mut personal)?;
+    personal.validate()?;
+    let mut entries = Vec::new();
+    let mut retained = BTreeSet::new();
+    let mut total = 0;
+    for note in &personal.records {
+        let text = encode(note)?;
+        total += text.len();
+        ensure!(text.len() as u64 <= NOTE_LIMIT && total as u64 <= MAX_FILE, "User notes exceed their storage limit");
+        let digest = files::digest(text.as_bytes());
+        let entry = Ref {
+            id: note.id,
+            category: note.category.clone(),
+            title: note.title.clone(),
+            revision: digest[..20].into(),
+        };
+        let path = entry.path(&root, true)?;
+        let old = read(&path, NOTE_LIMIT)?;
+        ensure!(old.as_ref().is_none_or(|s| s == &text), "a User note was edited directly; reopen it before saving");
+        if old.is_none() {
+            files::write_private_atomic(&path, text.as_bytes())?;
+        }
+        retained.insert(path);
+        entries.push(entry);
+    }
+    let importing = manifest.is_none();
+    let next = Manifest {
+        format: 1,
+        next: personal.next,
+        categories: personal.categories,
+        tags: personal.tags,
+        display_name: personal.display_name,
+        cue: personal.cue,
+        legacy_digest,
+        files: entries,
+    };
+    for (path, digest) in &disk {
+        ensure!(
+            read(path, NOTE_LIMIT)?.is_some_and(|s| files::digest(s.as_bytes()) == *digest),
+            "a User note changed while saving; reread it first"
+        );
+    }
+    if importing {
+        ensure!(
+            raw(home)?.as_ref().map(|s| files::digest(s.as_bytes())) == next.legacy_digest,
+            "legacy preferences changed while importing; rerun this User command"
+        );
+    }
+    ensure!(read(&manifest_file, MAX_FILE)? == manifest, "User manifest changed while saving");
+    let next = format!("{}\n", serde_json::to_string_pretty(&next)?);
+    ensure!(next.len() as u64 <= MAX_FILE, "User manifest exceeds 1 MiB");
+    if manifest.as_deref() != Some(&next) {
+        files::write_private_atomic(&manifest_file, next.as_bytes())?;
+    }
+    if importing && legacy_lock.is_some() {
+        eprintln!("Imported legacy preferences into User. The original preferences.md is unchanged.");
+    }
+    for (path, digest) in disk {
+        if !retained.contains(&path)
+            && read(&path, NOTE_LIMIT).ok().flatten().is_some_and(|s| files::digest(s.as_bytes()) == digest)
+            && let Err(err) = fs::remove_file(&path)
+        {
+            eprintln!("User memory saved, but a retired local note file could not be removed: {:?}", err.kind());
+        }
+    }
+    Ok(answer)
+}

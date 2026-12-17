@@ -133,6 +133,59 @@ pub struct Entry {
     pub did: Did,
 }
 
+/// Observations of one project-local revision in one conversation.
+#[derive(Debug)]
+pub(crate) struct SkillReceipt<'a> {
+    pub latest: &'a Entry,
+    pub path: &'a str,
+    pub revision: &'a str,
+    pub suggested: Option<i64>,
+    pub statusless: bool,
+    pub opened: Option<i64>,
+    pub checked: Option<i64>,
+}
+
+/// Never join two different conversations or revisions. A missing open
+/// is absence of evidence, not a claim about an external client's usage.
+pub(crate) fn skill_receipts(events: &[Entry]) -> Vec<SkillReceipt<'_>> {
+    let mut receipts = std::collections::HashMap::new();
+    for e in events {
+        let Did::Other { action, target, detail } = &e.did else { continue };
+        if !matches!(action.as_str(), "skill-suggested" | "skill-advisory" | "skill-opened" | "skill-checked")
+            || detail.len() != 64
+            || !detail.bytes().all(|b| b.is_ascii_hexdigit())
+            || target.is_empty()
+            || target.len() > 200
+            || target.chars().any(char::is_control)
+        {
+            continue;
+        }
+        let receipt =
+            receipts.entry((e.conversation.as_str(), target.as_str(), detail.as_str())).or_insert(SkillReceipt {
+                latest: e,
+                path: target,
+                revision: detail,
+                suggested: None,
+                statusless: false,
+                opened: None,
+                checked: None,
+            });
+        receipt.latest = e;
+        match action.as_str() {
+            "skill-suggested" | "skill-advisory" => {
+                receipt.suggested = Some(e.at);
+                receipt.statusless = action == "skill-advisory";
+            }
+            "skill-opened" => receipt.opened = Some(e.at),
+            "skill-checked" => receipt.checked = Some(e.at),
+            _ => {}
+        }
+    }
+    let mut out: Vec<_> = receipts.into_values().collect();
+    out.sort_unstable_by_key(|receipt| receipt.latest.seq);
+    out
+}
+
 fn words(s: &str) -> Vec<String> {
     s.split_whitespace().map(str::to_string).collect()
 }
@@ -303,3 +356,45 @@ impl State {
 #[rustfmt::skip]
 #[path = "../../unit/src/state/journal.rs"]
 mod tests;
+
+#[cfg(test)]
+mod skill_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn skill_receipts_preserve_scope_revision_and_partial_evidence() {
+        let old = "a".repeat(64);
+        let new = "b".repeat(64);
+        let event = |seq, conversation: &str, action: &str, detail: &str| Entry {
+            seq,
+            at: seq * 10,
+            conversation: conversation.into(),
+            did: Did::Other {
+                action: action.into(),
+                detail: detail.into(),
+                target: "atlas-skills/billing/window".into(),
+            },
+        };
+        let events = [
+            event(1, "codex:a", "skill-suggested", &old),
+            event(2, "codex:a", "skill-opened", &old),
+            event(3, "codex:b", "skill-suggested", &old),
+            event(4, "codex:a", "skill-advisory", &new),
+            event(5, "codex:a", "skill-checked", &old),
+            event(6, "codex:b", "skill-opened", "not-a-revision"),
+        ];
+        let receipts = skill_receipts(&events);
+        assert_eq!(receipts.len(), 3);
+        assert_eq!(receipts[0].latest.conversation, "codex:b");
+        assert_eq!(receipts[0].suggested, Some(30));
+        assert_eq!(receipts[0].opened, None);
+        assert_eq!(receipts[1].revision, new);
+        assert_eq!(receipts[1].opened, None);
+        assert!(receipts[1].statusless);
+        assert!(!receipts[2].statusless);
+        assert_eq!(receipts[2].revision, old);
+        assert_eq!(receipts[2].suggested, Some(10));
+        assert_eq!(receipts[2].opened, Some(20));
+        assert_eq!(receipts[2].checked, Some(50));
+    }
+}

@@ -48,6 +48,10 @@ pub struct Args {
     #[arg(long, value_name = "PATH")]
     report: Option<std::path::PathBuf>,
 
+    /// Link a passing checked run to a project skill opened and applied in this conversation
+    #[arg(long, value_name = "PROJECT_SKILL")]
+    used_skill: Option<String>,
+
     /// The command, after --: pg run -- go test ./...
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, value_name = "COMMAND")]
     command: Vec<String>,
@@ -118,6 +122,7 @@ fn stamp() -> String {
 }
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
+    let skill_check = a.used_skill.as_deref().map(|path| super::skill::ClaimedUse::begin(cx, path)).transpose()?;
     let command = join(&a.command);
     let pending = a.report.as_ref().map(|path| testrun::report::Pending::new(&cx.cwd, path)).transpose()?;
     let secrets = cx.project.as_ref().map(crate::project::env::load).unwrap_or_default();
@@ -234,6 +239,14 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         b.add("checkout changed during the command or could not be verified; rerun the tests before pg finish --check");
     }
     let state = State::open(project)?;
+    if let Some(skill) = skill_check {
+        if exit == 0 && run.passed > 0 && run.failing.is_empty() && !run.code.is_empty() && skill.current(project) {
+            skill.passed(&state)?;
+            b.add("Skill check passed: the caller reported applying the opened revision; the linked tests passed.");
+        } else {
+            b.add("Skill use was not verified: a passing test, matching checkout and unchanged skill revision are required.");
+        }
+    }
     let history = state.runs(Some(&command), HISTORY)?;
     let verdict = testrun::judge(&run, &history);
     if let Some((median, n)) = testrun::slower_than_usual(&run, &history) {

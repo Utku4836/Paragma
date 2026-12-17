@@ -43,6 +43,18 @@ use std::io::Read;
   pg write --ask \"Which address goes on invoices?\"
   pg write --answer 2 \"The registered office\"")]
 pub struct Args {
+    /// Write or edit a local User note instead of a project note
+    #[arg(long, conflicts_with_all = ["append","attach","secret","rule","group","decision","why","alternatives","supersedes","from","error","cause","fix","files","confirm","due","table","under","check","uncheck","tell","ask","answer","answers"])]
+    pub(super) user: bool,
+    /// Brief source for a User note, not a transcript
+    #[arg(long, requires = "user")]
+    source: Option<String>,
+    /// Allow an explicit User category, for example Writing/Reviews
+    #[arg(long, requires = "user")]
+    category: Option<String>,
+    /// Mark a User note as stated (default) or inferred
+    #[arg(long, requires = "user", value_enum)]
+    origin: Option<crate::project::personal::Origin>,
     /// A note path, folder/ or project/
     path: Option<String>,
 
@@ -53,7 +65,7 @@ pub struct Args {
     #[arg(long, help_heading = "Notes and files")]
     append: bool,
 
-    /// Import text as the note body or attach a binary file
+    /// Import text. Project notes can attach binaries; User accepts only explicit Markdown/text.
     #[arg(long, value_name = "FILE", help_heading = "Notes and files")]
     file: Option<std::path::PathBuf>,
 
@@ -161,6 +173,21 @@ pub struct Args {
 }
 
 impl Args {
+    pub(super) fn run_user(self, home: &crate::project::Home) -> Result<()> {
+        super::personal::scoped_write(
+            home,
+            super::personal::UserWrite {
+                target: self.path,
+                words: self.text,
+                source: self.source,
+                category: self.category,
+                origin: self.origin,
+                title: self.title,
+                file: self.file,
+            },
+        )
+    }
+
     /// What it writes, for the usage count: rule, decision, error, skill,
     /// note, tell, ask, answer, secret, file, confirm, due, table, check.
     pub fn kind(&self, project: Option<&Project>) -> &'static str {
@@ -205,7 +232,7 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     if let Some(file) = &a.file
         && crate::project::personal::ProjectBoundary::new(&cx.home.root).excludes(&cx.cwd.join(file))
     {
-        return Err(fail(USAGE, "Personal Brain storage is local; use pg personal instead"));
+        return Err(fail(USAGE, "User memory is local; use the explicit --user scope"));
     }
     if let Some(text) = a.tell.clone() {
         return super::tell::tell(cx, &text);

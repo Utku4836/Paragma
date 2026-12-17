@@ -68,6 +68,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             Section::Activity => draw_activity(f, app, main),
             Section::Sync => draw_sync(f, app, main),
             Section::Setup => draw_setup(f, app, main),
+            Section::User => draw_user(f, app, main),
         }
     }
     draw_footer(f, app, footer);
@@ -187,16 +188,20 @@ fn draw_section_tabs(f: &mut Frame, app: &mut App, area: Rect) {
     let end = area.x + area.width;
     for (i, (s, _, label)) in SECTIONS.iter().enumerate() {
         let chosen = if app.open.is_some() { *s == Section::Notes } else { *s == app.section };
+        let key = (i + 1) % 10;
         let text = if !short {
             format!(" {}  {} ", theme::icon(i), label)
         } else if named {
             format!(" {label} ")
-        } else if area.width >= 54 {
-            format!(" {} {} ", theme::icon(i), i + 1)
-        } else if area.width >= 36 {
-            format!(" {} ", i + 1)
+        } else if *s == Section::User && area.width >= 30 {
+            // This is a different scope, not an unlabeled project tool.
+            if area.width >= 46 { " 0 User ".into() } else { "0 User".into() }
+        } else if area.width >= 66 {
+            format!(" {} {} ", theme::icon(i), key)
+        } else if area.width >= 46 {
+            format!(" {key} ")
         } else {
-            format!("{}", i + 1)
+            key.to_string()
         };
         let w = text.chars().count() as u16;
         if x + w > end {
@@ -209,7 +214,7 @@ fn draw_section_tabs(f: &mut Frame, app: &mut App, area: Rect) {
             // the one shown: a tab of colour, underlined when the tabs have the keys
             let st = theme::key().add_modifier(if focused { Modifier::UNDERLINED } else { Modifier::empty() });
             Line::from(Span::styled(text, st))
-        } else if short && (named || area.width < 54) {
+        } else if short && (named || area.width < 66 || *s == Section::User) {
             Line::from(Span::styled(text, if hovered { theme::hovered() } else { theme::dim() }))
         } else {
             let (icon_part, rest) = text.split_at(text.char_indices().nth(2).map(|(b, _)| b).unwrap_or(0));
@@ -342,6 +347,8 @@ fn draw_window(
         let target = dragging && app.drag_over == Some(row);
         let style = if target {
             Some(theme::chosen().add_modifier(Modifier::UNDERLINED))
+        } else if row == cur && section == Section::User {
+            Some(theme::text().add_modifier(Modifier::BOLD))
         } else if row == cur && focused {
             Some(theme::chosen())
         } else if row == cur {
@@ -354,7 +361,11 @@ fn draw_window(
         let bar = if row == cur {
             Span::styled(
                 mark::BAR,
-                if focused { theme::chosen() } else { theme::accent().add_modifier(Modifier::BOLD) },
+                if focused && section != Section::User {
+                    theme::chosen()
+                } else {
+                    theme::accent().add_modifier(Modifier::BOLD)
+                },
             )
         } else {
             Span::raw(" ")
@@ -735,6 +746,53 @@ fn draw_card(
         f.render_widget(line, r);
         app.hits.push((r, Hit::Row(row)));
     }
+}
+
+fn draw_user(f: &mut Frame, app: &mut App, area: Rect) {
+    use super::user::Row;
+    let title = if app.user.active { format!("{} · private on this device", app.user.name) } else { "User".into() };
+    let title = titled(&title, app, Section::User);
+    let b = block(&title, app.focus == Focus::Main);
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    if inner.height == 0 {
+        return;
+    }
+    let breadcrumb = if app.user.failed {
+        "Could not open User memory. Press F5 to retry.".into()
+    } else if !app.user.active {
+        "Press Enter to open User memory.".into()
+    } else {
+        let scope = app.user.category.as_deref().unwrap_or("All categories");
+        if app.user.query.is_empty() {
+            format!(" {scope}  ·  Recently changed")
+        } else {
+            format!(" {scope}  ·  Find: {}", crate::output::one_line(&app.user.query, 80))
+        }
+    };
+    f.render_widget(Line::styled(breadcrumb, theme::dim()), Rect { height: 1, ..inner });
+    if !app.user.active || app.user.failed {
+        return;
+    }
+    let lines = app
+        .user
+        .rows
+        .iter()
+        .map(|r| match r {
+            Row::Category(name, count) => Line::from(vec![
+                Span::styled("◇ ", theme::accent()),
+                Span::raw(crate::output::one_line(name, 85)),
+                Span::styled(format!("  {count}"), theme::dim()),
+            ]),
+            Row::Note { id, title, category, updated } => Line::from(vec![
+                Span::styled(format!("p{id:<4} "), theme::dim()),
+                Span::raw(title.clone()),
+                Span::styled(format!("  {category}  ·  {}", crate::output::date(*updated)), theme::dim()),
+            ]),
+        })
+        .collect();
+    let area = Rect { y: inner.y + 1, height: inner.height.saturating_sub(1), ..inner };
+    draw_list(f, app, area, Section::User, lines, "No notes here yet. Press n to add one.");
 }
 
 fn draw_projects(f: &mut Frame, app: &mut App, area: Rect) {
@@ -1548,6 +1606,9 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
             ],
             Section::Sync if matches!(app.sync_view, SyncView::Repos { .. }) => {
                 vec![("type", "narrow"), ("Enter", "choose"), ("Esc", "back")]
+            }
+            Section::User => {
+                vec![("Enter", "open / filter"), ("/", "find"), ("n", "add"), ("r", "display name"), ("a", "all")]
             }
             Section::Sync => vec![("Enter", "do it")],
             Section::Setup => vec![("Enter", "set up / update"), ("h", "hooks on/off"), ("m", "MCP on/off")],

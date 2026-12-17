@@ -168,20 +168,42 @@ pub fn repeated_errors(project: &Project, state: &State, facts: &Facts) -> Resul
     if !crate::kernel::gate::may_say("repeat") {
         return Ok(Vec::new());
     }
-    // the errors a rule or a skill names already ("from e12")
-    let mut texts =
-        vec![crate::project::files::read_text(&project.note_file(crate::record::RULES_FILE)).unwrap_or_default()];
-    for s in crate::project::skills::list(project) {
-        texts.push(crate::project::files::read_text(&project.dir.join(format!("{}.md", s.path))).unwrap_or_default());
+    let candidates = errors::repeats(facts, &[]);
+    if candidates.is_empty() {
+        return Ok(Vec::new());
     }
-    let cited: Vec<String> = texts.iter().flat_map(|t| errors::cited(t)).collect();
+    let index = crate::index::Index::open(project)?;
+    let rules = crate::project::files::read_text(&project.note_file(crate::record::RULES_FILE)).unwrap_or_default();
+    let covered_by_rule = errors::cited(&rules);
     let mut out = Vec::new();
-    for r in errors::repeats(facts, &cited) {
-        // said once an error: the agent decides what the lesson is
-        if !state.claim(&format!("repeat:{}", r.error), &r.conversations.to_string())? {
+    for r in candidates {
+        let track = state.track(&r.error)?;
+        if track.helped_count == 0 || track.failed_last > 0 || covered_by_rule.contains(&r.error) {
             continue;
         }
-        out.push(errors::repeat_line(&r, &project.name));
+        let Some(row) = index.note_by_ref(&r.error)? else { continue };
+        if row.kind != crate::note::Kind::Error {
+            continue;
+        }
+        let Some(exact) = super::skill::local_skill(project, &row.path) else { continue };
+        let note = crate::note::Note::parse(&exact);
+        if note.props.text("superseded_by").is_some()
+            || matches!(note.props.text("status"), Some("superseded" | "archived" | "draft"))
+        {
+            continue;
+        }
+        let symptom = note.section("Symptom").unwrap_or_default();
+        let text = if let Some(existing) = super::skill::existing_for_record(project, &index, &r.error, &symptom) {
+            format!(
+                "{} recurred in {} conversations and previously had passing tests after the fix was shown. Review the existing skill {existing:?} first; revise it only if the procedure changed.",
+                r.error, r.conversations
+            )
+        } else {
+            errors::repeat_line(&r, &project.name)
+        };
+        if state.claim(&format!("repeat:{}", r.error), &r.conversations.to_string())? {
+            out.push(text);
+        }
     }
     Ok(out)
 }

@@ -15,6 +15,9 @@ use anyhow::Result;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Search owner-local User notes, not any project
+    #[arg(long, conflicts_with_all = ["in_project", "all", "contains", "mcp_result"])]
+    pub(super) user: bool,
     /// What to look for: a topic, a question, an error line, a file or a code name
     #[arg(required = true)]
     query: Vec<String>,
@@ -43,6 +46,12 @@ const ONE_LINERS: usize = 5;
 /// A result shown in full to the conversation this recently is not shown
 /// in full again.
 const STILL_IN_CONTEXT: i64 = 90 * 60;
+
+impl Args {
+    pub(super) fn run_user(self, home: &crate::project::Home, budget: usize) -> Result<()> {
+        super::personal::scoped_find(home, budget, self.query.join(" "))
+    }
+}
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
     let query = a.query.join(" ");

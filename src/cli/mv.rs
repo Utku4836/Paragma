@@ -24,11 +24,20 @@ use anyhow::Result;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Move a local User note ID into another category
+    #[arg(long)]
+    pub(super) user: bool,
     /// What to move: a note (id or path), a folder/ or a project
     from: String,
 
     /// Where to: a new name or path; a folder/ to move into
     to: String,
+}
+
+impl Args {
+    pub(super) fn run_user(self, home: &crate::project::Home) -> Result<()> {
+        super::personal::scoped_move(home, self.from, self.to)
+    }
 }
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {

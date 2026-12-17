@@ -698,7 +698,7 @@ fn promotion(index: &Index, n: &Note, project: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     Ok(Some(format!(
-        "{id} and the errors linked to it were seen {seen} times: a lesson worth a skill? pg write {project}-skills/<topic>/<name> \"when it happens, the fix, the trap\""
+        "{id} and related errors were seen {seen} times: verify the fix, then review existing {project}-skills/ before proposing another procedure."
     )))
 }
 

@@ -20,8 +20,17 @@ use anyhow::Result;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Open a note ID from the local User scope
+    #[arg(long)]
+    pub(super) user: bool,
     /// A note id (e45), a rule id (r3), a note path, or code: file#Function, file:10-20, file
     target: String,
+}
+
+impl Args {
+    pub(super) fn run_user(self, home: &crate::project::Home, budget: usize) -> Result<()> {
+        super::personal::scoped_read(home, budget, self.target)
+    }
 }
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
@@ -57,9 +66,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     };
     let file = project.dir.join(&row.path);
     if crate::project::personal::ProjectBoundary::new(&cx.home.root).excludes(&file) {
-        return Err(fail(NOT_FOUND, "Personal Brain storage is local; use pg personal instead"));
+        return Err(fail(NOT_FOUND, "User memory is local; use the explicit --user scope"));
     }
-    let note = Note::parse(&files::read_text(&file)?);
+    let source = files::read_text(&file)?;
+    let note = Note::parse(&source);
     let mut b = Budget::new(cx.budget);
 
     // a rule id: just that rule
@@ -114,7 +124,8 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             b.add(&format!("{k}: {v}"));
         }
     }
-    if !b.add(note.body.trim()) {
+    let opened_in_full = b.add(note.body.trim());
+    if !opened_in_full {
         // too long for the budget: as much as fits, then where the rest is
         let mut lines = note.body.lines();
         let mut n = 0;
@@ -155,6 +166,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         }
     }
     print!("{}", b.out);
+    if opened_in_full {
+        super::skill::note_opened(&project, &row.path, &source);
+    }
     if row.id.is_empty() {
         read_by_path(&project, &row.path);
     } else {

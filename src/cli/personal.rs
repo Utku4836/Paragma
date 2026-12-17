@@ -9,8 +9,11 @@ use crate::{
         personal::{DEFAULT_CATEGORY, Label, Origin, Personal, Preference, fold},
     },
 };
-use anyhow::{Result, ensure};
-use std::io::Read as _;
+use anyhow::{Context as _, Result, ensure};
+use std::{
+    io::Read as _,
+    path::{Path, PathBuf},
+};
 
 pub(super) const PROJECT_MCP: &str = "PARAGMA_PROJECT_MCP";
 
@@ -41,6 +44,8 @@ enum Command {
         #[arg(long)]
         source: String,
         #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
         reason: Option<String>,
         #[arg(long)]
         example: Option<String>,
@@ -58,6 +63,8 @@ enum Command {
         origin: Option<Origin>,
         #[arg(long)]
         source: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
         #[arg(long)]
         reason: Option<String>,
         #[arg(long)]
@@ -87,7 +94,9 @@ enum Command {
         #[command(subcommand)]
         action: Labels,
     },
-    /// Show or edit the short shared cue inherited from preferences.md
+    /// Report or change the private display name; the User scope remains the same
+    Name { label: Option<String> },
+    /// Show or edit the legacy note, only on explicit request
     Cue {
         #[arg(long, conflicts_with = "clear")]
         set: Option<String>,
@@ -116,11 +125,25 @@ enum Labels {
 }
 
 pub fn run(home: &Home, budget: usize, args: Args) -> Result<()> {
-    ensure!(
-        std::env::var_os(PROJECT_MCP).is_none(),
-        "Personal Brain is available through the local CLI, not project MCP"
-    );
-    match args.command.unwrap_or(Command::List(Filters::default())) {
+    ensure_local()?;
+    let mut action = args.command.unwrap_or(Command::List(Filters::default()));
+    match &mut action {
+        Command::Add { text, .. } | Command::Edit { text: Some(text), .. } => {
+            *text = input(std::mem::take(text))?;
+        }
+        _ => {}
+    }
+    command(home, budget, action)
+}
+
+fn ensure_local() -> Result<()> {
+    ensure!(std::env::var_os(PROJECT_MCP).is_none(), "User is available through the local CLI, not project MCP");
+    Ok(())
+}
+
+fn command(home: &Home, budget: usize, action: Command) -> Result<()> {
+    ensure_local()?;
+    match action {
         Command::List(filters) => list(home, budget, "", filters),
         Command::Find { query, filters } => {
             ensure!(!query.trim().is_empty(), "give a preference query");
@@ -132,7 +155,7 @@ pub fn run(home: &Home, budget: usize, args: Args) -> Result<()> {
             let r = p.get(parse_id(&id)?)?;
             let tags = if r.tags.is_empty() { "none".into() } else { r.tags.join(", ") };
             let headed = b.add(&format!(
-                "p{} · Personal Brain (owner, local)\ncategory: {} · tags: {}\norigin: {}\ncreated: {} · updated: {}",
+                "p{} · User (owner, local)\ncategory: {} · tags: {}\norigin: {}\ncreated: {} · updated: {}",
                 r.id,
                 r.category,
                 tags,
@@ -141,21 +164,21 @@ pub fn run(home: &Home, budget: usize, args: Args) -> Result<()> {
                 date_time(r.updated)
             ));
             let clipped = !headed
-                || !b.add(&format!("preference: {}", r.text))
+                || r.title.as_ref().is_some_and(|s| !b.add(&format!("title: {s}")))
+                || !b.add(&format!("note: {}", r.text))
                 || !b.add(&format!("source: {}", r.source))
                 || r.reason.as_ref().is_some_and(|s| !b.add(&format!("reason: {s}")))
                 || r.example.as_ref().is_some_and(|s| !b.add(&format!("example: {s}")));
             print!("{}", b.out);
             if clipped || b.out.is_empty() {
-                println!("More: pg personal show p{} --budget {}", r.id, budget.saturating_mul(2).max(1200));
+                println!("More: pg read --user p{} --budget {}", r.id, budget.saturating_mul(2).max(1200));
             }
             Ok(())
         }
-        Command::Add { text, origin, source, reason, example, category, tags } => {
-            let text = input(text)?;
+        Command::Add { text, origin, source, title, reason, example, category, tags } => {
             let id = Personal::change(home, |p| {
                 let category = match category {
-                    Some(c) => p.resolve(Label::Category, &c)?,
+                    Some(c) => crate::cli::personal::category(p, &c)?,
                     None => match p.resolve(Label::Category, DEFAULT_CATEGORY) {
                         Ok(c) => c,
                         Err(_) => p.add_label(Label::Category, DEFAULT_CATEGORY)?,
@@ -166,6 +189,7 @@ pub fn run(home: &Home, budget: usize, args: Args) -> Result<()> {
                 p.add(Preference {
                     id: 0,
                     text,
+                    title,
                     category,
                     tags,
                     origin,
@@ -176,14 +200,15 @@ pub fn run(home: &Home, budget: usize, args: Args) -> Result<()> {
                     updated: t,
                 })
             })?;
-            println!("Saved p{id} in Personal Brain (owner, local).");
+            println!("Saved p{id} in User (owner, local).");
             Ok(())
         }
-        Command::Edit { id, text, origin, source, reason, example, clear_reason, clear_example } => {
+        Command::Edit { id, text, origin, source, title, reason, example, clear_reason, clear_example } => {
             let id = parse_id(&id)?;
             ensure!(
                 text.is_some()
                     || origin.is_some()
+                    || title.is_some()
                     || source.is_some()
                     || reason.is_some()
                     || example.is_some()
@@ -191,11 +216,13 @@ pub fn run(home: &Home, budget: usize, args: Args) -> Result<()> {
                     || clear_example,
                 "give replacement text or metadata to edit"
             );
-            let text = text.map(input).transpose()?;
             Personal::change(home, |p| {
                 let r = p.get_mut(id)?;
                 if let Some(text) = text {
                     r.text = text;
+                }
+                if title.is_some() {
+                    r.title = title;
                 }
                 if let Some(source) = source {
                     r.source = source;
@@ -218,7 +245,7 @@ pub fn run(home: &Home, budget: usize, args: Args) -> Result<()> {
         Command::Move { id, category } => {
             let id = parse_id(&id)?;
             Personal::change(home, |p| {
-                let category = p.resolve(Label::Category, &category)?;
+                let category = crate::cli::personal::category(p, &category)?;
                 let r = p.get_mut(id)?;
                 r.category = category;
                 r.updated = now().max(r.updated);
@@ -242,11 +269,20 @@ pub fn run(home: &Home, budget: usize, args: Args) -> Result<()> {
         Command::Remove { id } => {
             let id = parse_id(&id)?;
             Personal::change(home, |p| p.remove(id))?;
-            println!("Removed p{id} from Personal Brain.");
+            println!("Removed p{id} from User.");
             Ok(())
         }
         Command::Category { action } => labels(home, Label::Category, action),
         Command::Tag { action } => labels(home, Label::Tag, action),
+        Command::Name { label } => {
+            if let Some(label) = label {
+                Personal::change(home, |p| p.rename(&label))?;
+                println!("Updated the User display name.");
+            } else {
+                println!("{}", Personal::load(home)?.display_name);
+            }
+            Ok(())
+        }
         Command::Cue { set, clear } => {
             if set.is_some() || clear {
                 let cue = set.map(input).transpose()?.unwrap_or_default();
@@ -255,18 +291,143 @@ pub fn run(home: &Home, budget: usize, args: Args) -> Result<()> {
                     p.cue = cue;
                     Ok(())
                 })?;
-                println!("Updated the shared cue.");
+                println!("Updated the local legacy note in User.");
             } else {
                 let cue = Personal::load(home)?.cue;
                 let clipped = crate::output::clip(&cue, budget.saturating_mul(3));
                 if clipped.is_empty() {
-                    println!("No shared cue. Saved Personal Brain preferences are read only on request.");
+                    println!("No legacy note. User memory is read only on request.");
                 } else {
-                    println!("Shared cue (a short excerpt may appear in project briefs):\n{clipped}");
+                    println!("Legacy note (User, local only):\n{clipped}");
                 }
             }
             Ok(())
         }
+    }
+}
+
+pub(super) fn scoped_find(home: &Home, budget: usize, query: String) -> Result<()> {
+    command(home, budget, Command::Find { query, filters: Filters::default() })
+}
+
+pub(super) fn scoped_list(home: &Home, budget: usize, category: Option<String>) -> Result<()> {
+    command(home, budget, Command::List(Filters { category, ..Filters::default() }))
+}
+
+pub(super) fn scoped_read(home: &Home, budget: usize, id: String) -> Result<()> {
+    command(home, budget, Command::Show { id })
+}
+
+pub(super) fn scoped_remove(home: &Home, id: String) -> Result<()> {
+    command(home, 0, Command::Remove { id })
+}
+
+pub(super) fn scoped_move(home: &Home, id: String, category: String) -> Result<()> {
+    command(home, 0, Command::Move { id, category })
+}
+
+pub(super) struct UserWrite {
+    pub target: Option<String>,
+    pub words: Vec<String>,
+    pub source: Option<String>,
+    pub category: Option<String>,
+    pub origin: Option<Origin>,
+    pub title: Option<String>,
+    pub file: Option<PathBuf>,
+}
+
+pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
+    ensure_local()?;
+    let UserWrite { target, words, source, category, origin, mut title, file } = spec;
+    let id_target = target.as_ref().is_some_and(|s| parse_id(s).is_ok());
+    let editing = id_target && (file.is_some() || !words.is_empty() || title.is_some() || source.is_some());
+    if editing {
+        ensure!(category.is_none(), "move a User note with pg mv --user <id> <category>");
+        ensure!(origin.is_none() || source.is_some(), "changing origin also requires --source");
+        ensure!(file.is_none() || words.is_empty(), "choose replacement text or a file, not both");
+        let text = match file {
+            Some(ref file) => Some(note_file(home, file)?),
+            None if !words.is_empty() => Some(input(words.join(" "))?),
+            None => None,
+        };
+        return command(
+            home,
+            0,
+            Command::Edit {
+                id: target.expect("checked User note ID"),
+                text,
+                origin,
+                source,
+                title,
+                reason: None,
+                example: None,
+                clear_reason: false,
+                clear_example: false,
+            },
+        );
+    }
+    let source = source.context("saving to User requires --source (a brief owner request, not a transcript)")?;
+    let text = if let Some(file) = file {
+        ensure!(target.is_none() && words.is_empty(), "give a User note ID to edit a file, or omit the ID to create");
+        if title.is_none() {
+            title = file.file_stem().and_then(|s| s.to_str()).map(|s| crate::output::one_line(s, 50));
+        }
+        note_file(home, &file)?
+    } else {
+        let mut text = target.context("give text, '-' for standard input, or --file")?;
+        if !words.is_empty() {
+            text.push(' ');
+            text.push_str(&words.join(" "));
+        }
+        input(text)?
+    };
+    command(
+        home,
+        0,
+        Command::Add {
+            text,
+            origin: origin.unwrap_or(Origin::Stated),
+            source,
+            title,
+            reason: None,
+            example: None,
+            category,
+            tags: Vec::new(),
+        },
+    )
+}
+
+fn note_file(home: &Home, requested: &Path) -> Result<String> {
+    let here = std::env::current_dir().and_then(|p| p.canonicalize())?;
+    let requested = here.join(requested);
+    let path = requested.canonicalize().context("locate a User import file")?;
+    let scope = crate::project::personal::ProjectBoundary::new(&home.root);
+    ensure!(
+        path.starts_with(&here)
+            && !scope.excludes(&path)
+            && scope.data_location(&path) != Some(true)
+            && std::fs::symlink_metadata(&requested)?.is_file(),
+        "choose an ordinary text file below the working folder, outside Paragma's data tree"
+    );
+    ensure!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("md") || s.eq_ignore_ascii_case("txt")),
+        "User file imports support Markdown and plain text"
+    );
+    let f = std::fs::File::open(&path)?;
+    let meta = f.metadata()?;
+    ensure!(meta.is_file() && meta.len() <= 4096, "User import exceeds 4 KiB");
+    let mut text = String::new();
+    f.take(4097).read_to_string(&mut text)?;
+    ensure!(text.len() <= 4096 && text.trim() != "-", "User import must be plain text, not a standard-input marker");
+    Ok(text)
+}
+
+fn category(person: &mut Personal, name: &str) -> Result<String> {
+    match person.resolve(Label::Category, name) {
+        Ok(known) => Ok(known),
+        Err(_) => person.add_label(Label::Category, name),
     }
 }
 
@@ -336,7 +497,8 @@ fn list(home: &Home, budget: usize, query: &str, filters: Filters) -> Result<()>
             }
             let text = fold(&r.text);
             let details = fold(&format!(
-                "{} {} {} {} {}",
+                "{} {} {} {} {} {}",
+                r.title.as_deref().unwrap_or(""),
                 r.category,
                 r.tags.join(" "),
                 r.source,
@@ -357,13 +519,13 @@ fn list(home: &Home, budget: usize, query: &str, filters: Filters) -> Result<()>
     };
     if found.is_empty() && !cue_match {
         if q.is_empty() && filters.category.is_none() && filters.tag.is_none() && filters.origin.is_none() {
-            println!("No Personal Brain preferences. Use pg personal add to save one explicitly.");
+            println!("No User notes. Save one with pg write --user \"text\" --source \"owner request\".");
             return Ok(());
         }
-        return Err(fail(NOT_FOUND, "no matching Personal Brain preferences"));
+        return Err(fail(NOT_FOUND, "no matching User preferences"));
     }
     let mut b = Budget::new(budget);
-    b.add("Personal Brain · owner-local preferences");
+    b.add(&format!("{} · owner-local User notes", p.display_name));
     let mut shown = 0;
     for (_, r) in &found {
         if b.add(&format!(
@@ -371,7 +533,7 @@ fn list(home: &Home, budget: usize, query: &str, filters: Filters) -> Result<()>
             r.id,
             r.category,
             r.origin.label(),
-            crate::output::one_line(&r.text, 110)
+            crate::output::one_line(r.title.as_ref().unwrap_or(&r.text), 110)
         )) {
             shown += 1;
         } else {
@@ -379,7 +541,7 @@ fn list(home: &Home, budget: usize, query: &str, filters: Filters) -> Result<()>
         }
     }
     if cue_match {
-        b.add("The existing shared cue also matches (pg personal cue).");
+        b.add("The local legacy note also matches (pg personal cue).");
     }
     if found.len() > shown {
         b.add(&format!("{} more. Increase --budget to see them.", found.len() - shown));

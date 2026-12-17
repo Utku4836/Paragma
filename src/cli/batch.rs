@@ -264,7 +264,9 @@ pub fn report(commands: &[Vec<String>], done: &[(i32, String)]) -> String {
     let mut s = String::new();
     for (k, (c, (code, text))) in commands.iter().zip(done).enumerate() {
         // A secret value can be positional, even before the option naming it.
-        let shown = if c.iter().any(|a| matches!(a.split('=').next(), Some("--secret" | "--autonomy-key"))) {
+        let shown = if super::private_user_args(c)
+            || c.iter().any(|a| matches!(a.split('=').next(), Some("--secret" | "--autonomy-key" | "--user")))
+        {
             format!("{} [redacted]", command_args(c).first().map_or("", String::as_str))
         } else {
             c.iter().map(|a| if a.contains(' ') { format!("{a:?}") } else { a.clone() }).collect::<Vec<_>>().join(" ")

@@ -12,6 +12,7 @@ pub mod folders;
 pub mod markdown;
 pub mod panels;
 pub mod theme;
+mod user;
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
