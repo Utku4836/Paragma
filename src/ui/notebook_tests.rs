@@ -326,6 +326,53 @@ fn quick_open_matches_alias_and_pending_search_never_opens_a_stale_hit() {
 }
 
 #[test]
+fn quick_open_has_scoped_targets_and_switches_project_from_the_keyboard() {
+    use super::app::PAct;
+    let (_tmp, mut app, project) = library();
+    let other = app.home.create_project("orchard").unwrap();
+    app.projects = data::projects(&app.home);
+    let folder = crate::project::skills::folder(&project);
+    std::fs::create_dir_all(project.dir.join(&folder)).unwrap();
+    std::fs::write(project.dir.join(format!("{folder}/refund-window.md")), "# Refund window\n\nA synthetic procedure.")
+        .unwrap();
+    app.reload();
+    let items = app.palette_items("refund-window");
+    assert!(
+        items.iter().any(|item| matches!(&item.act, PAct::Note(p) if p.ends_with("refund-window"))
+            && item.hint.starts_with("skill ·"))
+    );
+    assert!(app.palette_items("open user").iter().any(|item| item.act == PAct::Cmd("personal")));
+    assert!(app.palette_items("context use").iter().any(|item| item.act == PAct::Cmd("context")));
+    assert!(app.palette_items("zzqxvzzqxv").iter().all(|item| matches!(item.act, PAct::Search(_))));
+    ctrl(&mut app, 'k');
+    for ch in "orchard".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    assert!(screen(&mut app, 74, 15).contains("Open project orchard"));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.project_name().as_deref(), Some(other.name.as_str()));
+    assert_eq!(app.section, Section::Home);
+}
+
+#[test]
+fn quick_open_keeps_history_stable_while_typing_and_refreshes_on_reopen() {
+    use super::app::PAct;
+    let (_tmp, mut app, _p) = library();
+    let history = app.home.root.join("palette.txt");
+    std::fs::write(&history, "cmd:new-note\n").unwrap();
+    ctrl(&mut app, 'k');
+    assert!(matches!(app.modal, Some(Modal::Palette { ref items, .. }) if items[0].act == PAct::Cmd("new-note")));
+    std::fs::write(&history, "cmd:new-folder\n").unwrap();
+    for ch in "new".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    assert!(matches!(app.modal, Some(Modal::Palette { ref items, .. }) if items[0].act == PAct::Cmd("new-note")));
+    press(&mut app, KeyCode::Esc);
+    ctrl(&mut app, 'k');
+    assert!(matches!(app.modal, Some(Modal::Palette { ref items, .. }) if items[0].act == PAct::Cmd("new-folder")));
+}
+
+#[test]
 fn activity_draft_is_reachable_with_an_empty_journal_and_scrolls_in_small_terminals() {
     let (_tmp, mut app, _p) = library();
     app.go(Section::Activity);
@@ -488,4 +535,196 @@ fn keep_mine_distinguishes_a_missing_note_from_a_new_empty_revision() {
     assert!(app.modal.is_none());
     assert_eq!(crate::note::Note::parse(&std::fs::read_to_string(&path).unwrap()).body, draft);
     assert!(!app.unsaved());
+}
+
+#[test]
+fn responsive_header_and_private_user_navigation_keep_context_separate() {
+    use crate::project::personal::Personal;
+    let (_tmp, mut app, _) = library();
+    Personal::change(&app.home, |p| p.rename("Fixture Desk")).unwrap();
+    for width in [132, 74] {
+        app.go(Section::Home);
+        let home = screen(&mut app, width, 26);
+        assert!(home.contains("Home · Atlas") && home.contains("Ctrl+K Open"), "{home}");
+        assert!(home.contains("User") && !home.contains("Fixture Desk"), "{home}");
+        assert!(app.user.rows.is_empty());
+        press(&mut app, KeyCode::Char('0'));
+        assert_eq!(app.section, Section::User);
+        let user = screen(&mut app, width, 26);
+        assert!(user.contains("Fixture Desk") && user.contains("/ Find") && user.contains("n Add"), "{user}");
+        press(&mut app, KeyCode::Char('/'));
+        assert!(matches!(app.modal, Some(Modal::Input { ask: super::app::Ask::UserQuery, .. })));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('1'));
+        assert!(!app.user.active && app.user.rows.is_empty());
+        assert!(!screen(&mut app, width, 26).contains("Fixture Desk"));
+    }
+}
+
+#[test]
+fn home_keeps_the_same_navigation_and_feed_order_in_full_screen() {
+    use super::app::HomeRow;
+    use ratatui::style::{Color, Modifier};
+    let (_tmp, mut app, _) = library();
+    app.go(Section::Home);
+    app.home_list = vec![
+        HomeRow::Goal("Prepare the atlas".into()),
+        HomeRow::Blank,
+        HomeRow::Stats(1, 1),
+        HomeRow::Title("Next actions".into()),
+        HomeRow::Step(1, "Verify the route".into(), String::new()),
+        HomeRow::Blank,
+        HomeRow::Title("Waiting for input".into()),
+        HomeRow::Question(1, "Confirm the date".into()),
+        HomeRow::Blank,
+        HomeRow::Title("Latest decision".into()),
+        HomeRow::Decision("decisions/map.md".into(), "Use the local map".into(), "d1".into()),
+        HomeRow::Blank,
+        HomeRow::Title("Highlights".into()),
+    ];
+    app.home_list.extend((1..=14).map(|i| HomeRow::Lately(1, "Fixture".into(), format!("Project event {i:02}"), i)));
+    app.set_cur(4);
+    let narrow = screen(&mut app, 76, 23);
+    let full = screen(&mut app, 148, 36);
+    for output in [&narrow, &full] {
+        let tabs = output.lines().next().unwrap();
+        for tab in ["Home", "Projects", "Notes", "Activity", "User"] {
+            assert!(tabs.contains(tab), "{tabs}");
+        }
+        assert!(output.contains("Home · Atlas") && output.contains("Ctrl+K Open"), "{output}");
+        let y: Vec<_> = ["Next actions", "Waiting for input", "Latest decision", "Highlights"]
+            .iter()
+            .map(|word| output.lines().position(|line| line.contains(word)).unwrap())
+            .collect();
+        assert_eq!(y, [7, 10, 13, 16]);
+    }
+    assert!(!narrow.contains("Project event 14") && full.contains("Project event 14"));
+    let mut term = Terminal::new(TestBackend::new(148, 36)).unwrap();
+    frame(&mut term, &mut app);
+    let tab = term.backend().buffer().cell((2, 0)).unwrap();
+    assert_eq!(tab.symbol(), "H");
+    assert_eq!(tab.bg, Color::Reset);
+    assert!(tab.modifier.contains(Modifier::UNDERLINED));
+}
+
+#[test]
+fn parked_note_title_uses_its_project_after_switching_contexts() {
+    let (_tmp, mut app, atlas) = library();
+    let other = app.home.create_project("orchard").unwrap();
+    app.projects = data::projects(&app.home);
+    app.open_note("first.md", true);
+    app.park();
+    ctrl(&mut app, 'k');
+    for ch in "orchard".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.project_name().as_deref(), Some(other.name.as_str()));
+    assert!(screen(&mut app, 76, 23).contains("Home · orchard"));
+    app.activate(0);
+    assert_eq!(app.open.as_ref().unwrap().project, atlas.name);
+    for width in [76, 148] {
+        let visible = screen(&mut app, width, 26);
+        assert!(visible.contains("Notes · Atlas") && !visible.contains("Notes · orchard"), "{visible}");
+    }
+    app.park();
+    assert!(screen(&mut app, 148, 26).contains("Home · orchard"));
+}
+
+#[test]
+fn user_palette_hints_match_the_zero_shortcut() {
+    use super::app::{PAct, index};
+    let (_tmp, mut app, _) = library();
+    assert!(app.palette_items("go to user").iter().any(|i| i.act == PAct::Section(Section::User) && i.hint == "0"));
+    app.palette_recent = vec![format!("section:{}", index(Section::User))];
+    assert_eq!(app.palette_items("")[0].hint, "used last · 0");
+    press(&mut app, KeyCode::Char('0'));
+    assert_eq!(app.section, Section::User);
+}
+
+#[test]
+fn home_latest_decision_uses_current_records_and_recorded_order() {
+    use crate::state::{State, journal::Did};
+    let (_tmp, mut app, project) = library();
+    let now = crate::output::now();
+    let day = now.div_euclid(86_400) * 86_400 - 86_400;
+    let recorded_day = crate::output::date(day);
+    let earlier_day = crate::output::date(day - 86_400);
+    let write = |name: &str, id: &str, title: &str, date: &str, flags: &str| {
+        std::fs::write(
+            project.dir.join(name),
+            format!("---\nid: {id}\ntype: decision\ntitle: {title}\n{date}{flags}---\n\n## Decision\n{title}\n"),
+        )
+        .unwrap();
+    };
+    write("a-current.md", "d3", "Use documented tide times", &format!("date: {recorded_day}\n"), "status: active\n");
+    write("z-prior.md", "d2", "Keep the schedule local", &format!("date: {recorded_day}\n"), "status: active\n");
+    write("draft.md", "d4", "Unconfirmed route", &format!("date: {recorded_day}\n"), "status: draft\n");
+    write(
+        "replaced.md",
+        "d5",
+        "Old maps only",
+        &format!("date: {recorded_day}\n"),
+        "status: active\nsuperseded_by: d3\n",
+    );
+    write("unknown-date.md", "d6", "No dated record", "", "status: active\n");
+    write("edited-last.md", "d1", "Use preliminary tide times", &format!("date: {earlier_day}\n"), "status: active\n");
+    // A filesystem edit or sync can occur after the other notes were saved.
+    let future = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now as u64 + 86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(project.dir.join("edited-last.md"))
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(future))
+        .unwrap();
+
+    let journal = State::open(&project).unwrap();
+    let db = rusqlite::Connection::open(project.state_path()).unwrap();
+    for (i, id) in ["d2", "d3", "d4", "d5", "d1"].into_iter().enumerate() {
+        let seq = journal
+            .record_numbered(Did::Write { kind: "decision".into(), id: id.into(), what: "created".into() })
+            .unwrap();
+        db.execute("UPDATE events SET at=?1 WHERE rowid=?2", (day + i as i64, seq)).unwrap();
+    }
+    // A same-day edit of an older decision is not a new decision.
+    let edit = journal
+        .record_numbered(Did::Write {
+            kind: "decision".into(),
+            id: "d2".into(),
+            what: "updated: the same decision as before".into(),
+        })
+        .unwrap();
+    db.execute("UPDATE events SET at=?1 WHERE rowid=?2", (day + 100, edit)).unwrap();
+    app.reload();
+    app.go(Section::Home);
+    assert_eq!(app.catalog.latest_decision.as_ref().unwrap().2, "d3");
+    assert!(screen(&mut app, 76, 23).contains("Use documented tide times"));
+
+    // An edit on a later day cannot date an undated decision; its actual
+    // creation event remains the fallback. An edit-only record is undated.
+    write("z-prior.md", "d2", "Keep the schedule local", "", "status: active\n");
+    for id in ["d2", "d6"] {
+        journal
+            .record(Did::Write {
+                kind: "decision".into(),
+                id: id.into(),
+                what: "updated: the same decision as before".into(),
+            })
+            .unwrap();
+    }
+    app.reload();
+    assert_eq!(app.catalog.latest_decision.as_ref().unwrap().2, "d3");
+
+    write("a-current.md", "d3", "Use documented tide times", &format!("date: {recorded_day}\n"), "status: stale\n");
+    app.reload();
+    assert_eq!(app.catalog.latest_decision.as_ref().unwrap().2, "d2");
+
+    let imported = format!("date: {}\n", crate::output::date(day + 86_400));
+    write("import-a.md", "d12", "Use printed calendars", &imported, "status: active\n");
+    write("import-z.md", "d11", "Use a listed time", &imported, "status: active\n");
+    app.reload();
+    assert_eq!(app.catalog.latest_decision.as_ref().unwrap().2, "d12");
+    std::fs::rename(project.dir.join("import-a.md"), project.dir.join("relabelled.md")).unwrap();
+    app.reload();
+    assert_eq!(app.catalog.latest_decision.as_ref().unwrap().2, "d12");
 }

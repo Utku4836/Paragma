@@ -39,6 +39,9 @@ impl App {
         let mut open: Vec<(usize, crate::project::plan::Step)> =
             crate::project::plan::in_order(&all).into_iter().map(|(n, s)| (n, s.clone())).collect();
         let total = open.len();
+        let questions = crate::project::plan::questions(&note);
+        let pending = questions.iter().filter(|q| q.answer.is_none()).count();
+        out.push(HomeRow::Stats(total, pending));
         // the version at work now on top, how far it is, its steps next
         match open.first().and_then(|(_, s)| crate::project::plan::version(&s.text).map(|v| (v, s.text.clone()))) {
             Some((v, text)) => {
@@ -53,19 +56,31 @@ impl App {
                 out.push(HomeRow::Version(name, done, of.len()));
                 open.retain(|(_, s)| crate::project::plan::version(&s.text).as_ref() == Some(&v));
             }
-            None => out.push(HomeRow::Title("Next steps".into())),
+            None => out.push(HomeRow::Title("Next actions".into())),
         }
         if open.is_empty() {
-            out.push(HomeRow::Line("Nothing open. a in Plan adds a step.".into()));
+            out.push(HomeRow::Jump(Section::Plan, "Open Plan to add a next step".into()));
         }
         // as many as the board has room for: the card cuts what it cannot show
-        let more = total.saturating_sub(open.len().min(12));
-        for (n, s) in open.into_iter().take(12) {
+        let limit = 3;
+        let more = total.saturating_sub(open.len().min(limit));
+        for (n, s) in open.into_iter().take(limit) {
             let by = claims.get(&n).map(|w| format!("taken by {w}")).unwrap_or_default();
             out.push(HomeRow::Step(n, s.text, by));
         }
         if more > 0 {
-            out.push(HomeRow::Line(format!("and {more} more in Plan")));
+            out.push(HomeRow::Jump(Section::Plan, format!("{more} more in Plan")));
+        }
+        let questions: Vec<_> = questions.into_iter().enumerate().filter(|(_, q)| q.answer.is_none()).take(2).collect();
+        if !questions.is_empty() {
+            out.push(HomeRow::Blank);
+            out.push(HomeRow::Title("Waiting for input".into()));
+            out.extend(questions.into_iter().map(|(n, q)| HomeRow::Question(n + 1, q.text)));
+        }
+        if let Some((path, title, id)) = &self.catalog.latest_decision {
+            out.push(HomeRow::Blank);
+            out.push(HomeRow::Title("Latest decision".into()));
+            out.push(HomeRow::Decision(path.clone(), title.clone(), id.clone()));
         }
         let due: Vec<(String, String, i64)> = self.catalog.due.iter().take_while(|d| d.2 <= 14).cloned().collect();
         if !due.is_empty() {
@@ -75,11 +90,10 @@ impl App {
                 out.push(HomeRow::Due(rel, d, left));
             }
         }
-        out.push(HomeRow::Blank);
-        out.push(HomeRow::Title("Recent notes".into()));
-        let recent: Vec<&String> = self.recent.iter().filter(|r| p.dir.join(r).is_file()).take(10).collect();
-        if recent.is_empty() {
-            out.push(HomeRow::Line("The notes you open are kept here.".into()));
+        let recent: Vec<&String> = self.recent.iter().filter(|r| p.dir.join(r).is_file()).take(3).collect();
+        if !recent.is_empty() {
+            out.push(HomeRow::Blank);
+            out.push(HomeRow::Title("Recent notes".into()));
         }
         for r in recent {
             let title = crate::project::files::read_text(&p.dir.join(r))
@@ -88,44 +102,49 @@ impl App {
                 .unwrap_or_else(|| r.trim_end_matches(".md").rsplit('/').next().unwrap_or(r).to_string());
             out.push(HomeRow::Recent(r.clone(), title));
         }
-        // what was done lately, the newest first: as much as the board shows (the left column, read before the right)
-        if !self.activity.is_empty() {
-            out.push(HomeRow::Blank);
-            out.push(HomeRow::Title("Lately".into()));
-            for a in self.activity.iter().filter(|a| a.what != "opened the project").take(30) {
-                out.push(HomeRow::Lately(a.at, a.who.clone(), a.full.clone()));
-            }
-        }
+        // Only recent workflow events and one relevant skill receipt. Full
+        // context receipts remain in Activity, not a separate dashboard.
         out.push(HomeRow::Blank);
-        out.push(HomeRow::Title("Agents".into()));
-        let busy: Vec<&data::AgentRow> = self.agents.iter().filter(|a| a.state == AgentState::AtWork).collect();
-        if busy.is_empty() {
-            out.push(HomeRow::Line("No conversation is at work here now.".into()));
+        out.push(HomeRow::Title("Highlights".into()));
+        let mut included_skill = false;
+        for (event, a) in self
+            .activity
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.what != "opened the project")
+            .filter(|(_, r)| match r.kind {
+                data::ActivityKind::Context => false,
+                data::ActivityKind::Skill => !std::mem::replace(&mut included_skill, true),
+                _ => true,
+            })
+            .take(14)
+        {
+            let text = if a.kind == data::ActivityKind::Skill {
+                match a.what.split_once(": ") {
+                    Some((label, path)) => format!("{label}: {}", path.rsplit('/').next().unwrap_or(path)),
+                    None => a.what.clone(),
+                }
+            } else {
+                a.what.clone()
+            };
+            out.push(HomeRow::Lately(a.at, a.who.clone(), text, event));
         }
-        for a in busy.into_iter().take(4) {
+        if !out.iter().any(|r| matches!(r, HomeRow::Lately(..))) {
+            out.push(HomeRow::Jump(Section::Activity, "Open Activity to see project work".into()));
+        }
+        for a in self.agents.iter().filter(|a| a.state == AgentState::AtWork).take(2) {
             out.push(HomeRow::Agent(a.who.clone(), a.doing.clone()));
         }
-        out.push(HomeRow::Blank);
-        out.push(HomeRow::Title("Sync".into()));
-        out.push(match crate::sync::Config::load(&self.home) {
-            None => HomeRow::Sync("Not connected: the memory is only on this computer.".into(), false),
-            Some(c) => {
-                let s = crate::sync::Status::load(&self.home);
-                if !s.error.is_empty() {
-                    HomeRow::Sync(format!("{}: the last sync failed: {}", c.place(), s.error), true)
-                } else if !s.conflicts.is_empty() {
-                    HomeRow::Sync(format!("{} changed on two computers: open Sync to choose", s.conflicts.len()), true)
-                } else {
-                    let when = if s.synced > 0 {
-                        crate::output::ago(s.synced, crate::output::now())
-                    } else {
-                        "not yet".into()
-                    };
-                    let waiting = if self.unsent > 0 { format!(", {} to send", self.unsent) } else { String::new() };
-                    HomeRow::Sync(format!("{}: synced {when}{waiting}", c.place()), false)
-                }
+        if let Some(c) = crate::sync::Config::load(&self.home) {
+            let s = crate::sync::Status::load(&self.home);
+            if !s.error.is_empty() {
+                out.push(HomeRow::Sync(format!("{}: the last sync failed", c.place()), true));
+            } else if !s.conflicts.is_empty() {
+                out.push(HomeRow::Sync(format!("{} conflicts · open Sync to review", s.conflicts.len()), true));
+            } else if self.unsent > 0 {
+                out.push(HomeRow::Sync(format!("{} changes waiting to sync", self.unsent), false));
             }
-        });
+        }
         if let Some(h) = crate::project::plan::handoffs(&note).into_iter().next() {
             out.push(HomeRow::Blank);
             out.push(HomeRow::Title("Last handoff".into()));
@@ -149,6 +168,17 @@ impl App {
                     self.set_cur(i);
                 }
             }
+            Some(HomeRow::Question(n, _)) => {
+                self.go(Section::Plan);
+                if let Some(i) = self.plan_rows().iter().position(|r| matches!(r, PlanRow::Question(m, _) if *m == n)) {
+                    self.set_cur(i);
+                }
+            }
+            Some(HomeRow::Decision(rel, ..)) => {
+                self.go(Section::Notes);
+                self.reveal(&rel);
+                self.open_note(&rel, true);
+            }
             Some(HomeRow::Due(rel, ..)) => {
                 let rel = format!("{rel}.md");
                 self.reveal(&rel);
@@ -161,7 +191,13 @@ impl App {
             Some(HomeRow::Agent(..)) => self.go(Section::Agents),
             Some(HomeRow::Sync(..)) => self.go(Section::Sync),
             Some(HomeRow::Handoff(..)) => self.go(Section::Plan),
-            Some(HomeRow::Lately(..)) => self.go(Section::Activity),
+            Some(HomeRow::Lately(_, _, _, event)) => {
+                self.go(Section::Activity);
+                if let Some(i) = self.activity_lines().iter().position(|line| {
+                    matches!(line, super::app::ActLine::Row { first, count } if (*first..(*first + count)).contains(&event))
+                }) { self.set_cur(i); }
+            }
+            Some(HomeRow::Jump(section, _)) => self.go(section),
             Some(HomeRow::Projects) => self.go(Section::Projects),
             _ => {}
         }
@@ -1007,7 +1043,7 @@ impl App {
                     crate::note::Note::parse(&crate::project::files::read_text(&p.dir.join(&copy)).unwrap_or_default())
                         .body;
                 let (joined, clashes) = data::two_way(&mine, &theirs, "this computer", "the other computer");
-                self.section = Section::Notes;
+                self.select_section(Section::Notes);
                 self.reveal(&note);
                 self.open_note(&note, false);
                 if let Some(o) = self.open.as_mut() {
@@ -1213,16 +1249,23 @@ impl App {
 
     // ---------- the palette and the search ----------
 
+    pub(super) fn reload_palette_history(&mut self) {
+        self.palette_recent = used_commands(&self.home);
+    }
+
     pub fn palette(&mut self) {
+        self.reload_palette_history();
         let items = self.palette_items("");
         self.modal = Some(Modal::Palette { text: String::new(), items, cur: 0 });
     }
 
-    pub fn palette_items(&mut self, text: &str) -> Vec<PItem> {
-        const CMDS: [(&str, &str, &str); 10] = [
+    pub fn palette_items(&self, text: &str) -> Vec<PItem> {
+        const CMDS: [(&str, &str, &str); 12] = [
             ("New note", "n", "new-note"),
             ("New folder", "N", "new-folder"),
             ("Search the memory", "/", "search"),
+            ("Open User", "private owner-local view", "personal"),
+            ("Review recent context use", "Activity", "context"),
             ("Sync now", "", "sync"),
             ("Update the agents' instructions and hooks", "Setup", "update"),
             ("Check this project", "pg doctor", "doctor"),
@@ -1233,9 +1276,19 @@ impl App {
         ];
         let mut all: Vec<PItem> = Vec::new();
         let notes = &self.catalog.notes;
+        let skill_folder = self.project.as_ref().map(crate::project::skills::folder);
         let note_item = |rel: &str, title: &str| PItem {
             label: rel.to_string(),
-            hint: if rel.rsplit('/').next() == Some(title) { "note".into() } else { title.to_string() },
+            hint: if skill_folder
+                .as_ref()
+                .is_some_and(|folder| rel.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/')))
+            {
+                format!("skill · {title}")
+            } else if rel.rsplit('/').next() == Some(title) {
+                "note".into()
+            } else {
+                title.to_string()
+            },
             act: PAct::Note(rel.to_string()),
         };
         if text.is_empty() {
@@ -1250,24 +1303,32 @@ impl App {
         let mut scored: Vec<(i64, PItem)> = Vec::new();
         // the commands used last: on top with nothing typed, ahead of the
         // others when they match as well
-        let last = used_commands(&self.home);
-        let rank = |key: &str| last.iter().position(|x| x == key).map(|i| 100 - i as i64);
+        let rank = |key: &str| self.palette_recent.iter().position(|x| x == key).map(|i| 100 - i as i64);
         let mut first: Vec<(i64, PItem)> = Vec::new();
         for (label, hint, cmd) in CMDS {
             let item = PItem { label: label.into(), hint: hint.into(), act: PAct::Cmd(cmd) };
+            let score = fuzzy(text, label);
+            if !text.is_empty() && score == 0 {
+                continue;
+            }
             match rank(&format!("cmd:{cmd}")) {
                 Some(r) if text.is_empty() => first.push((r, PItem { hint: format!("used last · {hint}"), ..item })),
-                Some(_) => scored.push((fuzzy(text, label) + 8, item)),
-                None => scored.push((fuzzy(text, label) + 5, item)),
+                Some(_) => scored.push((score + 8, item)),
+                None => scored.push((score + 5, item)),
             }
         }
         for (i, (s, _, name)) in SECTIONS.iter().enumerate() {
             let label = format!("Go to {name}");
-            let item = PItem { label: label.clone(), hint: format!("{}", i + 1), act: PAct::Section(*s) };
+            let key = (i + 1) % 10;
+            let item = PItem { label: label.clone(), hint: key.to_string(), act: PAct::Section(*s) };
+            let score = fuzzy(text, &label);
+            if !text.is_empty() && score == 0 {
+                continue;
+            }
             match rank(&format!("section:{i}")) {
-                Some(r) if text.is_empty() => first.push((r, PItem { hint: format!("used last · {}", i + 1), ..item })),
-                Some(_) => scored.push((fuzzy(text, &label) + 3, item)),
-                None => scored.push((fuzzy(text, &label), item)),
+                Some(r) if text.is_empty() => first.push((r, PItem { hint: format!("used last · {key}"), ..item })),
+                Some(_) => scored.push((score + 3, item)),
+                None => scored.push((score, item)),
             }
         }
         first.sort_by_key(|f| std::cmp::Reverse(f.0));
@@ -1276,6 +1337,20 @@ impl App {
         all.extend(recent_notes);
         if !text.is_empty() {
             let query = text.to_lowercase();
+            for project in &self.projects {
+                let label = format!("Open project {}", project.name);
+                let score = fuzzy_lower(&query, &project.name.to_lowercase()).max(fuzzy(text, &label));
+                if score > 0 {
+                    scored.push((
+                        score,
+                        PItem {
+                            label,
+                            hint: format!("project · {} open", project.open),
+                            act: PAct::Project(project.name.clone()),
+                        },
+                    ));
+                }
+            }
             for note in notes {
                 let score = note.terms.iter().map(|term| fuzzy_lower(&query, term)).max().unwrap_or(0);
                 if score > 0 {
@@ -1420,7 +1495,7 @@ impl App {
                     if let Some(f) = results.get(*cur).cloned() {
                         self.modal = None;
                         let rel = format!("{}.md", f.path);
-                        self.section = Section::Notes;
+                        self.select_section(Section::Notes);
                         self.reveal(&rel);
                         self.open_note(&rel, true);
                     } else {
@@ -1478,15 +1553,31 @@ impl App {
             }
             PAct::Note(rel) => {
                 let rel = format!("{rel}.md");
-                self.section = Section::Notes;
+                self.select_section(Section::Notes);
                 self.reveal(&rel);
                 self.open_note(&rel, false);
             }
             PAct::Search(t) => self.search(&t),
+            PAct::Project(name) => {
+                if let Some(row) = self.projects.iter().position(|project| project.name == name) {
+                    self.park();
+                    self.choose_project(row);
+                } else {
+                    self.say("That project is no longer in the picker. Refresh and try again.", true);
+                }
+            }
             PAct::Cmd(c) => match c {
                 "new-note" => self.ask(Ask::NewNote, "New note (folder/name)", ""),
                 "new-folder" => self.ask(Ask::NewFolder, "New folder", ""),
                 "search" => self.search(""),
+                "personal" => {
+                    self.park();
+                    self.go(Section::User);
+                }
+                "context" => {
+                    self.park();
+                    self.go(Section::Activity);
+                }
                 "sync" => self.act(pg(&["sync", "now"], false, Then::Status)),
                 "update" => {
                     self.act(pg(&["setup", "--update"], false, Then::Message("Updated to this version".into())))

@@ -54,6 +54,11 @@ impl Kind {
     }
 }
 
+/// Whether a recorded decision can still appear as current evidence.
+pub fn decision_is_current(status: Option<&str>, has_replacement: bool) -> bool {
+    !has_replacement && !matches!(status, Some("superseded" | "archived" | "stale" | "draft"))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Note {
     pub props: Props,

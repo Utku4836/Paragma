@@ -56,6 +56,10 @@ Run `pg` on its own. You and your agents share the same project files. Changes f
 | Agents and Activity | Check who took a step, leave a message and inspect the full entry for a change. In Activity, **w** summarizes agent writes from the past 14 days. **r** drafts release notes from completed steps for the latest version worked on. **c** copies the full text; neither view publishes anything. |
 | Sync and Setup | Manage backups, resolve conflicts and adjust agent connections, hooks and servers. |
 
+The same text tabs and Home layout stay in place as the terminal grows.
+Narrow terminals shorten the tab names. The page header shows actions for
+the current view, all available without an icon font.
+
 **Ctrl+K** opens the command and note picker. **/** searches memory. In the editor use **Ctrl+D** for today's date, **Ctrl+T** for a table, **Tab** to move between cells, **Ctrl+Enter** for a to-do and `[[` for note links. The editor supports tabs, clipboard operations, selection, undo and find.
 
 Set `theme` in `~/.paragma/config.toml` for a light or dark terminal. Use `icons = "nerd"` if your font supports Nerd Font glyphs and the terminal shows fallback shapes.
