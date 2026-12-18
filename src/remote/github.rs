@@ -420,7 +420,6 @@ impl Provider for GitHub {
             }
             let mut index = self.index(&tip)?;
             let current = index.records.get(&key);
-            ensure!(current.is_none_or(|m| m.path == mutation.path), "another note uses this normalized path");
             let actual = current.map_or(0, |m| m.revision);
             if actual != mutation.expected_revision {
                 return Ok(Put::Conflict { current_revision: actual });
@@ -428,7 +427,9 @@ impl Provider for GitHub {
             let revision = index.head.checked_add(1).context("revision exhausted")?;
             let now = crate::output::now();
             let record = Record {
-                path: mutation.path.clone(),
+                // Use the established provider display spelling for an
+                // edit to the same portable identity and checked revision.
+                path: current.map_or_else(|| mutation.path.clone(), |record| record.path.clone()),
                 markdown: mutation.markdown.clone(),
                 revision,
                 digest: digest.clone(),
@@ -507,9 +508,11 @@ mod tests {
                 let body = body.cloned().unwrap_or(Value::Null);
                 Ok(match (method, path) {
                     ("GET", "/git/ref/heads/paragma-memory-v1") => (200, json!({"object":{"sha":state.tip}})),
-                    ("GET", path) if path == format!("/git/commits/{TIP}") => (200, json!({"tree":{"sha":TREE}})),
+                    ("GET", path) if path == format!("/git/commits/{}", state.tip) => {
+                        (200, json!({"tree":{"sha": if state.tip == TIP { TREE } else { NEXT_TREE }}}))
+                    }
                     ("POST", "/git/trees") => {
-                        assert_eq!(body["base_tree"], TREE);
+                        assert_eq!(body["base_tree"], if state.tip == TIP { TREE } else { NEXT_TREE });
                         for entry in body["tree"].as_array().unwrap() {
                             let content = entry["content"].as_str().unwrap();
                             assert!(!content.contains("marked quay"));
@@ -519,7 +522,7 @@ mod tests {
                         (201, json!({"sha":NEXT_TREE}))
                     }
                     ("POST", "/git/commits") => {
-                        assert_eq!(body["parents"], json!([TIP]));
+                        assert_eq!(body["parents"], json!([state.tip]));
                         assert_eq!(body["tree"], NEXT_TREE);
                         state.commits += 1;
                         (201, json!({"sha":NEXT}))
@@ -548,7 +551,7 @@ mod tests {
         };
         let write = Mutation {
             operation: "fixture-test-note-001".into(),
-            path: "notes/quay.md".into(),
+            path: "Notes/Quay.md".into(),
             expected_revision: 0,
             markdown: "Keep the marked quay clear.".into(),
         };
@@ -561,10 +564,16 @@ mod tests {
         assert!(!delta.more);
         let conflicting = Mutation {
             operation: "fixture-test-note-002".into(),
-            path: write.path,
+            path: "notes/quay.md".into(),
             expected_revision: 0,
             markdown: "Keep the north quay clear.".into(),
         };
         assert_eq!(app.put(&scope, &conflicting).unwrap(), Put::Conflict { current_revision: 1 });
+        let corrected = Mutation { operation: "fixture-test-note-003".into(), expected_revision: 1, ..conflicting };
+        assert!(matches!(app.put(&scope, &corrected).unwrap(), Put::Written { revision: 2, .. }));
+        let result = app.read(&scope, &corrected.path).unwrap().unwrap();
+        assert_eq!(result.path, write.path);
+        assert_eq!(result.markdown, corrected.markdown);
+        assert_eq!(state.borrow().commits, 2);
     }
 }

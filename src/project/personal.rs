@@ -396,22 +396,28 @@ impl Personal {
         Ok(self.next - 1)
     }
 
-    // The opted-in owner replica calls this only under the existing User
-    // lock, after comparing the last acknowledged bytes of this exact ID.
-    pub(crate) fn adopt_synced(&mut self, mut record: Preference) -> Result<()> {
+    // Compute the exact local representation without changing labels or notes.
+    // A replay after the manifest commit can compare this projection while
+    // the same User lock is held, even if its replica receipt was not saved.
+    pub(crate) fn project_synced(&self, mut record: Preference) -> Result<Preference> {
         ensure!(record.id > 0, "invalid owner record ID");
-        if !self.categories.iter().any(|label| label == &record.category) {
-            record.category = match self.resolve(Label::Category, &record.category) {
-                Ok(c) => c,
-                Err(_) => self.add_label(Label::Category, &record.category)?,
-            };
-        }
+        record.category = self.resolve(Label::Category, &record.category).or_else(|_| label(&record.category))?;
         for tag in &mut record.tags {
-            if !self.tags.iter().any(|label| label == tag) {
-                *tag = match self.resolve(Label::Tag, tag) {
-                    Ok(t) => t,
-                    Err(_) => self.add_label(Label::Tag, tag)?,
-                };
+            *tag = self.resolve(Label::Tag, tag).or_else(|_| label(tag))?;
+        }
+        Ok(record)
+    }
+
+    // The opted-in owner replica calls this only under the existing User
+    // lock, after comparing the last committed local bytes of this exact ID.
+    pub(crate) fn adopt_synced(&mut self, record: Preference) -> Result<()> {
+        let record = self.project_synced(record)?;
+        if !self.categories.contains(&record.category) {
+            self.add_label(Label::Category, &record.category)?;
+        }
+        for tag in &record.tags {
+            if !self.tags.contains(tag) {
+                self.add_label(Label::Tag, tag)?;
             }
         }
         self.next = self.next.max(record.id.checked_add(1).context("owner record ID exhausted")?);

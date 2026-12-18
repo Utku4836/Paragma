@@ -161,6 +161,12 @@ GitHub identity. No password or token belongs inside this JSON.
   never materialized as a file at the receiving Project. Remote find
   currently uses recent synced text, not local hybrid ranking. Raw
   owner records are not preloaded.
+- A Project note keeps its existing spelling on each device. The
+  provider keeps the first spelling for a portable path. If two local
+  files share that identity and cannot be distinguished, only that note
+  is held back; review the names before resuming it. User categories
+  and tags keep their existing local display spelling without generating
+  another remote edit.
 - Each write requires the last record revision and a retry identifier.
   Resending the same write is idempotent; a different operation cannot
   overwrite a revision it did not read. The device preserves the local

@@ -391,3 +391,135 @@ fn receive_only_replica_accepts_project_notes_without_uploading_its_local_drafts
     assert_eq!(head["upload"], false);
     assert_eq!(head["revision"], 1);
 }
+
+#[test]
+fn owner_label_spelling_does_not_echo_and_later_owner_edits_still_sync() {
+    let host = Files::new();
+    let service = Server::start(&host);
+    let a = Files::new();
+    let b = Files::new();
+    let token = host.path("owner-device-token");
+    private_file(&token, OWNER.as_bytes());
+    for (device, category, tag) in [(&a, "Shipping", "Updates"), (&b, "shipping", "updates")] {
+        device.pg(&["personal", "category", "add", category]);
+        device.pg(&["personal", "tag", "add", tag]);
+        device.pg(&[
+            "sync",
+            "remote",
+            "connect",
+            &service.url("mcp"),
+            "--device-token-file",
+            token.to_str().unwrap(),
+            "--user",
+            "--fixture",
+        ]);
+    }
+    let revision = || {
+        service.post("replica", Some(OWNER), None, json!({"action":"head","user":true})).1["revision"].as_i64().unwrap()
+    };
+    a.pg(&[
+        "personal",
+        "add",
+        "Prefer written shipping updates.",
+        "--origin",
+        "stated",
+        "--source",
+        "Synthetic owner request",
+        "--category",
+        "Shipping",
+        "--tag",
+        "Updates",
+    ]);
+    for device in [&a, &b, &a, &b] {
+        let status = device.pg(&["sync", "remote", "now"]);
+        assert!(!status.contains("conflict"), "{status}");
+    }
+    assert_eq!(revision(), 1, "local display normalization must not upload another revision");
+    assert!(a.pg(&["read", "--user", "p1"]).contains("category: Shipping · tags: Updates"));
+    assert!(b.pg(&["read", "--user", "p1"]).contains("category: shipping · tags: updates"));
+
+    b.pg(&["personal", "edit", "p1", "Prefer short written shipping updates."]);
+    b.pg(&["sync", "remote", "now"]);
+    assert_eq!(revision(), 2, "one real edit must produce exactly one revision");
+    // Editing directly after an acknowledged upload must not look like a
+    // conflict when that device subsequently sees its own previous upload.
+    b.pg(&["personal", "edit", "p1", "Prefer one short written shipping update each day."]);
+    for device in [&b, &a, &b, &a] {
+        let status = device.pg(&["sync", "remote", "now"]);
+        assert!(!status.contains("conflict"), "{status}");
+    }
+    assert_eq!(revision(), 3, "the next real edit must also produce exactly one revision");
+    let current = a.pg(&["read", "--user", "p1"]);
+    assert!(current.contains("Prefer one short written shipping update each day."));
+    assert!(current.contains("category: Shipping · tags: Updates"));
+}
+
+#[test]
+fn matching_project_note_spellings_keep_both_devices_stable_and_conflicts_scoped() {
+    let host = Files::new();
+    let service = Server::start(&host);
+    let a = Files::new();
+    let b = Files::new();
+    let token = host.path("project-device-token");
+    private_file(&token, OWNER.as_bytes());
+    for device in [&a, &b] {
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/fixture-account/Atlas.git"]]
+        {
+            assert!(device.out(Path::new("git"), args).status.success());
+        }
+        device.pg(&["open", "atlas", "--goal", "Survey the harbor"]);
+        device.pg(&[
+            "sync",
+            "remote",
+            "connect",
+            &service.url("mcp"),
+            "--device-token-file",
+            token.to_str().unwrap(),
+            "--local-project",
+            "atlas",
+            "--fixture",
+        ]);
+    }
+    let upper = a.path("memory/projects/atlas/Notes/Quay.md");
+    let lower = b.path("memory/projects/atlas/notes/quay.md");
+    let write = |path: &Path, text: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(&upper, "The quay inventory is current.");
+    write(&lower, "The quay inventory is current.");
+    a.pg(&["sync", "remote", "now"]);
+    let shared = |path: &str| service.tool(OWNER, "pg_read", json!({"path":path}))["structuredContent"]["note"].clone();
+    let first = shared("notes/quay.md");
+    assert_eq!(first["path"], "Notes/Quay.md");
+
+    assert!(!b.pg(&["sync", "remote", "now"]).contains("conflict"));
+    assert_eq!(shared("notes/quay.md")["revision"], first["revision"]);
+    write(&lower, "The quay inventory now includes the lantern.");
+    b.pg(&["sync", "remote", "now"]);
+    a.pg(&["sync", "remote", "now"]);
+    assert_eq!(fs::read_to_string(&upper).unwrap(), "The quay inventory now includes the lantern.");
+    let directories = |profile: &Files| {
+        fs::read_dir(profile.path("memory/projects/atlas"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.eq_ignore_ascii_case("notes"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(directories(&a), ["Notes"]);
+    assert_eq!(directories(&b), ["notes"]);
+    let second = shared("notes/quay.md");
+    assert_eq!(second["path"], "Notes/Quay.md");
+    assert_eq!(second["revision"].as_i64().unwrap(), first["revision"].as_i64().unwrap() + 1);
+
+    // Two genuine later edits retain both editions without blocking another note.
+    write(&upper, "Stock lanterns on the west ramp.");
+    write(&lower, "Stock lanterns on the east ramp.");
+    b.pg(&["write", "weather", "Ordinary weather summary."]);
+    a.pg(&["sync", "remote", "now"]);
+    let report = b.pg(&["sync", "remote", "now"]);
+    assert!(report.contains("1 conflicts retained"), "{report}");
+    assert_eq!(fs::read_to_string(&lower).unwrap(), "Stock lanterns on the east ramp.");
+    assert_eq!(shared("notes/quay.md")["markdown"], "Stock lanterns on the west ramp.");
+    assert!(shared("weather.md")["markdown"].as_str().unwrap().contains("Ordinary weather summary."));
+}

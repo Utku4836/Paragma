@@ -1,7 +1,7 @@
 //! A scoped, revisioned memory provider. Neither a checkout path nor a CLI
 //! command appears in this interface. Adapters must honour the same compare-
 //! and-set and idempotency semantics, including across process restarts.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -286,13 +286,13 @@ impl Provider for Sqlite {
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
             )
             .optional()?;
-        if current.as_ref().is_some_and(|(path, _)| path != &mutation.path) {
-            bail!("this note path differs from an existing path only in its spelling");
-        }
-        let current_revision = current.map_or(0, |(_, revision)| revision);
+        let current_revision = current.as_ref().map_or(0, |(_, revision)| *revision);
         if current_revision != mutation.expected_revision {
             return Ok(Put::Conflict { current_revision });
         }
+        // Alternate spelling refers to the same checked identity. Keep the
+        // original provider display path rather than silently renaming it.
+        let display = current.as_ref().map_or(mutation.path.as_str(), |(path, _)| path.as_str());
         let head: i64 = tx.query_row(
             "INSERT INTO scope_revision(scope,head) VALUES(?,1) ON CONFLICT(scope) DO UPDATE SET head=head+1 RETURNING head",
             [&identity], |r| r.get(0),
@@ -300,7 +300,7 @@ impl Provider for Sqlite {
         tx.execute(
             "INSERT INTO scoped_notes(scope,path_key,path,markdown,revision,digest,updated_at) VALUES(?,?,?,?,?,?,?)
              ON CONFLICT(scope,path_key) DO UPDATE SET markdown=excluded.markdown, revision=excluded.revision, digest=excluded.digest, updated_at=excluded.updated_at",
-            params![identity, key, mutation.path, mutation.markdown, head, content_digest, crate::output::now()],
+            params![identity, key, display, mutation.markdown, head, content_digest, crate::output::now()],
         )?;
         tx.execute(
             "INSERT INTO operations(scope,operation,request_digest,revision,digest) VALUES(?,?,?,?,?)",
@@ -339,6 +339,26 @@ mod tests {
         assert_eq!(db.read(&p, &first.path).unwrap().unwrap().markdown, first.markdown);
         assert!(proposal.markdown.contains("eastern"));
         assert!(db.put(&p, &add("a1", &first.path, 1, "A different record.")).is_err());
+    }
+
+    #[test]
+    fn sqlite_keeps_the_first_display_spelling_and_checks_the_shared_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Sqlite::open(&dir.path().join("sync.sqlite")).unwrap();
+        let project = Scope::Project(42);
+        let original = add("original-case", "Notes/Quay.md", 0, "First quay update.");
+        let edit = add("later-case", "notes/quay.md", 1, "Later quay update.");
+        let stale = add("stale-case", &edit.path, 0, "Another initial quay note.");
+        assert!(matches!(db.put(&project, &original).unwrap(), Put::Written { revision: 1, .. }));
+        assert_eq!(db.put(&project, &stale).unwrap(), Put::Conflict { current_revision: 1 });
+        let result = db.put(&project, &edit).unwrap();
+        assert!(matches!(result, Put::Written { revision: 2, .. }));
+        assert_eq!(db.put(&project, &edit).unwrap(), result);
+        assert_eq!(db.head(&project).unwrap(), 2);
+        let page = db.page(&project, 0, 8).unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.records[0].path, original.path);
+        assert_eq!(db.read(&project, &edit.path).unwrap().unwrap().markdown, edit.markdown);
     }
 
     #[test]

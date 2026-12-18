@@ -19,7 +19,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -102,13 +102,58 @@ struct Lane {
     last_scan: i64,
     seen: BTreeMap<String, Seen>,
     scanned: BTreeMap<String, Stamp>,
+    #[serde(default)]
+    portable_keys: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    local_collisions: BTreeSet<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+impl Lane {
+    fn use_portable_keys(&mut self) -> Result<()> {
+        if !self.portable_keys {
+            // The original draft journal keyed Project receipts by display
+            // spelling. Keep the newest acknowledgement for each identity;
+            // a known conflict still needs a deliberate local resolution.
+            let mut portable = BTreeMap::<String, Seen>::new();
+            for (display, value) in &self.seen {
+                let key = path_key(display)?;
+                let mut seen = value.clone();
+                if let Some(old) = portable.get_mut(&key) {
+                    let conflict = old.conflict || seen.conflict;
+                    if old.revision < seen.revision {
+                        seen.conflict = conflict;
+                        *old = seen;
+                    } else {
+                        old.conflict = conflict;
+                    }
+                } else {
+                    portable.insert(key, seen);
+                }
+            }
+            self.seen = portable;
+            self.scanned.clear();
+            self.last_scan = 0;
+            self.portable_keys = true;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 struct Seen {
     revision: i64,
+    // Exact provider bytes, independently checked before acknowledging.
     digest: String,
+    // Only stored when the committed local representation differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_digest: Option<String>,
     conflict: bool,
+}
+
+impl Seen {
+    fn local_digest(&self) -> &str {
+        self.local_digest.as_deref().unwrap_or(&self.digest)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -124,6 +169,8 @@ struct Status {
     received: usize,
     sent: usize,
     conflicts: usize,
+    #[serde(default)]
+    local_collisions: usize,
     unavailable: bool,
 }
 
@@ -202,6 +249,7 @@ pub fn run(home: &Home, cwd: &Path, args: Args) -> Result<()> {
             let mut status: Status = load(&status_path(home), 64 * 1024)?.unwrap_or_default();
             status.conflicts =
                 journal.project.seen.values().chain(journal.user.seen.values()).filter(|v| v.conflict).count();
+            status.local_collisions = journal.project.local_collisions.len();
             if !connected {
                 status = Status::default();
             }
@@ -379,6 +427,12 @@ fn show(home: &Home) -> Result<()> {
             root(home).join("conflicts").display()
         );
     }
+    if s.local_collisions > 0 {
+        println!(
+            "{} Project note paths have multiple local spellings. Review and resolve those names to sync them.",
+            s.local_collisions,
+        );
+    }
     Ok(())
 }
 
@@ -523,6 +577,7 @@ fn worker(home: &Home, manual: bool) -> Result<()> {
     status.received = pulled;
     status.sent = pushed;
     status.conflicts = j.project.seen.values().chain(j.user.seen.values()).filter(|v| v.conflict).count();
+    status.local_collisions = j.project.local_collisions.len();
     status.unavailable = !diagnostics.is_empty();
     if !status.unavailable {
         status.successful = Some(now());
@@ -556,12 +611,13 @@ impl Resource {
     }
 }
 enum Snapshots {
-    Project(BTreeMap<String, Stamp>),
+    Project(ProjectFiles),
     User(BTreeMap<String, String>),
 }
 
 fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut Lane) -> Result<(usize, usize)> {
     let user = resource.user();
+    lane.use_portable_keys()?;
     let head = server(link, json!({"action":"head","user":user}))?;
     ensure!(
         head["binding_id"].as_u64() == Some(binding),
@@ -595,15 +651,33 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
                 item.revision > lane.cursor && item.revision <= page.through,
                 "out-of-order revision in provider page"
             );
-            let known = lane.seen.get(&item.path).filter(|known| !known.conflict).map(|v| v.digest.as_str());
-            let outcome = apply(home, &resource, &item, known)?;
-            let conflict = outcome == Applied::Conflict;
-            match outcome {
-                Applied::Wrote => pulled += 1,
-                Applied::Same => (),
-                Applied::Conflict => keep_conflict(home, user, &item)?,
+            let key = path_key(&item.path)?;
+            let receipt = lane.seen.get(&key);
+            if let Some(seen) = receipt.filter(|seen| seen.revision >= item.revision) {
+                // Earlier successful uploads can be ahead of the receive
+                // cursor. A known edition appearing in the page is not a
+                // new incoming edit and must not conflict with a later draft.
+                ensure!(
+                    seen.revision != item.revision || seen.digest == item.digest,
+                    "provider changed an already acknowledged note revision"
+                );
+                lane.cursor = item.revision;
+                continue;
             }
-            lane.seen.insert(item.path.clone(), Seen { revision: item.revision, digest: item.digest, conflict });
+            let known = receipt.filter(|known| !known.conflict).map(Seen::local_digest);
+            let (local, conflict) = match apply(home, &resource, &item, known)? {
+                Applied::Wrote(digest) => {
+                    pulled += 1;
+                    (Some(digest), false)
+                }
+                Applied::Same(digest) => (Some(digest), false),
+                Applied::Conflict => {
+                    keep_conflict(home, user, &item)?;
+                    (None, true)
+                }
+            };
+            let local_digest = local.filter(|digest| digest != &item.digest);
+            lane.seen.insert(key, Seen { revision: item.revision, digest: item.digest, local_digest, conflict });
             lane.cursor = item.revision;
         }
         lane.cursor = page.through;
@@ -647,37 +721,44 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
         }
     }
     let snapshots = resource.snapshots(home)?;
-    let paths: Vec<String> = match &snapshots {
-        Snapshots::Project(stamps) => {
-            stamps.iter().filter(|(p, s)| lane.scanned.get(*p) != Some(*s)).map(|(p, _)| p.clone()).collect()
+    let keys: Vec<&String> = match &snapshots {
+        Snapshots::Project(records) => {
+            lane.local_collisions.clone_from(&records.collisions);
+            records
+                .eligible
+                .iter()
+                .filter(|(_, (display, stamp))| lane.scanned.get(display) != Some(stamp))
+                .map(|(key, _)| key)
+                .collect()
         }
         Snapshots::User(notes) => notes
             .iter()
-            .filter(|(p, b)| !lane.seen.get(*p).is_some_and(|v| v.conflict || v.digest == files::digest(b.as_bytes())))
-            .map(|(p, _)| p.clone())
+            .filter(|(key, body)| {
+                !lane.seen.get(*key).is_some_and(|v| v.conflict || v.local_digest() == files::digest(body.as_bytes()))
+            })
+            .map(|(key, _)| key)
             .collect(),
     };
-    let backlog = paths.len() > 160;
-    for path in paths.into_iter().take(160) {
-        let local = match &snapshots {
-            Snapshots::Project(_) => match &resource {
-                Resource::Project(project) => stable_project(project, &path)?,
-                _ => None,
-            },
-            Snapshots::User(notes) => notes.get(&path).cloned(),
+    let backlog = keys.len() > 160;
+    for key in keys.into_iter().take(160) {
+        let (display, local, stamp) = match (&snapshots, &resource) {
+            (Snapshots::Project(records), Resource::Project(project)) => {
+                let (display, stamp) = &records.eligible[key];
+                (display, stable_project(project, display)?, Some(stamp))
+            }
+            (Snapshots::User(notes), Resource::User) => (key, notes.get(key).cloned(), None),
+            _ => unreachable!("a snapshot belongs to its resource"),
         };
         let Some(body) = local else { continue };
         let digest = files::digest(body.as_bytes());
-        let known = lane.seen.get(&path);
-        if !known.is_some_and(|v| v.conflict || v.digest == digest) {
+        let known = lane.seen.get(key);
+        if !known.is_some_and(|v| v.conflict || v.local_digest() == digest) {
             let expected = known.map_or(0, |v| v.revision);
-            let operation = files::digest(format!("replica-v1\0{binding}\0{expected}\0{path}\0{digest}").as_bytes());
-            let mutation = Mutation { operation, path: path.clone(), expected_revision: expected, markdown: body };
+            let operation = files::digest(format!("replica-v1\0{binding}\0{expected}\0{display}\0{digest}").as_bytes());
+            let mutation = Mutation { operation, path: display.clone(), expected_revision: expected, markdown: body };
             if mutation.validate().is_err() || policy::ordinary(&mutation.path, &mutation.markdown, area).is_err() {
-                if let Snapshots::Project(stamps) = &snapshots
-                    && let Some(s) = stamps.get(&path)
-                {
-                    lane.scanned.insert(path, s.clone());
+                if let Some(s) = stamp {
+                    lane.scanned.insert(display.clone(), s.clone());
                 }
                 continue;
             }
@@ -687,16 +768,14 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
             )?)? {
                 Put::Written { revision, digest: ack } => {
                     ensure!(revision > expected && ack == digest, "remote write acknowledgement did not match");
-                    lane.seen.insert(path.clone(), Seen { revision, digest, conflict: false });
+                    lane.seen.insert(key.clone(), Seen { revision, digest, local_digest: None, conflict: false });
                     pushed += 1;
                 }
                 Put::Conflict { .. } => continue,
             }
         }
-        if let Snapshots::Project(stamps) = &snapshots
-            && let Some(s) = stamps.get(&path)
-        {
-            lane.scanned.insert(path, s.clone());
+        if let Some(s) = stamp {
+            lane.scanned.insert(display.clone(), s.clone());
         }
     }
     if !backlog {
@@ -705,17 +784,23 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
     Ok((pulled, pushed))
 }
 
-fn project_files(project: &Project) -> Result<BTreeMap<String, Stamp>> {
-    let mut out = BTreeMap::new();
+#[derive(Default)]
+struct ProjectFiles {
+    eligible: BTreeMap<String, (String, Stamp)>,
+    collisions: BTreeSet<String>,
+}
+
+fn project_files(project: &Project) -> Result<ProjectFiles> {
+    let mut out = ProjectFiles::default();
     let boundary = ProjectBoundary::for_project(&project.dir);
     fn visit(
         dir: &Path,
         rel: &str,
-        out: &mut BTreeMap<String, Stamp>,
+        out: &mut ProjectFiles,
         boundary: Option<&ProjectBoundary>,
         depth: u8,
     ) -> Result<()> {
-        ensure!(depth <= 9 && out.len() <= 8_000, "local scope exceeds replica scan limits");
+        ensure!(depth <= 9, "local scope exceeds replica scan limits");
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -733,7 +818,18 @@ fn project_files(project: &Project) -> Result<BTreeMap<String, Stamp>> {
                 && m.len() <= MAX_NOTE_BYTES as u64
                 && !boundary.is_some_and(|b| b.excludes_with_metadata(&p, &m))
             {
-                out.insert(rel, inspect(&m)?);
+                let key = path_key(&rel)?;
+                if !out.collisions.contains(&key) {
+                    if out.eligible.remove(&key).is_some() {
+                        out.collisions.insert(key);
+                    } else {
+                        ensure!(
+                            out.eligible.len() + out.collisions.len() < 8_000,
+                            "local scope exceeds replica scan limits"
+                        );
+                        out.eligible.insert(key, (rel, inspect(&m)?));
+                    }
+                }
             }
         }
         Ok(())
@@ -845,21 +941,69 @@ fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     }
 }
 
-fn local_digest(home: &Home, resource: &Resource, path: &str) -> Result<Option<String>> {
-    let text = match resource {
-        Resource::Project(p) => stable_project(p, path)?,
-        Resource::User => {
-            let id = policy::user_id(path)?;
-            Personal::load(home)?.records.iter().find(|p| p.id == id).map(encode_user).transpose()?
+// Resolve only the requested portable identity and preserve the spelling
+// already on disk. Ambiguous siblings are branches, not global failures:
+// a unique full match still wins; a new file under two indistinguishable
+// folders or two matching files is parked without rewriting either one.
+fn project_display(project: &Project, path: &str) -> Result<Option<String>> {
+    path_key(path)?;
+    let meta = project.dir.symlink_metadata()?;
+    ensure!(meta.is_dir() && not_link(&meta), "project memory must be a real directory");
+    let mut directories = vec![(project.dir.clone(), String::new())];
+    let mut remaining = path.split('/').peekable();
+    let mut inspected = 0;
+    while let Some(part) = remaining.next() {
+        let key = crate::project::personal::fold(part);
+        let leaf = remaining.peek().is_none();
+        let mut matches = Vec::new();
+        for (directory, prefix) in &directories {
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                inspected += 1;
+                if inspected > 24_000 {
+                    return Ok(None);
+                }
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if crate::project::personal::fold(name) != key {
+                    continue;
+                }
+                let metadata = entry.path().symlink_metadata()?;
+                if !(if leaf { ordinary(&metadata) } else { metadata.is_dir() && not_link(&metadata) }) {
+                    return Ok(None);
+                }
+                let display = if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
+                matches.push((entry.path(), display));
+                if matches.len() > 16 {
+                    return Ok(None);
+                }
+            }
         }
-    };
-    Ok(text.as_ref().map(|s| files::digest(s.as_bytes())))
+        if matches.is_empty() {
+            if directories.len() != 1 {
+                return Ok(None);
+            }
+            let suffix = std::iter::once(part).chain(remaining).collect::<Vec<_>>().join("/");
+            let prefix = &directories[0].1;
+            let display = if prefix.is_empty() { suffix } else { format!("{prefix}/{suffix}") };
+            return Ok((policy::ordinary_path(&display, Area::Project).is_ok()).then_some(display));
+        }
+        if leaf {
+            if matches.len() != 1 {
+                return Ok(None);
+            }
+            let (_, display) = matches.pop().expect("one project note");
+            return Ok((policy::ordinary_path(&display, Area::Project).is_ok()).then_some(display));
+        }
+        directories = matches;
+    }
+    Ok(None)
 }
 
 #[derive(PartialEq, Eq)]
 enum Applied {
-    Wrote,
-    Same,
+    Wrote(String),
+    Same(String),
     Conflict,
 }
 fn apply(home: &Home, resource: &Resource, note: &Record, previous: Option<&str>) -> Result<Applied> {
@@ -869,23 +1013,26 @@ fn apply(home: &Home, resource: &Resource, note: &Record, previous: Option<&str>
     match resource {
         Resource::Project(p) => {
             let _held = WriteLock::take(&p.meta_dir())?;
-            let actual = local_digest(home, resource, &note.path)?;
+            let Some(display) = project_display(p, &note.path)? else { return Ok(Applied::Conflict) };
+            let actual = stable_project(p, &display)?.as_ref().map(|s| files::digest(s.as_bytes()));
             if actual.as_deref() == Some(&note.digest) {
-                return Ok(Applied::Same);
+                return Ok(Applied::Same(note.digest.clone()));
             }
             if actual.as_deref() != previous {
                 return Ok(Applied::Conflict);
             }
-            let dest = inside(p, &note.path, true)?.context("note has no destination")?;
-            // The lock serializes collaborating pg writers. Make one final
-            // observation immediately before replacing so a detectable
-            // ordinary external editor change also becomes a conflict.
-            if stable_project(p, &note.path)?.as_ref().map(|s| files::digest(s.as_bytes())) != actual {
+            // Keep the chosen spelling and the edition checked under the
+            // cooperating write lock. An observable external change is a
+            // conflict rather than a newly created sibling.
+            if project_display(p, &note.path)?.as_deref() != Some(&display)
+                || stable_project(p, &display)?.as_ref().map(|s| files::digest(s.as_bytes())) != actual
+            {
                 return Ok(Applied::Conflict);
             }
+            let dest = inside(p, &display, true)?.context("note has no destination")?;
             files::write_private_durable(&dest, note.markdown.as_bytes())?;
-            Index::open(p)?.refresh(p, &note.path)?;
-            Ok(Applied::Wrote)
+            Index::open(p)?.refresh(p, &display)?;
+            Ok(Applied::Wrote(note.digest.clone()))
         }
         Resource::User => {
             let incoming = policy::read_user(&note.path, &note.markdown)?;
@@ -897,14 +1044,16 @@ fn apply(home: &Home, resource: &Resource, note: &Record, previous: Option<&str>
                     .map(encode_user)
                     .transpose()?
                     .map(|s| files::digest(s.as_bytes()));
-                if before.as_deref() == Some(&note.digest) {
-                    return Ok(Applied::Same);
+                let projected = memory.project_synced(incoming)?;
+                let local = files::digest(encode_user(&projected)?.as_bytes());
+                if before.as_deref() == Some(&local) {
+                    return Ok(Applied::Same(local));
                 }
                 if before.as_deref() != previous {
                     return Ok(Applied::Conflict);
                 }
-                memory.adopt_synced(incoming)?;
-                Ok(Applied::Wrote)
+                memory.adopt_synced(projected)?;
+                Ok(Applied::Wrote(local))
             })
         }
     }
@@ -919,6 +1068,27 @@ fn keep_conflict(home: &Home, user: bool, note: &Record) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ambiguous_full_local_note_is_parked_without_hiding_an_unrelated_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project { name: "atlas".into(), dir: dir.path().to_path_buf() };
+        fs::create_dir(dir.path().join("Notes")).unwrap();
+        fs::write(dir.path().join("Notes/Quay.md"), "Morning quay update.").unwrap();
+        if dir.path().join("notes").exists() {
+            // This volume stores both spellings as one directory, so there
+            // cannot be two separate entries for this ordinary scenario.
+            return;
+        }
+        fs::create_dir(dir.path().join("notes")).unwrap();
+        fs::write(dir.path().join("notes/quay.md"), "Afternoon quay update.").unwrap();
+        fs::write(dir.path().join("notes/Signals.md"), "Ordinary signal update.").unwrap();
+        let observed = project_files(&project).unwrap();
+        assert_eq!(observed.collisions, BTreeSet::from(["notes/quay.md".into()]));
+        assert!(!observed.eligible.contains_key("notes/quay.md"));
+        assert_eq!(project_display(&project, "notes/quay.md").unwrap(), None);
+        assert_eq!(project_display(&project, "Notes/signals.md").unwrap().as_deref(), Some("notes/Signals.md"));
+    }
+
     #[test]
     fn owner_manifest_receipt_survives_failure_after_an_earlier_local_commit() {
         let d = tempfile::tempdir().unwrap();
@@ -936,19 +1106,29 @@ mod tests {
             created: 1,
             updated: 1,
         };
+        let p = crate::project::personal::Preference { category: "Shipping".into(), ..p };
         let markdown = encode_user(&p).unwrap();
         let digest = files::digest(markdown.as_bytes());
         let record = Record { path: "notes/p1.md".into(), markdown, digest, revision: 1, updated_at: 2 };
         assert!(scan_user_stamp(&home).is_none());
+        Personal::change(&home, |memory| {
+            memory.add_label(crate::project::personal::Label::Category, "shipping")?;
+            Ok(())
+        })
+        .unwrap();
         let ordinary_next_phase = || -> Result<()> {
-            assert!(apply(&home, &Resource::User, &record, None)? == Applied::Wrote);
+            assert!(matches!(apply(&home, &Resource::User, &record, None)?, Applied::Wrote(_)));
             anyhow::bail!("synthetic subsequent provider outage")
         };
         assert!(ordinary_next_phase().is_err());
         assert!(scan_user_stamp(&home).is_some());
-        assert!(apply(&home, &Resource::User, &record, None).unwrap() == Applied::Same);
+        let note = Personal::read_note(&home, 1).unwrap();
+        let local = files::digest(encode_user(&note).unwrap().as_bytes());
+        assert_ne!(local, record.digest);
+        assert!(matches!(apply(&home, &Resource::User, &record, None).unwrap(), Applied::Same(d) if d == local));
         assert!(scan_user_stamp(&home).is_some());
-        assert_eq!(Personal::read_note(&home, 1).unwrap().text, p.text);
+        assert_eq!(note.category, "shipping");
+        assert_eq!(note.text, p.text);
         assert!(!home.projects_dir().exists());
     }
 }
