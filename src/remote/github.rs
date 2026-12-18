@@ -2,7 +2,7 @@
 //! A write creates one commit containing the note, index and operation receipt.
 //! The branch moves only by a fast-forward from the exact revision we read.
 use super::{
-    auth::{Client, Config, read_credential, validate_backing},
+    auth::{Client, Config, validate_backing},
     binding::{self, Candidate, Repository},
     store::{Mutation, Page, Provider, Put, Record, Scope, path_key},
     transport::curl_json,
@@ -53,14 +53,14 @@ struct Receipt {
 }
 
 #[cfg(test)]
-type FakeTransport = Box<dyn Fn(&str, &str, Option<&Value>) -> Result<(u16, Value)>>;
+type FakeTransport = Box<dyn Fn(&str, &str, &str, Option<&Value>) -> Result<(u16, Value)>>;
 
 pub struct GitHub {
     #[cfg(test)]
     fake: Option<FakeTransport>,
     scope: Scope,
     repository: String,
-    token: String,
+    destination_token: String,
     sealer: super::sealed::Sealer,
     marker: Marker,
 }
@@ -117,7 +117,7 @@ impl GitHub {
         owner_scope: bool,
     ) -> Result<(Self, Repository, Marker)> {
         let git = config.github.as_ref().context("GitHub is not configured")?;
-        let token = read_credential(&git.repository_token_file)?;
+        let credentials = git.credentials(!owner_scope)?;
         let sealer =
             super::sealed::Sealer::open_key(&git.storage_key_file, destination.owner, destination.id, owner_scope)?;
         let scope = if owner_scope { Scope::User(client.github_owner_id) } else { Scope::Project(destination.id) };
@@ -126,20 +126,32 @@ impl GitHub {
         let api = Self {
             repository: destination.repository.clone(),
             scope,
-            token,
+            destination_token: credentials.destination,
             sealer,
             marker: marker.clone(),
             #[cfg(test)]
             fake: None,
         };
-        let fact: Repository = serde_json::from_value(api.facts(&format!("/repos/{}", api.repository))?)?;
+        let repo = api.verify_repositories(client, destination, owner_scope, credentials.source_metadata.as_deref())?;
+        Ok((api, repo, marker))
+    }
+
+    fn verify_repositories(
+        &self,
+        client: &Client,
+        destination: &Candidate,
+        owner_scope: bool,
+        source_metadata_token: Option<&str>,
+    ) -> Result<Repository> {
+        let fact: Repository = serde_json::from_value(self.facts(&format!("/repos/{}", self.repository))?)?;
         let repo = validate_backing(destination, fact)?;
         ensure!(
             repo.private && repo.visibility == "private" && repo.owner.id == destination.owner && !repo.fork,
             "memory repository identity, privacy or ownership could not be verified"
         );
         if owner_scope {
-            let members = api.facts(&format!("/repos/{}/collaborators?affiliation=all&per_page=2", api.repository))?;
+            let members =
+                self.facts(&format!("/repos/{}/collaborators?affiliation=all&per_page=2", self.repository))?;
             let ids = members
                 .as_array()
                 .context("unknown collaborator scope")?
@@ -149,17 +161,26 @@ impl GitHub {
             binding::verify_user(destination, &repo, &ids)?;
         } else {
             let source = client.project_source_repository.as_deref().context("verified source is required")?;
-            let facts: Repository = serde_json::from_value(api.facts(&format!("/repos/{source}"))?)?;
+            let metadata = source_metadata_token.context("Project source metadata credential is missing")?;
+            let facts: Repository = self.source_facts(source, metadata)?;
             binding::verify_project(
                 destination,
                 &facts,
                 source,
                 &repo,
-                marker.source.context("missing project ID")?,
-                marker.destination,
+                self.marker.source.context("missing project ID")?,
+                self.marker.destination,
             )?;
         }
-        Ok((api, repo, marker))
+        Ok(repo)
+    }
+
+    // The metadata role never reaches any generic provider read/write.
+    fn source_facts(&self, source: &str, credential: &str) -> Result<Repository> {
+        ensure!(binding::repo_label(source), "a verified source repository label is required");
+        let (code, reply) = self.request_as("GET", &format!("/repos/{source}"), credential, None)?;
+        ensure!(code == 200, "GitHub could not verify the approved source repository");
+        Ok(serde_json::from_value(reply)?)
     }
 
     fn check_marker(&self, tip: &str, expected: &Marker) -> Result<()> {
@@ -170,15 +191,19 @@ impl GitHub {
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value)> {
+        self.request_as(method, path, &self.destination_token, body)
+    }
+
+    fn request_as(&self, method: &str, path: &str, credential: &str, body: Option<&Value>) -> Result<(u16, Value)> {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
-            return fake(method, path, body);
+            return fake(method, path, credential, body);
         }
         let encoded = body.map(Value::to_string);
         curl_json(
             method,
             &format!("{API}{path}"),
-            Some(&self.token),
+            Some(credential),
             encoded.as_deref().map(|s| ("application/json", s)),
         )
     }
@@ -270,7 +295,7 @@ impl GitHub {
         let reply = super::transport::details(
             "GET",
             &format!("{API}/repos/{}/git/ref/{BRANCH}", api.repository),
-            Some(&api.token),
+            Some(&api.destination_token),
             None,
             cached_etag,
         )?;
@@ -468,6 +493,13 @@ mod tests {
     const TREE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const NEXT: &str = "cccccccccccccccccccccccccccccccccccccccc";
     const NEXT_TREE: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const READ_SOURCE: &str = "synthetic-read-role";
+    const WRITE_DESTINATION: &str = "synthetic-destination-role";
+
+    fn repository(id: u64, name: &str, push: bool) -> Value {
+        json!({"id":id,"full_name":name,"private":true,"visibility":"private","fork":false,
+               "owner":{"id":7,"type":"User"},"permissions":{"admin":false,"push":push},"default_branch":"main"})
+    }
 
     struct Fixture {
         tip: String,
@@ -494,8 +526,20 @@ mod tests {
         }));
         let access = state.clone();
         let fake =
-            Box::new(move |method: &str, path: &str, body: Option<&Value>| {
+            Box::new(move |method: &str, path: &str, credential: &str, body: Option<&Value>| {
+                if path == "/repos/example/Atlas" {
+                    assert_eq!(method, "GET");
+                    assert_eq!(credential, READ_SOURCE);
+                    assert!(body.is_none());
+                    return Ok((200, repository(41, "example/Atlas", false)));
+                }
+                assert_eq!(credential, WRITE_DESTINATION);
                 let path = path.strip_prefix("/repos/example/Atlas-memory").unwrap();
+                if path.is_empty() {
+                    assert_eq!(method, "GET");
+                    assert!(body.is_none());
+                    return Ok((200, repository(42, "example/Atlas-memory", true)));
+                }
                 let mut state = access.borrow_mut();
                 if let Some(object) = path.strip_prefix("/contents/") {
                     assert_eq!(method, "GET");
@@ -545,10 +589,24 @@ mod tests {
             fake: Some(fake),
             scope: scope.clone(),
             repository: "example/Atlas-memory".into(),
-            token: String::new(),
+            destination_token: WRITE_DESTINATION.into(),
             sealer: sealed,
             marker,
         };
+        let client: Client = serde_json::from_value(json!({
+            "client_id":"fixture","subject":"fixture-owner","expires_at":4102444800i64,"github_owner_id":7,
+            "project_source_id":41,"project_source_repository":"example/Atlas"
+        }))
+        .unwrap();
+        let approved = Candidate {
+            id: 42,
+            alias: "Warehouse".into(),
+            repository: "example/Atlas-memory".into(),
+            owner: 7,
+            source: Some(41),
+            automatic: true,
+        };
+        app.verify_repositories(&client, &approved, false, Some(READ_SOURCE)).unwrap();
         let write = Mutation {
             operation: "fixture-test-note-001".into(),
             path: "Notes/Quay.md".into(),

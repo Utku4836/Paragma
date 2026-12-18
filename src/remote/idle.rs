@@ -32,9 +32,16 @@ pub struct Key {
 impl Key {
     pub fn new(config: &Config, client: &Client, user: bool, candidate: &Candidate) -> Result<Self> {
         let credential_generation = if let Some(gh) = &config.github {
-            let token = auth::read_credential(&gh.repository_token_file)?;
+            let credentials = gh.credentials(!user)?;
             let key = auth::read_credential(&gh.storage_key_file)?;
-            Some(crate::project::files::digest(format!("{token}\0{key}").as_bytes()))
+            Some(crate::project::files::digest(
+                format!(
+                    "{}\0{}\0{key}",
+                    credentials.destination,
+                    credentials.source_metadata.as_deref().unwrap_or_default()
+                )
+                .as_bytes(),
+            ))
         } else {
             None
         };
@@ -157,6 +164,52 @@ impl Idle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_credential_rotation_changes_only_the_project_metadata_generation() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        let source = root.join("source-role");
+        let dest = root.join("dest-role");
+        let seal = root.join("mock-seal");
+        let put = |path: &std::path::Path, content: &str| {
+            crate::project::files::write_private_atomic(path, content.as_bytes()).unwrap();
+        };
+        put(&source, "fixture-source-role-original");
+        put(&dest, "fixture-destination-role");
+        put(&seal, "fixture-storage-seal");
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "listen":"127.0.0.1:8765","resource":"https://fixture.example/mcp","storage":root,"clients":[],
+            "github": {"repository_token_file":dest, "source_metadata_token_file":source, "storage_key_file":seal}
+        }))
+        .unwrap();
+        let client: Client = serde_json::from_value(serde_json::json!({
+            "client_id":"fixture-app","subject":"fixture","expires_at":7,"github_owner_id":42,
+            "project_source_repository":"fixture/Atlas"
+        }))
+        .unwrap();
+        let project = Candidate {
+            id: 80,
+            owner: 42,
+            alias: "Atlas".into(),
+            repository: "fixture/Atlas-memory".into(),
+            source: Some(12),
+            automatic: true,
+        };
+        let owner = Candidate {
+            id: 99,
+            owner: 42,
+            alias: "Owner".into(),
+            repository: "fixture/Owner-vault".into(),
+            source: None,
+            automatic: false,
+        };
+        let (p, u) =
+            (Key::new(&config, &client, false, &project).unwrap(), Key::new(&config, &client, true, &owner).unwrap());
+        put(&source, "fixture-source-role-rotated");
+        assert_ne!(Key::new(&config, &client, false, &project).unwrap(), p);
+        assert_eq!(Key::new(&config, &client, true, &owner).unwrap(), u);
+    }
     use std::cell::Cell;
     fn key(id: u64, user: bool) -> Key {
         Key {

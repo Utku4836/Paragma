@@ -25,7 +25,18 @@ an agent's behalf, or start autonomous jobs. Local stdio and the existing
   repositories and maintain the selected repository-access credentials
   outside the service configuration. The service reloads grants on each
   request. Granting browser sign-in alone is not a memory grant.
-- Keep the config, introspection secret, GitHub credential, and random
+- Scope the GitHub installation credentials separately. For
+  `source_metadata_token_file`, select only the authorized Project
+  source repositories and grant read-only Metadata, with no Contents
+  access. For `repository_token_file`, select only authorized memory
+  destinations and grant the Contents access needed to read and write
+  the dedicated memory branch. Do not include a source in the latter
+  token. The source credential is used only for the source identity
+  lookup, never to read files or write. A User-only deployment does
+  not need a source credential. Hosted Project configs require two
+  distinct credentials; an earlier draft with one file will not start
+  with Project grants until configured explicitly.
+- Keep the config, introspection secret, GitHub credentials, and random
   32-byte base64-encoded storage key in separate owner-readable files.
   The storage directory must be private and use its canonical path (for
   example, use `realpath` to expand macOS storage aliases). Persist and back up the storage
@@ -55,7 +66,8 @@ GitHub identity. No password or token belongs inside this JSON.
     "introspection_secret_file": "/run/paragma/issuer-secret"
   },
   "github": {
-    "repository_token_file": "/run/paragma/github-installation-token",
+    "repository_token_file": "/run/paragma/github-memory-destination-token",
+    "source_metadata_token_file": "/run/paragma/github-project-source-metadata-token",
     "storage_key_file": "/run/paragma/storage-key",
     "device_client_id": "configured-github-app-client-id"
   },

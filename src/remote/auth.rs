@@ -40,11 +40,57 @@ pub struct OAuth {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitHub {
-    /// Hosted GitHub App installation-token helper or live credential input
-    /// supplied by the operator. Not enabled as a default developer action.
+    /// GitHub App installation credential scoped only to approved memory destinations.
     pub repository_token_file: PathBuf,
+    /// Separate GitHub App installation credential for Project source metadata only.
+    pub source_metadata_token_file: Option<PathBuf>,
     pub storage_key_file: PathBuf,
     pub device_client_id: Option<String>,
+}
+
+pub(super) struct RepositoryCredentials {
+    pub destination: String,
+    pub source_metadata: Option<String>,
+}
+
+impl GitHub {
+    fn validate_files(&self, has_projects: bool) -> Result<()> {
+        ensure!(
+            self.repository_token_file.is_absolute() && self.storage_key_file.is_absolute(),
+            "hosted mode requires an explicit GitHub App memory credential input"
+        );
+        if has_projects {
+            ensure!(
+                self.source_metadata_token_file.is_some(),
+                "hosted Project memory requires a separate GitHub source metadata credential"
+            );
+        }
+        if let Some(source) = &self.source_metadata_token_file {
+            ensure!(
+                source.is_absolute() && source != &self.repository_token_file,
+                "source metadata and destination credentials require separate absolute files"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn credentials(&self, for_project: bool) -> Result<RepositoryCredentials> {
+        self.validate_files(for_project)?;
+        let destination = read_credential(&self.repository_token_file)?;
+        let source_metadata = if for_project {
+            let source =
+                self.source_metadata_token_file.as_deref().context("Project source metadata credential is missing")?;
+            let metadata = read_credential(source)?;
+            ensure!(
+                !bool::from(metadata.as_bytes().ct_eq(destination.as_bytes())),
+                "source metadata and destination credentials must be different"
+            );
+            Some(metadata)
+        } else {
+            None
+        };
+        Ok(RepositoryCredentials { destination, source_metadata })
+    }
 }
 
 #[derive(Deserialize)]
@@ -118,13 +164,11 @@ impl Config {
                     && oauth.introspection_secret_file.is_absolute(),
                 "invalid issuer or token introspection configuration"
             );
-            ensure!(
-                config
-                    .github
-                    .as_ref()
-                    .is_some_and(|g| g.repository_token_file.is_absolute() && g.storage_key_file.is_absolute()),
-                "hosted mode requires an explicit GitHub App repository credential input"
-            );
+            config
+                .github
+                .as_ref()
+                .context("hosted mode requires an explicit GitHub App memory credential input")?
+                .validate_files(config.clients.iter().any(|c| c.project.is_some()))?;
         }
         ensure!(config.clients.len() <= 128, "too many configured clients");
         let mut identities = std::collections::HashSet::new();
@@ -383,4 +427,43 @@ struct Probe {
     exp: Option<i64>,
     nbf: Option<i64>,
     scope: Option<String>,
+}
+
+#[cfg(test)]
+mod repository_credential_tests {
+    use super::*;
+
+    #[test]
+    fn project_needs_two_credentials_but_user_never_reads_the_source_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        let destination = root.join("memory-role");
+        let source = root.join("metadata-role");
+        let put = |path: &Path, content: &str| {
+            crate::project::files::write_private_atomic(path, content.as_bytes()).unwrap();
+        };
+        const MEMORY: &str = "fixture-destination-role";
+        const METADATA: &str = "fixture-source-metadata-role";
+        put(&destination, MEMORY);
+        let mut github = GitHub {
+            repository_token_file: destination.clone(),
+            source_metadata_token_file: None,
+            storage_key_file: root.join("storage-seal"),
+            device_client_id: None,
+        };
+        assert!(github.credentials(true).is_err());
+        assert!(github.credentials(false).unwrap().source_metadata.is_none());
+        github.source_metadata_token_file = Some(destination);
+        assert!(github.credentials(true).is_err());
+        github.source_metadata_token_file = Some(source.clone());
+        assert!(github.credentials(true).is_err());
+        assert!(github.credentials(false).unwrap().source_metadata.is_none());
+
+        put(&source, MEMORY);
+        assert!(github.credentials(true).is_err());
+        put(&source, METADATA);
+        let roles = github.credentials(true).unwrap();
+        assert!(roles.destination == MEMORY && roles.source_metadata.as_deref() == Some(METADATA));
+        assert!(github.credentials(false).unwrap().source_metadata.is_none());
+    }
 }
