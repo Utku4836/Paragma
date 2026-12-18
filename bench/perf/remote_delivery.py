@@ -266,6 +266,7 @@ def main(binary):
             "params": {"name": "pg_write", "arguments": {"path": "remoteflag.md", "operation": "fixture-remote-flag-001",
                                                        "expected_revision": 0, "markdown": "Keep flags by the berth."}}}, mcp=True)
         assert reply["result"]["structuredContent"]["status"] == "written", reply
+        flag_revision = reply["result"]["structuredContent"]["revision"]
         b.key("3")
         until("remote MCP → open B: project note visible", lambda: b.includes("remoteflag") and (pb / "remoteflag.md").is_file())
         b.key("0")
@@ -279,6 +280,34 @@ def main(binary):
         until("remote MCP → open B: owner-scoped preference visible", lambda:b.includes("visible remote owner checklist"))
         assert not (pb / "notes/p1.md").exists()
         assert not (pb / "notes/p4.md").exists()
+        # A second ordinary filename can share this portable identity on
+        # case-sensitive volumes. Use a width variant on insensitive ones.
+        alias = pb / "Remoteflag.md"
+        if alias.exists():
+            alias = pb / "Ｒemoteflag.md"
+        assert not alias.exists()
+        alias.write_text("Separate local flag notes.", encoding="utf-8")
+        next_flag = "Keep the current flags by the eastern berth."
+        reply = request(a_host.port, "mcp", {"jsonrpc": "2.0", "id": 101, "method": "tools/call",
+            "params": {"name":"pg_write","arguments":{"path":"remoteflag.md","operation":"fixture-remote-flag-002",
+                       "expected_revision":flag_revision,"markdown":next_flag}}}, mcp=True)
+        saved = reply["result"]["structuredContent"]
+        assert saved["status"] == "written", reply
+
+        def parked_flag():
+            path = Path(b_env["PARAGMA_HOME"]) / "git/remote/journal.json"
+            return json.loads(path.read_text(encoding="utf-8"))["project"].get("pending_paths", {}).get("remoteflag.md")
+
+        b.key("3")
+        until("Already-open B parks the ambiguous flag revision",
+              lambda: b.includes("remoteflag") and (parked_flag() or {}).get("revision") == saved["revision"])
+        assert (pb / "remoteflag.md").read_text(encoding="utf-8") == "Keep flags by the berth."
+        backup = base / "preserved-local-flag.md"
+        alias.rename(backup)
+        until("Already-open B catches up after the local duplicate is renamed",
+              lambda: b.includes("remoteflag") and (pb / "remoteflag.md").read_text(encoding="utf-8") == next_flag
+                      and parked_flag() is None, 75)
+        assert backup.read_text(encoding="utf-8") == "Separate local flag notes."
         print("No explicit sync or terminal reopen used; project/User profile boundaries retained.")
 
 

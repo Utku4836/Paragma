@@ -106,6 +106,26 @@ struct Lane {
     portable_keys: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     local_collisions: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_paths: BTreeMap<String, PendingPath>,
+    #[serde(default)]
+    last_recheck: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recheck_after: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PendingPath {
+    path: String,
+    revision: i64,
+    digest: String,
+    // Once the unique survivor has diverged, only an exact match can
+    // join the remote edition. Its old baseline cannot authorize a write.
+    needs_review: bool,
+    // Avoid asking the provider about a known divergent local edition
+    // again unless this note, or its provider revision, actually changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checked_local: Option<String>,
 }
 
 impl Lane {
@@ -171,6 +191,10 @@ struct Status {
     conflicts: usize,
     #[serde(default)]
     local_collisions: usize,
+    #[serde(default)]
+    pending_paths: usize,
+    #[serde(default)]
+    path_reviews: usize,
     unavailable: bool,
 }
 
@@ -178,6 +202,7 @@ const CHECK_AFTER: Duration = Duration::from_secs(8);
 const RETRY_AFTER: Duration = Duration::from_secs(18);
 const RECONCILE_AFTER: i64 = 45;
 const MAX_CATCHUP_PAGES: usize = 24;
+const PATHS_PER_RECHECK: usize = 12;
 
 fn root(home: &Home) -> PathBuf {
     crate::sync::dir(home).join("remote")
@@ -250,6 +275,8 @@ pub fn run(home: &Home, cwd: &Path, args: Args) -> Result<()> {
             status.conflicts =
                 journal.project.seen.values().chain(journal.user.seen.values()).filter(|v| v.conflict).count();
             status.local_collisions = journal.project.local_collisions.len();
+            status.pending_paths = journal.project.pending_paths.values().filter(|p| !p.needs_review).count();
+            status.path_reviews = journal.project.pending_paths.values().filter(|p| p.needs_review).count();
             if !connected {
                 status = Status::default();
             }
@@ -433,6 +460,19 @@ fn show(home: &Home) -> Result<()> {
             s.local_collisions,
         );
     }
+    if s.pending_paths > 0 {
+        println!(
+            "{} incoming Project notes are waiting for a unique local path. The device will recheck automatically.",
+            s.pending_paths,
+        );
+    }
+    if s.path_reviews > 0 {
+        println!(
+            "{} Project notes still differ after recheck. Review their parked remote revisions in {}.",
+            s.path_reviews,
+            root(home).join("conflicts").join("project").display(),
+        );
+    }
     Ok(())
 }
 
@@ -547,6 +587,7 @@ fn worker(home: &Home, manual: bool) -> Result<()> {
     let mut j: Journal = load(&journal_path(home), 12 * 1024 * 1024)?.unwrap_or_default();
     if manual {
         j.project.last_scan = 0;
+        j.project.last_recheck = 0;
         j.user.last_scan = 0;
     }
     let mut pulled = 0;
@@ -578,6 +619,8 @@ fn worker(home: &Home, manual: bool) -> Result<()> {
     status.sent = pushed;
     status.conflicts = j.project.seen.values().chain(j.user.seen.values()).filter(|v| v.conflict).count();
     status.local_collisions = j.project.local_collisions.len();
+    status.pending_paths = j.project.pending_paths.values().filter(|p| !p.needs_review).count();
+    status.path_reviews = j.project.pending_paths.values().filter(|p| p.needs_review).count();
     status.unavailable = !diagnostics.is_empty();
     if !status.unavailable {
         status.successful = Some(now());
@@ -652,42 +695,28 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
                 "out-of-order revision in provider page"
             );
             let key = path_key(&item.path)?;
-            let receipt = lane.seen.get(&key);
-            if let Some(seen) = receipt.filter(|seen| seen.revision >= item.revision) {
+            let revision = item.revision;
+            if let Some(pending) = lane.pending_paths.get(&key).filter(|p| p.revision >= item.revision) {
+                ensure!(
+                    pending.revision != item.revision || pending.digest == item.digest,
+                    "provider changed a parked note revision"
+                );
+            } else if let Some(seen) = lane.seen.get(&key).filter(|seen| seen.revision >= item.revision) {
                 // Earlier successful uploads can be ahead of the receive
-                // cursor. A known edition appearing in the page is not a
-                // new incoming edit and must not conflict with a later draft.
+                // cursor. A known edition is not a new incoming edit.
                 ensure!(
                     seen.revision != item.revision || seen.digest == item.digest,
                     "provider changed an already acknowledged note revision"
                 );
-                lane.cursor = item.revision;
-                continue;
+            } else {
+                pulled += remember_incoming(home, &resource, lane, key, item)?;
             }
-            let known = receipt.filter(|known| !known.conflict).map(Seen::local_digest);
-            let (local, conflict) = match apply(home, &resource, &item, known)? {
-                Applied::Wrote(digest) => {
-                    pulled += 1;
-                    (Some(digest), false)
-                }
-                Applied::Same(digest) => (Some(digest), false),
-                Applied::Conflict => {
-                    keep_conflict(home, user, &item)?;
-                    (None, true)
-                }
-            };
-            let local_digest = local.filter(|digest| digest != &item.digest);
-            lane.seen.insert(key, Seen { revision: item.revision, digest: item.digest, local_digest, conflict });
-            lane.cursor = item.revision;
+            lane.cursor = revision;
         }
         lane.cursor = page.through;
         if !page.more {
             break;
         }
-    }
-    // A receive-only grant never inspects or submits local upload candidates.
-    if !upload {
-        return Ok((pulled, pushed));
     }
     // The steady TUI poll only checks the provider's head. Walk eligible
     // local files after a known local edit, initial enrollment, or bounded
@@ -696,8 +725,11 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
         .map_or(0, |t| t.as_secs() as i64);
     let scan_at = now();
-    if lane.last_scan > dirty && scan_at.saturating_sub(lane.last_scan) < RECONCILE_AFTER {
-        return Ok((pulled, pushed));
+    let recheck = recheck_pending(home, link, &resource, binding, lane, (scan_at, dirty));
+    // A receive-only grant checks pending incoming identities, but never
+    // inspects the general local upload inventory or submits local notes.
+    if !upload || (lane.last_scan > dirty && scan_at.saturating_sub(lane.last_scan) < RECONCILE_AFTER) {
+        return recheck.map(|n| (pulled + n, pushed));
     }
     if head["publish_brief"].as_bool() == Some(true)
         && let Resource::Project(p) = &resource
@@ -727,7 +759,9 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
             records
                 .eligible
                 .iter()
-                .filter(|(_, (display, stamp))| lane.scanned.get(display) != Some(stamp))
+                .filter(|(key, (display, stamp))| {
+                    !lane.pending_paths.contains_key(*key) && lane.scanned.get(display) != Some(stamp)
+                })
                 .map(|(key, _)| key)
                 .collect()
         }
@@ -781,7 +815,125 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
     if !backlog {
         lane.last_scan = scan_at;
     }
-    Ok((pulled, pushed))
+    recheck.map(|n| (pulled + n, pushed))
+}
+
+fn remember_incoming(home: &Home, resource: &Resource, lane: &mut Lane, key: String, item: Record) -> Result<usize> {
+    let previous = lane.seen.get(&key);
+    let waiting = lane.pending_paths.get(&key);
+    let already_diverged = previous.is_some_and(|s| s.conflict);
+    let accept_write = !already_diverged && !waiting.is_some_and(|p| p.needs_review);
+    let before = previous.filter(|s| !s.conflict).map(Seen::local_digest);
+    let applied = apply(home, resource, &item, before, accept_write)?;
+    let (local, wrote) = match applied {
+        Applied::Wrote(digest) => (Some(digest), 1),
+        Applied::Same(digest) => (Some(digest), 0),
+        Applied::Ambiguous | Applied::Conflict(_)
+            if !resource.user() && !already_diverged && (waiting.is_some() || applied == Applied::Ambiguous) =>
+        {
+            // Save the exact edition before advancing its lane. Keep the
+            // last applied baseline independently of the parked revision.
+            keep_conflict(home, resource.user(), &item)?;
+            let needs_review = matches!(applied, Applied::Conflict(_)) || waiting.is_some_and(|p| p.needs_review);
+            let checked_local = match applied {
+                Applied::Conflict(digest) => Some(digest.unwrap_or_default()),
+                _ => waiting.and_then(|p| p.checked_local.clone()),
+            };
+            lane.pending_paths.insert(
+                key,
+                PendingPath {
+                    path: item.path,
+                    revision: item.revision,
+                    digest: item.digest,
+                    needs_review,
+                    checked_local,
+                },
+            );
+            return Ok(0);
+        }
+        Applied::Ambiguous | Applied::Conflict(_) => {
+            keep_conflict(home, resource.user(), &item)?;
+            (None, 0)
+        }
+    };
+    lane.pending_paths.remove(&key);
+    let conflict = local.is_none();
+    let local_digest = local.filter(|digest| digest != &item.digest);
+    lane.seen.insert(key, Seen { revision: item.revision, digest: item.digest, local_digest, conflict });
+    Ok(wrote)
+}
+
+fn recheck_pending(
+    home: &Home,
+    link: &Link,
+    resource: &Resource,
+    binding: u64,
+    lane: &mut Lane,
+    (at, dirty): (i64, i64),
+) -> Result<usize> {
+    let Resource::Project(project) = resource else { return Ok(0) };
+    if lane.pending_paths.is_empty()
+        || (lane.last_recheck > dirty && at.saturating_sub(lane.last_recheck) < RECONCILE_AFTER)
+    {
+        return Ok(0);
+    }
+    lane.last_recheck = at;
+    let after = lane.recheck_after.as_ref();
+    let keys: Vec<_> = lane
+        .pending_paths
+        .keys()
+        .filter(|k| after.is_none_or(|a| *k > a))
+        .chain(lane.pending_paths.keys().filter(|k| after.is_some_and(|a| *k <= a)))
+        .take(PATHS_PER_RECHECK)
+        .cloned()
+        .collect();
+    let mut pulled = 0;
+    let mut diagnostic = None;
+    for key in keys {
+        lane.recheck_after = Some(key.clone());
+        let result = (|| {
+            let pending = &lane.pending_paths[&key];
+            let ProjectDisplay::Unique(display) = project_display(project, &pending.path)? else { return Ok(0) };
+            let observed = if pending.needs_review {
+                let actual = observed_project_digest(project, &display)?.unwrap_or_default();
+                if pending.checked_local.as_ref() == Some(&actual) {
+                    return Ok(0);
+                }
+                Some(actual)
+            } else {
+                None
+            };
+            // A private on-disk conflict copy is evidence, not authority
+            // to write. Check the current provider edition under the same
+            // approved Project binding before trying to use it.
+            let response = server(link, json!({"action":"recheck_project","binding_id":binding,"path":pending.path}))?;
+            let note: Option<Record> =
+                serde_json::from_value(response.get("note").context("missing recovery response")?.clone())?;
+            let Some(note) = note else {
+                let actual = match observed {
+                    Some(digest) => digest,
+                    None => observed_project_digest(project, &display)?.unwrap_or_default(),
+                };
+                let review = lane.pending_paths.get_mut(&key).expect("selected pending note");
+                review.needs_review = true;
+                review.checked_local = Some(actual);
+                return Ok(0);
+            };
+            ensure!(
+                path_key(&note.path)? == key
+                    && note.revision >= pending.revision
+                    && (note.revision != pending.revision || note.digest == pending.digest),
+                "provider did not confirm the parked note identity and revision"
+            );
+            // This private lookup does not advance the global receive cursor.
+            remember_incoming(home, resource, lane, key, note)
+        })();
+        match result {
+            Ok(n) => pulled += n,
+            Err(e) => diagnostic = Some(e),
+        }
+    }
+    diagnostic.map_or(Ok(pulled), Err)
 }
 
 #[derive(Default)]
@@ -945,7 +1097,14 @@ fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 // already on disk. Ambiguous siblings are branches, not global failures:
 // a unique full match still wins; a new file under two indistinguishable
 // folders or two matching files is parked without rewriting either one.
-fn project_display(project: &Project, path: &str) -> Result<Option<String>> {
+#[derive(Debug, PartialEq, Eq)]
+enum ProjectDisplay {
+    Unique(String),
+    Ambiguous,
+    Blocked,
+}
+
+fn project_display(project: &Project, path: &str) -> Result<ProjectDisplay> {
     path_key(path)?;
     let meta = project.dir.symlink_metadata()?;
     ensure!(meta.is_dir() && not_link(&meta), "project memory must be a real directory");
@@ -961,7 +1120,7 @@ fn project_display(project: &Project, path: &str) -> Result<Option<String>> {
                 let entry = entry?;
                 inspected += 1;
                 if inspected > 24_000 {
-                    return Ok(None);
+                    return Ok(ProjectDisplay::Blocked);
                 }
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
@@ -970,64 +1129,91 @@ fn project_display(project: &Project, path: &str) -> Result<Option<String>> {
                 }
                 let metadata = entry.path().symlink_metadata()?;
                 if !(if leaf { ordinary(&metadata) } else { metadata.is_dir() && not_link(&metadata) }) {
-                    return Ok(None);
+                    return Ok(ProjectDisplay::Blocked);
                 }
                 let display = if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
                 matches.push((entry.path(), display));
                 if matches.len() > 16 {
-                    return Ok(None);
+                    return Ok(ProjectDisplay::Ambiguous);
                 }
             }
         }
         if matches.is_empty() {
             if directories.len() != 1 {
-                return Ok(None);
+                return Ok(ProjectDisplay::Ambiguous);
             }
             let suffix = std::iter::once(part).chain(remaining).collect::<Vec<_>>().join("/");
             let prefix = &directories[0].1;
             let display = if prefix.is_empty() { suffix } else { format!("{prefix}/{suffix}") };
-            return Ok((policy::ordinary_path(&display, Area::Project).is_ok()).then_some(display));
+            return Ok(project_spelling(display));
         }
         if leaf {
             if matches.len() != 1 {
-                return Ok(None);
+                return Ok(ProjectDisplay::Ambiguous);
             }
             let (_, display) = matches.pop().expect("one project note");
-            return Ok((policy::ordinary_path(&display, Area::Project).is_ok()).then_some(display));
+            return Ok(project_spelling(display));
         }
         directories = matches;
     }
-    Ok(None)
+    Ok(ProjectDisplay::Blocked)
+}
+
+fn project_spelling(display: String) -> ProjectDisplay {
+    if policy::ordinary_path(&display, Area::Project).is_ok() {
+        ProjectDisplay::Unique(display)
+    } else {
+        ProjectDisplay::Blocked
+    }
+}
+
+fn observed_project_digest(project: &Project, display: &str) -> Result<Option<String>> {
+    Ok(stable_project(project, display)?.as_ref().map(|body| files::digest(body.as_bytes())))
 }
 
 #[derive(PartialEq, Eq)]
 enum Applied {
     Wrote(String),
     Same(String),
-    Conflict,
+    Ambiguous,
+    Conflict(Option<String>),
 }
-fn apply(home: &Home, resource: &Resource, note: &Record, previous: Option<&str>) -> Result<Applied> {
+fn apply(
+    home: &Home,
+    resource: &Resource,
+    note: &Record,
+    previous: Option<&str>,
+    allow_write: bool,
+) -> Result<Applied> {
     let area = if resource.user() { Area::User } else { Area::Project };
     note.verify()?;
     policy::ordinary(&note.path, &note.markdown, area)?;
     match resource {
         Resource::Project(p) => {
             let _held = WriteLock::take(&p.meta_dir())?;
-            let Some(display) = project_display(p, &note.path)? else { return Ok(Applied::Conflict) };
-            let actual = stable_project(p, &display)?.as_ref().map(|s| files::digest(s.as_bytes()));
+            let display = match project_display(p, &note.path)? {
+                ProjectDisplay::Unique(display) => display,
+                ProjectDisplay::Ambiguous => return Ok(Applied::Ambiguous),
+                ProjectDisplay::Blocked => return Ok(Applied::Conflict(None)),
+            };
+            let actual = observed_project_digest(p, &display)?;
             if actual.as_deref() == Some(&note.digest) {
                 return Ok(Applied::Same(note.digest.clone()));
             }
-            if actual.as_deref() != previous {
-                return Ok(Applied::Conflict);
+            if !allow_write || actual.as_deref() != previous {
+                return Ok(Applied::Conflict(actual));
             }
             // Keep the chosen spelling and the edition checked under the
             // cooperating write lock. An observable external change is a
             // conflict rather than a newly created sibling.
-            if project_display(p, &note.path)?.as_deref() != Some(&display)
-                || stable_project(p, &display)?.as_ref().map(|s| files::digest(s.as_bytes())) != actual
-            {
-                return Ok(Applied::Conflict);
+            match project_display(p, &note.path)? {
+                ProjectDisplay::Unique(again) if again == display => (),
+                ProjectDisplay::Ambiguous => return Ok(Applied::Ambiguous),
+                _ => return Ok(Applied::Conflict(actual)),
+            }
+            let latest = observed_project_digest(p, &display)?;
+            if latest != actual {
+                return Ok(Applied::Conflict(latest));
             }
             let dest = inside(p, &display, true)?.context("note has no destination")?;
             files::write_private_durable(&dest, note.markdown.as_bytes())?;
@@ -1049,8 +1235,8 @@ fn apply(home: &Home, resource: &Resource, note: &Record, previous: Option<&str>
                 if before.as_deref() == Some(&local) {
                     return Ok(Applied::Same(local));
                 }
-                if before.as_deref() != previous {
-                    return Ok(Applied::Conflict);
+                if !allow_write || before.as_deref() != previous {
+                    return Ok(Applied::Conflict(before));
                 }
                 memory.adopt_synced(projected)?;
                 Ok(Applied::Wrote(local))
@@ -1085,8 +1271,11 @@ mod tests {
         let observed = project_files(&project).unwrap();
         assert_eq!(observed.collisions, BTreeSet::from(["notes/quay.md".into()]));
         assert!(!observed.eligible.contains_key("notes/quay.md"));
-        assert_eq!(project_display(&project, "notes/quay.md").unwrap(), None);
-        assert_eq!(project_display(&project, "Notes/signals.md").unwrap().as_deref(), Some("notes/Signals.md"));
+        assert_eq!(project_display(&project, "notes/quay.md").unwrap(), ProjectDisplay::Ambiguous);
+        assert_eq!(
+            project_display(&project, "Notes/signals.md").unwrap(),
+            ProjectDisplay::Unique("notes/Signals.md".into()),
+        );
     }
 
     #[test]
@@ -1117,7 +1306,7 @@ mod tests {
         })
         .unwrap();
         let ordinary_next_phase = || -> Result<()> {
-            assert!(matches!(apply(&home, &Resource::User, &record, None)?, Applied::Wrote(_)));
+            assert!(matches!(apply(&home, &Resource::User, &record, None, true)?, Applied::Wrote(_)));
             anyhow::bail!("synthetic subsequent provider outage")
         };
         assert!(ordinary_next_phase().is_err());
@@ -1125,7 +1314,7 @@ mod tests {
         let note = Personal::read_note(&home, 1).unwrap();
         let local = files::digest(encode_user(&note).unwrap().as_bytes());
         assert_ne!(local, record.digest);
-        assert!(matches!(apply(&home, &Resource::User, &record, None).unwrap(), Applied::Same(d) if d == local));
+        assert!(matches!(apply(&home, &Resource::User, &record, None, true).unwrap(), Applied::Same(d) if d == local));
         assert!(scan_user_stamp(&home).is_some());
         assert_eq!(note.category, "shipping");
         assert_eq!(note.text, p.text);

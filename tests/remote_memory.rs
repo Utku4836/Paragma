@@ -523,3 +523,97 @@ fn matching_project_note_spellings_keep_both_devices_stable_and_conflicts_scoped
     assert_eq!(shared("notes/quay.md")["markdown"], "Stock lanterns on the west ramp.");
     assert!(shared("weather.md")["markdown"].as_str().unwrap().contains("Ordinary weather summary."));
 }
+
+#[test]
+fn resolved_project_aliases_catch_up_without_overwriting_a_divergent_survivor() {
+    let host = Files::new();
+    let service = Server::start(&host);
+    let project = candidate(80, "Warehouse", "fixture-account/Atlas-memory", Some(50));
+    let mut config = grants(None);
+    config[1] = client(READER, "reader", binding(false, true, json!([project]), None), Value::Null);
+    write_config(&host, service.port, config);
+    let local = Files::new();
+    let token = local.path("read-replica-token");
+    private_file(&token, READER.as_bytes());
+    for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/fixture-account/Atlas.git"]] {
+        assert!(local.out(Path::new("git"), args).status.success());
+    }
+    local.pg(&["open", "atlas", "--goal", "Survey the harbor"]);
+    local.pg(&[
+        "sync",
+        "remote",
+        "connect",
+        &service.url("mcp"),
+        "--device-token-file",
+        token.to_str().unwrap(),
+        "--local-project",
+        "atlas",
+        "--fixture",
+    ]);
+    let publish = |operation, path, expected, text| {
+        let result = service.tool(OWNER, "pg_write", write_args(operation, path, expected, text));
+        assert_eq!(result["structuredContent"]["status"], "written", "{result}");
+        result["structuredContent"]["revision"].as_i64().unwrap()
+    };
+    let initial_quay = publish("quay-origin", "Notes/Quay.md", 0, "The earlier quay inventory.");
+    let initial_ramp = publish("ramp-origin", "Notes/Ramp.md", 0, "The earlier ramp status.");
+    local.pg(&["sync", "remote", "now"]);
+    let notes = local.path("memory/projects/atlas/Notes");
+    let quay = notes.join("Quay.md");
+    let ramp = notes.join("Ramp.md");
+    assert_eq!(fs::read_to_string(&quay).unwrap(), "The earlier quay inventory.");
+    assert_eq!(fs::read_to_string(&ramp).unwrap(), "The earlier ramp status.");
+
+    // Use width aliases if this filesystem cannot represent two cased
+    // spellings separately. Both are ordinary valid portable note names.
+    let duplicate = |lower, wide| {
+        let candidate = notes.join(lower);
+        if candidate.exists() { notes.join(wide) } else { candidate }
+    };
+    let spare_quay = duplicate("quay.md", "Ｑuay.md");
+    let spare_ramp = duplicate("ramp.md", "Ｒamp.md");
+    assert!(!spare_quay.exists() && !spare_ramp.exists(), "fixture needs distinct ordinary files");
+    fs::write(&spare_quay, "Separate quay scratch notes.").unwrap();
+    fs::write(&spare_ramp, "Separate ramp scratch notes.").unwrap();
+    let mid_quay = publish("quay-pending", "Notes/Quay.md", initial_quay, "The pending quay inventory.");
+    let current_ramp = publish("ramp-pending", "Notes/Ramp.md", initial_ramp, "The pending ramp status.");
+    publish("weather-while-parked", "weather.md", 0, "Ordinary weather update while aliases wait.");
+    let waiting = local.pg(&["sync", "remote", "now"]);
+    assert!(waiting.contains("2 incoming Project notes are waiting"), "{waiting}");
+    assert!(local.pg(&["read", "weather"]).contains("weather update while aliases wait"));
+    assert_eq!(fs::read_to_string(&quay).unwrap(), "The earlier quay inventory.");
+
+    // A newer provider edition and an independently edited local survivor
+    // must not be mistaken for the parked edition or overwritten.
+    let current_quay = publish("quay-current", "Notes/Quay.md", mid_quay, "The current quay inventory.");
+    let newer_parked = local.pg(&["sync", "remote", "now"]);
+    assert!(newer_parked.contains("2 incoming Project notes are waiting"), "{newer_parked}");
+    fs::write(&ramp, "My later ramp draft.").unwrap();
+    fs::rename(&spare_quay, local.path("saved-quay-scratch.md")).unwrap();
+    fs::rename(&spare_ramp, local.path("saved-ramp-scratch.md")).unwrap();
+    let resumed = local.pg(&["sync", "remote", "now"]);
+    assert!(!resumed.contains("incoming Project notes are waiting"), "{resumed}");
+    assert!(resumed.contains("1 Project notes still differ"), "{resumed}");
+    assert_eq!(fs::read_to_string(&quay).unwrap(), "The current quay inventory.");
+    assert_eq!(fs::read_to_string(&ramp).unwrap(), "My later ramp draft.");
+    assert_eq!(fs::read_to_string(local.path("saved-ramp-scratch.md")).unwrap(), "Separate ramp scratch notes.");
+    let conflicts = local.path("memory/git/remote/conflicts/project");
+    let parked = fs::read_dir(conflicts)
+        .unwrap()
+        .map(|entry| serde_json::from_slice::<Value>(&fs::read(entry.unwrap().path()).unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    assert!(parked.iter().any(|r| r["path"] == "Notes/Ramp.md" && r["revision"] == current_ramp));
+    assert!(parked.iter().any(|r| r["path"] == "Notes/Quay.md" && r["revision"] == mid_quay));
+
+    assert_eq!(service.post("replica", Some(READER), None, json!({"action":"head"})).1["revision"], current_quay);
+    // A deliberate manual reconciliation is scoped to this note. The
+    // receive-only device rejoins only by exact equality, without a put.
+    fs::copy(&ramp, local.path("saved-ramp-draft.md")).unwrap();
+    fs::write(&ramp, "The pending ramp status.").unwrap();
+    let rejoined = local.pg(&["sync", "remote", "now"]);
+    assert!(!rejoined.contains("still differ"), "{rejoined}");
+    assert_eq!(service.post("replica", Some(READER), None, json!({"action":"head"})).1["revision"], current_quay);
+    publish("ramp-after-rejoin", "Notes/Ramp.md", current_ramp, "Next ramp status after reconciliation.");
+    local.pg(&["sync", "remote", "now"]);
+    assert_eq!(fs::read_to_string(&ramp).unwrap(), "Next ramp status after reconciliation.");
+}

@@ -164,8 +164,15 @@ GitHub identity. No password or token belongs inside this JSON.
 - A Project note keeps its existing spelling on each device. The
   provider keeps the first spelling for a portable path. If two local
   files share that identity and cannot be distinguished, only that note
-  is held back; review the names before resuming it. User categories
-  and tags keep their existing local display spelling without generating
+  waits. Rename or move the extra local file; the device will recheck
+  the current remote revision without restarting. A surviving file
+  that still matches its last synced edition can catch up automatically.
+  If it contains different work, both versions stay intact. Inspect the
+  parked Project note in the conflict directory shown by status. To
+  rejoin that note, save any local work you want to keep separately and
+  reconcile the surviving file with the current remote edition. An exact
+  match rejoins without a write or an overwrite. User categories and
+  tags keep their existing local display spelling without generating
   another remote edit.
 - Each write requires the last record revision and a retry identifier.
   Resending the same write is idempotent; a different operation cannot

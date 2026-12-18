@@ -55,6 +55,10 @@ enum Replica {
         binding_id: u64,
         after: i64,
     },
+    RecheckProject {
+        binding_id: u64,
+        path: String,
+    },
     Put {
         #[serde(default)]
         user: bool,
@@ -251,7 +255,7 @@ pub fn replica(config: &Config, idle: &Idle, principal: &Principal<'_>, request:
     let request: Replica = serde_json::from_value(request)?;
     let user = match &request {
         Replica::Head { user } | Replica::Changes { user, .. } | Replica::Put { user, .. } => *user,
-        Replica::PublishBrief { .. } => false,
+        Replica::PublishBrief { .. } | Replica::RecheckProject { .. } => false,
     };
     let grant = granted(principal, user)?;
     ensure!(grant.replicate, "this device is not approved to replicate the scope");
@@ -284,6 +288,13 @@ pub fn replica(config: &Config, idle: &Idle, principal: &Principal<'_>, request:
             // verified pagination cursor so skips cannot cause a retry loop.
             page.records.retain(|r| policy::ordinary(&r.path, &r.markdown, area).is_ok());
             serde_json::to_value(page)?
+        }
+        Replica::RecheckProject { binding_id, path } => {
+            ensure!(binding_id == candidate.id, "the device binding changed");
+            policy::ordinary_path(&path, Area::Project)?;
+            let note =
+                provider.read(&scope, &path)?.filter(|r| policy::ordinary(&r.path, &r.markdown, Area::Project).is_ok());
+            json!({"note":note})
         }
         Replica::Put { binding_id, mutation, .. } => {
             ensure!(grant.write && binding_id == candidate.id, "this device cannot upload to this memory");
