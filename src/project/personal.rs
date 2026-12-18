@@ -326,6 +326,10 @@ impl Personal {
         store::load(home)
     }
 
+    pub fn read_note(home: &Home, id: u64) -> Result<Preference> {
+        store::read_note(home, id)
+    }
+
     pub fn change<T>(home: &Home, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         store::change(home, change)
     }

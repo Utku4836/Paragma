@@ -91,11 +91,7 @@ impl App {
                     self.set_cur(0);
                 }
                 Some(Row::Note { id, .. }) => {
-                    let Ok(p) = Personal::load(&self.home) else {
-                        self.say("Could not open that User note", true);
-                        return;
-                    };
-                    let Ok(note) = p.get(id) else {
+                    let Ok(note) = Personal::read_note(&self.home, id) else {
                         self.say("User note changed; press F5", true);
                         return;
                     };

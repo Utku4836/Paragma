@@ -41,7 +41,7 @@ pub fn classify(q: &str) -> QueryKind {
     if !crate::testrun::parse::locations(q).is_empty() || marked {
         return QueryKind::ErrorLine;
     }
-    let words = q.split_whitespace().count();
+    let words = n;
     let codey = q.contains('/') || q.contains("::") || q.contains('#') || q.contains('_') || has_camel_case(q);
     if words <= 2 && codey {
         return QueryKind::Code;
@@ -75,7 +75,7 @@ pub fn words(q: &str) -> Vec<String> {
     let mut add = |w: &str| {
         // Dotted capital I lowercases with a combining mark; SQLite and
         // the literal glossary use its ordinary lowercase spelling.
-        let w = w.replace('İ', "i").to_lowercase();
+        let w = if w.contains('İ') { w.replace('İ', "i").to_lowercase() } else { w.to_lowercase() };
         if w.chars().count() >= 2 && !STOP_WORDS.contains(&w.as_str()) && !out.contains(&w) {
             out.push(w);
         }
@@ -100,14 +100,15 @@ fn split_code_name(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in s.split('_') {
         let mut cur = String::new();
-        let chars: Vec<char> = part.chars().collect();
-        for (i, &c) in chars.iter().enumerate() {
-            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
-            let prev_lower = i > 0 && chars[i - 1].is_lowercase();
+        let mut chars = part.chars().peekable();
+        let mut prev_lower = false;
+        while let Some(c) = chars.next() {
+            let next_lower = chars.peek().is_some_and(|n| n.is_lowercase());
             if c.is_uppercase() && !cur.is_empty() && (prev_lower || next_lower) {
                 out.push(std::mem::take(&mut cur));
             }
             cur.push(c);
+            prev_lower = c.is_lowercase();
         }
         if !cur.is_empty() {
             out.push(cur);
