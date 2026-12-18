@@ -1,0 +1,321 @@
+//! Synthetic local service and application entry points. No hosting setup,
+//! real identity, external service, private notes or credential inheritance.
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::Write,
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+const OWNER: &str = "fixture-owner-7e5b29f0ba7b31bb";
+const READER: &str = "fixture-reader-5431d43318d78d4";
+const UNCERTAIN: &str = "fixture-choice-e6dd1985c5565f53";
+const URL_SOURCE: &str = "fixture-account/Atlas";
+
+fn digest(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token))
+}
+fn private_file(p: &Path, data: &[u8]) {
+    let mut f = tempfile::NamedTempFile::new_in(p.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.as_file().set_permissions(fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    f.write_all(data).unwrap();
+    f.persist(p).unwrap();
+}
+
+fn client(token: &str, id: &str, project: Value, user: Value) -> Value {
+    json!({"client_id":id,"subject":format!("synthetic-{id}"),"expires_at":4102444800i64,
+        "github_owner_id":if id=="reader"{26}else{17},"project_repository_owner_id":17,"device_sha256":digest(token),"project_source_id":50,
+        "project_source_repository":URL_SOURCE,"project":project,"user":user,"user_context":!user.is_null()})
+}
+fn binding(write: bool, replicate: bool, candidates: Value, choice: Option<u64>) -> Value {
+    json!({"read":true,"write":write,"replicate":replicate,"owner_choice":choice,"candidates":candidates})
+}
+fn candidate(id: u64, alias: &str, repo: &str, source: Option<u64>) -> Value {
+    json!({"id":id,"alias":alias,"repository":repo,"owner":17,"source":source})
+}
+fn grants(choice: Option<u64>) -> Vec<Value> {
+    let p = candidate(80, "Warehouse", "fixture-account/Atlas-memory", Some(50));
+    let q = candidate(81, "Alternate", "fixture-account/Atlas-backup", Some(50));
+    let u = candidate(90, "Owner", "fixture-account/Owner-vault", None);
+    vec![
+        client(OWNER, "owner", binding(true, true, json!([p]), None), binding(true, true, json!([u]), None)),
+        client(READER, "reader", binding(false, false, json!([p]), None), Value::Null),
+        client(UNCERTAIN, "choice", binding(false, false, json!([p, q]), choice), Value::Null),
+    ]
+}
+
+struct Files(tempfile::TempDir);
+impl Files {
+    fn new() -> Self {
+        let d = tempfile::tempdir().unwrap();
+        for dir in ["home", "tmp", "store", "checkout", "memory"] {
+            fs::create_dir(d.path().join(dir)).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(d.path().join("store"), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Self(d)
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+    fn child(&self, program: &Path) -> Command {
+        let mut c = Command::new(program);
+        c.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR", "ComSpec", "PATHEXT"] {
+            if let Some(v) = std::env::var_os(key) {
+                c.env(key, v);
+            }
+        }
+        let home = self.path("home");
+        let tmp = self.path("tmp");
+        c.env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("TMPDIR", &tmp)
+            .env("TMP", &tmp)
+            .env("TEMP", &tmp)
+            .env("GIT_CONFIG_GLOBAL", home.join("config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("PARAGMA_HOME", self.path("memory"))
+            .env("PARAGMA_LOOK", "off")
+            .env("PARAGMA_AUTONOMY", "off")
+            .env("PARAGMA_NO_SYNC", "1")
+            .env("PARAGMA_NO_USAGE", "1")
+            .current_dir(self.path("checkout"));
+        c
+    }
+    fn out(&self, exe: &Path, args: &[&str]) -> Output {
+        self.child(exe).args(args).output().unwrap()
+    }
+    fn pg(&self, args: &[&str]) -> String {
+        let o = self.out(Path::new(env!("CARGO_BIN_EXE_pg")), args);
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    }
+}
+
+struct Server<'a> {
+    files: &'a Files,
+    port: u16,
+    child: Child,
+}
+impl<'a> Server<'a> {
+    fn start(files: &'a Files) -> Self {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        drop(socket);
+        let config = files.path("service.json");
+        let mut s = Self {
+            files,
+            port,
+            child: {
+                write_config(files, port, grants(None));
+                files
+                    .child(Path::new(env!("CARGO_BIN_EXE_pg")))
+                    .args(["mcp", "--remote-config"])
+                    .arg(config)
+                    .stdout(Stdio::null())
+                    .stderr(File::create(files.path("server.log")).unwrap())
+                    .spawn()
+                    .unwrap()
+            },
+        };
+        let until = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < until {
+            assert!(s.child.try_wait().unwrap().is_none(), "{}", fs::read_to_string(files.path("server.log")).unwrap());
+            if s.post("mcp", None, None, json!({})).0 == 401 {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(35));
+        }
+        panic!("fixture listener did not start")
+    }
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}/{path}", self.port)
+    }
+    fn post(&self, path: &str, token: Option<&str>, version: Option<&str>, body: Value) -> (u16, Value) {
+        let mut c = self.files.child(Path::new("curl"));
+        c.args([
+            "--disable",
+            "--noproxy",
+            "*",
+            "--silent",
+            "--max-time",
+            "2",
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            "Accept: application/json, text/event-stream",
+            "-w",
+            "\n%{http_code}",
+        ]);
+        if let Some(t) = token {
+            c.args(["-H", &format!("Authorization: Bearer {t}")]);
+        }
+        if let Some(v) = version {
+            c.args(["-H", &format!("Mcp-Protocol-Version: {v}")]);
+            if v == "2026-07-28" {
+                c.args(["-H", &format!("Mcp-Method: {}", body["method"].as_str().unwrap())]);
+                if let Some(name) = body["params"]["name"].as_str() {
+                    c.args(["-H", &format!("Mcp-Name: {name}")]);
+                }
+            }
+        }
+        let out = c.args(["--data-binary", &body.to_string(), &self.url(path)]).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let Some((body, status)) = text.rsplit_once('\n') else { return (0, Value::Null) };
+        (status.parse().unwrap(), serde_json::from_str(body).unwrap_or(Value::Null))
+    }
+    fn tool(&self, token: &str, name: &str, args: Value) -> Value {
+        let (code,data)=self.post("mcp",Some(token),Some("2026-07-28"),json!({"jsonrpc":"2.0","id":9,"method":"tools/call",
+            "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"local fixture","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}},"name":name,"arguments":args}}));
+        assert_eq!(code, 200, "{name}: {data}");
+        data["result"].clone()
+    }
+}
+impl Drop for Server<'_> {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn write_config(files: &Files, port: u16, clients: Vec<Value>) {
+    private_file(&files.path("service.json"),&serde_json::to_vec(&json!({"listen":format!("127.0.0.1:{port}"),
+        "resource":format!("http://127.0.0.1:{port}/mcp"),"storage":files.path("store"),"fixture":true,"clients":clients})).unwrap());
+}
+
+fn write_args(operation: &str, path: &str, expected: i64, text: &str) -> Value {
+    json!({"operation":format!("fixture-note-{operation}"),"path":path,"expected_revision":expected,"markdown":text})
+}
+
+#[test]
+fn modern_and_legacy_remote_tools_use_the_enrolled_scope_and_owner_choice() {
+    let host = Files::new();
+    let server = Server::start(&host);
+    let legacy = server.post(
+        "mcp",
+        Some(READER),
+        None,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+    );
+    assert_eq!(legacy.0, 200);
+    assert_eq!(legacy.1["result"]["protocolVersion"], "2025-11-25");
+    let tools =
+        server.post("mcp", Some(READER), Some("2025-11-25"), json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).1;
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "pg_read"));
+    assert!(tools.iter().all(|t| !matches!(t["name"].as_str(), Some("pg" | "pg_write" | "pg_user_read"))));
+    let remote_write = write_args("project-first", "notes/quay.md", 0, "# Quay\nKeep the west ramp open.");
+    let first = server.tool(OWNER, "pg_write", remote_write.clone());
+    assert_eq!(first["structuredContent"]["status"], "written");
+    assert_eq!(server.tool(OWNER, "pg_write", remote_write)["structuredContent"], first["structuredContent"]);
+    assert_eq!(
+        server.tool(READER, "pg_read", json!({"path":"notes/quay.md"}))["structuredContent"]["note"]["markdown"],
+        "# Quay\nKeep the west ramp open."
+    );
+    let ambiguous = server.tool(UNCERTAIN, "pg_open", json!({}));
+    let result = &ambiguous["structuredContent"];
+    assert_eq!(result["status"], "choice_required");
+    assert!(result["candidates"][0]["last_successful_sync_utc"].as_str().unwrap().ends_with('Z'));
+    assert!(result["candidates"][1]["last_successful_sync_utc"].is_null());
+    assert_eq!(server.tool(UNCERTAIN, "bind_memory", json!({}))["structuredContent"]["status"], "choice_required");
+    write_config(&host, server.port, grants(Some(80)));
+    assert_eq!(server.tool(UNCERTAIN, "pg_open", json!({}))["structuredContent"]["status"], "connected");
+    write_config(&host, server.port, grants(None).into_iter().take(1).collect());
+    let revoked =
+        server.post("mcp", Some(READER), Some("2025-11-25"), json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+    assert_eq!(revoked.0, 401);
+}
+
+#[test]
+fn two_independent_device_profiles_round_trip_project_and_owner_records_without_legacy_sync() {
+    let host = Files::new();
+    let server = Server::start(&host);
+    let a = Files::new();
+    let b = Files::new();
+    let token_path = host.path("scratch-token");
+    private_file(&token_path, OWNER.as_bytes());
+    for device in [&a, &b] {
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/fixture-account/Atlas.git"]]
+        {
+            assert!(device.out(Path::new("git"), args).status.success());
+        }
+        device.pg(&["open", "atlas", "--goal", "Survey the harbor", "--step", "Check the quay"]);
+        device.pg(&[
+            "sync",
+            "remote",
+            "connect",
+            &server.url("mcp"),
+            "--device-token-file",
+            token_path.to_str().unwrap(),
+            "--local-project",
+            "atlas",
+            "--user",
+            "--fixture",
+        ]);
+    }
+    // Seed an actual local project note and owner preference on A.
+    a.pg(&["write", "quay", "Daily quay status is current."]);
+    a.pg(&[
+        "write",
+        "--user",
+        "--origin",
+        "stated",
+        "--source",
+        "Synthetic owner request",
+        "Prefer written harbor status updates.",
+    ]);
+    a.pg(&["sync", "remote", "now"]);
+    b.pg(&["sync", "remote", "now"]);
+    assert!(b.pg(&["read", "quay"]).contains("Daily quay status is current"));
+    assert!(b.pg(&["find", "--user", "harbor status"]).contains("Prefer written harbor status updates"));
+    let open = server.tool(OWNER, "pg_open", json!({"task":"Review written harbor status"}));
+    assert!(open["structuredContent"]["relevant_owner_preferences"].to_string().contains("written harbor status"));
+    b.pg(&["write", "berth", "Berth cross-check complete."]);
+    b.pg(&["sync", "remote", "now"]);
+    a.pg(&["sync", "remote", "now"]);
+    assert!(a.pg(&["read", "berth"]).contains("Berth cross-check complete"));
+    let got = server.tool(
+        OWNER,
+        "pg_write",
+        write_args("remote-visible", "signals.md", 0, "Keep the signal chart next to the quay."),
+    );
+    assert_eq!(got["structuredContent"]["status"], "written");
+    b.pg(&["sync", "remote", "now"]);
+    assert!(b.pg(&["read", "signals"]).contains("Keep the signal chart"));
+    let sought = b.pg(&["find", "signal chart"]);
+    assert!(sought.contains("signal chart"));
+    assert!(!sought.contains("Prefer written harbor status updates"));
+
+    // Both devices edit the same note from the same acknowledged edition.
+    // B's local text stays intact and its UI/CLI reports the stored other edition.
+    a.pg(&["write", "quay", "A: keep the west ramp clear."]);
+    b.pg(&["write", "quay", "B: keep the east ramp clear."]);
+    a.pg(&["sync", "remote", "now"]);
+    let status = b.pg(&["sync", "remote", "now"]);
+    assert!(status.contains("conflict"), "{status}");
+    assert!(b.pg(&["read", "quay"]).contains("B: keep the east ramp clear"));
+    let copies = b.path("memory/git/remote/conflicts/project");
+    let retained = fs::read_dir(&copies)
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(retained.len(), 1);
+    assert!(retained[0].contains("A: keep the west ramp clear"));
+    b.pg(&["sync", "remote", "now"]);
+    assert_eq!(fs::read_dir(&copies).unwrap().count(), 1);
+    let current = server.tool(OWNER, "pg_read", json!({"path":"quay.md"}));
+    assert!(current["structuredContent"]["note"]["markdown"].as_str().unwrap().contains("A: keep the west ramp clear"));
+}

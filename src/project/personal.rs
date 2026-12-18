@@ -391,6 +391,33 @@ impl Personal {
         Ok(self.next - 1)
     }
 
+    // The opted-in owner replica calls this only under the existing User
+    // lock, after comparing the last acknowledged bytes of this exact ID.
+    pub(crate) fn adopt_synced(&mut self, mut record: Preference) -> Result<()> {
+        ensure!(record.id > 0, "invalid owner record ID");
+        if !self.categories.iter().any(|label| label == &record.category) {
+            record.category = match self.resolve(Label::Category, &record.category) {
+                Ok(c) => c,
+                Err(_) => self.add_label(Label::Category, &record.category)?,
+            };
+        }
+        for tag in &mut record.tags {
+            if !self.tags.iter().any(|label| label == tag) {
+                *tag = match self.resolve(Label::Tag, tag) {
+                    Ok(t) => t,
+                    Err(_) => self.add_label(Label::Tag, tag)?,
+                };
+            }
+        }
+        self.next = self.next.max(record.id.checked_add(1).context("owner record ID exhausted")?);
+        if let Some(old) = self.records.iter_mut().find(|p| p.id == record.id) {
+            *old = record;
+        } else {
+            self.records.push(record);
+        }
+        self.validate()
+    }
+
     pub fn get(&self, id: u64) -> Result<&Preference> {
         self.records.iter().find(|r| r.id == id).with_context(|| format!("no preference p{id}"))
     }

@@ -21,6 +21,14 @@ pub struct Args {
     /// that app, the brief comes from them and is not said again
     #[arg(long)]
     client: Option<String>,
+    /// Serve opt-in scoped remote memory on the configured loopback HTTP endpoint.
+    /// Hosted deployments require a TLS reverse proxy and explicit identity configuration.
+    #[arg(long, value_name = "CONFIG", conflicts_with = "client")]
+    pub remote_config: Option<std::path::PathBuf>,
+    /// Prepare a verified private repository listed in the service grants.
+    /// Creates only the dedicated memory branch and never changes the default branch.
+    #[arg(long, value_name = "REPOSITORY_ID", requires = "remote_config")]
+    pub remote_initialize: Option<u64>,
 }
 
 /// The protocol versions this server speaks, newest first.
@@ -147,6 +155,13 @@ fn call(cwd: &std::path::Path, id: Value, params: &Value) -> Value {
     if name == "pg_batch" {
         return match batch_commands(&params["arguments"]) {
             Ok(commands) => {
+                if commands.iter().any(|member| super::remote_admin_args(member)) {
+                    return error(
+                        id,
+                        -32602,
+                        "Remote configuration is a local owner operation, not a project MCP tool",
+                    );
+                }
                 if commands.iter().any(|member| super::private_user_args(member)) {
                     return error(id, -32602, "User is available through the local CLI, not project MCP");
                 }
@@ -169,6 +184,9 @@ fn call(cwd: &std::path::Path, id: Value, params: &Value) -> Value {
     }
     match command(name, &params["arguments"]) {
         Some(mut argv) => {
+            if super::remote_admin_args(&argv) {
+                return error(id, -32602, "Remote configuration is a local owner operation, not a project MCP tool");
+            }
             if super::private_user_args(&argv) {
                 return error(id, -32602, "User is available through the local CLI, not project MCP");
             }
