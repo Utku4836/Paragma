@@ -36,9 +36,10 @@ impl Key {
             let key = auth::read_credential(&gh.storage_key_file)?;
             Some(crate::project::files::digest(
                 format!(
-                    "{}\0{}\0{key}",
+                    "{}\0{}\0{key}\0{}",
                     credentials.destination,
-                    credentials.source_metadata.as_deref().unwrap_or_default()
+                    credentials.source_metadata.as_deref().unwrap_or_default(),
+                    if user { "" } else { &config.project_installation_generation }
                 )
                 .as_bytes(),
             ))
@@ -178,7 +179,7 @@ mod tests {
         put(&source, "fixture-source-role-original");
         put(&dest, "fixture-destination-role");
         put(&seal, "fixture-storage-seal");
-        let config: Config = serde_json::from_value(serde_json::json!({
+        let mut config: Config = serde_json::from_value(serde_json::json!({
             "listen":"127.0.0.1:8765","resource":"https://fixture.example/mcp","storage":root,"clients":[],
             "github": {"repository_token_file":dest, "source_metadata_token_file":source, "storage_key_file":seal}
         }))
@@ -207,7 +208,11 @@ mod tests {
         let (p, u) =
             (Key::new(&config, &client, false, &project).unwrap(), Key::new(&config, &client, true, &owner).unwrap());
         put(&source, "fixture-source-role-rotated");
-        assert_ne!(Key::new(&config, &client, false, &project).unwrap(), p);
+        let rotated = Key::new(&config, &client, false, &project).unwrap();
+        assert_ne!(rotated, p);
+        assert_eq!(Key::new(&config, &client, true, &owner).unwrap(), u);
+        config.project_installation_generation = "changed approved destinations".into();
+        assert_ne!(Key::new(&config, &client, false, &project).unwrap(), rotated);
         assert_eq!(Key::new(&config, &client, true, &owner).unwrap(), u);
     }
     use std::cell::Cell;

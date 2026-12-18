@@ -36,6 +36,13 @@ an agent's behalf, or start autonomous jobs. Local stdio and the existing
   not need a source credential. Hosted Project configs require two
   distinct credentials; an earlier draft with one file will not start
   with Project grants until configured explicitly.
+- For hosted Project memory, GitHub's installation access list must verify
+  that the destination token covers the selected private repository and only
+  approved private memory destinations, never a source. The list must be
+  complete in one page (up to 100 repositories). Repository metadata does
+  not replace this check or prove write permission. GitHub must accept each
+  requested mutation with Contents write access. User backing still
+  requires its separate, affirmative owner-only checks.
 - Keep the config, introspection secret, GitHub credentials, and random
   32-byte base64-encoded storage key in separate owner-readable files.
   The storage directory must be private and use its canonical path (for

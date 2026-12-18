@@ -11,13 +11,21 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const DATA: &str = "paragma/v1";
 const INDEX: &str = "paragma/v1/index.json";
 const MARKER: &str = "paragma/v1/binding.json";
 const BRANCH: &str = "heads/paragma-memory-v1";
 const API: &str = "https://api.github.com";
+const INSTALLATION_REPOSITORIES: &str = "/installation/repositories?per_page=100";
+const MAX_INSTALLATION_REPOSITORIES: usize = 100;
+
+#[derive(Deserialize)]
+struct InstallationRepositories {
+    total_count: usize,
+    repositories: Vec<Repository>,
+}
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -132,12 +140,19 @@ impl GitHub {
             #[cfg(test)]
             fake: None,
         };
-        let repo = api.verify_repositories(client, destination, owner_scope, credentials.source_metadata.as_deref())?;
+        let repo = api.verify_repositories(
+            &config.clients,
+            client,
+            destination,
+            owner_scope,
+            credentials.source_metadata.as_deref(),
+        )?;
         Ok((api, repo, marker))
     }
 
     fn verify_repositories(
         &self,
+        configured_clients: &[Client],
         client: &Client,
         destination: &Candidate,
         owner_scope: bool,
@@ -163,7 +178,7 @@ impl GitHub {
             let source = client.project_source_repository.as_deref().context("verified source is required")?;
             let metadata = source_metadata_token.context("Project source metadata credential is missing")?;
             let facts: Repository = self.source_facts(source, metadata)?;
-            binding::verify_project(
+            binding::verify_project_identity(
                 destination,
                 &facts,
                 source,
@@ -171,8 +186,53 @@ impl GitHub {
                 self.marker.source.context("missing project ID")?,
                 self.marker.destination,
             )?;
+            self.verify_project_installation(configured_clients, destination)?;
         }
         Ok(repo)
+    }
+
+    // Installation credentials are independent of user permissions. The
+    // same bearer must prove its private scope on GitHub's installation
+    // endpoint, regardless of repository metadata. GitHub authorizes the
+    // actual tree, commit and ref operations, not these read-only checks.
+    fn verify_project_installation(&self, configured_clients: &[Client], destination: &Candidate) -> Result<()> {
+        let list: InstallationRepositories = serde_json::from_value(self.facts(INSTALLATION_REPOSITORIES)?)
+            .map_err(|_| anyhow::anyhow!("invalid GitHub installation repository proof"))?;
+        ensure!(
+            (1..=MAX_INSTALLATION_REPOSITORIES).contains(&list.total_count)
+                && list.total_count == list.repositories.len(),
+            "GitHub installation repository proof is incomplete"
+        );
+        let sources: BTreeSet<_> = configured_clients.iter().filter_map(|c| c.project_source_id).collect();
+        let source_names: BTreeSet<_> = configured_clients
+            .iter()
+            .filter_map(|c| c.project_source_repository.as_deref().map(str::to_ascii_lowercase))
+            .collect();
+        let allowed: BTreeMap<_, _> = configured_clients
+            .iter()
+            .flat_map(|c| c.project.iter().chain(c.user.iter()))
+            .flat_map(|b| b.candidates.iter().map(|r| (r.id, r)))
+            .collect();
+        let mut ids = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for repo in list.repositories {
+            let name = repo.full_name.to_ascii_lowercase();
+            ensure!(
+                repo.private
+                    && repo.visibility == "private"
+                    && !repo.fork
+                    && !sources.contains(&repo.id)
+                    && !source_names.contains(&name)
+                    && allowed.get(&repo.id).is_some_and(|c| {
+                        repo.owner.id == c.owner && repo.full_name.eq_ignore_ascii_case(&c.repository)
+                    })
+                    && ids.insert(repo.id)
+                    && names.insert(name),
+                "GitHub installation token is not limited to approved private memory destinations"
+            );
+        }
+        ensure!(ids.contains(&destination.id), "GitHub installation did not verify the approved destination");
+        Ok(())
     }
 
     // The metadata role never reaches any generic provider read/write.
@@ -287,9 +347,9 @@ impl GitHub {
         user: bool,
         prior: Option<&super::idle::Probe>,
     ) -> Result<super::idle::Probe> {
-        // Recheck repository identity and allowed provider permissions before
-        // reusing any immutable content revision. Conditional ref reads do
-        // not fetch marker or index bytes again for a matching commit.
+        // Recheck identity and credential evidence before reusing any
+        // immutable content revision. This is not a write probe.
+        // Conditional ref reads do not fetch marker or index bytes again.
         let (api, _, _) = Self::verified(config, client, destination, user)?;
         let cached_etag = prior.and_then(|v| v.etag.as_deref());
         let reply = super::transport::details(
@@ -501,11 +561,81 @@ mod tests {
                "owner":{"id":7,"type":"User"},"permissions":{"admin":false,"push":push},"default_branch":"main"})
     }
 
+    fn fixture_project_client() -> Client {
+        serde_json::from_value(json!({
+            "client_id":"fixture","subject":"fixture-owner","expires_at":4102444800i64,"github_owner_id":7,
+            "project_source_id":41,"project_source_repository":"example/Atlas",
+            "project":{"read":true,"write":true,"replicate":false,"candidates":[
+                {"id":42,"alias":"Warehouse","repository":"example/Atlas-memory","owner":7,"source":41,"automatic":true}
+            ]}
+        }))
+        .unwrap()
+    }
+
+    fn install_list(repositories: Vec<Value>) -> Value {
+        json!({"total_count": repositories.len(), "repositories": repositories})
+    }
+
+    #[test]
+    fn installation_proof_is_complete_and_limited_to_approved_private_memory_destinations() {
+        let mut client = fixture_project_client();
+        let mut other = fixture_project_client();
+        other.project_source_id = Some(44);
+        other.project_source_repository = Some("example/Second".into());
+        other.project = None;
+        let dest = client.project.as_ref().unwrap().candidates[0].clone();
+        let normal = repository(42, "example/Atlas-memory", false);
+        let extra = repository(43, "example/Second-memory", false);
+        let source_alias = repository(45, "EXAMPLE/SECOND", false);
+        let source_id = repository(44, "example/Source-transferred", false);
+        for (id, name) in [(43, "example/Second-memory"), (45, "example/second"), (44, "example/Source-transferred")] {
+            client.project.as_mut().unwrap().candidates.push(Candidate { id, repository: name.into(), ..dest.clone() });
+        }
+        let clients = [client, other];
+        let mut public = normal.clone();
+        public["private"] = json!(false);
+        public["visibility"] = json!("public");
+        let unknown = repository(99, "example/Other", false);
+        let observations = [
+            ((200, install_list(vec![normal.clone()])), true),
+            ((200, install_list(vec![normal.clone(), extra.clone()])), true),
+            ((403, Value::Null), false),
+            ((200, json!({"total_count": 1})), false),
+            ((200, json!({"total_count": 2, "repositories": [normal.clone()]})), false),
+            ((200, install_list(vec![extra])), false),
+            ((200, install_list(vec![public])), false),
+            ((200, install_list(vec![normal.clone(), normal.clone()])), false),
+            ((200, install_list(vec![normal.clone(), unknown])), false),
+            ((200, install_list(vec![normal.clone(), source_alias])), false),
+            ((200, install_list(vec![normal, source_id])), false),
+        ];
+        for ((status, response), accepted) in observations {
+            let api = GitHub {
+                fake: Some(Box::new(move |method, path, bearer, body| {
+                    assert_eq!((method, path, bearer), ("GET", INSTALLATION_REPOSITORIES, WRITE_DESTINATION));
+                    assert!(body.is_none());
+                    Ok((status, response.clone()))
+                })),
+                scope: Scope::Project(42),
+                repository: dest.repository.clone(),
+                destination_token: WRITE_DESTINATION.into(),
+                sealer: super::super::sealed::Sealer::from_key(&[5; 32], 7, 42, false).unwrap(),
+                marker: Marker { format: 1, source: Some(41), owner: 7, destination: 42 },
+            };
+            assert_eq!(api.verify_project_installation(&clients, &dest).is_ok(), accepted);
+        }
+    }
+
     struct Fixture {
         tip: String,
         files: BTreeMap<String, String>,
         staged: BTreeMap<String, String>,
         lose_ack: bool,
+        allow_write: bool,
+        reported_push: Option<bool>,
+        metadata_gets: usize,
+        installation_gets: usize,
+        installation_available: bool,
         commits: usize,
     }
 
@@ -522,6 +652,11 @@ mod tests {
             files: start,
             staged: BTreeMap::new(),
             lose_ack: true,
+            allow_write: false,
+            reported_push: Some(false),
+            metadata_gets: 0,
+            installation_gets: 0,
+            installation_available: true,
             commits: 0,
         }));
         let access = state.clone();
@@ -531,14 +666,32 @@ mod tests {
                     assert_eq!(method, "GET");
                     assert_eq!(credential, READ_SOURCE);
                     assert!(body.is_none());
+                    access.borrow_mut().metadata_gets += 1;
                     return Ok((200, repository(41, "example/Atlas", false)));
                 }
                 assert_eq!(credential, WRITE_DESTINATION);
+                if path == INSTALLATION_REPOSITORIES {
+                    assert_eq!(method, "GET");
+                    assert!(body.is_none());
+                    let mut state = access.borrow_mut();
+                    state.installation_gets += 1;
+                    return Ok(if state.installation_available {
+                        (200, install_list(vec![repository(42, "example/Atlas-memory", false)]))
+                    } else {
+                        (403, Value::Null)
+                    });
+                }
                 let path = path.strip_prefix("/repos/example/Atlas-memory").unwrap();
                 if path.is_empty() {
                     assert_eq!(method, "GET");
                     assert!(body.is_none());
-                    return Ok((200, repository(42, "example/Atlas-memory", true)));
+                    let mut fixture = access.borrow_mut();
+                    fixture.metadata_gets += 1;
+                    let mut response = repository(42, "example/Atlas-memory", fixture.reported_push == Some(true));
+                    if fixture.reported_push.is_none() {
+                        response.as_object_mut().unwrap().remove("permissions");
+                    }
+                    return Ok((200, response));
                 }
                 let mut state = access.borrow_mut();
                 if let Some(object) = path.strip_prefix("/contents/") {
@@ -556,6 +709,9 @@ mod tests {
                         (200, json!({"tree":{"sha": if state.tip == TIP { TREE } else { NEXT_TREE }}}))
                     }
                     ("POST", "/git/trees") => {
+                        if !state.allow_write {
+                            return Ok((403, Value::Null));
+                        }
                         assert_eq!(body["base_tree"], if state.tip == TIP { TREE } else { NEXT_TREE });
                         for entry in body["tree"].as_array().unwrap() {
                             let content = entry["content"].as_str().unwrap();
@@ -593,26 +749,34 @@ mod tests {
             sealer: sealed,
             marker,
         };
-        let client: Client = serde_json::from_value(json!({
-            "client_id":"fixture","subject":"fixture-owner","expires_at":4102444800i64,"github_owner_id":7,
-            "project_source_id":41,"project_source_repository":"example/Atlas"
-        }))
-        .unwrap();
-        let approved = Candidate {
-            id: 42,
-            alias: "Warehouse".into(),
-            repository: "example/Atlas-memory".into(),
-            owner: 7,
-            source: Some(41),
-            automatic: true,
-        };
-        app.verify_repositories(&client, &approved, false, Some(READ_SOURCE)).unwrap();
+        let configured = [fixture_project_client()];
+        let client = &configured[0];
+        let approved = &client.project.as_ref().unwrap().candidates[0];
+        app.verify_repositories(&configured, client, approved, false, Some(READ_SOURCE)).unwrap();
+        assert_eq!((state.borrow().metadata_gets, state.borrow().installation_gets), (2, 1));
+        assert_eq!(state.borrow().commits, 0);
+        state.borrow_mut().reported_push = Some(true);
+        state.borrow_mut().installation_available = false;
+        assert!(app.verify_repositories(&configured, client, approved, false, Some(READ_SOURCE)).is_err());
+        assert_eq!((state.borrow().metadata_gets, state.borrow().installation_gets), (4, 2));
+        state.borrow_mut().installation_available = true;
+        app.verify_repositories(&configured, client, approved, false, Some(READ_SOURCE)).unwrap();
+        assert_eq!((state.borrow().metadata_gets, state.borrow().installation_gets), (6, 3));
+        state.borrow_mut().reported_push = None;
+        app.verify_repositories(&configured, client, approved, false, Some(READ_SOURCE)).unwrap();
+        assert_eq!((state.borrow().metadata_gets, state.borrow().installation_gets), (8, 4));
+        assert_eq!(state.borrow().commits, 0);
         let write = Mutation {
             operation: "fixture-test-note-001".into(),
             path: "Notes/Quay.md".into(),
             expected_revision: 0,
             markdown: "Keep the marked quay clear.".into(),
         };
+        assert!(app.put(&scope, &write).unwrap_err().to_string().contains("could not stage the scoped update"));
+        assert_eq!(app.head(&scope).unwrap(), 0);
+        assert!(app.read(&scope, &write.path).unwrap().is_none());
+        assert_eq!(state.borrow().commits, 0);
+        state.borrow_mut().allow_write = true;
         assert!(app.put(&scope, &write).is_err());
         assert!(matches!(app.put(&scope, &write).unwrap(), Put::Written { revision: 1, .. }));
         assert_eq!(state.borrow().commits, 1);

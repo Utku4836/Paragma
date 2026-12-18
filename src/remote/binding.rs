@@ -64,8 +64,8 @@ pub struct Owner {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Permissions {
-    pub admin: bool,
-    pub push: bool,
+    pub admin: Option<bool>,
+    pub push: Option<bool>,
 }
 
 pub fn repo_label(name: &str) -> bool {
@@ -135,13 +135,13 @@ fn is_private_destination(repository: &Repository, candidate: &Candidate) -> boo
         && repository.visibility == "private"
         && !repository.fork
         && repository.owner.id == candidate.owner
-        && repository.permissions.as_ref().is_some_and(|p| p.push)
 }
 
 /// The provider must read both repository identities and a binding marker
-/// from the approved target before activating it. The marker is created by
-/// the owner setup step, not inferred from the repository name.
-pub fn verify_project(
+/// from the approved target, and verify its credential separately, before
+/// activating it. The marker is created by the owner setup step, not
+/// inferred from the repository name.
+pub fn verify_project_identity(
     candidate: &Candidate,
     source: &Repository,
     expected_source_label: &str,
@@ -157,7 +157,7 @@ pub fn verify_project(
     ensure!(source.owner.id == candidate.owner, "the source belongs to a different account or organization");
     ensure!(
         is_private_destination(destination, candidate) && destination.id != source.id,
-        "memory destination is not the approved writable private repository"
+        "memory destination is not the approved private repository"
     );
     ensure!(
         !candidate.automatic || destination.full_name.eq_ignore_ascii_case(&format!("{}-memory", source.full_name)),
@@ -177,7 +177,7 @@ pub fn verify_user(candidate: &Candidate, destination: &Repository, collaborator
         candidate.source.is_none()
             && is_private_destination(destination, candidate)
             && destination.owner.kind == "User"
-            && destination.permissions.as_ref().is_some_and(|p| p.admin)
+            && destination.permissions.as_ref().is_some_and(|p| p.admin == Some(true) && p.push == Some(true))
             && collaborators == [candidate.owner],
         "User requires a separate, verified owner-only private repository"
     );
@@ -198,7 +198,7 @@ mod tests {
             visibility: if private { "private" } else { "public" }.into(),
             fork: false,
             owner: Owner { id: 3, kind: "User".into() },
-            permissions: Some(Permissions { admin: true, push: true }),
+            permissions: Some(Permissions { admin: Some(true), push: Some(true) }),
             default_branch: Some("main".into()),
         }
     }
@@ -229,13 +229,19 @@ mod tests {
     fn provider_facts_support_project_identity_and_separate_personal_owner_only_storage() {
         let source = repo(12, "demo/Atlas", false);
         let dest = repo(8, "demo/Atlas-memory", true);
-        verify_project(&candidate(8, "demo/Atlas-memory", Some(12)), &source, "Demo/Atlas", &dest, 12, 8).unwrap();
-        let personal = repo(16, "demo/Owner-vault", true);
+        verify_project_identity(&candidate(8, "demo/Atlas-memory", Some(12)), &source, "Demo/Atlas", &dest, 12, 8)
+            .unwrap();
+        let mut personal = repo(16, "demo/Owner-vault", true);
         let user = candidate(16, "demo/Owner-vault", None);
         verify_user(&user, &personal, &[3]).unwrap();
         assert!(verify_user(&user, &personal, &[3, 5]).is_err());
+        personal.permissions = None;
+        assert!(verify_user(&user, &personal, &[3]).is_err());
+        personal.permissions = Some(Permissions { admin: Some(true), push: Some(false) });
+        assert!(verify_user(&user, &personal, &[3]).is_err());
         assert!(
-            verify_project(&candidate(8, "demo/Atlas-memory", Some(12)), &source, "Demo/Atlas", &dest, 14, 8).is_err()
+            verify_project_identity(&candidate(8, "demo/Atlas-memory", Some(12)), &source, "Demo/Atlas", &dest, 14, 8)
+                .is_err()
         );
     }
 }

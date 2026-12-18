@@ -229,6 +229,14 @@ fn modern_and_legacy_remote_tools_use_the_enrolled_scope_and_owner_choice() {
     let first = server.tool(OWNER, "pg_write", remote_write.clone());
     assert_eq!(first["structuredContent"]["status"], "written");
     assert_eq!(server.tool(OWNER, "pg_write", remote_write)["structuredContent"], first["structuredContent"]);
+    let reader_write = server.tool(
+        READER,
+        "pg_write",
+        write_args("reader-draft", "notes/reader-draft.md", 0, "Ordinary local draft."),
+    );
+    assert_eq!(reader_write["isError"], true);
+    let reader_note = server.tool(OWNER, "pg_read", json!({"path":"notes/reader-draft.md"}));
+    assert_eq!(reader_note["structuredContent"], json!({"note":null}));
     assert_eq!(
         server.tool(READER, "pg_read", json!({"path":"notes/quay.md"}))["structuredContent"]["note"]["markdown"],
         "# Quay\nKeep the west ramp open."

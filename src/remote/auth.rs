@@ -26,6 +26,9 @@ pub struct Config {
     pub fixture: bool,
     pub clients: Vec<Client>,
     pub github: Option<GitHub>,
+    /// Project installation checks use the complete operator allowlist.
+    #[serde(skip)]
+    pub(super) project_installation_generation: String,
 }
 
 #[derive(Deserialize)]
@@ -132,7 +135,8 @@ pub(super) fn absolute_url(value: &str, fixture: bool) -> Result<Uri> {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        let config: Self = serde_json::from_slice(&read_private(path, 256 * 1024)?)?;
+        let bytes = read_private(path, 256 * 1024)?;
+        let mut config: Self = serde_json::from_slice(&bytes)?;
         ensure!(config.listen.ip().is_loopback(), "bind behind a TLS reverse proxy on loopback");
         let uri = absolute_url(&config.resource, config.fixture)?;
         ensure!(uri.path() == "/mcp" && uri.query().is_none(), "the resource must be the canonical /mcp URL");
@@ -234,6 +238,9 @@ impl Config {
             }
         }
         ensure!(project_backings.is_disjoint(&personal_backings), "project and owner storage must be separate");
+        if config.github.is_some() {
+            config.project_installation_generation = crate::project::files::digest(&bytes);
+        }
         Ok(config)
     }
 
