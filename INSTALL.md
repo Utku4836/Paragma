@@ -89,9 +89,14 @@ text sent to the model. Show the proposed entries before using `--yes`.
 
 Check the path printed by setup. For folder instructions, verify the Memory
 (Paragma) section in that file. For global instructions or MCP, check
-`pg setup --list`. For a linked project, run `pg doctor`. To link a new
+`pg setup --list`. A global hook entry is configuration, not confirmation
+that the client accepted or ran it. For a folder-scoped hook, verify it in
+the client while working in that folder. For a linked project, run
+`pg doctor`. To link a new
 folder, use `pg open` with the user's project name, for example `pg open shop`.
 
 Report what changed and any remaining steps, such as reviewing hooks in
-Codex with `/hooks`. Start a new conversation to load the instructions.
+Codex with `/hooks`. Start a new conversation in the linked folder and
+check that the expected project brief appears. No hook saves a handoff on
+its own.
 For MCP, restart the app and verify that `pg_open` is available.

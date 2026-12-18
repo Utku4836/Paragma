@@ -129,8 +129,10 @@ fn ours(h: &Value) -> bool {
     words.windows(3).any(|w| {
         let base = w[0].rsplit(['/', '\\']).next().unwrap_or(w[0]).to_lowercase();
         let base = base.strip_suffix(".exe").unwrap_or(&base);
-        // pg, or the build npm downloads: pg-<system>-<arch>
-        let pg = base == "pg" || ["pg-win32-", "pg-linux-", "pg-darwin-"].iter().any(|p| base.starts_with(p));
+        // npm and GitHub name the native Windows builds pg-windows-<arch>.exe.
+        // Keep recognizing older package names so existing hooks can be updated or removed.
+        let pg = matches!(base, "pg" | "pg-windows-x64" | "pg-windows-arm64")
+            || ["pg-win32-", "pg-linux-", "pg-darwin-"].iter().any(|p| base.starts_with(p));
         pg && w[1] == "hook" && AGENTS.contains(&w[2])
     })
 }

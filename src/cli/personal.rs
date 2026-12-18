@@ -150,9 +150,8 @@ fn command(home: &Home, budget: usize, action: Command) -> Result<()> {
             list(home, budget, &query, filters)
         }
         Command::Show { id } => {
-            let p = Personal::load(home)?;
             let mut b = Budget::new(budget);
-            let r = p.get(parse_id(&id)?)?;
+            let r = Personal::read_note(home, parse_id(&id)?)?;
             let tags = if r.tags.is_empty() { "none".into() } else { r.tags.join(", ") };
             let headed = b.add(&format!(
                 "p{} · User (owner, local)\ncategory: {} · tags: {}\norigin: {}\ncreated: {} · updated: {}",

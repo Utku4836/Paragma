@@ -54,20 +54,60 @@ pub fn ids(enc: &Encoder, text: &str) -> Vec<u32> {
 /// NFKC, ASCII punctuation set apart, whitespace collapsed, then Metaspace:
 /// every word starts with '▁'.
 fn normalize(text: &str) -> Vec<char> {
-    let mut s = String::with_capacity(text.len() + 8);
-    for c in text.nfkc() {
-        if c.is_ascii_punctuation() {
-            s.push(' ');
-            s.push(c);
-            s.push(' ');
+    let mut out = Vec::with_capacity(text.len().saturating_add(1));
+    let mut inside = false;
+    let mut append = |c: char| {
+        if c.is_whitespace() {
+            inside = false;
+        } else if c.is_ascii_punctuation() {
+            out.extend(['\u{2581}', c]);
+            inside = false;
         } else {
-            s.push(c);
+            if !inside {
+                out.push('\u{2581}');
+            }
+            out.push(c);
+            inside = true;
         }
-    }
-    let mut out = Vec::with_capacity(s.len() + 1);
-    for word in s.split_whitespace() {
-        out.push('\u{2581}');
-        out.extend(word.chars());
+    };
+    if text.is_ascii() {
+        // NFKC never changes an ASCII scalar.
+        text.bytes().map(char::from).for_each(&mut append);
+    } else {
+        text.nfkc().for_each(&mut append);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn prior(text: &str) -> Vec<char> {
+        let mut s = String::new();
+        for c in text.nfkc() {
+            if c.is_ascii_punctuation() {
+                s.extend([' ', c, ' ']);
+            } else {
+                s.push(c);
+            }
+        }
+        s.split_whitespace().flat_map(|word| std::iter::once('\u{2581}').chain(word.chars())).collect()
+    }
+
+    proptest! {
+        #[test]
+        fn streaming_metaspace_matches_the_original(text in ".*") {
+            prop_assert_eq!(normalize(&text), prior(&text));
+        }
+    }
+
+    #[test]
+    fn ascii_punctuation_and_multilingual_whitespace_keep_exact_pieces() {
+        for text in ["A::B?  {}", "Port\r\n443\t", "Ｈｅｌｌｏ！ İstanbul\u{a0}ışık", "\u{212b} α e\u{301}"]
+        {
+            assert_eq!(normalize(text), prior(text));
+        }
+    }
 }

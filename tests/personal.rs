@@ -348,3 +348,25 @@ fn imports_large_admissible_legacy_profile_without_a_record_count_regression() {
     assert!(f.pg("orchard", &["read", "--user", "p4103"], true).contains("after the import"));
     assert_eq!(fs::read_to_string(f.prefs()).unwrap(), source);
 }
+
+#[test]
+fn reading_one_user_note_does_not_open_an_unrelated_missing_note() {
+    fn locate(root: &std::path::Path) -> Option<PathBuf> {
+        fs::read_dir(root).ok()?.flatten().find_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                locate(&path)
+            } else {
+                path.file_name().and_then(|n| n.to_str()).filter(|n| n.starts_with("p2-")).map(|_| path.clone())
+            }
+        })
+    }
+    let f = Fixture::new();
+    f.add(ORIGINAL);
+    f.add(CORRECTED);
+    let removed = locate(&f.0.path().join("memory/user/notes")).expect("synthetic second note");
+    fs::rename(&removed, removed.with_extension("off")).unwrap();
+    assert!(f.pg("harbor", &["read", "--user", "p1"], true).contains(ORIGINAL));
+    f.pg("harbor", &["read", "--user", "p2"], false);
+    f.pg("harbor", &["ls", "--user"], false);
+}

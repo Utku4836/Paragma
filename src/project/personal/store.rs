@@ -172,8 +172,7 @@ fn snapshot(home: &Home, root: &Path, manifest: Option<String>) -> Result<Snapsh
             disk: HashMap::new(),
         });
     };
-    let loaded: Manifest = serde_json::from_str(&text).context("read User manifest")?;
-    ensure!(loaded.format == 1 && loaded.files.len() <= MAX_RECORDS, "unsupported User manifest");
+    let loaded = parse_manifest(&text)?;
     let mut disk = HashMap::new();
     let mut notes = Vec::new();
     let mut total = 0;
@@ -200,6 +199,53 @@ fn snapshot(home: &Home, root: &Path, manifest: Option<String>) -> Result<Snapsh
     };
     personal.validate()?;
     Ok(Snapshot { personal, manifest: Some(text), legacy_digest: loaded.legacy_digest, disk })
+}
+
+fn parse_manifest(text: &str) -> Result<Manifest> {
+    let decoded: Manifest = serde_json::from_str(text).context("read User manifest")?;
+    ensure!(decoded.format == 1 && decoded.files.len() <= MAX_RECORDS, "unsupported User manifest");
+    Ok(decoded)
+}
+
+pub(super) fn read_note(home: &Home, id: u64) -> Result<Preference> {
+    let root = home.root.join("user");
+    if !directory(&root, false)? {
+        return Ok(Personal::decode(raw(home)?.as_deref())?.get(id)?.clone());
+    }
+    let manifest = root.join(MANIFEST);
+    for _ in 0..4 {
+        let before = read(&manifest, MANIFEST_BYTES)?;
+        let selected = (|| -> Result<Preference> {
+            let Some(blob) = &before else {
+                return Ok(Personal::decode(raw(home)?.as_deref())?.get(id)?.clone());
+            };
+            let data = parse_manifest(blob)?;
+            let mut choices = data.files.iter().filter(|r| r.id == id);
+            let reference = choices.next().with_context(|| format!("no preference p{id}"))?;
+            ensure!(choices.next().is_none(), "duplicated User note ID");
+            let path = reference.path(&root, false)?;
+            let bytes = read(&path, NOTE_LIMIT)?.context("a User note is missing")?;
+            let record = parse(&bytes)?;
+            ensure!(
+                record.id == id && record.category == reference.category && record.title == reference.title,
+                "User note metadata disagrees with its manifest"
+            );
+            let personal = Personal {
+                next: data.next,
+                records: vec![record],
+                categories: data.categories,
+                tags: data.tags,
+                display_name: data.display_name,
+                cue: data.cue,
+            };
+            personal.validate()?;
+            personal.records.into_iter().next().context("User note is missing")
+        })();
+        if read(&manifest, MANIFEST_BYTES)? == before {
+            return selected;
+        }
+    }
+    anyhow::bail!("User memory changed repeatedly; retry the command")
 }
 
 pub(super) fn load(home: &Home) -> Result<Personal> {
@@ -261,10 +307,18 @@ pub(super) fn change<T>(home: &Home, edit: impl FnOnce(&mut Personal) -> Result<
             revision: digest[..20].into(),
         };
         let path = entry.path(&root, true)?;
-        let old = read(&path, NOTE_LIMIT)?;
-        ensure!(old.as_ref().is_none_or(|s| s == &text), "a User note was edited directly; reopen it before saving");
-        if old.is_none() {
-            files::write_private_atomic(&path, text.as_bytes())?;
+        // Unchanged files already belong to the loaded snapshot. They are
+        // checked below, close to the manifest commit, without a second
+        // redundant check while building the unchanged output references.
+        if disk.get(&path) != Some(&digest) {
+            let old = read(&path, NOTE_LIMIT)?;
+            ensure!(
+                old.as_ref().is_none_or(|s| s == &text),
+                "a User note was edited directly; reopen it before saving"
+            );
+            if old.is_none() {
+                files::write_private_atomic(&path, text.as_bytes())?;
+            }
         }
         retained.insert(path);
         entries.push(entry);

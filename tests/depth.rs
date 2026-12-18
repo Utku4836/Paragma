@@ -538,3 +538,77 @@ fn skill_use_receipt_links_the_recorded_command_report_to_the_opened_revision() 
     let stale = c.pg("a", &["run", "--used-skill", skill, "--", passing], false);
     assert!(!stale.contains("Skill use reported"), "{stale}");
 }
+
+#[test]
+fn setup_lists_local_hook_configuration_without_claiming_client_acceptance() {
+    let c = Checkout::new();
+    let codex = c.0.path().join("synthetic-codex");
+    fs::create_dir(&codex).unwrap();
+    let hooks = codex.join("hooks.json");
+    let unrelated = serde_json::json!({"fixture": "preserve", "hooks": {"SessionStart": []}});
+    fs::write(&hooks, unrelated.to_string()).unwrap();
+    fs::write(codex.join("AGENTS.md"), "Owner example: keep terminal text readable.\n").unwrap();
+    let pg = |args: &[&str]| {
+        let out = c
+            .child(env!("CARGO_BIN_EXE_pg"))
+            .env("CODEX_HOME", &codex)
+            .env("PARAGMA_HOME", c.0.path().join("memory"))
+            .env("PARAGMA_NO_SYNC", "1")
+            .env("PARAGMA_LOOK", "off")
+            .env("PARAGMA_AUTONOMY", "off")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(pg(&["setup", "--list"]).lines().any(|l| l.contains("Codex") && l.contains("hooks not detected")));
+    pg(&["setup", "codex", "--global", "--hooks"]);
+    assert!(
+        pg(&["setup", "--list"]).lines().any(|l| l.contains("Codex") && l.contains("hooks found; verify in client"))
+    );
+    assert!(pg(&["setup", "hooks"]).contains("does not prove that the client ran it"));
+    assert!(pg(&["setup", "autonomy"]).contains("and User notes are not model sources"));
+
+    // Package names, not the test runner's cargo pg executable. The paths
+    // are config text only: neither setup inspection nor removal runs the hooks.
+    let frames = serde_json::json!([
+        {"type": "command", "command": "C:/fixture/bin/pg-windows-x64.exe hook codex"},
+        {"type": "command", "command": r"C:\fixture\bin\pg-windows-arm64.exe hook codex"},
+        {"type": "command", "command": "C:/fixture/bin/pg-win32-x64.exe hook codex"}
+    ]);
+    let other = serde_json::json!({"type": "command", "command": "C:/fixture/bin/pg-windows-helper.exe hook codex"});
+    let write_frames = |handlers: Value| {
+        let fixture = serde_json::json!({
+            "fixture": "preserve",
+            "hooks": {"SessionStart": [{"hooks": handlers}]}
+        });
+        fs::write(&hooks, fixture.to_string()).unwrap();
+    };
+    let found =
+        || pg(&["setup", "--list"]).lines().any(|l| l.contains("Codex") && l.contains("hooks found; verify in client"));
+    for handler in frames.as_array().unwrap() {
+        write_frames(serde_json::json!([handler]));
+        assert!(found(), "{handler}");
+    }
+    let fixture_with_other = || {
+        let mut handlers = frames.as_array().unwrap().clone();
+        handlers.push(other.clone());
+        serde_json::json!(handlers)
+    };
+    write_frames(fixture_with_other());
+    pg(&["setup", "--update"]);
+    let updated = fs::read_to_string(&hooks).unwrap();
+    assert!(found() && updated.contains("pg-windows-helper.exe"));
+    assert!(!updated.contains("C:/fixture/bin/pg-windows-x64.exe"));
+    assert!(!updated.contains("pg-windows-arm64.exe") && !updated.contains("pg-win32-x64.exe"));
+
+    write_frames(fixture_with_other());
+    pg(&["setup", "codex", "--global", "--no-hooks"]);
+    let doc: Value = serde_json::from_slice(&fs::read(hooks).unwrap()).unwrap();
+    assert_eq!(doc["fixture"], unrelated["fixture"]);
+    assert_eq!(doc["hooks"]["SessionStart"][0]["hooks"], serde_json::json!([other]));
+    let original = fs::read_to_string(codex.join("AGENTS.md")).unwrap();
+    assert!(original.contains("Owner example: keep terminal text readable."));
+    assert!(pg(&["setup", "--list"]).lines().any(|l| l.contains("Codex") && l.contains("hooks not detected")));
+}

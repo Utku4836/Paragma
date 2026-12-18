@@ -4,8 +4,8 @@
 //! replaces Paragma's section; the rest of the file is kept.
 //!
 //! With hooks (Claude Code and Codex), the agent also runs Paragma by
-//! itself: the brief when a conversation starts, the known fix when a test
-//! fails, a handoff in the background (see cli/hook.rs, agents/hooks.rs).
+//! itself: the brief when a conversation starts and the known fix or
+//! local skill when a relevant test fails. Handoffs remain explicit.
 //!
 //! ```text
 //! pg setup                          a screen to choose on, in a terminal
@@ -70,7 +70,7 @@ struct Options {
     #[arg(long, conflicts_with_all = ["hooks", "no_hooks", "dir"])]
     no_mcp: bool,
 
-    /// The agents, where they read instructions, and whether Paragma is set up there
+    /// Show global instructions, hook configuration and local MCP registrations
     #[arg(long)]
     list: bool,
 
@@ -115,8 +115,7 @@ struct Options {
     #[arg(long, requires = "autonomy")]
     this_project: bool,
 
-    /// Layered orchestration of the autonomous mode: on (the jobs stage what they would do, an action reviewer
-    /// approves it before it is applied, on the chosen provider) or off (one model decides)
+    /// Layered orchestration: on (a separate review pass on the chosen provider before application), or off
     #[arg(long, value_name = "ON|OFF")]
     orchestration: Option<String>,
 
@@ -377,12 +376,22 @@ fn list(style: &Style) {
         } else {
             style.dim("not found")
         };
+        let hook_status = if hooks::AGENTS.contains(&agent.id) {
+            if hooks::installed(&hooks::file(agent.id, None)) {
+                "  · global hooks found; verify in client"
+            } else {
+                "  · global hooks not detected"
+            }
+        } else {
+            ""
+        };
         println!(
-            "  {mark} {:<12} {:<11} {}  {}",
+            "  {mark} {:<12} {:<11} {}  {}{}",
             agent.name,
             agent.id,
             style.dim(&format!("global: {}  folder: {}", agents::short(&agent.global), agent.folder_file)),
-            state
+            state,
+            style.dim(hook_status)
         );
     }
 }

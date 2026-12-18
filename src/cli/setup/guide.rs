@@ -33,7 +33,7 @@ pub(super) const OVERVIEW: &str = "Paragma setup · pg setup guide
    Basic setup needs no API key or sync. Keep keys out of chat.
 
 3. Check the result and start a new conversation to load the instructions.
-   pg setup --list     check global instructions and MCP
+   pg setup --list     inspect global instructions, hooks and MCP
    pg setup --help     all flags
    In a linked project, run pg doctor. To link a folder first, run pg open
    with the user's project name, for example pg open shop.
@@ -51,7 +51,9 @@ Ask which agent and whether hooks should run here or in every conversation.
   pg setup claude --global --no-hooks
 
 Either agent supports both scopes. In Codex, ask the user to review and trust
-the new hooks in /hooks. Start a new conversation to check the project brief.";
+the new hooks in /hooks. A hook file does not prove that the client ran it.
+Start a new conversation in the linked folder and check the project brief.
+Handoffs are only saved on explicit request.";
 
 const MCP: &str = "MCP · pg tools and the project brief
 Ask which app should start pg in every conversation. MCP is global.
@@ -67,9 +69,10 @@ Run hook setup separately. Restart the app and check for pg_open in its tools.";
 
 const AUTONOMY: &str = "Autonomous mode · optional
 Check the current settings first. Ask which provider (gemini or openrouter)
-and which sources (writes, code) the model may receive.
-Have the user supply the key through the local setup screen or on stdin.
-Never ask for a key in chat.
+and which sources (writes or code) the model may receive. Raw conversations
+and User notes are not model sources for Decision. Have the user enter
+the key in the local setup screen or on stdin. The key check uses neutral
+input and does not turn autonomy on. Never ask for a key in chat.
 
   pg setup --autonomy status
   pg setup --provider gemini
@@ -79,11 +82,12 @@ Never ask for a key in chat.
   pg setup --autonomy dry                    sends data and logs decisions
   pg setup --autonomy on                     applies decisions
   pg setup --autonomy off
+  pg setup --autonomy off --allow none       reset sharing after an interrupted key update
   pg setup --autonomy off --this-project     exclude this project
   pg setup --autonomy on --this-project      remove the exclusion
   pg setup --job-off tidy                    sort, scan, listen, context, code, tidy
   pg setup --job-on tidy
-  pg setup --orchestration on                review actions (on or off)
+  pg setup --orchestration on                review on the chosen provider
   pg setup --token-cap 10000                 per project per day (off removes cap)
   pg setup --commits-file on                 log commits (on or off)";
 
