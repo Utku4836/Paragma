@@ -25,9 +25,14 @@ pub struct Binding {
     pub read: bool,
     pub write: bool,
     pub replicate: bool,
+    #[serde(default)]
+    pub publish_brief: bool,
     pub candidates: Vec<Candidate>,
     /// Written through the owner control plane, never by the MCP request.
     pub owner_choice: Option<u64>,
+    #[serde(default)]
+    pub await_owner: bool,
+    pub owner_selected_at: Option<i64>,
 }
 
 pub enum Selection<'a> {
@@ -78,6 +83,10 @@ impl Binding {
     pub fn verify(&self, owner: u64, source: Option<u64>) -> Result<()> {
         ensure!(owner > 0 && source != Some(0) && self.candidates.len() <= 24, "invalid scope binding");
         ensure!(self.read || !(self.write || self.replicate), "a write or replica grant also requires read");
+        ensure!(
+            !self.publish_brief || source.is_some() && self.replicate && self.write,
+            "only an explicitly authorized writable Project replica can publish context"
+        );
         let mut ids = std::collections::HashSet::new();
         for candidate in &self.candidates {
             ensure!(
@@ -93,7 +102,10 @@ impl Binding {
             );
         }
         if let Some(id) = self.owner_choice {
-            ensure!(ids.contains(&id), "owner choice is no longer authorized");
+            ensure!(
+                ids.contains(&id) && (!self.await_owner || self.owner_selected_at.is_some_and(|t| t > 0)),
+                "owner choice is no longer authorized"
+            );
         }
         Ok(())
     }
@@ -103,7 +115,7 @@ impl Binding {
             Some(candidate) => Selection::Chosen(candidate),
             None => match self.candidates.as_slice() {
                 [] => Selection::Empty,
-                [only] => Selection::Chosen(only),
+                [only] if !self.await_owner => Selection::Chosen(only),
                 candidates => Selection::Ask(candidates.iter().collect()),
             },
         }
@@ -192,7 +204,16 @@ mod tests {
     }
     #[test]
     fn selection_never_uses_recency_to_choose_among_multiple_approved_roots() {
-        let mut binding = Binding { read: true, write: true, replicate: false, candidates: vec![], owner_choice: None };
+        let mut binding = Binding {
+            read: true,
+            write: true,
+            replicate: false,
+            publish_brief: false,
+            candidates: vec![],
+            owner_choice: None,
+            await_owner: false,
+            owner_selected_at: None,
+        };
         assert!(matches!(binding.pick(), Selection::Empty));
         binding.candidates.push(candidate(8, "demo/Atlas-memory", Some(12)));
         assert!(matches!(binding.pick(), Selection::Chosen(c) if c.id == 8));

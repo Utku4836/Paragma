@@ -2,7 +2,7 @@
 //! lookup; network and directory work happen outside ordinary commands.
 use super::{
     auth::read_credential,
-    rpc::{decode_user, encode_user},
+    policy::{self, Area, Brief, encode_user},
     store::{MAX_NOTE_BYTES, Mutation, Page, Put, Record, path_key},
     transport,
 };
@@ -55,7 +55,14 @@ enum Action {
     /// Catch up now; automatic catch-up does not require this command.
     Now,
     /// Remove only this device's connection, not notes or provider state.
-    Disconnect,
+    Disconnect {
+        /// Disconnect only the separately enrolled owner User scope.
+        #[arg(long, conflicts_with = "local_project")]
+        user: bool,
+        /// Disconnect only the selected local Project scope.
+        #[arg(long)]
+        local_project: bool,
+    },
     /// An independent worker started by the local change marker.
     #[command(hide = true)]
     Background,
@@ -162,15 +169,51 @@ pub fn run(home: &Home, cwd: &Path, args: Args) -> Result<()> {
             worker(home, true)?;
             show(home)
         }
-        Some(Action::Disconnect) => {
+        Some(Action::Disconnect { user, local_project }) => {
             let _lock = lock(home, true)?.context("remote sync is still running; try again shortly")?;
-            match fs::remove_file(link_path(home)) {
-                Ok(()) => println!("Disconnected this device. Local notes and the provider copy were kept."),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    println!("No remote memory connection on this device.")
-                }
-                Err(e) => return Err(e.into()),
+            let Some(mut link): Option<Link> = load(&link_path(home), 64 * 1024)? else {
+                println!("No remote memory connection on this device.");
+                return Ok(());
+            };
+            let remove_project = !user;
+            let remove_user = !local_project;
+            if remove_project {
+                link.project = None;
             }
+            if remove_user {
+                link.user_binding = None;
+            }
+            let connected = link.project.is_some() || link.user_binding.is_some();
+            // Revoke the local connection first. An interrupted receipt cleanup
+            // must not leave this scope enabled or reset the other scope.
+            if connected {
+                save(&link_path(home), &link)?;
+            } else {
+                fs::remove_file(link_path(home))?;
+            }
+            let mut journal: Journal = load(&journal_path(home), 12 * 1024 * 1024)?.unwrap_or_default();
+            if remove_project {
+                journal.project = Lane::default();
+            }
+            if remove_user {
+                journal.user = Lane::default();
+            }
+            save(&journal_path(home), &journal)?;
+            let mut status: Status = load(&status_path(home), 64 * 1024)?.unwrap_or_default();
+            status.conflicts =
+                journal.project.seen.values().chain(journal.user.seen.values()).filter(|v| v.conflict).count();
+            if !connected {
+                status = Status::default();
+            }
+            save(&status_path(home), &status)?;
+            let lane = if user {
+                "User"
+            } else if local_project {
+                "Project"
+            } else {
+                "Project and User"
+            };
+            println!("Disconnected {lane} on this device. Local notes and provider copies were kept.");
             Ok(())
         }
         Some(Action::Background) => worker(home, false),
@@ -184,9 +227,19 @@ pub fn run(home: &Home, cwd: &Path, args: Args) -> Result<()> {
             super::auth::absolute_url(&endpoint, fixture)?;
             let token_file = std::path::absolute(device_token_file)?;
             let _lock = lock(home, true)?.context("remote sync is still running; try again shortly")?;
-            ensure!(!link_path(home).exists(), "disconnect this device explicitly before changing the destination");
-            let mut link = Link { endpoint, token_file, project: None, user_binding: None, fixture };
+            let existing: Option<Link> = load(&link_path(home), 64 * 1024)?;
+            let mut link = if let Some(previous) = existing {
+                ensure!(
+                    previous.endpoint == endpoint && previous.token_file == token_file && previous.fixture == fixture,
+                    "disconnect this device explicitly before changing credentials or service"
+                );
+                previous
+            } else {
+                Link { endpoint, token_file, project: None, user_binding: None, fixture }
+            };
+            let adding_project = project.is_some();
             if let Some(local) = project {
+                ensure!(link.project.is_none(), "disconnect Project explicitly before changing its destination");
                 crate::project::check_name(&local)?;
                 let selected = home.project(&local).context("the selected local project does not exist")?;
                 ensure!(
@@ -212,6 +265,7 @@ pub fn run(home: &Home, cwd: &Path, args: Args) -> Result<()> {
                 link.project = Some(LinkedProject { local, source, binding, destination });
             }
             if user {
+                ensure!(link.user_binding.is_none(), "disconnect User explicitly before changing its destination");
                 let response = server(&link, json!({"action":"head","user":true}))?;
                 link.user_binding = Some(
                     response["binding_id"]
@@ -220,9 +274,18 @@ pub fn run(home: &Home, cwd: &Path, args: Args) -> Result<()> {
                         .context("owner-only sync is not separately approved")?,
                 );
             }
-            // Old cursors cannot silently carry forward into a different binding.
-            save(&journal_path(home), &Journal::default())?;
-            save(&status_path(home), &Status::default())?;
+            // No old scope cursor can become the base for a new binding.
+            // Keep the independent scope's acknowledgement and conflict state.
+            let mut journal: Journal = load(&journal_path(home), 12 * 1024 * 1024)?.unwrap_or_default();
+            if adding_project {
+                journal.project = Lane::default();
+            }
+            if user {
+                journal.user = Lane::default();
+            }
+            save(&journal_path(home), &journal)?;
+            let status: Status = load(&status_path(home), 64 * 1024)?.unwrap_or_default();
+            save(&status_path(home), &status)?;
             save(&link_path(home), &link)?;
             let _ = fs::remove_file(stamp_path(home));
             drop(_lock);
@@ -400,8 +463,11 @@ pub fn kick(home: &Home, dirty: bool) {
     let _ = crate::sync::detach(&mut command);
 }
 
-pub fn scan_user_stamp(home: &Home) -> Option<SystemTime> {
-    stamp(&root(home).join("user-received"))
+pub fn scan_user_stamp(home: &Home) -> Option<crate::project::personal::StoreStamp> {
+    // The atomically replaced manifest is the durable receipt. A later
+    // network/write failure cannot suppress a User UI refresh for a
+    // successful earlier apply, or make a retry that imports nothing stale.
+    Personal::store_stamp(home)
 }
 
 fn worker(home: &Home, manual: bool) -> Result<()> {
@@ -449,9 +515,6 @@ fn worker(home: &Home, manual: bool) -> Result<()> {
             Ok((i, o)) => {
                 pulled += i;
                 pushed += o;
-                if i > 0 {
-                    files::write_private_atomic(&root(home).join("user-received"), &now().to_be_bytes())?;
-                }
             }
             Err(e) => diagnostics.push(e),
         }
@@ -504,6 +567,9 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
         head["binding_id"].as_u64() == Some(binding),
         "the selected binding changed; re-enroll the device explicitly"
     );
+    ensure!(head["receive"].as_bool() == Some(true), "this device cannot receive from this scope");
+    let upload = head["upload"].as_bool().context("remote scope upload rights are not declared")?;
+    let area = if user { Area::User } else { Area::Project };
     let newest = head["revision"].as_i64().context("unknown remote revision")?;
     ensure!(newest >= lane.cursor, "remote revision went backward; inspect the history before reconnecting");
     let mut pulled = 0;
@@ -518,13 +584,17 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
         )?)?;
         ensure!(
             page.through > lane.cursor
-                && page.records.last().is_some_and(|r| r.revision == page.through)
+                && page.records.last().is_none_or(|r| r.revision <= page.through)
                 && page.records.len() <= 8,
             "provider did not return a complete increasing change page"
         );
         for item in page.records {
             item.verify()?;
-            ensure!(item.revision > lane.cursor, "out-of-order revision in provider page");
+            policy::ordinary(&item.path, &item.markdown, area)?;
+            ensure!(
+                item.revision > lane.cursor && item.revision <= page.through,
+                "out-of-order revision in provider page"
+            );
             let known = lane.seen.get(&item.path).filter(|known| !known.conflict).map(|v| v.digest.as_str());
             let outcome = apply(home, &resource, &item, known)?;
             let conflict = outcome == Applied::Conflict;
@@ -536,9 +606,14 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
             lane.seen.insert(item.path.clone(), Seen { revision: item.revision, digest: item.digest, conflict });
             lane.cursor = item.revision;
         }
+        lane.cursor = page.through;
         if !page.more {
             break;
         }
+    }
+    // A receive-only grant never inspects or submits local upload candidates.
+    if !upload {
+        return Ok((pulled, pushed));
     }
     // The steady TUI poll only checks the provider's head. Walk eligible
     // local files after a known local edit, initial enrollment, or bounded
@@ -549,6 +624,27 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
     let scan_at = now();
     if lane.last_scan > dirty && scan_at.saturating_sub(lane.last_scan) < RECONCILE_AFTER {
         return Ok((pulled, pushed));
+    }
+    if head["publish_brief"].as_bool() == Some(true)
+        && let Resource::Project(p) = &resource
+    {
+        // The only control-plane publication is a typed read-only brief.
+        // Current local canonical files are not themselves replica payloads.
+        let brief = Brief::collect(p, |path| stable_project(p, path))?;
+        let encoded = serde_json::to_string(&brief)?;
+        let digest = files::digest(encoded.as_bytes());
+        if head["brief_digest"].as_str() != Some(&digest) {
+            let expected = head["brief_revision"].as_i64().context("provider did not declare a brief revision")?;
+            let operation = files::digest(format!("replica-work-brief-v1\0{binding}\0{expected}\0{digest}").as_bytes());
+            let outcome: Put = serde_json::from_value(server(
+                link,
+                json!({"action":"publish_brief","binding_id":binding,
+                "expected_revision":expected,"operation":operation,"brief":brief}),
+            )?)?;
+            if let Put::Written { revision, digest: ack } = outcome {
+                ensure!(revision > expected && ack == digest, "work brief acknowledgement did not match");
+            }
+        }
     }
     let snapshots = resource.snapshots(home)?;
     let paths: Vec<String> = match &snapshots {
@@ -577,7 +673,12 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
             let expected = known.map_or(0, |v| v.revision);
             let operation = files::digest(format!("replica-v1\0{binding}\0{expected}\0{path}\0{digest}").as_bytes());
             let mutation = Mutation { operation, path: path.clone(), expected_revision: expected, markdown: body };
-            if mutation.validate().is_err() {
+            if mutation.validate().is_err() || policy::ordinary(&mutation.path, &mutation.markdown, area).is_err() {
+                if let Snapshots::Project(stamps) = &snapshots
+                    && let Some(s) = stamps.get(&path)
+                {
+                    lane.scanned.insert(path, s.clone());
+                }
                 continue;
             }
             match serde_json::from_value::<Put>(server(
@@ -628,7 +729,7 @@ fn project_files(project: &Project) -> Result<BTreeMap<String, Stamp>> {
             if m.is_dir() && not_link(&m) {
                 visit(&p, &rel, out, boundary, depth + 1)?;
             } else if ordinary(&m)
-                && path_key(&rel).is_ok()
+                && policy::ordinary_path(&rel, Area::Project).is_ok()
                 && m.len() <= MAX_NOTE_BYTES as u64
                 && !boundary.is_some_and(|b| b.excludes_with_metadata(&p, &m))
             {
@@ -744,22 +845,11 @@ fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     }
 }
 
-fn user_id(path: &str) -> Result<u64> {
-    let id = path
-        .strip_prefix("notes/p")
-        .and_then(|s| s.strip_suffix(".md"))
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|v| *v > 0)
-        .context("invalid owner note path")?;
-    ensure!(path == format!("notes/p{id}.md"), "invalid owner note ID spelling");
-    Ok(id)
-}
-
 fn local_digest(home: &Home, resource: &Resource, path: &str) -> Result<Option<String>> {
     let text = match resource {
         Resource::Project(p) => stable_project(p, path)?,
         Resource::User => {
-            let id = user_id(path)?;
+            let id = policy::user_id(path)?;
             Personal::load(home)?.records.iter().find(|p| p.id == id).map(encode_user).transpose()?
         }
     };
@@ -773,6 +863,9 @@ enum Applied {
     Conflict,
 }
 fn apply(home: &Home, resource: &Resource, note: &Record, previous: Option<&str>) -> Result<Applied> {
+    let area = if resource.user() { Area::User } else { Area::Project };
+    note.verify()?;
+    policy::ordinary(&note.path, &note.markdown, area)?;
     match resource {
         Resource::Project(p) => {
             let _held = WriteLock::take(&p.meta_dir())?;
@@ -784,14 +877,18 @@ fn apply(home: &Home, resource: &Resource, note: &Record, previous: Option<&str>
                 return Ok(Applied::Conflict);
             }
             let dest = inside(p, &note.path, true)?.context("note has no destination")?;
-            // Write raw canonical Markdown, then reindex just this record.
+            // The lock serializes collaborating pg writers. Make one final
+            // observation immediately before replacing so a detectable
+            // ordinary external editor change also becomes a conflict.
+            if stable_project(p, &note.path)?.as_ref().map(|s| files::digest(s.as_bytes())) != actual {
+                return Ok(Applied::Conflict);
+            }
             files::write_private_durable(&dest, note.markdown.as_bytes())?;
             Index::open(p)?.refresh(p, &note.path)?;
             Ok(Applied::Wrote)
         }
         Resource::User => {
-            let incoming = decode_user(&note.markdown)?;
-            ensure!(incoming.id == user_id(&note.path)?, "owner note ID does not match");
+            let incoming = policy::read_user(&note.path, &note.markdown)?;
             Personal::change(home, |memory| {
                 let before = memory
                     .records
@@ -817,4 +914,41 @@ fn keep_conflict(home: &Home, user: bool, note: &Record) -> Result<()> {
     let dir = root(home).join("conflicts").join(if user { "user" } else { "project" });
     let identity = files::digest(format!("{}\0{}\0{}", note.path, note.revision, note.digest).as_bytes());
     save(&dir.join(format!("{identity}.json")), note)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn owner_manifest_receipt_survives_failure_after_an_earlier_local_commit() {
+        let d = tempfile::tempdir().unwrap();
+        let home = Home { root: d.path().to_path_buf() };
+        let p = crate::project::personal::Preference {
+            id: 1,
+            text: "Prefer a written launch checklist.".into(),
+            title: None,
+            category: "General".into(),
+            tags: vec![],
+            origin: crate::project::personal::Origin::Stated,
+            source: "Synthetic owner request".into(),
+            reason: None,
+            example: None,
+            created: 1,
+            updated: 1,
+        };
+        let markdown = encode_user(&p).unwrap();
+        let digest = files::digest(markdown.as_bytes());
+        let record = Record { path: "notes/p1.md".into(), markdown, digest, revision: 1, updated_at: 2 };
+        assert!(scan_user_stamp(&home).is_none());
+        let ordinary_next_phase = || -> Result<()> {
+            assert!(apply(&home, &Resource::User, &record, None)? == Applied::Wrote);
+            anyhow::bail!("synthetic subsequent provider outage")
+        };
+        assert!(ordinary_next_phase().is_err());
+        assert!(scan_user_stamp(&home).is_some());
+        assert!(apply(&home, &Resource::User, &record, None).unwrap() == Applied::Same);
+        assert!(scan_user_stamp(&home).is_some());
+        assert_eq!(Personal::read_note(&home, 1).unwrap().text, p.text);
+        assert!(!home.projects_dir().exists());
+    }
 }

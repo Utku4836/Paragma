@@ -85,7 +85,7 @@ def grant():
     return {"client_id": "fixture", "subject": "sample-account", "github_owner_id": 7, "expires_at": 4102444800,
             "device_sha256": hashlib.sha256(FAKE_BEARER.encode()).hexdigest(),
             "project_source_id": 41, "project_source_repository": "example/Atlas", "user_context": True,
-            "project": {"read": True, "write": True, "replicate": True, "candidates": [
+            "project": {"read": True, "write": True, "replicate": True, "publish_brief": True, "candidates": [
                 {"id": 42, "alias": "Atlas", "repository": "example/Atlas-memory", "owner": 7, "source": 41}]},
             "user": {"read": True, "write": True, "replicate": True, "candidates": [
                 {"id": 43, "alias": "Owner", "repository": "example/Owner-vault", "owner": 7, "source": None}]}}
@@ -219,7 +219,7 @@ class Terminal:
 
 def main(binary):
     with tempfile.TemporaryDirectory(prefix="paragma-remote-delivery-") as folder, contextlib.ExitStack() as stack:
-        base = Path(folder)
+        base = Path(folder).resolve(strict=True)
         store = base / "provider"
         store.mkdir(mode=0o700)
         key = base / "temporary-device-token"

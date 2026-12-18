@@ -44,6 +44,7 @@ pub struct GitHub {
     /// supplied by the operator. Not enabled as a default developer action.
     pub repository_token_file: PathBuf,
     pub storage_key_file: PathBuf,
+    pub device_client_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +130,7 @@ impl Config {
         let mut identities = std::collections::HashSet::new();
         let mut digests = std::collections::HashSet::new();
         let mut project_backings = std::collections::HashSet::new();
+        let mut approved_publishers = std::collections::HashSet::new();
         let mut personal_backings = std::collections::HashSet::new();
         let mut backing_identity = std::collections::HashMap::new();
         for c in &config.clients {
@@ -158,6 +160,18 @@ impl Config {
                 );
                 project.verify(c.project_repository_owner_id.unwrap_or(c.github_owner_id), Some(source))?;
                 project_backings.extend(project.candidates.iter().map(|r| r.id));
+                if project.publish_brief {
+                    ensure!(
+                        c.device_sha256.is_some(),
+                        "the work-brief publisher must have a separate enrolled device credential"
+                    );
+                    for repo in &project.candidates {
+                        ensure!(
+                            approved_publishers.insert(repo.id),
+                            "a project memory can have only one designated work-brief publisher"
+                        );
+                    }
+                }
             }
             if let Some(user) = &c.user {
                 user.verify(c.github_owner_id, None)?;
@@ -327,7 +341,7 @@ pub fn validate_backing(
     Ok(proof)
 }
 
-fn percent(text: &str) -> String {
+pub(super) fn percent(text: &str) -> String {
     let mut s = String::new();
     for byte in text.bytes() {
         use std::fmt::Write;

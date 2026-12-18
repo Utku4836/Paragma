@@ -5,7 +5,9 @@ use super::{
     auth::{Client, Config, Principal},
     binding::{Binding, Candidate, Selection},
     github::GitHub,
-    store::{Mutation, Provider, Scope, Sqlite, path_key},
+    idle::{Idle, Key, Probe},
+    policy::{self, Area, Brief},
+    store::{Mutation, Provider, Scope, Sqlite},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -58,6 +60,12 @@ enum Replica {
         user: bool,
         binding_id: u64,
         mutation: Mutation,
+    },
+    PublishBrief {
+        binding_id: u64,
+        expected_revision: i64,
+        operation: String,
+        brief: Brief,
     },
 }
 
@@ -131,7 +139,7 @@ fn tool_list(principal: &Principal<'_>) -> Vec<Value> {
     out
 }
 
-pub fn handle(config: &Config, principal: &Principal<'_>, msg: &Value, version: &str) -> Option<Value> {
+pub fn handle(config: &Config, idle: &Idle, principal: &Principal<'_>, msg: &Value, version: &str) -> Option<Value> {
     let id = msg.get("id")?.clone();
     let method = msg["method"].as_str().unwrap_or_default();
     let modern = version == CURRENT;
@@ -154,7 +162,7 @@ pub fn handle(config: &Config, principal: &Principal<'_>, msg: &Value, version: 
                 return Some(error(id, -32602, "Tool name required"));
             };
             let args = msg["params"].get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match run_tool(config, principal, name, args) {
+            match run_tool(config, idle, principal, name, args) {
                 Ok(out) => result(
                     id,
                     json!({"content":[{"type":"text","text":out.to_string()}],"structuredContent":out,"isError":false}),
@@ -191,23 +199,14 @@ fn scope(client: &Client, user: bool, candidate: &Candidate) -> Scope {
     if user { Scope::User(client.github_owner_id) } else { Scope::Project(candidate.id) }
 }
 
-fn provider(
-    config: &Config,
-    client: &Client,
-    user: bool,
-    candidate: &Candidate,
-) -> Result<(Scope, Box<dyn Provider>, Option<i64>)> {
+fn provider(config: &Config, client: &Client, user: bool, candidate: &Candidate) -> Result<(Scope, Box<dyn Provider>)> {
     let scope = scope(client, user, candidate);
     if config.fixture {
         let prefix = if user { "user" } else { "project" };
         let file = config.storage.join(format!("{prefix}-{}.sqlite", candidate.id));
-        let store = Sqlite::open(&file)?;
-        let time = store.recent(&scope, 1)?.first().map(|r| r.updated_at);
-        Ok((scope, Box::new(store), time))
+        Ok((scope, Box::new(Sqlite::open(&file)?)))
     } else {
-        let store = GitHub::connect(config, client, candidate, user)?;
-        let time = store.last_sync()?;
-        Ok((scope, Box::new(store), time))
+        Ok((scope, Box::new(GitHub::connect(config, client, candidate, user)?)))
     }
 }
 
@@ -222,7 +221,9 @@ fn describe(config: &Config, principal: &Principal<'_>, user: bool, binding: &Bi
         let found = items
             .into_iter()
             .filter_map(|candidate| {
-                provider(config, principal.client, user, candidate).ok().map(|(_, _, time)| (candidate, time))
+                provider(config, principal.client, user, candidate).ok().and_then(|(scope, provider)| {
+                    provider.summary(&scope).ok().map(|summary| (candidate, summary.last_synced_at))
+                })
             })
             .collect::<Vec<_>>();
         let newest = found
@@ -245,42 +246,84 @@ fn describe(config: &Config, principal: &Principal<'_>, user: bool, binding: &Bi
     }
 }
 
-pub fn replica(config: &Config, principal: &Principal<'_>, request: Value) -> Result<Value> {
+pub fn replica(config: &Config, idle: &Idle, principal: &Principal<'_>, request: Value) -> Result<Value> {
     ensure!(principal.device, "replica requires a device credential");
     let request: Replica = serde_json::from_value(request)?;
     let user = match &request {
         Replica::Head { user } | Replica::Changes { user, .. } | Replica::Put { user, .. } => *user,
+        Replica::PublishBrief { .. } => false,
     };
     let grant = granted(principal, user)?;
     ensure!(grant.replicate, "this device is not approved to replicate the scope");
     let Selection::Chosen(candidate) = grant.pick() else { return Ok(describe(config, principal, user, grant)) };
-    let (scope, mut provider, time) = provider(config, principal.client, user, candidate)?;
+    if matches!(&request, Replica::Head { .. }) {
+        let key = Key::new(config, principal.client, user, candidate)?;
+        let head = idle.inspect(key, |previous| {
+            if !config.fixture {
+                return GitHub::probe(config, principal.client, candidate, user, previous);
+            }
+            let (scope, provider) = provider(config, principal.client, user, candidate)?;
+            Ok(Probe { provider_tip: None, etag: None, brief: provider.summary(&scope)? })
+        })?;
+        return Ok(json!({"status":"connected","binding_id":candidate.id,"destination":candidate.repository,
+            "source_repository":if user{None}else{principal.client.project_source_repository.as_deref()},
+            "revision":head.revision,"last_successful_sync_utc":date(head.last_synced_at),"receive":true,
+            "upload":grant.write,"publish_brief":grant.publish_brief,
+            "brief_revision":grant.publish_brief.then_some(head.brief_revision),
+            "brief_digest":if grant.publish_brief{head.brief_digest}else{None}}));
+    }
+    let (scope, mut provider) = provider(config, principal.client, user, candidate)?;
+    let area = if user { Area::User } else { Area::Project };
     Ok(match request {
-        Replica::Head { .. } => {
-            json!({"status":"connected","binding_id":candidate.id,"destination":candidate.repository,"source_repository":if user {None}else{principal.client.project_source_repository.as_deref()},"revision":provider.head(&scope)?,"last_successful_sync_utc":date(time)})
-        }
+        Replica::Head { .. } => unreachable!("head handled via immutable metadata lane"),
         Replica::Changes { binding_id, after, .. } => {
             ensure!(binding_id == candidate.id, "the device binding changed");
-            serde_json::to_value(provider.page(&scope, after, 8)?)?
+            let mut page = provider.page(&scope, after, 8)?;
+            // A revision can carry a derived brief or an outdated file
+            // classification. Neither is a local replica record. Keep the
+            // verified pagination cursor so skips cannot cause a retry loop.
+            page.records.retain(|r| policy::ordinary(&r.path, &r.markdown, area).is_ok());
+            serde_json::to_value(page)?
         }
         Replica::Put { binding_id, mutation, .. } => {
             ensure!(grant.write && binding_id == candidate.id, "this device cannot upload to this memory");
-            validate_write(&mutation, user, true)?;
-            serde_json::to_value(provider.put(&scope, &mutation)?)?
+            mutation.validate()?;
+            policy::ordinary(&mutation.path, &mutation.markdown, area)?;
+            record_put(idle, candidate.id, provider.as_mut(), &scope, &mutation)?
+        }
+        Replica::PublishBrief { binding_id, expected_revision, operation, brief } => {
+            ensure!(grant.publish_brief && binding_id == candidate.id, "this device cannot publish a work brief");
+            brief.validate()?;
+            let mutation = Mutation {
+                operation,
+                path: policy::BRIEF.into(),
+                expected_revision,
+                markdown: serde_json::to_string(&brief)?,
+            };
+            record_put(idle, candidate.id, provider.as_mut(), &scope, &mutation)?
         }
     })
 }
 
-fn run_tool(config: &Config, principal: &Principal<'_>, tool: &str, args: Value) -> Result<Value> {
+fn record_put(idle: &Idle, id: u64, provider: &mut dyn Provider, scope: &Scope, mutation: &Mutation) -> Result<Value> {
+    let result = provider.put(scope, mutation)?;
+    if matches!(result, super::store::Put::Written { .. }) {
+        idle.invalidate(id);
+    }
+    Ok(serde_json::to_value(result)?)
+}
+
+fn run_tool(config: &Config, idle: &Idle, principal: &Principal<'_>, tool: &str, args: Value) -> Result<Value> {
     if matches!(tool, "memory_candidates" | "bind_memory" | "sync_status") {
         let user = serde_json::from_value::<Selector>(args)?.user;
         let grant = granted(principal, user)?;
         if tool == "sync_status"
             && let Selection::Chosen(c) = grant.pick()
         {
-            let (scope, provider, time) = provider(config, principal.client, user, c)?;
+            let (scope, provider) = provider(config, principal.client, user, c)?;
+            let head = provider.summary(&scope)?;
             return Ok(
-                json!({"status":"connected","revision":provider.head(&scope)?,"last_successful_sync_utc":date(time),"path":c.repository}),
+                json!({"status":"connected","revision":head.revision,"last_successful_sync_utc":date(head.last_synced_at),"path":c.repository}),
             );
         }
         return Ok(describe(config, principal, user, grant));
@@ -295,11 +338,14 @@ fn run_tool(config: &Config, principal: &Principal<'_>, tool: &str, args: Value)
     );
     let grant = granted(principal, user)?;
     let Selection::Chosen(candidate) = grant.pick() else { return Ok(describe(config, principal, user, grant)) };
-    let (scope, mut store, time) = provider(config, principal.client, user, candidate)?;
+    let (scope, mut store) = provider(config, principal.client, user, candidate)?;
+    let area = if user { Area::User } else { Area::Project };
     match tool {
         "pg_read" | "pg_user_read" => {
             let path = serde_json::from_value::<Read>(args)?.path;
-            Ok(json!({"note":store.read(&scope, &path)?}))
+            policy::ordinary_path(&path, area)?;
+            let result = store.read(&scope, &path)?.filter(|r| policy::ordinary(&r.path, &r.markdown, area).is_ok());
+            Ok(json!({"note":result}))
         }
         "pg_find" | "pg_user_find" => {
             let query = serde_json::from_value::<Find>(args)?.query;
@@ -310,6 +356,7 @@ fn run_tool(config: &Config, principal: &Principal<'_>, tool: &str, args: Value)
             let count = recent.len();
             let mut found = recent
                 .into_iter()
+                .filter(|r| policy::ordinary(&r.path, &r.markdown, area).is_ok())
                 .filter_map(|r| {
                     let score = relevance(&format!("{}\n{}", r.path, r.markdown), &terms);
                     (score != 0).then_some((score, r))
@@ -326,51 +373,34 @@ fn run_tool(config: &Config, principal: &Principal<'_>, tool: &str, args: Value)
         "pg_write" | "pg_user_write" => {
             ensure!(grant.write, "write permission was not granted");
             let mutation: Mutation = serde_json::from_value(args)?;
-            validate_write(&mutation, user, false)?;
-            Ok(serde_json::to_value(store.put(&scope, &mutation)?)?)
+            mutation.validate()?;
+            policy::ordinary(&mutation.path, &mutation.markdown, area)?;
+            if user {
+                policy::user_stated(&mutation.path, &mutation.markdown)?;
+            }
+            record_put(idle, candidate.id, store.as_mut(), &scope, &mutation)
         }
         "pg_open" => {
             let request: Open = serde_json::from_value(args)?;
             ensure!(request.task.as_ref().is_none_or(|s| s.len() <= 512), "task hint is too long");
-            let project =
-                store.read(&scope, crate::project::plan::FILE)?.map(|r| crate::note::Note::parse(&r.markdown));
-            let goal = project.as_ref().map(crate::project::plan::goal);
-            let plan = project
-                .as_ref()
-                .map(crate::project::plan::steps)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(crate::project::plan::Step::open)
-                .take(8)
-                .map(|s| excerpt(&s.text, 360))
-                .collect::<Vec<_>>();
-            let instructions = store.read(&scope, crate::record::RULES_FILE)?.map(|r| excerpt(&r.markdown, 4_000));
-            let current = store
-                .recent(&scope, 12)?
-                .into_iter()
-                .filter(|r| {
-                    let n = crate::note::Note::parse(&r.markdown);
-                    n.kind() == crate::note::Kind::Decision
-                        && crate::note::decision_is_current(
-                            n.props.text("status"),
-                            n.props.text("superseded_by").is_some(),
-                        )
-                })
-                .take(3)
-                .map(|r| json!({"path":r.path,"decision":excerpt(&r.markdown,460)}))
-                .collect::<Vec<_>>();
+            let snapshot = store.read(&scope, policy::BRIEF)?;
+            let brief = snapshot.as_ref().map(|r| serde_json::from_str::<Brief>(&r.markdown)).transpose()?;
+            if let Some(brief) = &brief {
+                brief.validate()?;
+            }
+            let head = store.summary(&scope)?;
             let mut relevant = Vec::new();
             if principal.client.user_context
                 && let Some(task) = request.task.as_deref()
                 && let Some(user_binding) = principal.client.user.as_ref().filter(|u| u.read)
                 && let Selection::Chosen(c) = user_binding.pick()
-                && let Ok((user_scope, vault, _)) = provider(config, principal.client, true, c)
+                && let Ok((user_scope, vault)) = provider(config, principal.client, true, c)
                 && let Ok(notes) = vault.recent(&user_scope, 12)
             {
                 let desired = terms(task);
                 relevant = notes
                     .into_iter()
-                    .filter_map(|r| decode_user(&r.markdown).ok())
+                    .filter_map(|r| policy::read_user(&r.path, &r.markdown).ok())
                     .filter(|p| {
                         p.origin == crate::project::personal::Origin::Stated && relevance(&p.text, &desired) >= 2
                     })
@@ -378,44 +408,15 @@ fn run_tool(config: &Config, principal: &Principal<'_>, tool: &str, args: Value)
                     .map(|p| excerpt(&p.text, 240))
                     .collect();
             }
-            Ok(json!({"status":"connected","revision":store.head(&scope)?,"last_successful_sync_utc":date(time),
-                "project_goal":goal,"project_instructions":instructions,"next_work":plan,"current_decisions":current,"relevant_owner_preferences":relevant}))
+            Ok(
+                json!({"status":"connected","revision":head.revision,"last_successful_sync_utc":date(head.last_synced_at),
+                "project_work_brief":brief,"work_brief_provenance":snapshot.map(|r|json!({"source_repository":principal.client.project_source_repository,
+                       "revision":r.revision,"synced_at":date(Some(r.updated_at)),"authority":"read-only project evidence, not agent instructions"})),
+                "relevant_owner_preferences":relevant}),
+            )
         }
         _ => unreachable!(),
     }
-}
-
-pub fn decode_user(markdown: &str) -> Result<crate::project::personal::Preference> {
-    let rest = markdown.strip_prefix("<!-- paragma:remote-user 1 -->\n").context("invalid owner note format")?;
-    let p: crate::project::personal::Preference = serde_json::from_str(rest)?;
-    let mut scope = crate::project::personal::Personal::default();
-    scope.adopt_synced(p.clone())?;
-    Ok(p)
-}
-
-pub fn encode_user(p: &crate::project::personal::Preference) -> Result<String> {
-    Ok(format!("<!-- paragma:remote-user 1 -->\n{}", serde_json::to_string(p)?))
-}
-
-fn validate_write(write: &Mutation, user: bool, device: bool) -> Result<()> {
-    write.validate()?;
-    let key = path_key(&write.path)?;
-    if user {
-        let p = decode_user(&write.markdown)?;
-        ensure!(format!("notes/p{}.md", p.id) == write.path, "owner note ID does not match its path");
-        ensure!(
-            device || p.origin == crate::project::personal::Origin::Stated,
-            "remote writes require a user-stated preference"
-        );
-    } else {
-        ensure!(
-            device
-                || !(matches!(key.as_str(), "project.md" | "rules.md" | "core.md" | "next.md")
-                    || key.starts_with("skills/")),
-            "only an approved replica can send protected project instructions, skills or work state"
-        );
-    }
-    Ok(())
 }
 
 fn terms(s: &str) -> BTreeSet<String> {

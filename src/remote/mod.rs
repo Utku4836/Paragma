@@ -3,7 +3,10 @@
 mod auth;
 mod binding;
 mod github;
+mod idle;
 pub mod local;
+mod onboard;
+mod policy;
 mod rpc;
 mod sealed;
 mod store;
@@ -32,6 +35,7 @@ struct Server {
     config_path: PathBuf,
     initial: auth::Config,
     active: AtomicUsize,
+    idle: idle::Idle,
 }
 
 const MAX_MESSAGE: usize = 300 * 1024;
@@ -71,12 +75,21 @@ pub fn initialize(config_path: &Path, id: u64) -> Result<()> {
     Ok(())
 }
 
+pub fn owner_setup(config_path: &Path, client_id: &str, user: bool) -> Result<()> {
+    onboard::run(config_path, client_id, user)
+}
+
 pub fn serve(config_path: &Path) -> Result<()> {
     let path = std::path::absolute(config_path)?;
     let config = auth::Config::load(&path).context("read the remote MCP configuration")?;
     private_storage(&config.storage)?;
     let address = config.listen;
-    let state = Arc::new(Server { config_path: path, initial: config, active: AtomicUsize::new(0) });
+    let state = Arc::new(Server {
+        config_path: path,
+        initial: config,
+        active: AtomicUsize::new(0),
+        idle: idle::Idle::default(),
+    });
     let app = Router::new()
         .route("/mcp", post(mcp).get(unsupported_get))
         .route("/replica", post(replica))
@@ -263,7 +276,7 @@ fn dispatch(guard: InFlight, headers: &HeaderMap, body: &[u8], is_replica: bool)
         );
     };
     if is_replica {
-        return match rpc::replica(&config, &who, msg) {
+        return match rpc::replica(&config, &guard.0.idle, &who, msg) {
             Ok(v) => reply(StatusCode::OK, Some(v)),
             Err(_) => reply(StatusCode::FORBIDDEN, Some(json!({"status":"unavailable"}))),
         };
@@ -294,8 +307,15 @@ fn dispatch(guard: InFlight, headers: &HeaderMap, body: &[u8], is_replica: bool)
             return reply(StatusCode::BAD_REQUEST, Some(err));
         }
     };
-    match rpc::handle(&config, &who, &msg, ver) {
-        Some(value) => reply(StatusCode::OK, Some(value)),
+    match rpc::handle(&config, &guard.0.idle, &who, &msg, ver) {
+        Some(value) => {
+            let status = if ver == rpc::CURRENT && value["error"]["code"].as_i64() == Some(-32601) {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            };
+            reply(status, Some(value))
+        }
         None => reply(StatusCode::ACCEPTED, None),
     }
 }

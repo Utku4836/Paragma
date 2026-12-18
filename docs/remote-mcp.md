@@ -11,7 +11,8 @@ an agent's behalf, or start autonomous jobs. Local stdio and the existing
 - Run `pg mcp --remote-config /absolute/path/service.json` on a supported
   host. The process binds a loopback address; place an HTTPS reverse proxy
   in front of `/mcp`, `/replica`, and the protected-resource metadata
-  endpoints. Do not expose the loopback socket or credentials directly.
+  endpoints. Use a curl version supporting response-header metadata (7.84
+  or newer) on the host and enrolled devices. Do not expose the loopback socket or credentials directly.
   Keep browser origins on an explicit allowlist. Use one canonical public
   `/mcp` URL and do not rewrite it or record authorization headers.
 - Use an OAuth authorization server that supports MCP's protected-resource
@@ -26,7 +27,8 @@ an agent's behalf, or start autonomous jobs. Local stdio and the existing
   request. Granting browser sign-in alone is not a memory grant.
 - Keep the config, introspection secret, GitHub credential, and random
   32-byte base64-encoded storage key in separate owner-readable files.
-  The storage directory must be private. Persist and back up the storage
+  The storage directory must be private and use its canonical path (for
+  example, use `realpath` to expand macOS storage aliases). Persist and back up the storage
   key privately; a GitHub clone without that key cannot restore private
   objects. Run the service as a dedicated OS user and restrict who can
   change its files. The service, when correctly authorized, can decrypt
@@ -54,7 +56,8 @@ GitHub identity. No password or token belongs inside this JSON.
   },
   "github": {
     "repository_token_file": "/run/paragma/github-installation-token",
-    "storage_key_file": "/run/paragma/storage-key"
+    "storage_key_file": "/run/paragma/storage-key",
+    "device_client_id": "configured-github-app-client-id"
   },
   "clients": [
     {
@@ -72,7 +75,8 @@ GitHub identity. No password or token belongs inside this JSON.
         "candidates": [
           {"id": 80, "alias": "Atlas", "repository": "example/Atlas-memory", "owner": 17, "source": 50, "automatic": true}
         ],
-        "owner_choice": null
+        "owner_choice": null,
+        "await_owner": true
       },
       "user": null,
       "user_context": false
@@ -96,16 +100,25 @@ GitHub identity. No password or token belongs inside this JSON.
    This only initializes a dedicated `paragma-memory-v1` branch; it
    refuses to replace an existing binding. It does not create or change
    the source repository or modify either default branch.
-3. If there are several authorized destinations, `pg_open` and
-   `memory_candidates` return safe aliases, provider labels, repository
-   paths, and verified successful sync times in UTC where available. The
-   client can ask the owner and offer the configured setup link. Only
-   the owner's explicit authenticated setup action may set `owner_choice`
-   to an authorized ID. The `bind_memory` MCP tool describes that action;
-   it is not itself a grant or an approval. One verified candidate may
-   be selected automatically. Recency alone never breaks a tie between
-   authorized roots. Unverified repository metadata is not shown.
-4. For a device, add a separate client grant with `replicate` enabled for
+3. Keep new bindings pending with `await_owner`. Enable device flow for
+   the configured GitHub App. Then, in the trusted service operator's
+   terminal, run
+   `pg mcp --remote-config /absolute/path/service.json --owner-setup configured-mcp-client`.
+   Follow the code prompt only on GitHub's official device sign-in page.
+   Paragma verifies your stable GitHub account ID, shows only still-verified
+   authorized destinations, and asks for confirmation. Its temporary user
+   token is not stored or used as the service's repository credential.
+   Add `--owner-user` for a separate confirmation of User. A single exact
+   verified candidate is preselected, with confirmation. Multiple roots
+   require a choice; recency alone does not bind to a destination. The
+   command checks that service grants did not change before recording
+   consent; no other scope is edited.
+4. In an MCP client, `pg_open` and `memory_candidates` return safe aliases,
+   provider labels, paths and verified sync times in UTC when available.
+   The client can tell the owner to use the configured setup link or the
+   trusted setup terminal. The `bind_memory` tool describes that owner
+   action; the agent cannot authorize or persist it.
+5. For a device, add a separate client grant with `replicate` enabled for
    exactly the intended scope, a short expiry, and `device_sha256` equal
    to the SHA-256 digest of a high-entropy device credential. Put the
    original value in that device's owner-readable credential file. A
@@ -120,8 +133,12 @@ GitHub identity. No password or token belongs inside this JSON.
    Add `--user` only when the owner has granted the separate User scope.
    A project already on a legacy `pg sync` destination must be explicitly
    excluded from that destination first. `pg sync remote` shows the local
-   memory path, status and last successful delivery. `pg sync remote now`
-   is a manual diagnostic, not a requirement for open-terminal catch-up.
+   memory path, status and last successful delivery. A receive-only
+   device gets remote changes without enumerating or uploading local
+   drafts. `pg sync remote now` is a manual diagnostic, not a requirement
+   for open-terminal catch-up. For an optional work brief, separately
+   designate one trusted writable Project device (`publish_brief`) per
+   destination; no User grant can publish a Project brief.
 
 ## Boundaries and recovery
 
@@ -133,27 +150,41 @@ GitHub identity. No password or token belongs inside this JSON.
   grant and explicit User tools; `pg_open` may show a short section of
   relevant stated preferences only when `user_context` is independently
   enabled. No owner catalog is copied into the project.
-- Replication accepts bounded Markdown records and individually validated
-  User notes, not arbitrary attachments, source files, shell commands,
-  credentials, transcripts, temporary files, or filesystem links. It
-  does not execute any arriving material. Open returns synced project
-  rules, recorded goal, active steps and recent eligible decisions; not
-  files outside that binding. Remote find currently uses recent synced
-  text, not local hybrid ranking. Raw owner records are not preloaded.
+- Replication accepts ordinary bounded Markdown notes and individually
+  validated User notes. It does not replicate files such as project
+  instructions, skills, hooks, control state, attachments, source files,
+  transcripts, or filesystem links, and rejects recognizable credentials.
+  It never executes arriving material. `open` can show a designated
+  device's derived work brief (goal, current rules as evidence, active
+  steps and current decisions) with source and successful sync time. It
+  is advisory context, not a source of new agent instructions, and is
+  never materialized as a file at the receiving Project. Remote find
+  currently uses recent synced text, not local hybrid ranking. Raw
+  owner records are not preloaded.
 - Each write requires the last record revision and a retry identifier.
   Resending the same write is idempotent; a different operation cannot
   overwrite a revision it did not read. The device preserves the local
   edition and puts the conflicting remote revision in a private conflict
-  folder reported by status. It does not automatically resolve a conflict
-  or propagate deletes. A conflict does not turn a failed transfer into
+  folder reported by status. Atomic note updates serialize cooperating
+  Paragma writers and preserve an observed outside edit as a conflict;
+  a non-cooperating editor that writes between the last check and the
+  replacement is not covered by that synchronization guarantee. It
+  does not automatically resolve a conflict or propagate deletes. A conflict does not turn a failed transfer into
   a successful overwrite. Archived copies and arbitrary directory trees
   are not treated as incoming notes.
-- Disconnecting this device keeps local notes and the provider copy.
+- `pg sync remote disconnect --user` and `pg sync remote disconnect
+  --local-project` disconnect those scopes independently. With neither
+  switch, both are disconnected. Notes, conflicts, and provider copies
+  stay in place.
   To revoke access, remove or expire the client grant (and revoke the
   issuer's token or GitHub installation as appropriate). Wi-fi loss
   leaves local commands usable and the already-open interface can catch
-  up after reconnection. Revocation cannot retrieve information that a
-  previously authorized client has already received.
+  up after reconnection. Idle clients share a bounded metadata-only
+  snapshot per scope; authorization is still checked for every request.
+  Conditional ref checks avoid downloading an unchanged index, and
+  provider retry windows back off rather than repeatedly polling.
+  Revocation cannot retrieve information that a previously authorized
+  client has already received.
 
 ## Scope of client support
 

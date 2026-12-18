@@ -391,6 +391,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         if cli.project.is_some() || cli.order.is_some() {
             return Err(fail(USAGE, "remote MCP uses explicit service grants, not a local checkout or command order"));
         }
+        if let Some(client) = &a.owner_setup {
+            return crate::remote::owner_setup(config, client, a.owner_user);
+        }
         return match a.remote_initialize {
             Some(id) => crate::remote::initialize(config, id),
             None => crate::remote::serve(config),

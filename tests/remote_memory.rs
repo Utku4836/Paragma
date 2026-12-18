@@ -36,7 +36,8 @@ fn client(token: &str, id: &str, project: Value, user: Value) -> Value {
         "project_source_repository":URL_SOURCE,"project":project,"user":user,"user_context":!user.is_null()})
 }
 fn binding(write: bool, replicate: bool, candidates: Value, choice: Option<u64>) -> Value {
-    json!({"read":true,"write":write,"replicate":replicate,"owner_choice":choice,"candidates":candidates})
+    let publish = write && replicate && candidates[0]["source"].as_u64().is_some();
+    json!({"read":true,"write":write,"replicate":replicate,"publish_brief":publish,"owner_choice":choice,"candidates":candidates})
 }
 fn candidate(id: u64, alias: &str, repo: &str, source: Option<u64>) -> Value {
     json!({"id":id,"alias":alias,"repository":repo,"owner":17,"source":source})
@@ -193,7 +194,7 @@ impl Drop for Server<'_> {
 
 fn write_config(files: &Files, port: u16, clients: Vec<Value>) {
     private_file(&files.path("service.json"),&serde_json::to_vec(&json!({"listen":format!("127.0.0.1:{port}"),
-        "resource":format!("http://127.0.0.1:{port}/mcp"),"storage":files.path("store"),"fixture":true,"clients":clients})).unwrap());
+        "resource":format!("http://127.0.0.1:{port}/mcp"),"storage":files.path("store").canonicalize().unwrap(),"fixture":true,"clients":clients})).unwrap());
 }
 
 fn write_args(operation: &str, path: &str, expected: i64, text: &str) -> Value {
@@ -212,6 +213,13 @@ fn modern_and_legacy_remote_tools_use_the_enrolled_scope_and_owner_choice() {
     );
     assert_eq!(legacy.0, 200);
     assert_eq!(legacy.1["result"]["protocolVersion"], "2025-11-25");
+    let modern_unknown=server.post("mcp",Some(READER),Some("2026-07-28"),json!({"jsonrpc":"2.0","id":3,"method":"resources/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}));
+    assert_eq!(modern_unknown.0, 404);
+    assert_eq!(modern_unknown.1["error"]["code"], -32601);
+    let legacy_unknown =
+        server.post("mcp", Some(READER), Some("2025-11-25"), json!({"jsonrpc":"2.0","id":4,"method":"resources/list"}));
+    assert_eq!(legacy_unknown.0, 200);
+    assert_eq!(legacy_unknown.1["error"]["code"], -32601);
     let tools =
         server.post("mcp", Some(READER), Some("2025-11-25"), json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).1;
     let tools = tools["result"]["tools"].as_array().unwrap();
@@ -283,6 +291,10 @@ fn two_independent_device_profiles_round_trip_project_and_owner_records_without_
     assert!(b.pg(&["find", "--user", "harbor status"]).contains("Prefer written harbor status updates"));
     let open = server.tool(OWNER, "pg_open", json!({"task":"Review written harbor status"}));
     assert!(open["structuredContent"]["relevant_owner_preferences"].to_string().contains("written harbor status"));
+    assert_eq!(open["structuredContent"]["project_work_brief"]["goal"], "Survey the harbor");
+    assert_eq!(open["structuredContent"]["project_work_brief"]["next"][0], "Check the quay");
+    assert!(b.path("memory/projects/atlas/project.md").exists());
+    assert!(!b.path("memory/projects/atlas/paragma-work-brief.md").exists());
     b.pg(&["write", "berth", "Berth cross-check complete."]);
     b.pg(&["sync", "remote", "now"]);
     a.pg(&["sync", "remote", "now"]);
@@ -318,4 +330,64 @@ fn two_independent_device_profiles_round_trip_project_and_owner_records_without_
     assert_eq!(fs::read_dir(&copies).unwrap().count(), 1);
     let current = server.tool(OWNER, "pg_read", json!({"path":"quay.md"}));
     assert!(current["structuredContent"]["note"]["markdown"].as_str().unwrap().contains("A: keep the west ramp clear"));
+
+    b.pg(&["sync", "remote", "disconnect", "--user"]);
+    let status = b.pg(&["sync", "remote"]);
+    assert!(status.contains("Project atlas") && !status.contains("User:"), "{status}");
+    assert!(b.pg(&["find", "--user", "harbor status"]).contains("Prefer written harbor status updates"));
+    b.pg(&[
+        "sync",
+        "remote",
+        "connect",
+        &server.url("mcp"),
+        "--device-token-file",
+        token_path.to_str().unwrap(),
+        "--user",
+        "--fixture",
+    ]);
+    assert!(b.pg(&["sync", "remote"]).contains("Project atlas"));
+    b.pg(&["sync", "remote", "disconnect", "--local-project"]);
+    let status = b.pg(&["sync", "remote"]);
+    assert!(status.contains("User:") && !status.contains("Project atlas"), "{status}");
+    assert!(b.pg(&["read", "quay"]).contains("B: keep the east ramp clear"));
+}
+
+#[test]
+fn receive_only_replica_accepts_project_notes_without_uploading_its_local_drafts() {
+    let host = Files::new();
+    let service = Server::start(&host);
+    let project = candidate(80, "Warehouse", "fixture-account/Atlas-memory", Some(50));
+    let mut config = grants(None);
+    config[1] = client(READER, "reader", binding(false, true, json!([project]), None), Value::Null);
+    write_config(&host, service.port, config);
+    let local = Files::new();
+    let token = local.path("read-replica-token");
+    private_file(&token, READER.as_bytes());
+    for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/fixture-account/Atlas.git"]] {
+        assert!(local.out(Path::new("git"), args).status.success());
+    }
+    local.pg(&["open", "atlas", "--goal", "Survey the harbor"]);
+    local.pg(&["write", "local-draft", "Ordinary work kept on this device."]);
+    local.pg(&[
+        "sync",
+        "remote",
+        "connect",
+        &service.url("mcp"),
+        "--device-token-file",
+        token.to_str().unwrap(),
+        "--local-project",
+        "atlas",
+        "--fixture",
+    ]);
+    let posted =
+        service.tool(OWNER, "pg_write", write_args("readonly-one", "delivery.md", 0, "Ordinary approved delivery."));
+    assert_eq!(posted["structuredContent"]["status"], "written");
+    let report = local.pg(&["sync", "remote", "now"]);
+    assert!(report.contains("Last successful sync:") && !report.contains("unavailable"), "{report}");
+    assert!(local.pg(&["read", "delivery"]).contains("Ordinary approved delivery"));
+    assert!(local.pg(&["read", "local-draft"]).contains("Ordinary work kept on this device"));
+    let head = service.post("replica", Some(READER), None, json!({"action":"head"})).1;
+    assert_eq!(head["receive"], true);
+    assert_eq!(head["upload"], false);
+    assert_eq!(head["revision"], 1);
 }

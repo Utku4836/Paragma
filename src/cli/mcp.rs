@@ -27,8 +27,14 @@ pub struct Args {
     pub remote_config: Option<std::path::PathBuf>,
     /// Prepare a verified private repository listed in the service grants.
     /// Creates only the dedicated memory branch and never changes the default branch.
-    #[arg(long, value_name = "REPOSITORY_ID", requires = "remote_config")]
+    #[arg(long, value_name = "REPOSITORY_ID", requires = "remote_config", conflicts_with = "owner_setup")]
     pub remote_initialize: Option<u64>,
+    /// Sign in to GitHub and explicitly choose the verified destination for this client.
+    #[arg(long, value_name = "CLIENT_ID", requires = "remote_config")]
+    pub owner_setup: Option<String>,
+    /// Choose the independently granted User scope rather than Project.
+    #[arg(long, requires = "owner_setup")]
+    pub owner_user: bool,
 }
 
 /// The protocol versions this server speaks, newest first.

@@ -16,6 +16,7 @@ const MAX_LEGACY_FILE: u64 = 1024 * 1024;
 const MAX_RECORDS: usize = 32_768;
 pub const DEFAULT_CATEGORY: &str = "General";
 mod store;
+pub(crate) use store::StoreStamp;
 
 fn default_name() -> String {
     "User".into()
@@ -320,6 +321,10 @@ impl Personal {
         this.cue = serde_json::from_str(cue).context("invalid shared cue")?;
         this.validate()?;
         Ok(this)
+    }
+
+    pub(crate) fn store_stamp(home: &Home) -> Option<StoreStamp> {
+        store::stamp(home)
     }
 
     pub fn load(home: &Home) -> Result<Self> {

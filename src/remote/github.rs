@@ -68,7 +68,6 @@ pub struct GitHub {
 impl GitHub {
     pub fn connect(config: &Config, client: &Client, destination: &Candidate, owner_scope: bool) -> Result<Self> {
         let (api, _, _) = Self::verified(config, client, destination, owner_scope)?;
-        api.tip()?;
         Ok(api)
     }
 
@@ -256,8 +255,36 @@ impl GitHub {
         Ok(record)
     }
 
-    pub fn last_sync(&self) -> Result<Option<i64>> {
-        Ok(self.index(&self.tip()?)?.last_synced_at)
+    pub fn probe(
+        config: &Config,
+        client: &Client,
+        destination: &Candidate,
+        user: bool,
+        prior: Option<&super::idle::Probe>,
+    ) -> Result<super::idle::Probe> {
+        // Recheck repository identity and allowed provider permissions before
+        // reusing any immutable content revision. Conditional ref reads do
+        // not fetch marker or index bytes again for a matching commit.
+        let (api, _, _) = Self::verified(config, client, destination, user)?;
+        let cached_etag = prior.and_then(|v| v.etag.as_deref());
+        let reply = super::transport::details(
+            "GET",
+            &format!("{API}/repos/{}/git/ref/{BRANCH}", api.repository),
+            Some(&api.token),
+            None,
+            cached_etag,
+        )?;
+        let tip = match reply.status {
+            304 => return prior.cloned().context("provider returned a conditional result without a matching revision"),
+            200 => commit_id(&reply.data["object"]["sha"])?,
+            _ => bail!("provider did not authorize the memory reference"),
+        };
+        if let Some(previous) = prior.filter(|p| p.provider_tip.as_deref() == Some(tip.as_str())) {
+            return Ok(super::idle::Probe { etag: reply.etag, ..previous.clone() });
+        }
+        api.check_marker(&tip, &api.marker)?;
+        let brief = api.index(&tip)?.summary()?;
+        Ok(super::idle::Probe { provider_tip: Some(tip), etag: reply.etag, brief })
     }
 
     fn atomically_commit(&self, tip: &str, files: &[(String, String)]) -> Result<bool> {
@@ -322,7 +349,24 @@ impl GitHub {
     }
 }
 
+impl Index {
+    fn summary(&self) -> Result<super::store::Summary> {
+        let brief = self.records.get(&super::store::path_key(super::policy::BRIEF)?);
+        Ok(super::store::Summary {
+            revision: self.head,
+            last_synced_at: self.last_synced_at,
+            brief_revision: brief.map_or(0, |v| v.revision),
+            brief_digest: brief.map(|v| v.digest.clone()),
+        })
+    }
+}
+
 impl Provider for GitHub {
+    fn summary(&self, scope: &Scope) -> Result<super::store::Summary> {
+        self.check(scope)?;
+        self.index(&self.tip()?)?.summary()
+    }
+
     fn head(&self, scope: &Scope) -> Result<i64> {
         self.check(scope)?;
         Ok(self.index(&self.tip()?)?.head)

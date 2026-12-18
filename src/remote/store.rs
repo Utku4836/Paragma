@@ -86,7 +86,25 @@ pub struct Page {
     pub records: Vec<Record>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub revision: i64,
+    pub last_synced_at: Option<i64>,
+    pub brief_revision: i64,
+    pub brief_digest: Option<String>,
+}
+
 pub trait Provider {
+    fn summary(&self, scope: &Scope) -> Result<Summary> {
+        let newest = self.recent(scope, 1)?.first().map(|note| note.updated_at);
+        let brief = if matches!(scope, Scope::Project(_)) { self.read(scope, super::policy::BRIEF)? } else { None };
+        Ok(Summary {
+            revision: self.head(scope)?,
+            last_synced_at: newest,
+            brief_revision: brief.as_ref().map_or(0, |r| r.revision),
+            brief_digest: brief.map(|r| r.digest),
+        })
+    }
     fn head(&self, scope: &Scope) -> Result<i64>;
     fn read(&self, scope: &Scope, path: &str) -> Result<Option<Record>>;
     fn page(&self, scope: &Scope, after: i64, limit: u32) -> Result<Page>;
