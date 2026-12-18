@@ -116,7 +116,7 @@ struct Options {
     this_project: bool,
 
     /// Layered orchestration of the autonomous mode: on (the jobs stage what they would do, an action reviewer
-    /// approves it before it is applied; the other model when two keys are set) or off (one model decides)
+    /// approves it before it is applied, on the chosen provider) or off (one model decides)
     #[arg(long, value_name = "ON|OFF")]
     orchestration: Option<String>,
 

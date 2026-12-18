@@ -147,9 +147,24 @@ pub fn known(home: &Home, s: &Settings, key: &str) -> Option<String> {
 }
 
 #[derive(Clone, Copy)]
-pub enum Use {
+pub enum Use<'a> {
     Setup,
-    Work,
+    Work(WorkUse<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub struct WorkUse<'a> {
+    pub before_request: &'a dyn Fn() -> Result<(), Trouble>,
+    pub verified: &'a dyn Fn(&str, &Reply) -> Result<(), Trouble>,
+}
+
+impl Use<'_> {
+    fn allow_request(self) -> Result<(), Trouble> {
+        match self {
+            Self::Work(work) => (work.before_request)(),
+            Self::Setup => Ok(()),
+        }
+    }
 }
 
 /// Use a single deadline for catalogue + candidate calls. On a busy or
@@ -161,7 +176,7 @@ pub fn ask(
     input: &str,
     qs: &[Question],
     secs: u32,
-    kind: Use,
+    kind: Use<'_>,
 ) -> Result<(String, Reply), Trouble> {
     if !valid_id(&s.model) {
         return Err(Trouble::Bad("invalid model ID; pg setup --model auto or a model ID".into()));
@@ -172,6 +187,7 @@ pub fn ask(
         if remaining == 0 { Err(Trouble::Later("decision request timed out".into())) } else { Ok(remaining as u32) }
     };
     let send = |id: &str| {
+        kind.allow_request()?;
         let mut selected = s.clone();
         selected.model = id.into();
         provider::ask_within(&selected, key, input, qs, left()?)
@@ -190,7 +206,10 @@ pub fn ask(
             r => return r.map(|r| (c.id.clone(), r)),
         }
     }
-    let catalogue = available(&s.provider, |page| provider::catalogue(&s.provider, key, page, left()?.min(8)));
+    let catalogue = available(&s.provider, |page| {
+        kind.allow_request()?;
+        provider::catalogue(&s.provider, key, page, left()?.min(8))
+    });
     let (ids, stale) = match catalogue {
         Ok(ids) if !ids.is_empty() => (ids, false),
         // In particular, never turn a rate limit into an extra POST.
@@ -204,6 +223,24 @@ pub fn ask(
         .take(MAX_TRIES - usize::from(failed.is_some()))
         .enumerate()
     {
+        // The provider's list alone grants neither access nor confidence
+        // in a compatible response. Verify a new identity with no project
+        // payload, under the same account and request limits.
+        if let Use::Work(work) = kind
+            && old.as_ref().is_none_or(|cached| cached.id != id)
+        {
+            kind.allow_request()?;
+            let probe_settings = Settings { model: id.clone(), ..s.clone() };
+            let neutral = super::questions::only_ack("t");
+            match provider::ask_within(&probe_settings, key, "ok", &[neutral], left()?) {
+                Ok(reply) => {
+                    (work.verified)(&id, &reply)?;
+                    remember(home, &s.provider, key, &id, stale || failed.is_some() || rank > 0);
+                }
+                Err(Trouble::Model(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
         match send(&id) {
             Ok(r) => {
                 remember(home, &s.provider, key, &id, stale || failed.is_some() || rank > 0);
@@ -218,6 +255,9 @@ pub fn ask(
 
 /// One small request with the key: works, or why not.
 pub fn test_key(home: &crate::project::Home, s: &Settings, key: &str) -> (bool, String) {
+    if Settings::load(home).binding_pending() {
+        return (false, super::settings::RECOVER_BINDING.into());
+    }
     let q = crate::decide::questions::only_ack("t");
     // "--autonomy-key -AQ...": the dash went into the key
     let dash = if key.starts_with('-') && key.len() > 1 {
@@ -229,6 +269,8 @@ pub fn test_key(home: &crate::project::Home, s: &Settings, key: &str) -> (bool, 
     let ok = reply.is_ok();
     let message = match reply {
         Ok((model, _)) => format!("the key works ({model} answered)"),
+        Err(Trouble::PolicyChanged) => "the Decision settings changed; run setup again".into(),
+        Err(Trouble::Budget) => "the project's Decision budget is exhausted".into(),
         Err(crate::decide::provider::Trouble::Model(e)) => format!("model not verified: {e}"),
         Err(crate::decide::provider::Trouble::Key(e)) => format!("the key does not work{dash}: {e}"),
         Err(crate::decide::provider::Trouble::Later(e)) => format!("could not test the key now: {e}"),

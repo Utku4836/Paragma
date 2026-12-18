@@ -216,6 +216,10 @@ enum Level {
 
 impl Tend<'_> {
     pub fn propose(&self, p: Proposal) -> Outcome {
+        if !self.current_decision_policy() {
+            self.trouble.set(Some(super::TroubleKind::Later));
+            return Outcome::Later;
+        }
         let fp = act::fingerprint(&p.action);
         let seen = hash(&p.input);
         let prior = store::verdict(&self.state, &fp);
@@ -394,6 +398,13 @@ impl Tend<'_> {
         say: Option<&str>,
         p: Option<&Proposal>,
     ) -> Outcome {
+        if !self.current_decision_policy() {
+            v.status = "moot".into();
+            v.reason = "Decision settings changed; a fresh run is required.".into();
+            v.seen.clear();
+            let _ = store::set_verdict(&self.state, &v);
+            return Outcome::Moot;
+        }
         if act::applicable(self.project, action).is_err() {
             v.status = "moot".into();
             let _ = store::set_verdict(&self.state, &v);

@@ -1,6 +1,6 @@
 {
   "name": "paragma",
-  "version": "0.9.5",
+  "version": "0.9.6",
   "description": "Project memory for AI coding agents: rules, decisions, past errors with their fixes, and handoffs between conversations, found by hybrid search.",
   "keywords": [
     "ai",

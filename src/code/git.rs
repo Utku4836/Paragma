@@ -49,7 +49,7 @@ fn log_ahead(dir: &Path, args: Vec<String>) {
 }
 
 fn since_args(time: i64) -> Vec<String> {
-    ["log", &format!("--since=@{time}"), "--name-only", "-z", "--no-renames", "--format=%x00%H"]
+    ["log", &format!("--since=@{time}"), "--name-only", "-z", "--no-renames", "--format=%x00%H%x1f%ct"]
         .map(str::to_string)
         .to_vec()
 }
@@ -399,22 +399,56 @@ pub fn head(dir: &Path) -> Option<String> {
 /// requesting any subjects. Mixed commits are rendered with an ordinary
 /// source count, never the original message; private-only commits are omitted.
 pub fn since(dir: &Path, time: i64, scope: &ProjectBoundary) -> (Vec<String>, Vec<String>) {
+    let mut files = Vec::new();
+    let subjects = scoped_history(dir, time, scope, None)
+        .into_iter()
+        .map(|c| {
+            for file in c.files {
+                if !files.contains(&file) {
+                    files.push(file);
+                }
+            }
+            c.subject
+        })
+        .collect();
+    (subjects, files)
+}
+
+pub(crate) struct ScopedCommit {
+    pub hash: String,
+    pub at: i64,
+    pub subject: String,
+    pub files: Vec<String>,
+}
+
+pub(crate) fn scoped_history(
+    dir: &Path,
+    time: i64,
+    scope: &ProjectBoundary,
+    limit: Option<usize>,
+) -> Vec<ScopedCommit> {
     if scope.data_path(dir) {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
-    let Some(repository) = worktree_root(dir) else { return (Vec::new(), Vec::new()) };
-    let Ok(linked) = dir.canonicalize() else { return (Vec::new(), Vec::new()) };
-    let Some(log) = log_once(dir, since_args(time)) else { return (Vec::new(), Vec::new()) };
-    let (mut commits, mut files) = (Vec::new(), Vec::new());
+    let Some(repository) = worktree_root(dir) else { return Vec::new() };
+    let Ok(linked) = dir.canonicalize() else { return Vec::new() };
+    let mut args = since_args(time);
+    if let Some(limit) = limit {
+        args.extend(["-n".into(), limit.to_string()]);
+    }
+    let Some(log) = log_once(dir, args) else { return Vec::new() };
+    let mut commits = Vec::new();
     // `git log -z` terminates names with NUL. The format marks each hash
     // with one extra NUL; Git separates its first name with one newline.
     for commit in log.trim_start_matches('\0').split("\0\0") {
-        let (hash, names) = commit.split_once('\0').unwrap_or((commit, ""));
+        let (header, names) = commit.split_once('\0').unwrap_or((commit, ""));
+        let Some((hash, at)) = header.split_once('\x1f') else { continue };
+        let Ok(at) = at.parse::<i64>() else { continue };
         if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
         let mut mixed = false;
-        let mut allowed = 0;
+        let mut files = Vec::new();
         for name in names.strip_prefix('\n').unwrap_or(names).split_terminator('\0') {
             if name.is_empty() {
                 continue;
@@ -435,18 +469,17 @@ pub fn since(dir: &Path, time: i64, scope: &ProjectBoundary) -> (Vec<String>, Ve
                 mixed = true;
                 continue;
             }
-            allowed += 1;
             let rel = rel.to_string_lossy().replace('\\', "/");
             if !files.contains(&rel) {
                 files.push(rel);
             }
         }
-        if allowed > 0 {
-            commits.push((hash, allowed, mixed));
+        if !files.is_empty() {
+            commits.push((hash, at, files, mixed));
         }
     }
     let mut labels = HashMap::new();
-    let safe: Vec<_> = commits.iter().filter_map(|(hash, _, mixed)| (!mixed).then_some(*hash)).collect();
+    let safe: Vec<_> = commits.iter().filter_map(|(hash, _, _, mixed)| (!mixed).then_some(*hash)).collect();
     for batch in safe.chunks(96) {
         let argv = [["show", "--no-patch", "--no-notes", "--format=%H%x00%s%x00"].as_slice(), batch].concat();
         let Some(shown) = git(dir, &argv) else { continue };
@@ -457,15 +490,16 @@ pub fn since(dir: &Path, time: i64, scope: &ProjectBoundary) -> (Vec<String>, Ve
             }
         }
     }
-    let subjects = commits
+    commits
         .into_iter()
-        .map(|(hash, allowed, _)| {
-            labels.remove(hash).unwrap_or_else(|| {
-                format!("Updated {allowed} checkout {}", if allowed == 1 { "source" } else { "sources" })
-            })
+        .map(|(hash, at, files, _)| {
+            let n = files.len();
+            let subject = labels
+                .remove(hash)
+                .unwrap_or_else(|| format!("Updated {n} checkout {}", if n == 1 { "source" } else { "sources" }));
+            ScopedCommit { hash: hash.to_string(), at, files, subject }
         })
-        .collect();
-    (subjects, files)
+        .collect()
 }
 
 /// How often each other file changed in the same commit as each file, over
@@ -544,6 +578,10 @@ mod source_scope_tests {
         let (subjects, files) = since(&team, 1, &scope);
         assert_eq!(subjects, ["Updated 1 checkout source", "Add interface guide"]);
         assert_eq!(files, ["guide.md"]);
+        let records = scoped_history(&team, 1, &scope, Some(40));
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|entry| entry.at > 1 && entry.hash.len() == 40 && entry.files == ["guide.md"]));
+        assert_eq!(records[0].subject, "Updated 1 checkout source");
         std::fs::write(&normal, "A new guide revision.\n")?;
         std::fs::write(&unrelated, "New root documentation.\n")?;
         assert_eq!(allowed_diff_paths(&team, &scope), ["guide.md"]);

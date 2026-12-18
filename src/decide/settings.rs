@@ -48,8 +48,8 @@ pub struct Settings {
     pub mode: Mode,
     pub provider: String,
     pub model: String,
-    /// Optional independent reviewer on the same provider. Empty keeps
-    /// the existing other-provider (or the same model) behaviour.
+    /// Optional independent model on the chosen provider. Empty reuses
+    /// the selected worker model for a separate review pass.
     pub review_model: String,
     /// Sources the user allowed.
     pub allowed: Vec<String>,
@@ -76,12 +76,17 @@ pub struct Settings {
     /// (Notes: the tree; Home: the first column), set by dragging their edge.
     pub notes_split: u16,
     pub home_split: u16,
+    /// A key change has not yet durably committed its matching policy.
+    pub(super) binding_pending: bool,
     /// Lines of config.toml pg could not read (pg doctor shows them).
     pub problems: Vec<String>,
 }
 
 /// A key's line in config.toml once it is in paragma.env.
 pub const SAVED: &str = "saved";
+
+pub(crate) const RECOVER_BINDING: &str =
+    "Decision is paused after an incomplete key update. Run pg setup --autonomy off --allow none to reset sharing.";
 
 /// Where a comment starts on a line of config.toml.
 fn pad(s: &str) -> String {
@@ -136,6 +141,7 @@ fn parse(text: &str) -> (std::collections::HashMap<String, String>, Vec<String>)
             Some((k, v)) if !k.trim().is_empty() => {
                 out.insert(format!("{section}.{}", k.trim()), v.trim().trim_matches('"').to_string());
             }
+            _ if section == "keys" => bad.push(format!("line {}: invalid key setting", i + 1)),
             _ => bad.push(format!("line {}: {}", i + 1, raw.trim())),
         }
     }
@@ -193,6 +199,7 @@ fn from_json(v: &Value) -> Settings {
         icons: "auto".into(),
         notes_split: 34,
         home_split: 55,
+        binding_pending: false,
         problems: Vec::new(),
     }
 }
@@ -203,36 +210,158 @@ fn default_model(provider: &str) -> String {
 
 impl Settings {
     pub fn load(home: &Home) -> Settings {
-        let path = file(home);
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let mut s = if text.contains("[autonomy]") {
-            Settings::from_text(home, &text)
-        } else {
-            // the first run of 0.7.8: autonomy.json (and the config.toml of
-            // 0.2, read by nothing) become the one file
-            let old: Value = std::fs::read_to_string(old_file(home))
-                .ok()
-                .and_then(|t| serde_json::from_str(&t).ok())
-                .unwrap_or(Value::Null);
-            let s = from_json(&old);
-            if (home.root.exists() || old.is_object()) && s.save(home).is_ok() {
-                let _ = std::fs::remove_file(old_file(home));
+        // Keep ordinary status reads free of writes and locks. Migration
+        // is a writer; acquire the same lock and re-read inside it.
+        if let Ok(text) = std::fs::read_to_string(file(home))
+            && text.contains("[autonomy]")
+        {
+            let (settings, keys) = Self::from_text(&text);
+            if keys.is_empty() {
+                return settings.with_runtime_mode();
             }
-            s
-        };
-        match std::env::var("PARAGMA_AUTONOMY").unwrap_or_default().as_str() {
-            "off" => s.mode = Mode::Off,
-            "dry" => s.mode = Mode::Dry,
-            "on" => s.mode = Mode::On,
-            "now" => s.mode = Mode::Now,
-            _ => {}
         }
-        s
+        if !home.root.exists() {
+            return from_json(&Value::Null).with_runtime_mode();
+        }
+        let settings = lock_settings(home).and_then(|_lock| Self::load_locked(home)).unwrap_or_else(|_| {
+            let mut defaults = from_json(&Value::Null);
+            defaults.problems.push("settings could not be read or migrated; no data sources are enabled".into());
+            defaults
+        });
+        settings.with_runtime_mode()
     }
 
-    /// The settings in config.toml's text; a key pasted under [keys] is
-    /// moved to paragma.env and the file written again with "saved".
-    fn from_text(home: &Home, text: &str) -> Settings {
+    fn with_runtime_mode(mut self) -> Self {
+        self.effective_mode(&std::env::var("PARAGMA_AUTONOMY").unwrap_or_default());
+        self
+    }
+
+    fn effective_mode(&mut self, runtime: &str) {
+        if self.binding_pending {
+            self.mode = Mode::Off;
+            self.allowed.clear();
+            self.problems.push(RECOVER_BINDING.into());
+            return;
+        }
+        match runtime {
+            "off" => self.mode = Mode::Off,
+            "dry" => self.mode = Mode::Dry,
+            "on" => self.mode = Mode::On,
+            "now" => self.mode = Mode::Now,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn binding_pending(&self) -> bool {
+        self.binding_pending
+    }
+
+    fn load_locked(home: &Home) -> Result<Self> {
+        match std::fs::read_to_string(file(home)) {
+            Ok(text) if text.contains("[autonomy]") => {
+                let (settings, keys) = Self::from_text(&text);
+                if !settings.binding_pending {
+                    for (var, key) in keys {
+                        migrate_key_locked(home, var, &key)?;
+                    }
+                }
+                return Ok(settings);
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let old: Value = std::fs::read_to_string(old_file(home))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        let settings = from_json(&old);
+        settings.save_locked(home)?;
+        if old.is_object() {
+            let _ = std::fs::remove_file(old_file(home));
+        }
+        Ok(settings)
+    }
+
+    /// Apply just the caller's edit to the current saved configuration.
+    /// No key checks, user input or model calls while holding this lock.
+    pub(crate) fn edit(home: &Home, key: Option<&str>, change: impl FnOnce(&mut Self) -> Result<bool>) -> Result<Self> {
+        Self::edit_or_recover(home, key, false, change)
+    }
+
+    pub(crate) fn edit_or_recover(
+        home: &Home,
+        key: Option<&str>,
+        reset_sharing: bool,
+        change: impl FnOnce(&mut Self) -> Result<bool>,
+    ) -> Result<Self> {
+        let _lock = lock_settings(home)?;
+        let mut settings = Self::load_locked(home)?;
+        let changed = change(&mut settings)?;
+        if settings.binding_pending {
+            // Only explicit global off + no sources can clear a marker.
+            // Never restore a previous or partly applied permission set.
+            anyhow::ensure!(
+                reset_sharing && key.is_none() && settings.mode == Mode::Off && settings.allowed.is_empty(),
+                "{RECOVER_BINDING}"
+            );
+            settings.binding_pending = false;
+            settings.save_binding_locked(home)?;
+        } else if let Some(key) = key {
+            anyhow::ensure!(!key.chars().any(char::is_control), "a key must be a single line");
+            // A key-only change, including the TUI control, should not
+            // rewrite unrelated hand-edited settings.
+            let original = (!changed).then(|| std::fs::read_to_string(file(home))).transpose()?;
+            settings.commit_key_edit(home, original.as_deref(), !key.is_empty(), |var| {
+                save_key_record(home, var, key, false).map(|_| ())
+            })?;
+        } else if changed {
+            settings.save_locked(home)?;
+        }
+        Ok(settings)
+    }
+
+    /// Publish a durable denied policy before touching the second file.
+    /// A process interruption leaves either the old complete binding, a
+    /// paused binding, or the complete new one. The paused config denies
+    /// sources even to older readers that do not recognize the marker.
+    fn commit_key_edit(
+        &self,
+        home: &Home,
+        original: Option<&str>,
+        present: bool,
+        write_key: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
+        let mut paused = self.clone();
+        paused.mode = Mode::Off;
+        paused.allowed.clear();
+        paused.binding_pending = true;
+        paused.save_binding_locked(home)?;
+        write_key(self.key_var())?;
+        if let Some(text) = original {
+            let updated = key_indicator(text, self.key_var(), present);
+            crate::project::files::write_private_durable(&file(home), updated.as_bytes())
+        } else {
+            self.save_binding_locked(home)
+        }
+    }
+
+    /// Decisions must not pair permissions from before an edit with a
+    /// credential read from after it, or the reverse.
+    pub(super) fn decision_binding(home: &Home) -> Result<(Self, Option<String>)> {
+        let _lock = lock_settings(home)?;
+        let settings = Self::load_locked(home)?.with_runtime_mode();
+        let key = if settings.mode == Mode::Off || settings.binding_pending {
+            None
+        } else {
+            active_key(home, settings.key_var())
+        };
+        Ok((settings, key))
+    }
+
+    /// Parse without side effects. Legacy keys are applied only while
+    /// reading the latest settings under the writer lock.
+    fn from_text(text: &str) -> (Settings, Vec<(&'static str, String)>) {
         let (v, mut problems) = parse(text);
         let get = |k: &str| v.get(k).map(String::as_str);
         let mut bad =
@@ -370,21 +499,27 @@ impl Settings {
             icons,
             notes_split,
             home_split,
+            binding_pending: get("autonomy.binding_pending").is_some_and(|v| v != "off"),
             problems,
         };
-        // a key pasted into the file: to this computer's paragma.env, and
-        // its line says "saved" from now on (set_key writes it)
-        for (name, _, var) in PROVIDERS {
-            if let Some(k) = get(&format!("keys.{name}")).map(str::trim).filter(|k| !k.is_empty() && *k != SAVED) {
-                let _ = set_key(home, var, k);
-            }
-        }
-        s
+        let keys = PROVIDERS
+            .iter()
+            .filter_map(|(name, _, var)| {
+                get(&format!("keys.{name}"))
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty() && *k != SAVED)
+                    .map(|key| (*var, key.to_string()))
+            })
+            .collect();
+        (s, keys)
     }
 
-    pub fn save(&self, home: &Home) -> Result<()> {
-        std::fs::create_dir_all(&home.root)?;
-        crate::project::files::write_atomic(&file(home), self.text(home).as_bytes())
+    fn save_locked(&self, home: &Home) -> Result<()> {
+        crate::project::files::write_private_atomic(&file(home), self.text(home).as_bytes())
+    }
+
+    fn save_binding_locked(&self, home: &Home) -> Result<()> {
+        crate::project::files::write_private_durable(&file(home), self.text(home).as_bytes())
     }
 
     /// config.toml as pg writes it: every setting with what it does.
@@ -400,6 +535,9 @@ impl Settings {
         t.push_str("# pg setup write it. Change a value and save: it holds from the next pg\n");
         t.push_str("# command. A value pg cannot read is left out (pg doctor names it).\n\n");
         t.push_str("[autonomy]\n");
+        if self.binding_pending {
+            t.push_str("binding_pending = \"on\" # Decision stays paused until sharing is reset\n");
+        }
         t.push_str(&format!(
             "mode = \"{mode}\"{}# off | dry (only logs what it would do) | on\n",
             pad(&format!("mode = \"{mode}\""))
@@ -448,9 +586,8 @@ impl Settings {
             t.push_str(&line(n, oo(!self.jobs_off.iter().any(|j| j == n)).into(), about));
         }
         t.push_str("\n[keys]\n");
-        t.push_str("# Paste the provider's key between the quotes and save: the next pg command\n");
-        t.push_str("# moves it to paragma.env (this computer only, never synced or shown) and\n");
-        t.push_str("# writes \"saved\" here. Only you write keys; agents never do.\n");
+        t.push_str("# Legacy key import is one-time. Add, replace, or remove a key in pg setup\n");
+        t.push_str("# or use pg setup --autonomy-key -. Keys stay on this computer.\n");
         for (name, _, var) in PROVIDERS {
             let v = if stored_key(home, var).is_some() { SAVED } else { "" };
             t.push_str(&format!("{name} = \"{v}\"\n"));
@@ -490,15 +627,29 @@ impl Settings {
         PROVIDERS.iter().find(|(n, _, _)| *n == self.provider).map(|(_, _, k)| *k).unwrap_or("GEMINI_API_KEY")
     }
 
-    /// The other provider, when its key is there too: the action reviewer
-    /// is then the model that did not do the work. (provider, model, key)
-    pub fn second(&self, home: &Home) -> Option<Settings> {
-        if !self.review_model.is_empty() {
-            return Some(Settings { model: self.review_model.clone(), ..self.clone() });
+    /// Merely having a second provider key is not permission to route
+    /// project material to another service.
+    pub fn reviewer(&self) -> Settings {
+        if self.review_model.is_empty() {
+            self.clone()
+        } else {
+            Settings { model: self.review_model.clone(), ..self.clone() }
         }
-        let (name, model, var) = PROVIDERS.iter().find(|(n, _, _)| *n != self.provider)?;
-        key(home, var)?;
-        Some(Settings { provider: name.to_string(), model: model.to_string(), ..self.clone() })
+    }
+
+    pub(super) fn same_decision_policy(&self, current: &Self) -> bool {
+        self.mode == current.mode
+            && self.provider == current.provider
+            && self.model == current.model
+            && self.review_model == current.review_model
+            && self.allowed == current.allowed
+            && self.jobs_off == current.jobs_off
+            && self.projects_off == current.projects_off
+            && self.act == current.act
+            && self.ask == current.ask
+            && self.layered == current.layered
+            && self.commits_file == current.commits_file
+            && self.token_cap == current.token_cap
     }
 
     /// The line to act at for a kind of action, before anything is learnt:
@@ -520,10 +671,14 @@ impl Settings {
 /// The provider's key: the environment first, else this computer's
 /// `paragma.env`. Never printed.
 pub fn key(home: &Home, var: &str) -> Option<String> {
-    // a key just pasted into config.toml is moved to paragma.env first
+    // Legacy inline keys migrate through the shared settings writer lock.
     if std::fs::read_to_string(file(home)).is_ok_and(|t| t.contains("[keys]")) {
         Settings::load(home);
     }
+    active_key(home, var)
+}
+
+fn active_key(home: &Home, var: &str) -> Option<String> {
     if let Ok(k) = std::env::var(var)
         && !k.trim().is_empty()
     {
@@ -535,14 +690,21 @@ pub fn key(home: &Home, var: &str) -> Option<String> {
 /// The key kept in this computer's paragma.env.
 fn stored_key(home: &Home, var: &str) -> Option<String> {
     let text = std::fs::read_to_string(key_file(home)).ok()?;
+    recorded_key(&text, var).filter(|v| !v.is_empty())
+}
+
+fn recorded_key(text: &str, var: &str) -> Option<String> {
     text.lines().find_map(|l| {
         let (n, v) = l.trim().split_once('=')?;
-        (n.trim() == var).then(|| v.trim().trim_matches('"').to_string()).filter(|v| !v.is_empty())
+        (n.trim() == var).then(|| v.trim().trim_matches('"').to_string())
     })
 }
 
-/// Keeps the key in this computer's `paragma.env` (replacing the one there).
-pub fn set_key(home: &Home, var: &str, value: &str) -> Result<()> {
+fn lock_settings(home: &Home) -> Result<crate::project::files::WriteLock> {
+    crate::project::files::WriteLock::take(&home.root.join(".provider-keys"))
+}
+
+fn save_key_record(home: &Home, var: &str, value: &str, legacy_import: bool) -> Result<bool> {
     anyhow::ensure!(!value.chars().any(char::is_control), "a key must be a single line");
     let path = key_file(home);
     let old = match std::fs::read_to_string(&path) {
@@ -550,41 +712,64 @@ pub fn set_key(home: &Home, var: &str, value: &str) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),
     };
-    let mut lines: Vec<String> = old
-        .lines()
-        .filter(|l| l.trim().split_once('=').is_none_or(|(n, _)| n.trim() != var))
-        .map(str::to_string)
-        .collect();
-    if lines.is_empty() {
-        lines.push("# Keys of Paragma's autonomous mode on this computer: never synced, never shown.".into());
-    }
-    if !value.is_empty() {
-        lines.push(format!("{var}={value}"));
-    }
-    std::fs::create_dir_all(&home.root)?;
-    crate::project::files::write_atomic(&path, format!("{}\n", lines.join("\n")).as_bytes())?;
-    crate::project::env::private_file(&path);
-    // config.toml's line for it: "saved", or empty once it is out; the key
-    // itself is never written there
-    if let Some((name, _, _)) = PROVIDERS.iter().find(|(_, _, v)| *v == var)
-        && let Ok(text) = std::fs::read_to_string(file(home))
-    {
-        let mut section = String::new();
-        let shown = if value.is_empty() { "" } else { SAVED };
-        let out: Vec<String> = text
+    let recorded = recorded_key(&old, var);
+    // An empty record is an explicit removal, not a missing value to
+    // fill from an earlier config copy. Only an explicit key operation
+    // may replace an existing record. Serialize migration with that operation.
+    if !legacy_import || recorded.is_none() {
+        let mut lines: Vec<String> = old
             .lines()
-            .map(|l| {
-                let t = l.trim();
-                if t.starts_with('[') {
-                    section = t.to_string();
-                }
-                let is_it = section == "[keys]" && t.split_once('=').is_some_and(|(k, _)| k.trim() == *name);
-                if is_it { format!("{name} = \"{shown}\"") } else { l.to_string() }
-            })
+            .filter(|l| l.trim().split_once('=').is_none_or(|(n, _)| n.trim() != var))
+            .map(str::to_string)
             .collect();
-        crate::project::files::write_atomic(&file(home), format!("{}\n", out.join("\n")).as_bytes())?;
+        if lines.is_empty() {
+            lines.push("# Keys of Paragma's autonomous mode on this computer: never synced, never shown.".into());
+        }
+        lines.push(format!("{var}={value}"));
+        crate::project::files::write_private_durable(&path, format!("{}\n", lines.join("\n")).as_bytes())?;
+    }
+    Ok(!if legacy_import { recorded.as_deref().unwrap_or(value) } else { value }.is_empty())
+}
+
+fn migrate_key_locked(home: &Home, var: &str, value: &str) -> Result<()> {
+    let present = save_key_record(home, var, value, true)?;
+    if let Ok(text) = std::fs::read_to_string(file(home)) {
+        let updated = key_indicator(&text, var, present);
+        if updated != text {
+            crate::project::files::write_private_atomic(&file(home), updated.as_bytes())?;
+        }
     }
     Ok(())
+}
+
+fn key_indicator(text: &str, var: &str, present: bool) -> String {
+    let Some((name, _, _)) = PROVIDERS.iter().find(|(_, _, v)| *v == var) else {
+        return text.to_string();
+    };
+    let mut in_keys = false;
+    let shown = if present { SAVED } else { "" };
+    text.split_inclusive('\n')
+        .map(|line| {
+            let t = strip_comment(line).trim();
+            if t.starts_with('[') {
+                in_keys = t == "[keys]";
+            }
+            if in_keys && t.split_once('=').is_some_and(|(k, _)| k.trim() == *name) {
+                // The value is never written here. Preserve all unrelated
+                // lines and the file's newline convention.
+                let ending = if line.ends_with("\r\n") {
+                    "\r\n"
+                } else if line.ends_with('\n') {
+                    "\n"
+                } else {
+                    ""
+                };
+                format!("{name} = \"{shown}\"{ending}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
 }
 
 /// The values the decision model must never see: this computer's keys and
@@ -612,9 +797,166 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = Home { root: tmp.path().to_owned() };
         let pin = "[autonomy]\nprovider = \"gemini\"\nmodel = \"gemini-decision-1\"";
-        assert_eq!(Settings::from_text(&home, pin).model, "gemini-decision-1");
-        assert_eq!(Settings::from_text(&home, &format!("{pin} # the decision model")).model, "auto");
-        let saved = Settings::from_text(&home, pin).text(&home);
-        assert_eq!(Settings::from_text(&home, &saved).model, "gemini-decision-1");
+        assert_eq!(Settings::from_text(pin).0.model, "gemini-decision-1");
+        assert_eq!(Settings::from_text(&format!("{pin} # the decision model")).0.model, "auto");
+        let saved = Settings::from_text(pin).0.text(&home);
+        assert_eq!(Settings::from_text(&saved).0.model, "gemini-decision-1");
+    }
+}
+
+#[cfg(test)]
+mod active_decision_scope {
+    use super::*;
+
+    fn set_key(home: &Home, var: &str, value: &str) -> anyhow::Result<()> {
+        let _lock = lock_settings(home)?;
+        save_key_record(home, var, value, false).map(|_| ())
+    }
+
+    #[test]
+    fn selecting_a_reviewer_never_implies_a_different_provider() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = Home { root: tmp.path().into() };
+        // Merely storing any key for a second service is not an instruction
+        // to use it. These are disposable strings, never provider access.
+        set_key(&home, "OPENROUTER_API_KEY", "fixture-only")?;
+        let a = Settings::load(&home);
+        assert_eq!(a.reviewer().provider, a.provider);
+        assert_eq!(a.reviewer().model, a.model);
+        let review = Settings { review_model: "synthetic-reviewer".into(), ..a.clone() };
+        assert_eq!(review.reviewer().provider, a.provider);
+        assert_eq!(review.reviewer().model, "synthetic-reviewer");
+        assert!(!a.same_decision_policy(&review));
+        let permit = Settings { mode: Mode::On, allowed: vec!["writes".into()], ..a.clone() };
+        let revoked = Settings { allowed: Vec::new(), ..permit.clone() };
+        let cosmetic = Settings { theme: "light".into(), ..permit.clone() };
+        assert!(!permit.same_decision_policy(&revoked));
+        assert!(permit.same_decision_policy(&cosmetic));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_key_removal_survives_a_legacy_settings_copy() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = Home { root: tmp.path().into() };
+        let legacy = "[autonomy]\nmode = \"off\"\n[keys] # legacy fixture\ngemini = \"fixture-first\"\n";
+        std::fs::write(file(&home), legacy)?;
+        Settings::load(&home);
+        assert!(stored_key(&home, "GEMINI_API_KEY").is_some());
+        set_key(&home, "OPENROUTER_API_KEY", "fixture-other")?;
+        set_key(&home, "GEMINI_API_KEY", "")?;
+        std::fs::write(file(&home), legacy)?;
+        for _ in 0..2 {
+            Settings::load(&home);
+            assert!(stored_key(&home, "GEMINI_API_KEY").is_none());
+        }
+        let local = std::fs::read_to_string(key_file(&home))?;
+        assert_eq!(recorded_key(&local, "GEMINI_API_KEY").as_deref(), Some(""));
+        assert!(stored_key(&home, "OPENROUTER_API_KEY").is_some());
+        assert!(!std::fs::read_to_string(file(&home))?.contains("fixture-first"));
+        set_key(&home, "GEMINI_API_KEY", "fixture-explicit")?;
+        assert!(stored_key(&home, "GEMINI_API_KEY").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_key_change_stays_paused_until_sharing_is_explicitly_reset() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = Home { root: tmp.path().into() };
+        Settings::edit(&home, Some("fixture-initial"), |s| {
+            s.mode = Mode::On;
+            s.allowed = vec!["writes".into()];
+            Ok(true)
+        })?;
+        let pending = {
+            let _lock = lock_settings(&home)?;
+            let mut intended = Settings::load_locked(&home)?;
+            intended.allowed = vec!["code".into()];
+            // Exercise a reported failure after the private file has been
+            // persisted but before the final settings acknowledgement.
+            intended.commit_key_edit(&home, None, true, |var| {
+                save_key_record(&home, var, "fixture-updated", false)?;
+                anyhow::bail!("fixture: interrupted write")
+            })
+        };
+        assert!(pending.unwrap_err().to_string().contains("interrupted write"));
+        let (mut paused, _) = Settings::from_text(&std::fs::read_to_string(file(&home))?);
+        assert!(paused.binding_pending() && paused.mode == Mode::Off && paused.allowed.is_empty());
+        paused.effective_mode("now");
+        assert!(paused.mode == Mode::Off && paused.allowed.is_empty());
+        let (paused, runtime_key) = Settings::decision_binding(&home)?;
+        assert!(paused.binding_pending() && runtime_key.is_none());
+        assert!(
+            Settings::edit(&home, None, |s| {
+                s.notes_split = 42;
+                Ok(true)
+            })
+            .is_err()
+        );
+        assert!(
+            Settings::edit_or_recover(&home, None, true, |s| {
+                s.mode = Mode::On;
+                s.allowed.push("writes".into());
+                Ok(true)
+            })
+            .is_err()
+        );
+        Settings::edit_or_recover(&home, None, true, |s| {
+            s.mode = Mode::Off;
+            s.allowed.clear();
+            Ok(true)
+        })?;
+        let (recovered, _) = Settings::from_text(&std::fs::read_to_string(file(&home))?);
+        assert!(!recovered.binding_pending() && recovered.mode == Mode::Off && recovered.allowed.is_empty());
+        assert!(stored_key(&home, "GEMINI_API_KEY").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_completed_key_only_edit_preserves_other_config_lines() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = Home { root: tmp.path().into() };
+        let config = concat!(
+            "# local comments stay\r\n[autonomy]\r\nmode = \"dry\"\r\n[sees]\r\n",
+            "code = on\r\n[keys]\r\ngemini = \"\"\r\n# retain final comment",
+        );
+        std::fs::write(file(&home), config)?;
+        Settings::edit(&home, Some("fixture-rotated"), |_| Ok(false))?;
+        assert_eq!(std::fs::read_to_string(file(&home))?, config.replace("gemini = \"\"", "gemini = \"saved\""));
+        assert!(stored_key(&home, "GEMINI_API_KEY").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn independent_permission_pane_and_key_edits_keep_the_latest_values() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = Home { root: tmp.path().into() };
+        Settings::edit(&home, Some("fixture-entry"), |s| {
+            s.mode = Mode::On;
+            s.allowed = vec!["writes".into()];
+            Ok(true)
+        })?;
+        // A panel keeps only the intended width, not a full control file
+        // to save. Other preferences can be changed while it is open.
+        let requested_notes_width = Settings::load(&home).notes_split + 4;
+        Settings::edit(&home, None, |s| {
+            s.mode = Mode::Dry;
+            s.allowed.clear();
+            s.home_split = 64;
+            Ok(true)
+        })?;
+        Settings::edit(&home, Some(""), |_| Ok(false))?;
+        Settings::edit(&home, None, |s| {
+            s.notes_split = requested_notes_width;
+            Ok(true)
+        })?;
+        let (saved, inline_keys) = Settings::from_text(&std::fs::read_to_string(file(&home))?);
+        assert!(saved.mode == Mode::Dry && saved.allowed.is_empty());
+        assert_eq!((saved.notes_split, saved.home_split), (requested_notes_width, 64));
+        assert!(inline_keys.is_empty());
+        assert!(stored_key(&home, "GEMINI_API_KEY").is_none());
+        let local = std::fs::read_to_string(key_file(&home))?;
+        assert_eq!(recorded_key(&local, "GEMINI_API_KEY").as_deref(), Some(""));
+        Ok(())
     }
 }

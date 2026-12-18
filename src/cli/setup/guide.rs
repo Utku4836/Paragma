@@ -67,9 +67,9 @@ Run hook setup separately. Restart the app and check for pg_open in its tools.";
 
 const AUTONOMY: &str = "Autonomous mode · optional
 Check the current settings first. Ask which provider (gemini or openrouter)
-and which sources (writes, conversations, code) the model may receive.
-Have the user enter the key locally under [keys] in ~/.paragma/config.toml
-or supply it on stdin. Never ask for a key in chat.
+and which sources (writes, code) the model may receive.
+Have the user supply the key through the local setup screen or on stdin.
+Never ask for a key in chat.
 
   pg setup --autonomy status
   pg setup --provider gemini
