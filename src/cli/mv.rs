@@ -35,12 +35,23 @@ pub struct Args {
 }
 
 impl Args {
+    pub(super) fn owner_file_operation(&self) -> bool {
+        self.from.starts_with("file:")
+            || [&self.from, &self.to]
+                .iter()
+                .any(|v| v.split(['/', '\\']).any(|part| part.eq_ignore_ascii_case(".pg-files")))
+    }
     pub(super) fn run_user(self, home: &crate::project::Home) -> Result<()> {
         super::personal::scoped_move(home, self.from, self.to)
     }
 }
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
+    if a.from.starts_with("file:") {
+        crate::project::assets::relocate(cx.need_project()?, &a.from, &a.to)?;
+        println!("ok {} moved to {}", a.from, a.to);
+        return Ok(());
+    }
     let (project, rel, folder) = match resolve(cx, &a.from)? {
         Target::Project(p) => return rename_project(cx, &p, a.to.trim_matches('/')),
         Target::Rule { id, .. } => {
@@ -76,8 +87,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         let _locks = locked.iter().map(|p| files::WriteLock::take(&p.meta_dir())).collect::<Result<Vec<_>>>()?;
         // the notes as they are before the move: what each link names
         let before: Vec<String> = scan::notes(&project.dir).into_iter().map(|f| f.rel).collect();
+        let file_plan = crate::project::assets::move_plan(&project, &rel, &to, folder, project.name != dest.name)?;
         std::fs::create_dir_all(dest.dir.join(&to).parent().unwrap_or(&dest.dir))?;
         rename(&project.dir.join(&rel), &dest.dir.join(&to))?;
+        file_plan.commit(&dest, &project.dir.join(&rel), &dest.dir.join(&to))?;
         if dest.name == project.name {
             let moved: Vec<(String, String)> = if folder {
                 let from = format!("{}/", rel.trim_end_matches('/'));
@@ -152,8 +165,10 @@ pub(crate) fn move_note_checked(project: &Project, rel: &str, to: &str, expected
         let from = project.dir.join(rel);
         let dest = project.dir.join(to);
         expected.verify(&from)?;
+        let file_plan = crate::project::assets::move_plan(project, rel, to, false, false)?;
         std::fs::create_dir_all(dest.parent().unwrap_or(&project.dir))?;
         rename(&from, &dest)?;
+        file_plan.commit(project, &from, &dest)?;
         if let Err(error) = follow_links(project, &before, &[(rel.to_string(), to.to_string())]) {
             warnings.push(format!("link updates were incomplete: {error}"));
         }

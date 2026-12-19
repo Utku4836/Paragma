@@ -1,0 +1,246 @@
+//! Public entry points, isolated local memory, no provider or network.
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+use tempfile::TempDir;
+struct Case {
+    tmp: TempDir,
+}
+impl Case {
+    fn new() -> Self {
+        let v = Self { tmp: tempfile::tempdir().unwrap() };
+        for key in ["orchard", "harbor", "studio", "home", "temp"] {
+            fs::create_dir(v.tmp.path().join(key)).unwrap();
+        }
+        v
+    }
+    fn command(&self, cwd: &str) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pg"));
+        c.env_clear();
+        for k in ["PATH", "SystemRoot", "WINDIR", "ComSpec", "PATHEXT"] {
+            if let Some(val) = std::env::var_os(k) {
+                c.env(k, val);
+            }
+        }
+        for (k, dir) in [
+            ("HOME", "home"),
+            ("USERPROFILE", "home"),
+            ("TMPDIR", "temp"),
+            ("TEMP", "temp"),
+            ("TMP", "temp"),
+            ("PARAGMA_HOME", "memory"),
+        ] {
+            c.env(k, self.tmp.path().join(dir));
+        }
+        c.env("PARAGMA_NO_USAGE", "1")
+            .env("PARAGMA_NO_SYNC", "1")
+            .env("PARAGMA_SLEEP", "off")
+            .env("PARAGMA_AUTONOMY", "off")
+            .env("PARAGMA_LOOK", "off")
+            .current_dir(self.tmp.path().join(cwd));
+        c
+    }
+    fn pg(&self, cwd: &str, args: &[&str], ok: bool) -> String {
+        let output = self.command(cwd).args(args).output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.status.success(), ok, "{args:?}: {text}");
+        text
+    }
+    fn record(&self, project: &str, path: &str) -> PathBuf {
+        self.tmp.path().join("memory/projects").join(project).join(path)
+    }
+}
+
+#[test]
+fn bridges_are_directional_revision_and_view_scoped_and_revocable() {
+    let c = Case::new();
+    for p in ["orchard", "harbor", "studio"] {
+        c.pg(p, &["open", p], true);
+    }
+    c.pg("orchard", &["write", "policy", "Keep the indigo ferry offline."], true);
+    c.pg("orchard", &["link", "--share", "n1", "--with-project", "harbor"], true);
+    assert!(c.pg("harbor", &["link", "--graph", "bridges"], true).contains("orchard:n1"));
+    assert!(!c.pg("harbor", &["find", "--bridges", "indigo"], true).contains("indigo ferry"));
+    assert!(!c.pg("harbor", &["open"], true).contains("orchard:n1"));
+    assert!(!c.pg("studio", &["link", "--graph", "bridges"], true).contains("orchard:n1"));
+    c.pg("orchard", &["link", "--share", "n1", "--with-project", "harbor", "--views", "brief,find,graph"], true);
+    assert!(c.pg("harbor", &["find", "--bridges", "indigo"], true).contains("orchard:n1"));
+    assert!(c.pg("harbor", &["open"], true).contains("orchard:n1"));
+    c.pg("orchard", &["link", "--share", "n1", "--with-project", "User"], false);
+    c.pg("orchard", &["write", "policy", "new kiosk hours"], true);
+    for a in [&["link", "--graph", "bridges"][..], &["open"][..], &["find", "--bridges", "kiosk"][..]] {
+        assert!(!c.pg("harbor", a, true).contains("orchard:n1"));
+    }
+    c.pg("orchard", &["link", "--share", "n1", "--with-project", "harbor", "--views", "graph,brief,find"], true);
+    assert!(c.pg("harbor", &["find", "--bridges", "kiosk"], true).contains("orchard:n1"));
+    c.pg("orchard", &["link", "--unshare", "n1", "--with-project", "harbor"], true);
+    assert!(!c.pg("harbor", &["open"], true).contains("orchard:n1"));
+    assert!(!c.pg("harbor", &["link", "--graph", "bridges"], true).contains("orchard:n1"));
+    assert!(!c.pg("harbor", &["find", "--bridges", "kiosk"], true).contains("orchard:n1"));
+}
+
+#[test]
+fn typed_edges_are_inspectable_from_both_ends_without_exporting_other_notes() {
+    let c = Case::new();
+    c.pg("orchard", &["open", "orchard"], true);
+    c.pg("orchard", &["write", "apple", "Orchard planting"], true);
+    c.pg("orchard", &["write", "map", "Map of the orchard"], true);
+    c.pg("orchard", &["link", "--graph", "n1", "--to", "n2", "--relation", "supports"], true);
+    c.pg("orchard", &["open", "--step", "Check [[n1]] before watering"], true);
+    let work = c.pg("orchard", &["link", "--graph", "step:1"], true);
+    assert!(work.contains("step:1 —mentions→ n1 [project.md#Steps:1]"), "{work}");
+    let origin = c.pg("orchard", &["link", "--graph", "n1"], true);
+    assert!(origin.contains("recorded: n1 —supports→ n2 [apple.md:graph_edges]"), "{origin}");
+    assert!(origin.contains("backlink: step:1 —mentions→ n1 [project.md#Steps:1]"), "{origin}");
+    let inbound = c.pg("orchard", &["link", "--graph", "n2"], true);
+    assert!(inbound.contains("backlink: n1 —supports→ n2 [apple.md:graph_edges]"), "{inbound}");
+    c.pg("orchard", &["link", "--graph", "n1", "--to", "n2", "--relation", "supports", "--unlink"], true);
+    assert!(!c.pg("orchard", &["link", "--graph", "n2"], true).contains("backlink: n1 —supports"));
+    let original_after_revoke = fs::read(c.record("orchard", "apple.md")).unwrap();
+    assert!(!String::from_utf8_lossy(&original_after_revoke).contains("graph_edges:"));
+    c.pg("orchard", &["link", "--graph", "n1", "--to", "n2", "--relation", "supports", "--unlink"], true);
+    assert_eq!(fs::read(c.record("orchard", "apple.md")).unwrap(), original_after_revoke);
+    c.pg("orchard", &["link", "--graph", "n1", "--to", "n1", "--relation", "supports"], false);
+}
+
+#[test]
+fn brief_finds_imported_decision_and_names_its_reason_and_open_step() {
+    let c = Case::new();
+    c.pg("orchard", &["open", "orchard", "--step", "check the local ferry"], true);
+    let p = c.record("orchard", "decisions");
+    fs::create_dir_all(&p).unwrap();
+    for n in 10..40 {
+        fs::write(p.join(format!("future-{n}.md")),format!("---\nid: d{n}\ntype: decision\ntitle: Ferry maps\ndate: 2090-01-01\nstatus: active\n---\n## Decision\nUse a future ferry instead\n")).unwrap();
+    }
+    assert!(c.pg("orchard", &["read", "d10"], true).contains("Use a future ferry instead"));
+    let future_only = c.pg("orchard", &["open"], true);
+    assert!(
+        !future_only.contains("Recent recorded decision:") && !future_only.contains("Use a future ferry instead"),
+        "{future_only}"
+    );
+    for (file, id, status, basis) in [
+        ("active", "d5", "active", "The island has no cell service"),
+        ("old", "d6", "superseded", "Bad historical reason"),
+    ] {
+        fs::write(p.join(format!("{file}.md")),format!("---\nid: {id}\ntype: decision\ntitle: Ferry maps\ndate: 2025-01-01\nstatus: {status}\n---\n## Decision\nKeep maps local\n\n## Why\n{basis}\n")).unwrap();
+    }
+    let brief = c.pg("orchard", &["open"], true);
+    assert!(brief.contains("d5 · Keep maps local [decisions/active.md#Decision]"), "{brief}");
+    assert!(brief.contains("Why: The island has no cell service [decisions/active.md#Why]"), "{brief}");
+    assert!(brief.contains("check the local ferry [project.md#Steps]"), "{brief}");
+    assert!(!brief.contains("Bad historical reason") && !brief.contains("Use a future ferry instead"), "{brief}");
+    c.pg(
+        "orchard",
+        &["write", "--decision", "Use paper vouchers at the orchard", "--why", "The scanner is in repair"],
+        true,
+    );
+    let ready = c.pg("orchard", &["open"], true);
+    assert!(
+        ready
+            .lines()
+            .any(|l| l.starts_with("Recent recorded decision:") && l.contains("Use paper vouchers at the orchard")),
+        "{ready}"
+    );
+    assert!(!ready.contains("Use a future ferry instead"), "{ready}");
+}
+
+#[test]
+fn updating_an_older_decision_keeps_its_original_place_in_the_brief() {
+    let c = Case::new();
+    c.pg("orchard", &["open", "orchard"], true);
+    let old = ["write", "--decision", "Use a green envelope for garden receipts", "--title", "Receipt envelopes"];
+    assert!(c.pg("orchard", &old, true).contains("d1 (decision created)"));
+    let new = ["write", "--decision", "Measure launch tide at midday on Tuesdays", "--title", "Tide schedule"];
+    assert!(c.pg("orchard", &new, true).contains("d2 (decision created)"));
+    let mut edit = old.to_vec();
+    edit.extend(["--why", "Accounting has changed filing systems"]);
+    let result = c.pg("orchard", &edit, true);
+    assert!(result.contains("d1 (decision updated"), "{result}");
+    let brief = c.pg("orchard", &["open"], true);
+    assert!(brief.contains("Recent recorded decision: d2 · Measure launch tide"), "{brief}");
+}
+
+#[test]
+fn a_normal_backup_keeps_records_not_device_grants() {
+    let c = Case::new();
+    c.pg("orchard", &["open", "orchard"], true);
+    c.pg("harbor", &["open", "harbor"], true);
+    c.pg("orchard", &["write", "policy", "Check ferry hours."], true);
+    c.pg("orchard", &["link", "--share", "n1", "--with-project", "harbor", "--views", "graph,find,brief"], true);
+    let dir = c.tmp.path().join("backups");
+    c.pg("orchard", &["sync", "backup", dir.to_str().unwrap()], true);
+    let archive = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|x| x.path())
+        .find(|p| p.extension().is_some_and(|s| s == "zip"))
+        .unwrap();
+    let zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+    assert!(zip.file_names().map(Result::unwrap).any(|p| p.ends_with("/orchard/policy.md")));
+    assert!(!zip.file_names().map(Result::unwrap).any(|p| p.split('/').any(|s| s == ".pg" || s == "state.db")));
+    let restored = Case::new();
+    restored.pg("studio", &["sync", "restore", archive.to_str().unwrap()], true);
+    assert!(restored.pg("studio", &["-p", "orchard", "read", "n1"], true).contains("Check ferry hours"));
+    assert!(!restored.pg("studio", &["-p", "harbor", "link", "--graph", "bridges"], true).contains("orchard:n1"));
+}
+
+#[test]
+fn local_mcp_can_inspect_a_record_graph_without_granting_bridge_or_file_access() {
+    let c = Case::new();
+    c.pg("orchard", &["open", "orchard"], true);
+    c.pg("harbor", &["open", "harbor"], true);
+    c.pg("orchard", &["write", "policy", "Board at the north quay"], true);
+    c.pg("orchard", &["write", "map", "Waterway map"], true);
+    c.pg("orchard", &["link", "--graph", "n1", "--to", "n2", "--relation", "supports"], true);
+    fs::write(c.tmp.path().join("orchard/ferry.txt"), "A managed payload.").unwrap();
+    c.pg("orchard", &["write", "card", "--file", "ferry.txt", "--attach"], true);
+    assert!(c.pg("orchard", &["link", "--graph", "n3"], true).contains("—includes→"));
+    let mut cl = c
+        .command("orchard")
+        .args(["-p", "orchard", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = cl.stdin.take().unwrap();
+        for (id, method, params) in [
+            (1, "initialize", json!({"protocolVersion":"2025-11-25"})),
+            (2, "tools/list", json!({})),
+            (3, "tools/call", json!({"name":"pg_read","arguments":{"target":"n1","graph":true}})),
+            (
+                4,
+                "tools/call",
+                json!({"name":"pg","arguments":{"args":["link","--share","n1","--with-project","harbor"]}}),
+            ),
+            (5, "tools/call", json!({"name":"pg_read","arguments":{"target":"n1"}})),
+            (6, "tools/call", json!({"name":"pg_read","arguments":{"target":"n3","graph":true}})),
+        ] {
+            writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).unwrap();
+        }
+    }
+    let out = cl.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let mut responses = std::collections::BTreeMap::new();
+    for line in String::from_utf8(out.stdout).unwrap().lines() {
+        let v: Value = serde_json::from_str(line).unwrap();
+        responses.insert(v["id"].as_i64().unwrap(), v);
+    }
+    let tools = responses[&2]["result"]["tools"].as_array().unwrap();
+    let schema = tools.iter().find(|t| t["name"] == "pg_read").unwrap();
+    assert_eq!(schema["inputSchema"]["properties"]["graph"]["type"], "boolean");
+    assert!(responses[&3]["result"]["content"][0]["text"].as_str().unwrap().contains("n1 —supports→ n2"));
+    assert!(responses[&4]["error"].is_object() || responses[&4]["result"]["isError"] == true);
+    assert!(responses[&5]["result"]["content"][0]["text"].as_str().unwrap().contains("Board at the north quay"));
+    let card_graph = responses[&6]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        card_graph.contains("orchard:n3") && !card_graph.contains("—includes→") && !card_graph.contains("ferry.txt"),
+        "{card_graph}"
+    );
+    assert!(!c.pg("harbor", &["link", "--graph", "bridges"], true).contains("orchard:n1"));
+}

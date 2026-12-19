@@ -27,6 +27,15 @@ pub struct Event {
 }
 
 impl State {
+    /// Best-effort observation by a native client, not an application
+    /// command. Never create, migrate, set aside or wait on a busy profile.
+    /// An ordinary project open/command manages the schema.
+    pub(crate) fn open_for_hook(project: &Project) -> Result<State> {
+        let db = Connection::open_with_flags(project.state_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.busy_timeout(std::time::Duration::from_millis(50))?;
+        Ok(State { db, decision_tables_ready: Default::default() })
+    }
+
     pub fn open(project: &Project) -> Result<State> {
         let path = project.state_path();
         // what it holds helps, but pg works without it: a damaged file is
@@ -226,6 +235,7 @@ impl State {
     }
 
     /// Whether this conversation was shown a note or rule since `since`.
+    #[cfg(test)] // The v0.9 reader is retained for migration checks.
     pub fn shown_to_me(&self, r: &str, since: i64) -> Result<bool> {
         Ok(self
             .db
@@ -343,6 +353,7 @@ impl State {
 
     /// Consume only the matching tool's pending notes. Serialize the claim
     /// and the once-per-conversation check across concurrent hook processes.
+    #[cfg(test)] // Production v1 never acknowledges unseen historical hook candidates.
     pub fn take_after_edit<T>(
         &self,
         target: &str,

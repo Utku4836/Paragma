@@ -273,3 +273,32 @@ and [Git reference updates](https://docs.github.com/en/rest/git/refs) govern
 the live deployment. Supported issuer, GitHub App and client combinations
 need actual hosted verification; an isolated loopback run is not proof of
 sign-in or compatibility with a particular online client.
+
+### Share one managed Project file
+
+Ordinary note access never grants access to managed file originals or extracted text. File access is **off by default**. On the enrolled device run `pg ls --files` in the project's checkout and select a stable `file:<note-id>:<file-id>` reference. Do not paste a workstation path. In the service configuration, give each client its own `project.files` block. For example, after replacing the reference, a **reader** may see only metadata:
+
+```json
+"files": {
+  "references": ["file:n1:0123456789abcdef0123456789abcdef"],
+  "metadata": true
+}
+```
+
+The enrolled publishing device needs its own explicit references, the relevant representation flags (`metadata`, `extraction`, `original`), and `"publish": true` in its file block, in addition to Project read, write and replicate permissions. Never grant unnecessary views. These grants apply only to the chosen Project destination; they do not apply to User memory. An ambiguous destination still requires the owner's choice.
+
+From the linked checkout, publish just the selected view:
+
+```sh
+pg sync remote share-file <reference> --representation metadata
+pg sync remote share-file <reference> --representation extraction --part line=1-8
+pg sync remote share-file <reference> --representation original
+```
+
+Each representation has its own revision. The default creates a view without replacing an existing edition. An identical retry is safe; after reviewing an existing edition, use `--if-revision <revision>` to replace that view. Updating metadata never changes the original. No background file transfer is enabled. Ordinary Project note replication omits notes that contain registered attachments rather than sending their cards or a stripped copy. Notes without attachments and tracker records retain their existing sync behavior.
+
+On a connected client, `pg_file_list` with `{"scope":"project"}` lists just the explicitly granted references and views, not the contents. Use `pg_file_read` with an explicit `scope`, `reference`, and `representation`; request the published `part` for an extraction. An unshared view has no content. Metadata omits the source path, extraction is limited to 16 KiB, and originals up to 48 KiB arrive inline with byte length and SHA-256. Larger originals (up to 4 MiB) return a manifest instead: use `part: "chunk:<index>:<manifest-sha256>"` with the same reference and original grant, starting at index 0. Check each chunk against its manifest digest and the combined bytes against the whole-file digest. An interrupted upload exposes no partial edition; rerunning the exact share command skips acknowledged pieces. Uploading a new edition does not replace the last complete one until all pieces verify. Files above 4 MiB stay local; their metadata and supported excerpts can still be selected separately. Removing a grant prevents future reads, not access to copies already received.
+
+For **local stdio**, `pg -p <project> mcp --file-ref <reference> --file-access metadata` enables the named tools for a pinned Project only. Repeat `--file-ref` and `--file-access` to select additional references or views. Local clients can also be given independent, operation-specific edit grants on named files; see [managed files](managed-files.md). No remote read grant authorizes a local edit. This configuration is separate from remote grants and does not restrict the trusted legacy CLI tools. Legacy clients can keep their existing note workflow. Neither mode runs an attached program or installs extraction software by reading a file.
+
+**Legacy sync and backups.** A folder, installed cloud drive, WebDAV, or Git connection still syncs ordinary notes. None of these transports uploads, applies, or prunes the reserved `.pg-files` directory, even with `pg sync files on`. Existing legacy attachments stored beside notes retain the legacy file setting and size limit. Moving the display path of a reserved original does not move its bytes into that legacy space. For a managed original that should remain private, keep it in reserved storage; use a typed MCP file grant to share only the selected view. Local ZIP backups are different: they preserve registered originals and referenced revisions present on this device, including archived owners, but leave stray staging files out. A backup does not fetch an original that has never been shared to this device. Updating a client does not remove copies already shared, including older Git history; update every peer before sharing new files.

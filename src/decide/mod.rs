@@ -483,12 +483,18 @@ pub fn start(home: &Home, project: &Project) {
         return;
     }
     let Ok(state) = State::open(project) else { return };
-    if paused(&state) {
+    start_detached(home, project, &state);
+}
+
+/// The caller has already checked mode, source permissions and inline
+/// policy. A passive caller supplies its own short-wait state connection.
+pub(crate) fn start_detached(home: &Home, project: &Project, state: &State) {
+    if paused(state) {
         return;
     }
     let now = crate::output::now();
     let last = state.get("decide:started").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-    let waiting = store::count_waiting(&state) > 0;
+    let waiting = store::count_waiting(state) > 0;
     if now - last < EVERY && !waiting {
         return;
     }
@@ -560,10 +566,14 @@ pub fn brief_lines(home: &Home, project: &Project, state: &State) -> Vec<String>
         &crate::project::files::read_text(&project.note_file(crate::project::plan::FILE)).unwrap_or_default(),
     );
     let steps = crate::project::plan::steps(&note);
-    if let Some(next) = state.get("decide:next").filter(|n| !n.is_empty())
+    if settings.works(&project.name, "tidy", "writes")
+        && let Some(next) = state.get("decide:next").filter(|n| !n.is_empty())
+        && let Some(basis) = state.get("decide:next-basis").and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        && let Some(source) =
+            jobs::advice_source(&note, &next, &basis, now, settings.works(&project.name, "code", "code"))
         && let Some(n) = steps.iter().position(|s| s.open() && s.text == next)
     {
-        out.push(format!("next, going by the last handoffs: step {}. {}", n + 1, crate::output::one_line(&next, 100)));
+        out.push(format!("Decision suggests step {}: {} [project.md#Steps; agent handoff {} in project.md#Handoffs]. The handoff names this work; confirm it still applies.", n + 1, crate::output::one_line(&next,100), source + 1));
     }
     // steps pg thinks may be done: said, never asked
     let mut maybe = gate::maybe_list(state);
@@ -834,6 +844,7 @@ fn weekly_line(state: &State) -> Option<String> {
 
 /// What pg asks about a conversation's own work, for that conversation's
 /// hooks: each question once a day there, two at most.
+#[cfg(test)] // v0.9 reference only; v1 hooks cannot display questions or mark them seen.
 pub fn asks_for(project: &Project, state: &State, conversation: &str) -> Vec<String> {
     if conversation.is_empty() || Settings::load(&Home::locate()).mode == Mode::Off {
         return Vec::new();
@@ -860,8 +871,7 @@ pub fn asks_for(project: &Project, state: &State, conversation: &str) -> Vec<Str
 
 /// A hook of an agent ran: when, which, how long (pg doctor and the status
 /// say whether the hooks fire, and how slow the slowest was this week).
-pub fn hook_seen(project: &Project, agent: &str, event: &str, ms: u64) {
-    let Ok(state) = State::open(project) else { return };
+pub fn hook_seen(state: &State, agent: &str, event: &str, ms: u64) {
     let now = crate::output::now();
     let _ = state.set(&format!("hooks:{agent}"), &format!("{now} {ms} {event}"));
     let slow_key = format!("hooks:{agent}:slow");

@@ -9,7 +9,7 @@
 //! A daily backup, when turned on: pg's first command of a day writes one
 //! to the chosen folder in the background and keeps the last few.
 
-use super::repo::{kept, remove_empty_dirs, walk};
+use super::repo::{device_dir, kept, remove_empty_dirs, walk};
 use crate::project::Home;
 use crate::project::attach::hash;
 use crate::project::files::write_atomic;
@@ -56,7 +56,52 @@ pub fn name(prefix: &str, at: i64) -> String {
 /// The memory's files that a backup holds, by their path under projects/.
 fn files(home: &Home, env: bool) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    walk(&home.projects_dir(), "", &mut out, &|rel, is_dir| kept(rel, is_dir, env))?;
+    let projects = home.projects_dir();
+    walk(&projects, "", &mut out, &|rel, is_dir| kept(rel, is_dir, env))?;
+    if out.iter().any(|rel| super::managed_area(rel)) {
+        // The explicit local archive can preserve registered originals and
+        // immutable history without copying abandoned staging data. The same
+        // set confines replacement pruning to registered managed files.
+        let mut registered = std::collections::HashSet::new();
+        // Work from this backup's inventory, not from the searchable notes:
+        // archived cards must keep their originals/history too.
+        for owner in out.iter().filter(|rel| rel.ends_with(".md") && !super::managed_area(rel)) {
+            let Some((first, rest)) = owner.split_once('/') else { continue };
+            // Whole-project removal puts the project *with* its private
+            // file vault under projects/.archive/<its retained name>/.
+            let (project, note_rel) = if first.eq_ignore_ascii_case(".archive") {
+                let Some((name, note)) = rest.split_once('/') else { continue };
+                (&owner[..first.len() + 1 + name.len()], note)
+            } else {
+                (first, rest)
+            };
+            let Some(bytes) = crate::project::files::regular_note_bytes(&projects.join(owner))? else { continue };
+            let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+            if !text.contains("## Attachments") {
+                continue;
+            }
+            let note = crate::note::Note::parse(text);
+            for card in crate::project::attach::cards(&note) {
+                let Some(asset) = crate::project::assets::from_card(note.id().unwrap_or("legacy"), note_rel, &card)
+                else {
+                    continue;
+                };
+                if super::managed_area(&asset.rel) {
+                    registered.insert(format!("{project}/{}", asset.rel));
+                }
+                if let Some(details) = card.details {
+                    for (_, _, _, hash) in card.versions {
+                        if let Some(rel) = details.history.get(&hash)
+                            && super::managed_area(rel)
+                        {
+                            registered.insert(format!("{project}/{rel}"));
+                        }
+                    }
+                }
+            }
+        }
+        out.retain(|rel| !super::managed_area(rel) || registered.contains(rel));
+    }
     out.sort();
     Ok(out)
 }
@@ -70,17 +115,26 @@ pub fn write(home: &Home, path: &Path, env: bool) -> Result<Manifest> {
         path,
         &id,
         env,
-        rels.into_iter().filter_map(|rel| std::fs::read(projects.join(&rel)).ok().map(|b| (rel, b))),
+        rels.into_iter().map(|rel| {
+            let bytes = std::fs::read(projects.join(&rel))
+                .with_context(|| format!("read {rel} for the complete local backup"))?;
+            Ok((rel, bytes))
+        }),
     )
 }
 
 /// Writes a memory read from a place into `path` (a .zip): each file's
 /// path under projects/ and bytes.
 pub fn write_files(path: &Path, id: &str, files: Vec<(String, Vec<u8>)>) -> Result<Manifest> {
-    zip_files(path, id, true, files.into_iter())
+    zip_files(path, id, true, files.into_iter().map(Ok))
 }
 
-fn zip_files(path: &Path, id: &str, env: bool, files: impl Iterator<Item = (String, Vec<u8>)>) -> Result<Manifest> {
+fn zip_files(
+    path: &Path,
+    id: &str,
+    env: bool,
+    files: impl Iterator<Item = Result<(String, Vec<u8>)>>,
+) -> Result<Manifest> {
     let mut list = Vec::new();
     let dir = path.parent().context("a folder for the backup")?;
     std::fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
@@ -89,7 +143,8 @@ fn zip_files(path: &Path, id: &str, env: bool, files: impl Iterator<Item = (Stri
         let f = std::fs::File::create(&tmp).with_context(|| format!("write {}", tmp.display()))?;
         let mut z = zip::ZipWriter::new(std::io::BufWriter::new(f));
         let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        for (rel, bytes) in files {
+        for entry in files {
+            let (rel, bytes) = entry?;
             z.start_file(format!("projects/{rel}"), opts.large_file(bytes.len() as u64 >= u32::MAX as u64))?;
             z.write_all(&bytes)?;
             list.push((rel, bytes.len() as u64, hash(&bytes)));
@@ -167,7 +222,7 @@ fn safe(rel: &str) -> bool {
         && !rel.starts_with('/')
         && !rel.contains('\\')
         && !rel.contains(':')
-        && rel.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && p != ".pg" && p != ".git")
+        && rel.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && !device_dir(p))
 }
 
 /// A backup's files: their path under projects/, their bytes.

@@ -107,6 +107,14 @@ pub trait Provider {
     }
     fn head(&self, scope: &Scope) -> Result<i64>;
     fn read(&self, scope: &Scope, path: &str) -> Result<Option<Record>>;
+    /// Bounded original reads; adapters may share one immutable provider index.
+    fn read_many(&self, scope: &Scope, keys: &[String]) -> Result<Vec<Option<Record>>> {
+        ensure!(
+            keys.len() <= super::file_exchange::ORIGINAL_LIMIT.div_ceil(super::file_exchange::CHUNK_SIZE),
+            "too many requested file parts"
+        );
+        keys.iter().map(|k| self.read(scope, k)).collect()
+    }
     fn work_snapshot(&self, scope: &Scope) -> Result<(Summary, Option<Record>)>;
     fn page(&self, scope: &Scope, after: i64, limit: u32) -> Result<Page>;
     fn recent(&self, scope: &Scope, limit: u32) -> Result<Vec<Record>>;

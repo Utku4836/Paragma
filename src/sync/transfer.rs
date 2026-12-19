@@ -435,10 +435,13 @@ fn restore_files(home: &Home, files: &[(String, Vec<u8>)]) -> Result<()> {
     let projects = home.projects_dir();
     let names: std::collections::HashSet<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
     for (rel, bytes) in files {
+        if super::managed_area(rel) {
+            continue;
+        }
         crate::project::files::write_atomic(&projects.join(rel), bytes)?;
     }
     let mut now = Vec::new();
-    repo::walk(&projects, "", &mut now, &|rel, is_dir| repo::kept(rel, is_dir, true))?;
+    repo::walk(&projects, "", &mut now, &|rel, is_dir| !super::managed_area(rel) && repo::kept(rel, is_dir, true))?;
     for rel in now {
         if !names.contains(rel.as_str()) {
             crate::sync::fsx::remove_file(projects.join(&rel))?;

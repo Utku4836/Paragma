@@ -3,9 +3,12 @@
 
 use crate::index::update_note;
 use crate::kernel::Facts;
+#[cfg(test)]
 use crate::kernel::conversations::QUIET;
 use crate::note::Note;
-use crate::output::{ago, now};
+#[cfg(test)]
+use crate::output::ago;
+use crate::output::now;
 use crate::project::{Project, plan};
 use crate::state::State;
 use crate::state::journal::Did;
@@ -197,6 +200,7 @@ pub fn taken_open(project: &Project, state: &State, since: i64) -> Result<Vec<(u
 /// Another conversation, still at work, changed one of these files (paths
 /// as the hooks keep them): a key for each (said once) and who and when, to
 /// say after an edit there.
+#[cfg(test)] // 0.9 reference reader; v1 never renders an after-edit message.
 pub fn others_editing(state: &State, files: &[String]) -> Result<Vec<(String, String)>> {
     let me = crate::state::conversation::key();
     let since = now() - QUIET;

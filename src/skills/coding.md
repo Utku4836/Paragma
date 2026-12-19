@@ -13,7 +13,7 @@ description: Use when changing code with Paragma memory - finding where things a
 read e12
 read Refund
 ' | pg batch`), or JSON: `pg batch '[["find", "refund window"], ["read", "e12"]]'` (MCP: one `pg_batch` call with `calls`). Those that only look run side by side; one that writes waits for those before it, so a later command sees it. Each answers under its own line.
-- Group what belongs together: one `pg open` with every step and decision of the plan (`--step` and `--decision` repeated), one `pg write` per record, one `pg finish` at the end; many answers of the user at once: `pg write --answers '[{"question": "2", "answer": "..."}]'`.
+- Group what belongs together: one `pg open` with every step and decision of the plan (`--step` and `--decision` repeated), one `pg write` per record, one `pg finish` only if the owner asks for a handoff; many answers of the user at once: `pg write --answers '[{"question": "2", "answer": "..."}]'`.
 - A code name or a file in `pg find` (`pg find Refund`, `pg find payments/refund.go`) finds the code itself first, with its notes.
 - Shaders and queries kept in strings (`/* wgsl */` or `glsl`, `sql`, `gql` tags) are code too: `pg find groundAt` finds `sea.ts#SEA_SHADER.groundAt`. So are SQL, GraphQL and Protobuf files, Dockerfile stages and CI jobs.
 - Documents have sections: `docs:` in the brief and `[doc]` in `pg find` name the one to read; `pg read README.md#Install` reads only it.
@@ -52,7 +52,7 @@ read Refund
 - Keep them current: when a skill turns out wrong or old, write it again with what is right now and without what is not (pg keeps the old version: `pg undo`). Solved something no skill had, and it belongs to this project: write it.
 - A skill names code that is gone: the brief says so; check it.
 
-## Before you finish
+## When the owner asks for a handoff
 - `pg finish "<what was done; what is next>"` lists the functions you changed and the rules and notes about them (and about the code that calls them). Check your change against those rules.
 
 Projects and handoffs: `pg skill projects`. Rules and decisions: `pg skill knowledge`.

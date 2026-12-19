@@ -118,6 +118,7 @@ pub(super) fn for_error(
 
 /// A statusless hook is evidence only of text. Require the procedure to
 /// name that diagnostic exactly rather than trusting a near search hit.
+#[cfg(test)] // Historical exact-title advisory; v1 leaves statusless output unclaimed.
 pub(super) fn for_statusless_diagnostic(
     index: &crate::index::Index,
     project: &crate::project::Project,

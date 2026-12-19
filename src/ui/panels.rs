@@ -841,6 +841,7 @@ impl App {
     pub fn act(&mut self, a: Act) {
         match a {
             Act::Nothing => {}
+            Act::SelectFile(project, reference) => self.select_found_file(&project, &reference),
             Act::Pg { args, project, then } => {
                 let exe = self.exe.clone();
                 let root = self.home.root.clone();
@@ -1080,8 +1081,7 @@ impl App {
                     crate::note::Note::parse(&crate::project::files::read_text(&p.dir.join(&copy)).unwrap_or_default())
                         .body;
                 match crate::index::update_note(&p, &note, |n, _, _| {
-                    n.body = theirs.clone();
-                    Ok(())
+                    crate::project::attach::write_prose(n, &theirs, false)
                 }) {
                     Ok((id, ())) => {
                         if let Ok(s) = crate::state::State::open(&p) {
@@ -1221,6 +1221,10 @@ impl App {
                     match then {
                         Then::Status | Then::Setup => self.say(data::first(&ran.out), !ran.ok),
                         Then::Message(title) => self.show(&title, &ran.out),
+                        Then::FilePreview(project, reference) => {
+                            self.finish_file_preview(&project, &reference, ran);
+                            continue;
+                        }
                         Then::Synced => {
                             self.show(if ran.ok { "Sync" } else { "It did not work" }, &ran.out);
                             if ran.ok {
@@ -1234,6 +1238,8 @@ impl App {
                     }
                     self.reload();
                 }
+                JobDone::FileReview(b, review) => self.file_reviewed(b, review),
+                JobDone::FileApplied(b, result) => self.file_applied(b, result),
                 JobDone::Account(got, moving) => self.accounted(got, moving),
                 JobDone::Opened(got, what) => self.git_opened(got, what),
             }

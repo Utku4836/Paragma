@@ -15,7 +15,7 @@
 //! become such a `.conflict.md` too. Every file written there is read back
 //! and compared.
 
-use super::repo::{conflict_name, fingerprint, kept, remove_empty_dirs, union, walk};
+use super::repo::{conflict_name, device_dir, fingerprint, kept, remove_empty_dirs, union, walk};
 use super::{Config, MARKER};
 use crate::project::Home;
 use crate::project::files::{WriteLock, write_atomic};
@@ -83,7 +83,9 @@ impl Store for Folder {
             bail!("{} is not there (is the cloud's program running?)", self.root.display());
         }
         let mut files = Vec::new();
-        walk(&self.root, "", &mut files, &|rel, _| !rel.rsplit('/').next().unwrap_or(rel).starts_with(TEMP))?;
+        walk(&self.root, "", &mut files, &|rel, _| {
+            !super::managed_area(rel) && !rel.rsplit('/').next().unwrap_or(rel).starts_with(TEMP)
+        })?;
         let now = std::time::SystemTime::now();
         let mut out = Vec::with_capacity(files.len());
         for rel in files {
@@ -358,7 +360,7 @@ impl<'a> Mirror<'a> {
                     && l.rel != MARKER
                     && !l.rel.starts_with(".paragma-probe")
                     && kept(&l.rel, false, true)
-                    && !l.rel.split('/').any(|p| p == ".pg" || p == ".git")
+                    && !l.rel.split('/').any(device_dir)
                     && self.config.goes(&l.rel)
             })
             .map(|l| (l.rel, l.stamp))
@@ -671,7 +673,7 @@ impl<'a> Mirror<'a> {
                 r != MARKER
                     && !r.starts_with(".paragma-probe")
                     && kept(r, false, true)
-                    && !r.split('/').any(|p| p == ".pg" || p == ".git")
+                    && !r.split('/').any(device_dir)
                     && self.config.goes(r)
             })
             .collect())
@@ -734,7 +736,7 @@ impl<'a> Mirror<'a> {
     pub fn moved(&self, to: Value, remove: bool) -> Result<()> {
         if remove {
             for l in self.store.list()? {
-                if l.rel != MARKER {
+                if l.rel != MARKER && !super::managed_area(&l.rel) {
                     self.store.remove(&l.rel)?;
                 }
             }

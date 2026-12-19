@@ -17,21 +17,12 @@ pub const AGENTS: &[&str] = &["claude", "codex"];
 fn events(agent: &str) -> &'static [(&'static str, Option<&'static str>)] {
     match agent {
         "claude" => &[
-            ("SessionStart", Some("startup|resume|clear|compact")),
-            ("PreToolUse", Some("Edit|Write|MultiEdit")),
+            ("SessionStart", Some("startup|resume")),
             ("PostToolUse", Some("Bash|Edit|Write|MultiEdit|NotebookEdit")),
             ("PostToolUseFailure", Some("Bash")),
-            ("UserPromptSubmit", None),
-            ("Stop", None),
-            ("PreCompact", None),
-        ],
-        _ => &[
-            ("SessionStart", Some("startup|resume|clear|compact")),
-            ("PreToolUse", Some("apply_patch")),
-            ("PostToolUse", Some("Bash|apply_patch")),
-            ("UserPromptSubmit", None),
             ("Stop", None),
         ],
+        _ => &[("SessionStart", Some("startup|resume")), ("PostToolUse", Some("Bash|apply_patch")), ("Stop", None)],
     }
 }
 
@@ -115,26 +106,46 @@ fn handler(agent: &str, exe: &Path) -> Value {
     }
     // a path with spaces would need quotes, which shells read differently
     let program = if exe_s.contains(' ') { "pg".to_string() } else { exe_s };
-    json!({ "type": "command", "command": format!("{program} hook codex"), "timeout": TIMEOUT, "statusMessage": "Paragma" })
+    json!({ "type": "command", "command": format!("{program} hook codex"), "timeout": TIMEOUT })
 }
 
 /// A hook pg put in place: it runs `pg hook <agent>`.
 fn ours(h: &Value) -> bool {
-    let mut line = h["command"].as_str().unwrap_or("").to_string();
-    for a in h["args"].as_array().into_iter().flatten() {
-        line.push(' ');
-        line.push_str(a.as_str().unwrap_or(""));
+    if h["type"] != "command" {
+        return false;
     }
-    let words: Vec<&str> = line.split_whitespace().collect();
-    words.windows(3).any(|w| {
-        let base = w[0].rsplit(['/', '\\']).next().unwrap_or(w[0]).to_lowercase();
-        let base = base.strip_suffix(".exe").unwrap_or(&base);
-        // npm and GitHub name the native Windows builds pg-windows-<arch>.exe.
-        // Keep recognizing older package names so existing hooks can be updated or removed.
-        let pg = matches!(base, "pg" | "pg-windows-x64" | "pg-windows-arm64")
-            || ["pg-win32-", "pg-linux-", "pg-darwin-"].iter().any(|p| base.starts_with(p));
-        pg && w[1] == "hook" && AGENTS.contains(&w[2])
-    })
+    let Some(command) = h["command"].as_str() else { return false };
+    let exe = if let Some(a) = h["args"].as_array().filter(|a| !a.is_empty()) {
+        // The program and arguments are separate, including program paths
+        // with spaces. Extra flags/user wrappers are not Paragma-owned.
+        if a.len() != 2 || a[0] != "hook" || !a[1].as_str().is_some_and(|id| AGENTS.contains(&id)) {
+            return false;
+        }
+        command
+    } else {
+        // Match only the literal generated shell command, not a larger
+        // user-owned command or pipeline merely mentioning it.
+        let mut words = command.split_whitespace();
+        let Some(exe) = words.next() else { return false };
+        if words.next() != Some("hook")
+            || !words.next().is_some_and(|id| AGENTS.contains(&id))
+            || words.next().is_some()
+        {
+            return false;
+        }
+        exe
+    };
+    let base = exe.rsplit(['/', '\\']).next().unwrap_or(exe).to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    if base == "pg" {
+        return true;
+    }
+    // Public package names and the pre-0.9.7 win32 spelling.
+    let mut parts = base.split('-');
+    parts.next() == Some("pg")
+        && matches!(parts.next(), Some("linux" | "darwin" | "windows" | "win32"))
+        && matches!(parts.next(), Some("arm64" | "x64"))
+        && parts.next().is_none()
 }
 
 /// Drops Paragma's handlers, then the groups and events left empty by that.

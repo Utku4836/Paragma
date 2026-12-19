@@ -2,6 +2,7 @@
 //! proxy; the local stdio MCP process and ordinary CLI stay independent.
 mod auth;
 mod binding;
+pub(crate) mod file_exchange;
 mod github;
 mod idle;
 pub mod local;

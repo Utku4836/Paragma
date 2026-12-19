@@ -87,6 +87,7 @@ fn changes_in(db: &rusqlite::Connection, disk: &[scan::FileState]) -> Result<Vec
 }
 
 fn remove_file(tx: &Transaction, rel: &str) -> Result<()> {
+    tx.prepare_cached("DELETE FROM file_owners WHERE owner=?1")?.execute([rel])?;
     tx.execute("DELETE FROM chunks_fts WHERE rowid IN (SELECT rowid FROM chunks WHERE path = ?1)", [rel])?;
     tx.execute("DELETE FROM chunks WHERE path = ?1", [rel])?;
     tx.execute("DELETE FROM notes WHERE path = ?1", [rel])?;
@@ -133,6 +134,7 @@ struct Prepared {
     size: u64,
     props: String,
     pieces: Vec<(note::Chunk, Vec<f32>)>,
+    owned_files: Vec<String>,
 }
 
 /// Prepares many notes at once, one share of them per core.
@@ -197,10 +199,15 @@ fn prepare_contents(
     let enc = embed::encoder();
     let mut found = note::chunks(&n, rel.trim_end_matches(".md"));
     // the documents kept with it, by their parts: pg find finds what is in them
-    let folder = std::path::Path::new(rel).parent().map(|p| project.dir.join(p)).unwrap_or_else(|| project.dir.clone());
-    for card in crate::project::attach::cards(&n) {
-        let file = folder.join(&card.name);
-        if crate::docs::Kind::of(&file).is_none() || private.is_some_and(|scope| scope.excludes(&file)) {
+    let file_cards = crate::project::attach::cards(&n);
+    let owned_files = super::file_scope::owned(rel, &file_cards);
+    for card in file_cards {
+        let Some(asset) = crate::project::assets::from_card(n.id().unwrap_or("n1"), rel, &card) else { continue };
+        if crate::docs::Kind::of(std::path::Path::new(&asset.name)).is_none() {
+            continue;
+        }
+        let Ok(file) = crate::project::assets::verified_path(project, &asset) else { continue };
+        if private.is_some_and(|scope| scope.excludes(&file)) {
             continue;
         }
         for part in crate::docs::parts(&file).unwrap_or_default().into_iter().take(50) {
@@ -221,6 +228,7 @@ fn prepare_contents(
         .collect();
     Prepared {
         rel: rel.to_string(),
+        owned_files,
         id: n.id().map(str::to_string),
         kind: n.kind().as_str(),
         title,
@@ -233,6 +241,7 @@ fn prepare_contents(
 }
 
 fn store(tx: &Transaction, p: &Prepared) -> Result<()> {
+    super::file_scope::store(tx, &p.rel, &p.owned_files)?;
     tx.execute(
         "INSERT INTO notes(path, id, kind, title, status, mtime, size, props) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![p.rel, p.id, p.kind, p.title, p.status, p.mtime, p.size as i64, p.props],

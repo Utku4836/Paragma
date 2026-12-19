@@ -9,9 +9,11 @@ import os
 from pathlib import Path
 import platform
 import subprocess
+import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from remote_delivery import Host, PROJECT_READER, ReplicaRelay, node, private, tool
 
 

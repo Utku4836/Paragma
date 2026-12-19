@@ -9,6 +9,11 @@
 //! pg link --remove ../old         take a link out (default: this folder); --gone: every folder that is gone
 //! ```
 
+mod bridges;
+mod graph;
+
+pub(super) use bridges::{brief_lines, find_bridges};
+
 use super::{Context, NOT_FOUND, USAGE, fail};
 use crate::state::links::{Links, folder_key};
 use anyhow::Result;
@@ -16,6 +21,36 @@ use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Share exactly one current record revision from this project with another local project
+    #[arg(long, requires = "with_project", conflicts_with_all = ["folder","replace","remove","gone","unshare","graph"])]
+    share: Option<String>,
+    /// Revoke an outgoing local bridge, including brief, graph and search access
+    #[arg(long, requires = "with_project", conflicts_with_all = ["folder","replace","remove","gone","graph"])]
+    unshare: Option<String>,
+    /// Specific receiving project; never the User store
+    #[arg(long, value_name = "PROJECT")]
+    with_project: Option<String>,
+    /// Allowed views (graph, brief, find); default: graph only
+    #[arg(long, requires = "share", value_delimiter = ',')]
+    views: Vec<bridges::View>,
+    /// Inspect this project's graph for a note ID, or show permitted incoming bridges with "bridges"
+    #[arg(long, value_name = "ID", conflicts_with_all = ["folder","replace","remove","gone","with_project"])]
+    graph: Option<String>,
+    /// Explicitly record a directed graph relationship to this project record ID
+    #[arg(long, requires_all = ["graph","relation"])]
+    to: Option<String>,
+    /// Type of the recorded graph relationship
+    #[arg(long, requires = "to")]
+    relation: Option<graph::Relation>,
+    /// Remove just the selected relationship
+    #[arg(long, requires = "relation")]
+    unlink: bool,
+    /// Include candidates inferred from similarity; never stored as confirmed links
+    #[arg(long, requires = "graph", conflicts_with = "to")]
+    suggestions: bool,
+    /// Inspect only record relationships; excludes file cards and file targets
+    #[arg(long, requires = "graph", conflicts_with_all = ["to","suggestions"], hide = true)]
+    records_only: bool,
     /// The folder (default: the one you are in)
     folder: Option<PathBuf>,
     /// Link it and take the project's other folders out (the code moved)
@@ -29,10 +64,28 @@ pub struct Args {
     gone: bool,
 }
 
+impl Args {
+    pub(super) fn needs_owner(&self) -> bool {
+        self.share.is_some() || self.unshare.is_some() || (self.graph.is_some() && !self.records_only)
+    }
+}
+
 pub fn run(cx: &Context, a: Args) -> Result<()> {
     let Some(project) = cx.project.as_ref() else {
         return Err(fail(USAGE, "which project? pg link <folder> -p <project> (projects: pg ls)"));
     };
+    if let Some(other) = &a.with_project {
+        if let Some(id) = &a.unshare {
+            return bridges::change(cx, project, other, id, None);
+        }
+        if let Some(id) = &a.share {
+            return bridges::change(cx, project, other, id, Some(&a.views));
+        }
+        return Err(fail(USAGE, "--with-project needs --share ID or --unshare ID"));
+    }
+    if let Some(id) = &a.graph {
+        return graph::run(cx, project, id, &a);
+    }
     let name = project.name.as_str();
     let folder = match &a.folder {
         Some(f) => std::path::absolute(if f.is_absolute() { f.clone() } else { cx.cwd.join(f) })?,

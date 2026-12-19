@@ -329,7 +329,7 @@ impl Store for WebDav {
             let deeper = all.iter().any(|(rel, _, _)| rel.contains('/'));
             let mut first = Vec::new();
             for (rel, dir, stamp) in all {
-                if rel.is_empty() {
+                if rel.is_empty() || super::managed_area(&rel) {
                     continue;
                 }
                 if !dir {
@@ -350,7 +350,7 @@ impl Store for WebDav {
             let mut deeper = Vec::new();
             for (dir, a) in level.iter().zip(answers) {
                 for (rel, is_dir, stamp) in self.listed(dir, &a)? {
-                    if rel == *dir || rel.is_empty() {
+                    if rel == *dir || rel.is_empty() || super::managed_area(&rel) {
                         continue;
                     }
                     if is_dir {

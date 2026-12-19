@@ -27,6 +27,8 @@ pub struct Binding {
     pub replicate: bool,
     #[serde(default)]
     pub publish_brief: bool,
+    #[serde(default)]
+    pub(super) files: super::file_exchange::Grant,
     pub candidates: Vec<Candidate>,
     /// Written through the owner control plane, never by the MCP request.
     pub owner_choice: Option<u64>,
@@ -87,6 +89,7 @@ impl Binding {
             !self.publish_brief || source.is_some() && self.replicate && self.write,
             "only an explicitly authorized writable Project replica can publish context"
         );
+        self.files.validate(source.is_some(), self.read, self.write, self.replicate)?;
         let mut ids = std::collections::HashSet::new();
         for candidate in &self.candidates {
             ensure!(
@@ -209,6 +212,7 @@ mod tests {
             write: true,
             replicate: false,
             publish_brief: false,
+            files: Default::default(),
             candidates: vec![],
             owner_choice: None,
             await_owner: false,
