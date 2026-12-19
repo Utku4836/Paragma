@@ -113,6 +113,14 @@ fn brief_finds_imported_decision_and_names_its_reason_and_open_step() {
     c.pg("orchard", &["open", "orchard", "--step", "check the local ferry"], true);
     let p = c.record("orchard", "decisions");
     fs::create_dir_all(&p).unwrap();
+    for n in 10..40 {
+        fs::write(p.join(format!("future-{n}.md")),format!("---\nid: d{n}\ntype: decision\ntitle: Ferry maps\ndate: 2090-01-01\nstatus: active\n---\n## Decision\nUse a future ferry instead\n")).unwrap();
+    }
+    let future_only = c.pg("orchard", &["open"], true);
+    assert!(
+        !future_only.contains("Recent recorded decision:") && !future_only.contains("Use a future ferry instead"),
+        "{future_only}"
+    );
     for (file, id, status, basis) in [
         ("active", "d5", "active", "The island has no cell service"),
         ("old", "d6", "superseded", "Bad historical reason"),
@@ -123,7 +131,20 @@ fn brief_finds_imported_decision_and_names_its_reason_and_open_step() {
     assert!(brief.contains("d5 · Keep maps local [decisions/active.md#Decision]"), "{brief}");
     assert!(brief.contains("Why: The island has no cell service [decisions/active.md#Why]"), "{brief}");
     assert!(brief.contains("check the local ferry [project.md#Steps]"), "{brief}");
-    assert!(!brief.contains("Bad historical reason"), "{brief}");
+    assert!(!brief.contains("Bad historical reason") && !brief.contains("Use a future ferry instead"), "{brief}");
+    c.pg(
+        "orchard",
+        &["write", "--decision", "Use paper vouchers at the orchard", "--why", "The scanner is in repair"],
+        true,
+    );
+    let ready = c.pg("orchard", &["open"], true);
+    assert!(
+        ready
+            .lines()
+            .any(|l| l.starts_with("Recent recorded decision:") && l.contains("Use paper vouchers at the orchard")),
+        "{ready}"
+    );
+    assert!(!ready.contains("Use a future ferry instead"), "{ready}");
 }
 
 #[test]

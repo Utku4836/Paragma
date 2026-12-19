@@ -110,6 +110,8 @@ struct DecisionSource {
 fn decision(f: &Input<'_>) -> Option<DecisionSource> {
     // The explicit record date, not its filesystem mtime (which changes on
     // import). Creation evidence breaks same-day ties; later edits never reorder them.
+    // A future-dated imported statement is not yet this project's current decision.
+    let today = f.facts.now.div_euclid(86_400) * 86_400;
     let mut st = f
         .index
         .db
@@ -118,11 +120,12 @@ fn decision(f: &Input<'_>) -> Option<DecisionSource> {
          WHERE kind='decision' AND id IS NOT NULL
          AND (status IS NULL OR status NOT IN ('archived','superseded','stale','draft'))
          AND json_type(props,'$.superseded_by') IS NULL
+         AND COALESCE(substr(trim(json_extract(props,'$.date')),1,10),'') <= ?1
          ORDER BY json_extract(props,'$.date') DESC,length(id) DESC,id DESC LIMIT 24",
         )
         .ok()?;
     let rows = st
-        .query_map([], |r| {
+        .query_map([crate::output::date(today)], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
         })
         .ok()?;
@@ -135,7 +138,8 @@ fn decision(f: &Input<'_>) -> Option<DecisionSource> {
             created.entry(id.as_str()).or_insert((e.at.div_euclid(86_400) * 86_400, e.seq));
         }
     }
-    let mut candidates: Vec<_> = rows.flatten().collect();
+    let mut candidates: Vec<_> =
+        rows.flatten().filter(|(_, _, _, date)| crate::output::parse_date(date).is_none_or(|at| at <= today)).collect();
     candidates.sort_by_key(|(id, _, _, raw_date)| {
         let creation = created.get(id.as_str()).copied();
         let date = crate::output::parse_date(raw_date).or_else(|| creation.map(|(day, _)| day));
