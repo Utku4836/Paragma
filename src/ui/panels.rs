@@ -250,10 +250,16 @@ impl App {
             return out;
         }
         let config = crate::sync::Config::load(&self.home);
+        let remote = crate::remote::local::summary(&self.home);
         let mut out = vec![SyncRow::Head("Status")];
         match &config {
             None => {
-                out.push(SyncRow::Info("Not connected: the memory is only on this computer.".into(), false));
+                let line = if remote.is_some() {
+                    "No legacy sync destination."
+                } else {
+                    "Not connected: the memory is only on this computer."
+                };
+                out.push(SyncRow::Info(line.into(), false));
             }
             Some(c) => {
                 let s = crate::sync::Status::load(&self.home);
@@ -288,6 +294,10 @@ impl App {
                 out.push(SyncRow::SyncNow);
                 out.push(SyncRow::Pause(c.paused));
             }
+        }
+        if let Some((line, alert)) = remote {
+            out.push(SyncRow::Head("Remote memory"));
+            out.push(SyncRow::Info(line, alert));
         }
         out.push(SyncRow::Head("Where"));
         match &config {
