@@ -72,7 +72,8 @@ def sample(binary, notes, errors, edits):
             "--local-project", "atlas", "--fixture")
         project = Path(env["PARAGMA_HOME"]) / "projects" / "atlas"
         fixture(project, notes, errors)
-        warm, _ = measured(binary, env, cwd, "find", "blue basin inspection")
+        warmup = ("find", "blue basin inspection") if notes else ("open", "atlas")
+        warm, _ = measured(binary, env, cwd, *warmup)
         unchanged_start = len(relay.events)
         idle, _ = measured(binary, env, cwd, "sync", "remote", "now")
         unchanged_network = relay.body_bytes(unchanged_start)
