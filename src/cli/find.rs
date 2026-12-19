@@ -15,9 +15,15 @@ use anyhow::Result;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Search managed file metadata in the active project
+    #[arg(long, conflicts_with_all = ["user","all","contains","in_project","why","mcp_result","bridges"])]
+    files: bool,
     /// Search owner-local User notes, not any project
     #[arg(long, conflicts_with_all = ["in_project", "all", "contains", "mcp_result", "why"])]
     pub(super) user: bool,
+    /// Search only the current revisions explicitly shared into this project for search
+    #[arg(long, conflicts_with_all = ["user", "in_project", "all", "why", "contains", "mcp_result"])]
+    bridges: bool,
     /// What to look for: a topic, a question, an error line, a file or a code name
     #[arg(required = true)]
     query: Vec<String>,
@@ -52,6 +58,9 @@ const ONE_LINERS: usize = 5;
 const STILL_IN_CONTEXT: i64 = 90 * 60;
 
 impl Args {
+    pub(super) fn owner_file_operation(&self) -> bool {
+        self.files
+    }
     pub(super) fn run_user(self, home: &crate::project::Home, budget: usize) -> Result<()> {
         super::personal::scoped_find(home, budget, self.query.join(" "))
     }
@@ -59,6 +68,12 @@ impl Args {
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
     let query = a.query.join(" ");
+    if a.files {
+        return crate::project::assets::show(cx.need_project()?, Some(&query), cx.budget);
+    }
+    if a.bridges {
+        return super::link::find_bridges(cx, &query);
+    }
     let projects: Vec<Project> = match (&a.in_project, a.all, &cx.project) {
         (Some(name), _, _) => {
             vec![cx.home.project(name).ok_or_else(|| fail(super::NOT_FOUND, format!("no project {name:?}")))?]

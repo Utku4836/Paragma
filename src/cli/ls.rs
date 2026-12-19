@@ -18,6 +18,9 @@ use anyhow::Result;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// List managed files and stable references in the selected project
+    #[arg(long, conflicts_with_all = ["user","code","todo","due","changed","path"])]
+    files: bool,
     /// List local User notes, optionally by category
     #[arg(long, conflicts_with_all = ["code", "todo", "all", "due", "changed"])]
     pub(super) user: bool,
@@ -41,12 +44,18 @@ pub struct Args {
 }
 
 impl Args {
+    pub(super) fn owner_file_operation(&self) -> bool {
+        self.files
+    }
     pub(super) fn run_user(self, home: &crate::project::Home, budget: usize) -> Result<()> {
         super::personal::scoped_list(home, budget, self.path)
     }
 }
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
+    if a.files {
+        return crate::project::assets::show(cx.need_project()?, None, cx.budget);
+    }
     if a.changed {
         return super::ripple::changes(cx);
     }

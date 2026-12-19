@@ -80,6 +80,7 @@ impl CodeNotes {
     }
 
     /// Every note and rule tied to code.
+    #[cfg(test)] // v0.9 historical edit-advice reader; normal code lookups use about().
     pub fn linked(&self) -> impl Iterator<Item = &Linked> {
         self.entries.iter().map(|(l, _, _)| l)
     }
@@ -90,6 +91,7 @@ impl CodeNotes {
     /// only files or folders counts for any part of them.
     /// Each with whether it names one of the touched functions or types
     /// (not only the file).
+    #[cfg(test)]
     pub fn about_part_by(&self, path: &str, touched: &[String]) -> Vec<(&Linked, bool)> {
         self.entries
             .iter()
@@ -110,6 +112,7 @@ impl CodeNotes {
 /// itself, and the functions and types holding the touched lines (`lines`
 /// None: the whole file). `source`: the file as it is before the edit.
 /// Each with whether it names a touched function or type.
+#[cfg(test)]
 pub fn about_lines_by<'a>(
     notes: &'a CodeNotes,
     rel: &str,

@@ -490,8 +490,13 @@ pub fn signature_from(p: &Project, notes: &[crate::project::scan::FileState], fo
 }
 
 /// A file kept with a note.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FileRow {
+    pub reference: Option<String>,
+    pub revision: String,
+    pub title: String,
+    pub description: String,
+    pub tags: Vec<String>,
     /// Path in the project.
     pub rel: String,
     pub note: String,
@@ -516,8 +521,14 @@ pub fn kept_files_from(p: &Project, cache: &mut Cache, notes: &[crate::project::
         let folder = Path::new(&n.rel).parent().map(|f| f.to_string_lossy().replace('\\', "/")).unwrap_or_default();
         for c in &meta.cards {
             let rel = if folder.is_empty() { c.name.clone() } else { format!("{folder}/{}", c.name) };
+            let asset = if meta.id == "-" { None } else { crate::project::assets::from_card(&meta.id, &n.rel, c) };
             out.push(FileRow {
-                rel,
+                reference: asset.as_ref().map(|a| a.reference.clone()),
+                revision: asset.as_ref().map(|a| a.revision.clone()).unwrap_or_default(),
+                title: asset.as_ref().map(|a| a.title.clone()).unwrap_or_default(),
+                description: asset.as_ref().map(|a| a.description.clone()).unwrap_or_default(),
+                tags: asset.as_ref().map(|a| a.tags.clone()).unwrap_or_default(),
+                rel: asset.map(|a| a.display_rel).unwrap_or(rel),
                 note: n.rel.trim_end_matches(".md").to_string(),
                 size: c.size,
                 date: c.date.clone(),
@@ -1125,22 +1136,6 @@ pub fn two_way(mine: &str, theirs: &str, mine_name: &str, theirs_name: &str) -> 
 /// Where the program itself is, to run pg commands.
 pub fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pg"))
-}
-
-/// Opens a file with the program the system has for it.
-pub fn open_with_system(path: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        std::process::Command::new("cmd").args(["/C", "start", ""]).arg(path).spawn().map(|_| ())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open").arg(path).spawn().map(|_| ())
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open").arg(path).spawn().map(|_| ())
-    }
 }
 
 #[cfg(all(test, paragma_local))]

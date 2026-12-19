@@ -9,10 +9,12 @@
 //! ```
 
 use super::Context;
+use crate::remote::file_exchange::{self, Grant as FileGrant, Selection as FileSelection, View as FileView};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
+mod file_edit;
 mod protocol;
 
 #[derive(clap::Args)]
@@ -21,6 +23,15 @@ pub struct Args {
     /// that app, the brief comes from them and is not said again
     #[arg(long)]
     client: Option<String>,
+    /// Permit a specific file representation on the typed local Project file tool; repeat to add another.
+    #[arg(long = "file-access", value_enum, requires = "file_ref", conflicts_with = "remote_config")]
+    file_access: Vec<FileView>,
+    /// Exact stable managed file reference for the local Project file tool (requires -p and --file-access).
+    #[arg(long, requires = "file_access", conflicts_with = "remote_config")]
+    file_ref: Vec<String>,
+    /// Explicit origin-only permission, e.g. annotate=file:n1:<id>. Repeat for each operation and reference.
+    #[arg(long, value_name = "OPERATION=REFERENCE", conflicts_with = "remote_config")]
+    file_mutation: Vec<String>,
     /// Serve opt-in scoped remote memory on the configured loopback HTTP endpoint.
     /// Hosted deployments require a TLS reverse proxy and explicit identity configuration.
     #[arg(long, value_name = "CONFIG", conflicts_with = "client")]
@@ -37,6 +48,12 @@ pub struct Args {
     pub owner_user: bool,
 }
 
+impl Args {
+    pub(super) fn local_file_edits(&self) -> bool {
+        !self.file_mutation.is_empty()
+    }
+}
+
 /// The protocol versions this server speaks, newest first.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -45,6 +62,12 @@ pub fn run(cx: &Context, a: Args, explicit_project: bool) -> Result<()> {
     // A flag pins even a project that happens to match the initial link.
     // An environment override is already inherited by every child.
     let pinned = cx.project.as_ref().filter(|_| explicit_project);
+    let file_grant = std::sync::Arc::new(FileGrant::local(&a.file_access, a.file_ref)?);
+    let edit_grant = std::sync::Arc::new(file_edit::Grants::parse(a.file_mutation)?);
+    anyhow::ensure!(
+        !(file_grant.active() || edit_grant.active()) || pinned.is_some(),
+        "start the local file tool with -p <project> to pin its scope"
+    );
     const MAX_CALLS: usize = 32;
     let stdin = std::io::stdin();
     let out = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
@@ -75,6 +98,7 @@ pub fn run(cx: &Context, a: Args, explicit_project: bool) -> Result<()> {
             continue;
         }
         if !hooked
+            && !edit_grant.active()
             && upkeep.is_none()
             && matches!(msg["method"].as_str(), Some("initialize" | "server/discover" | "tools/call"))
         {
@@ -106,7 +130,11 @@ pub fn run(cx: &Context, a: Args, explicit_project: bool) -> Result<()> {
         {
             let (out, cwd) = (out.clone(), cx.cwd.clone());
             let mut params = msg["params"].clone();
+            let catalog = params["name"] == "pg_file_list";
+            let is_edit = params["name"] == file_edit::STAT || params["name"] == file_edit::EDIT;
+            let is_file = params["name"] == "pg_file_read" || catalog || is_edit;
             if let Some(project) = pinned
+                && !is_file
                 && params["arguments"]["project"].is_null()
                 && (params["arguments"].is_object() || params["arguments"].is_null())
                 && !(params["name"] == "pg"
@@ -124,8 +152,30 @@ pub fn run(cx: &Context, a: Args, explicit_project: bool) -> Result<()> {
                 say(&out, &error(id, -32000, "Too many active tool calls. Retry shortly."))?;
                 continue;
             }
+            let file = if is_file { pinned.map(|p| (p.clone(), file_grant.clone())) } else { None };
+            let edit = edit_grant.clone();
             running.push(std::thread::spawn(move || {
-                let result = call(&cwd, id, &params);
+                let result = if is_edit {
+                    let result=match file {
+                       Some((project,_)) if edit.active()=>file_edit::call(&project,&edit,params["name"].as_str().unwrap_or_default(),&params["arguments"]),
+                       _=>Err(anyhow::anyhow!("local file mutation not enabled")),
+                    };
+                    match result {
+                       Ok(payload)=>ok(id,json!({"content":[{"type":"text","text":payload.to_string()}],"structuredContent":payload,"isError":false})),
+                       Err(e)=>ok(id,json!({"content":[{"type":"text","text":e.to_string()}],"isError":true})),
+                    }
+                } else if is_file {
+                    match file {
+                        Some((_, grant)) if catalog && grant.active() && serde_json::from_value::<file_exchange::CatalogSelection>(params["arguments"].clone()).is_ok() => {
+                            let payload=grant.catalog();
+                            ok(id,json!({"content":[{"type":"text","text":payload.to_string()}],"structuredContent":payload,"isError":false}))
+                        },
+                        Some((project, grant)) if !catalog => local_file(&project, &grant, id, &params["arguments"]),
+                        _ => error(id, -32602, "File access is not enabled for this project and request"),
+                    }
+                } else {
+                    call(&cwd, id, &params)
+                };
                 let _ = say(&out, &protocol::format(result, "tools/call", modern, legacy));
             }));
             continue;
@@ -140,7 +190,27 @@ pub fn run(cx: &Context, a: Args, explicit_project: bool) -> Result<()> {
         } else {
             cx
         };
-        if let Some(r) = answer(cx, &msg, hooked) {
+        if let Some(mut r) = answer(cx, &msg, hooked, edit_grant.active()) {
+            if let (Some(result), Some(method)) = (r.get_mut("result"), msg["method"].as_str()) {
+                if matches!(method, "initialize" | "server/discover") {
+                    result["capabilities"]["experimental"]["paragma/files"] =
+                        file_exchange::capabilities(&file_grant.views(), false);
+                    if edit_grant.active() {
+                        result["capabilities"]["experimental"]["paragma/files"]["mutation"] = edit_grant.capabilities();
+                    }
+                } else if method == "tools/list"
+                    && let Some(tools) = result["tools"].as_array_mut()
+                {
+                    if file_grant.active() {
+                        tools.push(file_exchange::catalog_schema());
+                        tools.push(json!({"name":"pg_file_read","description":"Read an explicitly granted representation of one managed file in the pinned project.",
+                        "annotations":{"readOnlyHint":true,"openWorldHint":false},"inputSchema":file_exchange::selection_schema(&file_grant.views())}));
+                    }
+                    if edit_grant.active() {
+                        tools.extend(file_edit::tools());
+                    }
+                }
+            }
             say(&out, &protocol::format(r, msg["method"].as_str().unwrap_or(""), modern, legacy))?;
         }
     }
@@ -150,6 +220,25 @@ pub fn run(cx: &Context, a: Args, explicit_project: bool) -> Result<()> {
         let _ = t.join();
     }
     Ok(())
+}
+
+fn local_file(project: &crate::project::Project, grant: &FileGrant, id: Value, args: &Value) -> Value {
+    let selected = serde_json::from_value::<FileSelection>(args.clone())
+        .ok()
+        .filter(|s| grant.allows(&s.reference, s.representation));
+    if let Some(s) = selected
+        && let Ok(data) = file_exchange::from_local(project, &s)
+    {
+        let payload = json!({"scope":"project","reference":s.reference,"data":data});
+        return ok(
+            id,
+            json!({"content":[{"type":"text","text":payload.to_string()}],"structuredContent":payload,"isError":false}),
+        );
+    }
+    ok(
+        id,
+        json!({"content":[{"type":"text","text":"The requested file view is unavailable in this project."}],"isError":true}),
+    )
 }
 
 /// The answer to one tool call: the pg command it stands for, run in `cwd`.
@@ -165,8 +254,11 @@ fn call(cwd: &std::path::Path, id: Value, params: &Value) -> Value {
                     return error(
                         id,
                         -32602,
-                        "Remote configuration is a local owner operation, not a project MCP tool",
+                        "Access configuration and unrestricted project graphs are local owner operations, not a project MCP tool",
                     );
+                }
+                if commands.iter().any(|member| super::owner_file_args(member)) {
+                    return error(id, -32602, "Managed-file access requires separately granted typed MCP tools");
                 }
                 if commands.iter().any(|member| super::private_user_args(member)) {
                     return error(id, -32602, "User is available through the local CLI, not project MCP");
@@ -191,7 +283,11 @@ fn call(cwd: &std::path::Path, id: Value, params: &Value) -> Value {
     match command(name, &params["arguments"]) {
         Some(mut argv) => {
             if super::remote_admin_args(&argv) {
-                return error(id, -32602, "Remote configuration is a local owner operation, not a project MCP tool");
+                return error(
+                    id,
+                    -32602,
+                    "Access configuration and unrestricted project graphs are local owner operations, not a project MCP tool",
+                );
             }
             if super::private_user_args(&argv) {
                 return error(id, -32602, "User is available through the local CLI, not project MCP");
@@ -227,7 +323,7 @@ fn ok(id: Value, result: Value) -> Value {
 
 /// The reply to one message; None for a notification. `hooked`: the app's
 /// hooks give the brief.
-fn answer(cx: &Context, msg: &Value, hooked: bool) -> Option<Value> {
+fn answer(cx: &Context, msg: &Value, hooked: bool, local_edits: bool) -> Option<Value> {
     let id = msg.get("id").cloned()?; // a notification (no id) gets no reply
     let method = msg["method"].as_str().unwrap_or("");
     Some(match method {
@@ -240,7 +336,7 @@ fn answer(cx: &Context, msg: &Value, hooked: bool) -> Option<Value> {
                     "protocolVersion": version,
                     "capabilities": protocol::capabilities(),
                     "serverInfo": protocol::info(),
-                    "instructions": instructions(cx, hooked),
+                    "instructions": if local_edits { format!("{}\nUse expected state and the exact pinned Project for local file edits.",crate::skills::CORE) } else {instructions(cx,hooked)},
                 }),
             )
         }
@@ -345,8 +441,13 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
             flag(&mut v, "--in", s(a, "in"));
         }
         "pg_read" => {
-            v.push("read".into());
-            v.push(s(a, "target")?);
+            if a["graph"].as_bool() == Some(true) {
+                let target = a["target"].as_str()?;
+                v.extend(["link".into(), "--records-only".into(), format!("--graph={target}")]);
+            } else {
+                v.push("read".into());
+                v.push(s(a, "target")?);
+            }
         }
         "pg_write" => {
             v.push("write".into());
@@ -568,7 +669,7 @@ fn tools() -> Value {
             "pg_read",
             "Read record or code",
             "Record ID, note or skill path, function, file#Function or file:10-20. Includes callers and tests.",
-            json!({"target":text}),
+            json!({"target":text,"graph":{"type":"boolean","description":"Inspect one hop of local record relationships; no file data, grants or changes."}}),
             &["target"]
         ),
         tool(

@@ -3,6 +3,7 @@
 //! note files, so it can be deleted at any time and is rebuilt.
 
 mod edit;
+mod file_scope;
 mod sync;
 
 pub(crate) use edit::{NoteGuard, update_note_selected};
@@ -84,6 +85,7 @@ impl Index {
         crate::db::open_or_renew(&project.index_path(), |db| {
             let mut index = Index { db };
             index.ensure_schema()?;
+            index.ensure_file_scope(project)?;
             index.sync(project)?;
             Ok(index)
         })
@@ -332,6 +334,7 @@ impl Index {
     pub fn rebuild(&mut self, project: &Project) -> Result<()> {
         self.db.execute("DELETE FROM meta WHERE key = 'schema'", params![])?;
         self.ensure_schema()?;
+        self.ensure_file_scope(project)?;
         self.sync(project)
     }
 }

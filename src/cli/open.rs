@@ -325,6 +325,9 @@ fn brief(
             compacted,
         },
     );
+    for shared in super::link::brief_lines(&cx.home, project, state) {
+        b.add(&shared);
+    }
     if goal.is_empty() {
         b.add("no goal yet: pg open --goal \"...\" --step \"...\"");
     } else {
@@ -418,7 +421,13 @@ fn brief(
         let mut found: Vec<search::Hit> = search::find(&index, &query)?
             .into_iter()
             .filter(|h| matches!(h.kind, Kind::Rule | Kind::Decision | Kind::Error))
-            .filter(|h| index.props_at(&h.path)["status"].as_str() != Some("superseded"))
+            .filter(|h| {
+                if h.kind == Kind::Decision {
+                    h.status.is_current()
+                } else {
+                    h.status != crate::search::RecordStatus::Superseded
+                }
+            })
             .collect();
         search::weigh_outcomes(&mut found, state);
         // rules first and apart (short and binding, they must not lose their

@@ -187,6 +187,19 @@ impl Command {
         match self {
             Self::Sync(a) | Self::Git(a) => a.remote(),
             Self::Mcp(a) => a.remote_config.is_some(),
+            Self::Link(a) => a.needs_owner(),
+            _ => false,
+        }
+    }
+
+    fn owner_file_operation(&self) -> bool {
+        match self {
+            Self::Mcp(a) => a.local_file_edits(),
+            Self::Find(a) => a.owner_file_operation(),
+            Self::Read(a) => a.owner_file_operation(),
+            Self::Write(a) => a.owner_file_operation(),
+            Self::Ls(a) => a.owner_file_operation(),
+            Self::Mv(a) => a.owner_file_operation(),
             _ => false,
         }
     }
@@ -206,11 +219,17 @@ impl Command {
 }
 
 fn remote_admin_args(argv: &[String]) -> bool {
-    if !argv.iter().any(|s| s == "remote" || s == "--remote-config" || s.starts_with("--remote-config=")) {
+    if !argv.iter().any(|s| s == "remote" || s == "link" || s == "--remote-config" || s.starts_with("--remote-config="))
+    {
         return false;
     }
     Cli::try_parse_from(std::iter::once("pg").chain(argv.iter().map(String::as_str)))
         .is_ok_and(|cli| cli.command.is_some_and(|command| command.remote_admin()))
+}
+
+fn owner_file_args(argv: &[String]) -> bool {
+    Cli::try_parse_from(std::iter::once("pg").chain(argv.iter().map(String::as_str)))
+        .is_ok_and(|cli| cli.command.is_some_and(|command| command.owner_file_operation()))
 }
 
 fn private_user_args(argv: &[String]) -> bool {
@@ -383,7 +402,16 @@ fn dispatch(cli: Cli) -> Result<()> {
         return Ok(());
     }
     if command.remote_admin() && std::env::var_os(personal::PROJECT_MCP).is_some() {
-        return Err(fail(USAGE, "remote configuration is a local owner operation, not a project MCP tool"));
+        return Err(fail(
+            USAGE,
+            "access configuration and unrestricted project graphs are local owner operations, not a project MCP tool",
+        ));
+    }
+    if command.owner_file_operation() && std::env::var_os(personal::PROJECT_MCP).is_some() {
+        return Err(fail(
+            USAGE,
+            "managed-file access requires separately granted typed MCP tools; the local owner can import files",
+        ));
     }
     if let Command::Mcp(a) = &command
         && let Some(config) = &a.remote_config
@@ -398,6 +426,10 @@ fn dispatch(cli: Cli) -> Result<()> {
             Some(id) => crate::remote::initialize(config, id),
             None => crate::remote::serve(config),
         };
+    }
+    if matches!(&command,Command::Mcp(a) if a.local_file_edits()) {
+        let Command::Mcp(a) = command else { unreachable!() };
+        return mcp::run(&context(cli.project.as_deref(), cli.budget)?, a, cli.project.is_some());
     }
     let command = match command {
         Command::Sync(a) | Command::Git(a) if a.remote() => {
@@ -425,6 +457,10 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         Command::Find(a) if a.user => return a.run_user(&user_args()?, cli.budget),
         Command::Read(a) if a.user => return a.run_user(&user_args()?, cli.budget),
+        // Hooks and their read-only diagnostics never get blanket upgrade,
+        // backup, or autonomous work merely by passing through the dispatcher.
+        Command::Hook(a) => return hook::run(a),
+        Command::Doctor(a) if a.hooks => return doctor::run(&context(cli.project.as_deref(), cli.budget)?, a),
         // This preview uses local input only. Unlike an ordinary project
         // read, it must not schedule upgrades, backup, look or Decision.
         Command::Read(a) if a.attachment => return a.run_attachment(&context(cli.project.as_deref(), cli.budget)?),
@@ -456,9 +492,6 @@ fn dispatch(cli: Cli) -> Result<()> {
     crate::sync::backup::daily_check(&home);
     crate::code::files::keep_listings_in(home.projects_dir().join(".pg").join("listings"));
     crate::output::mark("upgrade checked");
-    if let Command::Hook(a) = cli.command {
-        return hook::run(a);
-    }
     let cx = context(cli.project.as_deref(), cli.budget)?;
     crate::output::mark("context");
     if let Some(what) = usage_of(&cli.command, cx.project.as_ref()) {

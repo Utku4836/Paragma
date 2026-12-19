@@ -16,15 +16,35 @@ use super::Project;
 use crate::index::update_note;
 use crate::note::Note;
 use crate::output::{date, now};
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// The section of a note pg keeps its cards in.
 pub const SECTION: &str = "Attachments";
 
+/// Managed metadata belongs to the card, not the original document. The
+/// encoded field is optional so reading an old card never rewrites it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Details {
+    pub key: String,
+    /// Preserve unknown or malformed extension data without treating it as an old-style card.
+    #[serde(skip)]
+    pub(super) opaque: Option<String>,
+    pub rel: Option<String>,
+    pub logical: Option<String>,
+    pub history: std::collections::BTreeMap<String, String>,
+    pub title: String,
+    pub description: String,
+    pub tags: Vec<String>,
+}
+
 /// A file kept with a note, as its card says.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
+    pub details: Option<Details>,
     /// The file's name beside the note.
     pub name: String,
     pub size: u64,
@@ -94,7 +114,15 @@ pub fn cards(note: &Note) -> Vec<Card> {
             continue;
         }
         let Some(name) = parts.first().and_then(|p| link_name(p)) else { continue };
+        let details = parts.iter().find_map(|p| p.strip_prefix("file-v1 ")).map(|raw| {
+            (raw.len() <= 96 * 1024)
+                .then(|| URL_SAFE_NO_PAD.decode(raw).ok())
+                .flatten()
+                .and_then(|bytes| serde_json::from_slice::<Details>(&bytes).ok())
+                .unwrap_or_else(|| Details { opaque: Some(raw.to_owned()), ..Default::default() })
+        });
         out.push(Card {
+            details,
             name,
             size: parts.get(1).map(|s| parse_size(s)).unwrap_or(0),
             date: parts.get(2).unwrap_or(&"").to_string(),
@@ -106,13 +134,76 @@ pub fn cards(note: &Note) -> Vec<Card> {
     out
 }
 
-fn render(cards: &[Card]) -> String {
+/// Preserve the managed section on an ordinary note edit. Changing card
+/// identities, source revisions or grants is never an implicit body edit.
+pub(crate) fn write_prose(note: &mut Note, text: &str, append: bool) -> Result<()> {
+    let existing = (!cards(note).is_empty()).then(|| note.section(SECTION)).flatten();
+    if append && existing.is_some() {
+        note.remove_section(SECTION);
+    }
+    let before = note.body.trim_end();
+    let next = if append && !before.is_empty() { format!("{before}\n\n{text}") } else { text.to_owned() };
+    let old = std::mem::replace(&mut note.body, next);
+    match (existing, note.section(SECTION)) {
+        (Some(keep), Some(proposal)) if proposal != keep => {
+            note.body = old;
+            bail!("file cards are managed separately; use the file commands to modify the attachment list");
+        }
+        (Some(keep), None) => note.set_section(SECTION, &keep),
+        (None, _) if !cards(note).is_empty() => {
+            note.body = old;
+            bail!("import managed files explicitly rather than copying attachment cards into another note");
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+fn href(note_rel: &str, dest: &str) -> String {
+    let mut src = note_rel.split('/').collect::<Vec<_>>();
+    src.pop();
+    let end = dest.split('/').collect::<Vec<_>>();
+    let common = src.iter().zip(&end).take_while(|(a, b)| a == b).count();
+    std::iter::repeat_n("..", src.len() - common)
+        .chain(end[common..].iter().copied())
+        .collect::<Vec<_>>()
+        .join("/")
+        .replace('%', "%25")
+        .replace(' ', "%20")
+}
+pub(super) fn render(cards: &[Card], note_rel: &str) -> String {
     let mut lines = Vec::new();
     for c in cards {
         let from = if c.source.is_empty() { String::new() } else { format!(" · from {}", c.source) };
-        lines.push(format!("- [{n}]({n}) · {} · {}{from} · hash {}", size(c.size), c.date, c.hash, n = c.name));
+        let details = c
+            .details
+            .as_ref()
+            .and_then(|d| {
+                d.opaque.clone().or_else(|| serde_json::to_vec(d).ok().map(|bytes| URL_SAFE_NO_PAD.encode(bytes)))
+            })
+            .map(|encoded| format!(" · file-v1 {encoded}"))
+            .unwrap_or_default();
+        let link = c
+            .details
+            .as_ref()
+            .and_then(|d| d.rel.as_ref())
+            .map(|p| href(note_rel, p))
+            .unwrap_or_else(|| c.name.clone());
+        lines.push(format!(
+            "- [{n}]({link}) · {} · {}{from} · hash {}{details}",
+            size(c.size),
+            c.date,
+            c.hash,
+            n = c.name
+        ));
         for (i, (name, sz, d, h)) in c.versions.iter().enumerate() {
-            lines.push(format!("  - v{}: [{name}]({name}) · {} · {d} · hash {h}", i + 1, size(*sz)));
+            let link = c
+                .details
+                .as_ref()
+                .and_then(|d| d.history.get(h))
+                .map(|p| href(note_rel, p))
+                .unwrap_or_else(|| name.clone());
+            lines.push(format!("  - v{}: [{name}]({link}) · {} · {d} · hash {h}", i + 1, size(*sz)));
         }
     }
     lines.join("\n")
@@ -142,6 +233,15 @@ pub fn keep(project: &Project, rel: &str, source: &Path) -> Result<Kept> {
     if super::personal::ProjectBoundary::for_project(&project.dir).is_some_and(|scope| scope.excludes(source)) {
         bail!("User memory is local; use the explicit --user scope");
     }
+    if let Some(scope) = super::personal::ProjectBoundary::for_project(&project.dir) {
+        let actual = source.canonicalize()?;
+        ensure!(
+            !scope.data_path(&actual) || actual.starts_with(project.dir.canonicalize()?),
+            "explicitly export from the other project before importing this file"
+        );
+    }
+    let meta = std::fs::symlink_metadata(source)?;
+    ensure!(meta.is_file(), "choose a regular file, not a link or device");
     let bytes = std::fs::read(source).map_err(|e| anyhow::anyhow!("cannot read {}: {e}", source.display()))?;
     // a key or a password in it: not kept (memory may go to GitHub)
     let (_, found) = crate::record::secrets::mask(&text_of(source, &bytes));
@@ -156,8 +256,12 @@ pub fn keep(project: &Project, rel: &str, source: &Path) -> Result<Kept> {
     let rel = if rel.ends_with(".md") { rel.to_string() } else { format!("{rel}.md") };
     let folder = Path::new(&rel).parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let dir = project.dir.join(&folder);
+    // Attachment cards may name a note's own folder, never another
+    // project, a private namespace, or a linked external location.
+    super::assets::owner_directory(project, &rel)?;
     std::fs::create_dir_all(&dir)?;
     let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    super::assets::safe_leaf(&name)?;
     let from = std::path::absolute(source).unwrap_or_else(|_| source.to_path_buf()).display().to_string();
     let today = date(now());
     let title = Path::new(&rel).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -167,8 +271,18 @@ pub fn keep(project: &Project, rel: &str, source: &Path) -> Result<Kept> {
             n.props.set_text("title", title.clone());
         }
         let mut all = cards(n);
-        let kept = match all.iter_mut().find(|c| c.name == name) {
-            Some(c) if c.hash == h => Kept::Same { name: name.clone() },
+        let kept = match all
+            .iter_mut()
+            .find(|c| c.name == name && c.details.as_ref().is_none_or(|d| d.rel.is_none() && d.opaque.is_none()))
+        {
+            Some(c) if c.hash == h => {
+                let kept = super::assets::checked_relative(
+                    &project.dir,
+                    &folder.join(&c.name).to_string_lossy().replace('\\', "/"),
+                )?;
+                ensure!(std::fs::read(kept)? == bytes, "kept file differs from this input; nothing overwritten");
+                Kept::Same { name: name.clone() }
+            }
             Some(c) => {
                 // the one there becomes a version, named by its number
                 let k = c.versions.len() + 1;
@@ -176,9 +290,18 @@ pub fn keep(project: &Project, rel: &str, source: &Path) -> Result<Kept> {
                     Some((stem, ext)) => format!("{stem}.v{k}.{ext}"),
                     None => format!("{name}.v{k}"),
                 };
-                std::fs::rename(dir.join(&c.name), dir.join(&old))?;
+                ensure!(!dir.join(&old).exists(), "version destination already exists; not overwriting it");
+                let current = dir.join(&c.name);
+                ensure!(std::fs::symlink_metadata(&current)?.is_file(), "not a regular attachment");
+                std::fs::hard_link(&current, dir.join(&old)).or_else(|_| {
+                    use std::io::Write;
+                    let bytes = std::fs::read(&current)?;
+                    let mut dest = std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&old))?;
+                    dest.write_all(&bytes)?;
+                    dest.sync_all()
+                })?;
                 c.versions.push((old.clone(), c.size, c.date.clone(), c.hash.clone()));
-                std::fs::write(dir.join(&name), &bytes)?;
+                super::files::write_atomic(&dir.join(&name), &bytes)?;
                 c.size = bytes.len() as u64;
                 c.date = today.clone();
                 c.source = from.clone();
@@ -189,15 +312,20 @@ pub fn keep(project: &Project, rel: &str, source: &Path) -> Result<Kept> {
                 // a file of that name beside the note, not one pg kept: another name
                 let mut file = name.clone();
                 let mut k = 2;
-                while dir.join(&file).exists() {
+                while dir.join(&file).symlink_metadata().is_ok() {
                     file = match name.rsplit_once('.') {
                         Some((stem, ext)) => format!("{stem}-{k}.{ext}"),
                         None => format!("{name}-{k}"),
                     };
                     k += 1;
                 }
-                std::fs::write(dir.join(&file), &bytes)?;
+                let key = super::assets::new_key()?;
+                let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+                std::io::Write::write_all(&mut temp, &bytes)?;
+                temp.as_file().sync_all()?;
+                temp.persist_noclobber(dir.join(&file)).map_err(|e| e.error)?;
                 all.push(Card {
+                    details: Some(Details { key, ..Details::default() }),
                     name: file.clone(),
                     size: bytes.len() as u64,
                     date: today.clone(),
@@ -208,7 +336,7 @@ pub fn keep(project: &Project, rel: &str, source: &Path) -> Result<Kept> {
                 Kept::New { name: file, size: bytes.len() as u64 }
             }
         };
-        n.set_section(SECTION, &render(&all));
+        n.set_section(SECTION, &render(&all, &rel));
         Ok(kept)
     })?;
     Ok(kept)
@@ -220,16 +348,32 @@ pub fn all(projects: &Path) -> Vec<(String, u64)> {
     let mut out = Vec::new();
     for (rel, text) in super::scan::all_notes(projects) {
         let note = Note::parse(&text);
-        let folder = Path::new(&rel).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+
+        let owner = note.id().unwrap_or("legacy");
         for c in cards(&note) {
-            let at = |n: &str| if folder.is_empty() { n.to_string() } else { format!("{folder}/{n}") };
-            let real = |n: &str| std::fs::metadata(projects.join(at(n))).map(|m| m.len()).ok();
-            if let Some(s) = real(&c.name) {
-                out.push((at(&c.name), s));
+            // Explicitly moved managed files live at project-relative paths.
+            if let Some((project, note)) = rel.split_once('/')
+                && let Some(asset) = super::assets::from_card(owner, note, &c)
+                && let Ok(p) = super::assets::checked_relative(&projects.join(project), &asset.rel)
+                && let Ok(m) = p.metadata()
+            {
+                out.push((format!("{project}/{}", asset.rel), m.len()));
             }
-            for (v, _, _, _) in &c.versions {
-                if let Some(s) = real(v) {
-                    out.push((at(v), s));
+            for (v, _, _, hash) in &c.versions {
+                if let Some((project, note_rel)) = rel.split_once('/') {
+                    let rel = c.details.as_ref().and_then(|d| d.history.get(hash).cloned()).unwrap_or_else(|| {
+                        Path::new(note_rel)
+                            .parent()
+                            .unwrap_or(Path::new(""))
+                            .join(v)
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                    });
+                    if let Ok(file) = super::assets::checked_relative(&projects.join(project), &rel)
+                        && let Ok(m) = file.metadata()
+                    {
+                        out.push((format!("{project}/{rel}"), m.len()));
+                    }
                 }
             }
         }

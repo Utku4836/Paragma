@@ -111,21 +111,24 @@ impl Fixture {
             "tool_input": {"command": command},
             "tool_response": response,
         });
+        self.raw_hook(project, agent, &input.to_string())
+    }
+
+    fn raw_hook(&self, project: &str, agent: &str, frame: &str) -> String {
         let mut child = self
             .cli(project, "ignored")
+            .env("PARAGMA_HOOK_DEBUG", "1")
             .args(["hook", agent])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
-        let out = check(child.wait_with_output().unwrap(), true);
-        if out.trim().is_empty() {
-            return out;
-        }
-        let result: Value = serde_json::from_str(&out).unwrap();
-        result["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_string()
+        let write = child.stdin.take().unwrap().write_all(frame.as_bytes());
+        assert!(write.is_ok() || write.is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe));
+        let result = child.wait_with_output().unwrap();
+        assert!(result.stderr.is_empty(), "{}", String::from_utf8_lossy(&result.stderr));
+        check(result, true)
     }
 
     fn run(&self, project: &str, session: &str, pass: bool) -> String {
@@ -148,17 +151,16 @@ fn command() -> &'static str {
 }
 
 #[test]
-fn hook_and_run_share_a_single_project_skill_delivery() {
+fn a_quiet_hook_does_not_consume_the_explicit_run_suggestion() {
     let f = Fixture::new();
     f.add_skill();
-    let text = f.hook("invoice", "claude", "same", ERROR);
-    assert_eq!(text.matches(SKILL).count(), 1, "{text}");
-    assert!(!f.run("invoice", "claude:same", false).contains("project skill:"), "{text}");
-    let text = f.run("invoice", "codex:same", false);
-    assert!(text.contains(SKILL), "{text}");
-    assert!(!f.hook("invoice", "codex", "same", ERROR).contains("project skill:"));
-    let text = f.hook("invoice", "codex", "different", ERROR);
-    assert!(text.contains(SKILL), "{text}");
+    for agent in ["claude", "codex"] {
+        assert!(f.hook("invoice", agent, "same", ERROR).is_empty());
+        let session = format!("{agent}:same");
+        assert!(f.run("invoice", &session, false).contains(SKILL));
+        assert!(f.hook("invoice", agent, "same", ERROR).is_empty());
+        assert!(!f.run("invoice", &session, false).contains("project skill:"));
+    }
 }
 
 #[test]
@@ -183,9 +185,9 @@ fn neither_another_project_nor_an_unrelated_error_gets_a_skill() {
     let f = Fixture::new();
     f.add_skill();
     let text = f.hook("other", "claude", "outside", ERROR);
-    assert!(text.contains(NEED) && !text.contains(SKILL), "{text}");
+    assert!(text.is_empty(), "{text}");
     let text = f.hook("invoice", "codex", "unrelated", "error: viewport frame geometry invalid");
-    assert!(text.contains(NEED) && !text.contains(SKILL), "{text}");
+    assert!(text.is_empty(), "{text}");
 }
 
 #[test]
@@ -228,7 +230,7 @@ fn setup_replaces_old_guidance_without_repeating_or_removing_user_text() {
 }
 
 #[test]
-fn simultaneous_hook_calls_do_not_repeat_the_same_skill_revision() {
+fn simultaneous_native_replays_leave_one_run_and_no_false_skill_delivery() {
     let f = Fixture::new();
     f.add_skill();
     let (a, b) = std::thread::scope(|threads| {
@@ -236,7 +238,94 @@ fn simultaneous_hook_calls_do_not_repeat_the_same_skill_revision() {
         let b = threads.spawn(|| f.hook("invoice", "codex", "parallel", ERROR));
         (a.join().unwrap(), b.join().unwrap())
     });
-    assert_eq!(a.matches(SKILL).count() + b.matches(SKILL).count(), 1, "{a} | {b}");
+    assert!(a.is_empty() && b.is_empty(), "{a} | {b}");
+    let db = rusqlite::Connection::open(f.home().join("projects/invoice/.pg/state.db")).unwrap();
+    let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM events WHERE action='run'"), 1);
+    assert_eq!(count("SELECT count(*) FROM runs"), 1);
+    assert_eq!(count("SELECT count(*) FROM events WHERE action IN ('skill-suggested','skill-advisory','finish')"), 0);
+    assert_eq!(count("SELECT count(*) FROM hook_receipts"), 1);
+    let before = (
+        count("SELECT count(*) FROM events"),
+        count("SELECT count(*) FROM shown"),
+        count("SELECT count(*) FROM sessions"),
+    );
+    for _ in 0..2 {
+        let diagnostics = f.pg("invoice", "inspector", &["doctor", "--hooks"], true);
+        assert!(
+            diagnostics.contains("Codex: last local PostToolUse") && diagnostics.contains("1/1024"),
+            "{diagnostics}"
+        );
+        assert!(!diagnostics.contains(ERROR) && !diagnostics.contains(SKILL));
+    }
+    assert_eq!(
+        before,
+        (
+            count("SELECT count(*) FROM events"),
+            count("SELECT count(*) FROM shown"),
+            count("SELECT count(*) FROM sessions")
+        )
+    );
+}
+
+#[test]
+fn setup_does_not_subscribe_to_passive_events_and_preserves_unrelated_handlers() {
+    let f = Fixture::new();
+    for (agent, file) in [("codex", ".codex/hooks.json"), ("claude", ".claude/settings.local.json")] {
+        let path = f.0.path().join("invoice").join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let third = json!({"type":"command","command":format!("report-local-usage pg hook {agent}")});
+        let group = json!({"hooks":[third.clone()]});
+        let old = json!({"type":"command","command":format!("pg hook {agent}")});
+        fs::write(
+            &path,
+            json!({"owner":"preserve","hooks":{
+                "UserPromptSubmit":[{"hooks":[old.clone(),third.clone()]}],
+                "PreToolUse":[{"hooks":[old]}]
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        f.pg("invoice", "setup", &["setup", agent, "--dir", ".", "--hooks"], true);
+        let installed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(installed["hooks"]["UserPromptSubmit"], json!([group.clone()]));
+        assert!(installed["hooks"]["PreToolUse"].is_null() && installed["hooks"]["PreCompact"].is_null());
+        assert_eq!(installed["hooks"]["SessionStart"][0]["matcher"], "startup|resume");
+        assert!(installed["hooks"]["PostToolUse"].is_array());
+        assert!(!installed.to_string().contains("statusMessage"));
+        f.pg("invoice", "setup", &["setup", agent, "--dir", ".", "--no-hooks"], true);
+        let removed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(removed, json!({"owner":"preserve","hooks":{"UserPromptSubmit":[group]}}));
+    }
+}
+
+#[test]
+fn busy_local_state_skips_the_observation_without_blocking_or_consuming_its_receipt() {
+    use std::sync::mpsc::{channel, sync_channel};
+    use std::time::{Duration, Instant};
+    let f = Fixture::new();
+    let path = f.home().join("projects/invoice/.pg/state.db");
+    let (locked_tx, locked_rx) = sync_channel(0);
+    let (done_tx, done_rx) = channel();
+    let lock = std::thread::spawn(move || {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = done_rx.recv_timeout(Duration::from_secs(8));
+        db.execute_batch("ROLLBACK").unwrap();
+    });
+    locked_rx.recv().unwrap();
+    let t = Instant::now();
+    assert!(f.hook("invoice", "claude", "busy", ERROR).is_empty());
+    let elapsed = t.elapsed();
+    let _ = done_tx.send(());
+    lock.join().unwrap();
+    assert!(elapsed < Duration::from_secs(4), "passive hook waited {elapsed:?}");
+    let read = rusqlite::Connection::open(f.home().join("projects/invoice/.pg/state.db")).unwrap();
+    let n = || read.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(n(), 0);
+    assert!(f.hook("invoice", "claude", "busy", ERROR).is_empty());
+    assert_eq!(n(), 1);
 }
 
 #[test]
@@ -245,7 +334,8 @@ fn retired_skills_are_not_recommended_as_current() {
     f.add_skill();
     let path = f.home().join("projects/invoice").join(format!("{SKILL}.md"));
     fs::write(path, format!("---\nstatus: superseded\n---\n{REPAIR}")).unwrap();
-    let text = f.hook("invoice", "claude", "old", ERROR);
+    assert!(f.hook("invoice", "claude", "old", ERROR).is_empty());
+    let text = f.run("invoice", "claude:old", false);
     assert!(text.contains(NEED) && !text.contains(SKILL), "{text}");
 }
 
@@ -278,13 +368,33 @@ fn new_and_linked_project_instructions_match_the_real_open_paths() {
 }
 
 #[test]
-fn codex_statusless_bash_reports_only_an_exact_local_skill_as_advice() {
+fn an_ambiguous_worktree_does_not_pick_a_project_by_recent_activity() {
+    let f = Fixture::new();
+    let cwd = f.0.path().join("invoice");
+    f.pg("other", "link-setup", &["link", cwd.to_str().unwrap()], true);
+    let open = json!({"hook_event_name":"SessionStart","session_id":"shared","cwd":cwd});
+    assert!(f.raw_hook("invoice", "claude", &open.to_string()).is_empty());
+    assert!(f.hook("invoice", "codex", "shared", ERROR).is_empty());
+    for project in ["invoice", "other"] {
+        let db = rusqlite::Connection::open(f.home().join("projects").join(project).join(".pg/state.db")).unwrap();
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+}
+
+#[test]
+fn a_statusless_diagnostic_neither_speaks_nor_invents_a_run() {
     let f = Fixture::new();
     f.add_skill();
     let text = f.hook_response("invoice", "codex", "advice", "./check", json!(format!("{ERROR}\n")));
-    assert!(text.contains(SKILL), "{text}");
-    assert!(text.contains("did not report an exit status") && text.contains("If this diagnostic was a real failure"));
+    assert!(text.is_empty(), "{text}");
     assert!(f.hook_response("invoice", "codex", "advice", "./check", json!(ERROR)).is_empty());
+    for (session, output) in [
+        ("body", json!({"stdout":format!("Exit code 1\n{ERROR}")})),
+        ("example", json!({"stdout":format!("example:\n{{\"exit_code\":1}}\n{ERROR}")})),
+        ("summary", json!({"stdout":"test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured"})),
+    ] {
+        assert!(f.hook_response("invoice", "codex", session, "./check", output).is_empty());
+    }
     f.pg("invoice", "codex:advice", &["read", SKILL], true);
 
     let db = rusqlite::Connection::open(f.home().join("projects/invoice/.pg/state.db")).unwrap();
@@ -297,7 +407,7 @@ fn codex_statusless_bash_reports_only_an_exact_local_skill_as_advice() {
 }
 
 #[test]
-fn statusless_advice_rejects_examples_near_matches_other_projects_and_success() {
+fn tools_with_examples_near_matches_other_projects_and_success_stay_quiet() {
     let f = Fixture::new();
     f.add_skill();
     for (case, command, response) in [
@@ -313,8 +423,61 @@ fn statusless_advice_rejects_examples_near_matches_other_projects_and_success() 
         ("success-header", "./check", json!(format!("Process exited with code 0\n{ERROR}"))),
     ] {
         let text = f.hook_response("invoice", "codex", case, command, response);
-        assert!(!text.contains(SKILL), "{case}: {text}");
+        assert!(text.is_empty(), "{case}: {text}");
     }
     assert!(f.hook_response("invoice", "claude", "statusless", "./check", json!(ERROR)).is_empty());
     assert!(f.hook_response("other", "codex", "outside", "./check", json!(ERROR)).is_empty());
+}
+
+#[test]
+fn only_a_valid_project_open_returns_local_context_and_debug_never_records_payloads() {
+    let f = Fixture::new();
+    let cwd = f.0.path().join("invoice");
+    const PRIVATE: &str = "private-fixture-no-raw-hook-content";
+    let db = rusqlite::Connection::open(f.home().join("projects/invoice/.pg/state.db")).unwrap();
+    for agent in ["claude", "codex"] {
+        let session = format!("{agent}:edit-session");
+        db.execute(
+            "INSERT INTO events(at,conversation,action,target,detail) VALUES(1,?1,'after-edit','window.txt','n1* n2')",
+            [&session],
+        )
+        .unwrap();
+        let raw = |value: Value| f.raw_hook("invoice", agent, &value.to_string());
+        assert!(f.raw_hook("invoice", agent, "not valid json").is_empty());
+        assert!(raw(json!({"hook_event_name":"SessionStart","cwd":cwd})).is_empty());
+        for source in ["compact", "clear", "other"] {
+            assert!(
+                raw(json!({"hook_event_name":"SessionStart","cwd":cwd,"session_id":"quiet","source":source}))
+                    .is_empty()
+            );
+        }
+        let mut start = json!({"hook_event_name":"SessionStart","cwd":cwd,"session_id":"quiet","event_id":"start"});
+        let response: Value = serde_json::from_str(&raw(start.clone())).unwrap();
+        assert_eq!(response.as_object().unwrap().len(), 1);
+        let context = &response["hookSpecificOutput"];
+        assert_eq!(context["hookEventName"], "SessionStart");
+        assert!(context["additionalContext"].as_str().unwrap().contains("invoice"));
+        assert!(raw(start.clone()).is_empty(), "duplicate launch");
+        start["session_id"] = json!("bad\nidentifier");
+        assert!(raw(start).is_empty());
+        assert!(raw(json!({"hook_event_name":"SessionStart","cwd":f.0.path(),"prompt":PRIVATE})).is_empty());
+        for kind in ["UserPromptSubmit", "Stop", "PreToolUse", "PostToolUseFailure", "PreCompact", "unknown-event"] {
+            assert!(
+                raw(json!({"hook_event_name":kind,"session_id":"quiet","cwd":cwd,"prompt":PRIVATE,
+                "tool_name":"Edit","tool_input":{"file_path":"window.txt","old_string":PRIVATE}}))
+                .is_empty()
+            );
+        }
+        assert!(raw(json!({"hook_event_name":"SessionStart","cwd":cwd,"padding":PRIVATE.repeat(12000)})).is_empty());
+        let event = json!({"hook_event_name":"PostToolUse","session_id":"edit-session","tool_use_id":"edit1",
+            "cwd":cwd,"tool_name":"Edit","tool_input":{"file_path":"window.txt","old_string":PRIVATE}});
+        assert!(raw(event.clone()).is_empty());
+        assert!(raw(event).is_empty());
+    }
+    let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM events WHERE action='edit' AND target='window.txt'"), 2);
+    assert_eq!(count("SELECT count(*) FROM events WHERE action='finish'"), 0);
+    assert_eq!(count("SELECT count(*) FROM events WHERE action='after-edit' AND detail='n1* n2'"), 2);
+    assert_eq!(count("SELECT count(*) FROM events WHERE action='after-edit-shown'"), 0);
+    assert!(!fs::read_to_string(f.home().join("hook.log")).unwrap().contains(PRIVATE));
 }

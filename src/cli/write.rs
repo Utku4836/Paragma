@@ -28,7 +28,7 @@ use crate::note::Kind;
 use crate::project::{Project, check_name};
 use crate::record::{self, DecisionInput, ErrorInput, Written};
 use crate::state::State;
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use std::io::Read;
 
 #[derive(clap::Args)]
@@ -111,6 +111,33 @@ pub struct Args {
     #[arg(long, value_name = "SOURCE", value_parser = ["user", "agent", "web", "tool"], help_heading = "Record details")]
     from: Option<String>,
 
+    /// Inspect multiple original files for one project note; nothing changes without --apply-files
+    #[arg(long,num_args=1..,value_name="PATH",conflicts_with_all=["user","file","rule","decision","error","secret","append","replace_text","excerpt","forget_excerpts"])]
+    import_files: Vec<std::path::PathBuf>,
+    /// Verify an earlier preview receipt when committing a file batch
+    #[arg(long, requires = "apply_files")]
+    expect_files: Option<String>,
+    /// Commit the preflighted originals to the selected note
+    #[arg(long, requires = "import_files")]
+    apply_files: bool,
+    /// Replace editable UTF-8 content with stdin (-), retaining the pinned prior revision
+    #[arg(long,value_parser=["-"],conflicts_with_all=["user","file","append","excerpt","forget_excerpts","description","file_tags","title"])]
+    replace_text: Option<String>,
+    /// Explicitly accept a selected local excerpt into this project's file search
+    #[arg(long, value_name="SELECTOR",conflicts_with_all=["user","file","append","forget_excerpts","title","description","file_tags"])]
+    excerpt: Option<String>,
+    /// Supply a human caption for the selected anchor instead of extracting its contents
+    #[arg(long, requires = "excerpt")]
+    caption: Option<String>,
+    /// Remove this file's local derived search excerpts, without changing originals
+    #[arg(long,conflicts_with_all=["user","file","append","title","description","file_tags"])]
+    forget_excerpts: bool,
+    /// A description for the file handle named as the target
+    #[arg(long, conflicts_with_all=["user","file","rule","decision","error","secret","append"])]
+    description: Option<String>,
+    /// Replace tags on the selected managed file
+    #[arg(long, value_delimiter=',', conflicts_with_all=["user","file","rule","decision","error","secret","append"])]
+    file_tags: Option<Vec<String>>,
     /// A short title (default: the first sentence)
     #[arg(long, allow_hyphen_values = true, help_heading = "Record details")]
     title: Option<String>,
@@ -173,6 +200,13 @@ pub struct Args {
 }
 
 impl Args {
+    pub(super) fn owner_file_operation(&self) -> bool {
+        self.file.is_some()
+            || !self.import_files.is_empty()
+            || self.path.as_ref().is_some_and(|p| {
+                p.starts_with("file:") || p.split(['/', '\\']).any(|part| part.eq_ignore_ascii_case(".pg-files"))
+            })
+    }
     pub(super) fn run_user(self, home: &crate::project::Home) -> Result<()> {
         super::personal::scoped_write(
             home,
@@ -229,6 +263,78 @@ impl Args {
 }
 
 pub fn run(cx: &Context, mut a: Args) -> Result<()> {
+    if !a.import_files.is_empty() {
+        anyhow::ensure!(a.text.is_empty(), "give one owner note followed by --import-files paths");
+        let path = a.path.as_deref().context("choose an owner note for the selected files")?;
+        let project = cx.need_project()?;
+        let (owner, rel) = target(cx, path)?;
+        anyhow::ensure!(owner == project.name, "select the intended project explicitly");
+        let rows = if !a.apply_files {
+            let (ticket, rows) = crate::project::assets::preview_import(project, &rel, &a.import_files)?;
+            println!("Preview only. Add --apply-files --expect-files {ticket} to keep precisely this selection.");
+            rows
+        } else if let Some(ticket) = a.expect_files.as_deref() {
+            crate::project::assets::apply_import(project, &rel, &a.import_files, ticket)?
+        } else {
+            crate::project::assets::import_many(project, &rel, &a.import_files, true)?
+        };
+        for line in rows {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    if let Some(reference) = a.path.as_deref().filter(|s| s.starts_with("file:")) {
+        if a.replace_text.is_some() {
+            let mut body = String::new();
+            std::io::stdin().take(1024 * 1024 + 1).read_to_string(&mut body)?;
+            crate::project::assets::revise_text(cx.need_project()?, reference, &body)?;
+            println!("ok: text revision saved; previous evidence retained");
+            return Ok(());
+        }
+        if let Some(sel) = &a.excerpt {
+            crate::project::assets::remember(cx.need_project()?, reference, sel, a.caption.as_deref())?;
+            println!("ok: local excerpt saved; no upload");
+            return Ok(());
+        }
+        if a.forget_excerpts {
+            crate::project::assets::forget(cx.need_project()?, reference)?;
+            println!("ok: local excerpts removed; original unchanged");
+            return Ok(());
+        }
+        anyhow::ensure!(
+            a.text.is_empty()
+                && a.file.is_none()
+                && !a.user
+                && !a.append
+                && a.rule.is_none()
+                && a.decision.is_none()
+                && a.error.is_none()
+                && a.secret.is_none()
+                && a.tell.is_none()
+                && a.ask.is_none()
+                && a.answer.is_none()
+                && a.answers.is_none()
+                && a.confirm.is_none(),
+            "use --title, --description or --file-tags for a file reference"
+        );
+        crate::project::assets::annotate(
+            cx.need_project()?,
+            reference,
+            a.title.as_deref(),
+            a.description.as_deref(),
+            a.file_tags.as_deref(),
+        )?;
+        println!("ok {reference}: metadata saved; original unchanged");
+        return Ok(());
+    }
+    anyhow::ensure!(
+        a.description.is_none()
+            && a.file_tags.is_none()
+            && a.replace_text.is_none()
+            && a.excerpt.is_none()
+            && !a.forget_excerpts,
+        "file operations require a file:<note>:<id> target"
+    );
     if let Some(file) = &a.file
         && crate::project::personal::ProjectBoundary::new(&cx.home.root).excludes(&cx.cwd.join(file))
     {
@@ -417,6 +523,12 @@ fn attach(cx: &Context, a: &Args, file: &std::path::Path) -> Result<()> {
         Some(p) => p,
         None => cx.home.create_project(&project).map_err(|e| fail(USAGE, e.to_string()))?,
     };
+    if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+        for reference in crate::project::assets::import_many(&project, &rel, &[file.to_path_buf()], true)? {
+            println!("ok {reference}: Markdown original kept as an inert file, not a project note");
+        }
+        return Ok(());
+    }
     let kept = keep(&project, &rel, file).map_err(|e| fail(USAGE, e.to_string()))?;
     let note = rel.trim_end_matches(".md");
     let bytes = match &kept {
@@ -780,17 +892,11 @@ pub fn write_note(project: &Project, rel: &str, text: &str, append: bool) -> Res
             let title = rel.trim_end_matches(".md").rsplit('/').next().unwrap_or(rel).to_string();
             n.props.set_text("type", Kind::Note.as_str());
             n.props.set_text("title", title);
-            n.body = text.to_string();
+            crate::project::attach::write_prose(n, text, false)?;
             return Ok("created");
         }
-        if append {
-            let body = n.body.trim_end().to_string();
-            n.body = if body.is_empty() { text.to_string() } else { format!("{body}\n\n{text}") };
-            Ok("appended")
-        } else {
-            n.body = text.to_string();
-            Ok("updated")
-        }
+        crate::project::attach::write_prose(n, text, append)?;
+        Ok(if append { "appended" } else { "updated" })
     })?;
     State::open(project)?.record(crate::state::journal::Did::Write {
         kind: project.rel(&project.note_file(rel)),

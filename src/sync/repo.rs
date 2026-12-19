@@ -280,10 +280,21 @@ impl<'a> Mirror<'a> {
         let path = if self.config.prefix.is_empty() { ".".to_string() } else { self.config.prefix.clone() };
         // forced: a .gitignore inside the memory (a project's own) never
         // keeps one of its files out
-        self.git(&["add", "-A", "-f", "--", &path])?;
-        let names = self.git(&["diff", "--cached", "--name-only", "--no-renames"])?;
-        let n = names.lines().filter(|l| !l.ends_with(MARKER)).count();
-        if names.trim().is_empty() {
+        self.git(&[
+            "add",
+            "-A",
+            "-f",
+            "--",
+            &path,
+            ":(exclude,icase,glob)**/.pg-files/**",
+            ":(exclude,icase,glob)**/.pg-files",
+        ])?;
+        let names = self.git(&["diff", "--cached", "--name-only", "--no-renames", "-z"])?;
+        if names.split('\0').any(super::managed_area) {
+            bail!("a reserved managed-file path was staged outside the ordinary sync; no commit was made");
+        }
+        let n = names.split('\0').filter(|l| !l.is_empty() && !l.ends_with(MARKER)).count();
+        if names.is_empty() {
             return Ok(0);
         }
         self.git(&["commit", "-q", "-m", message])?;
@@ -411,6 +422,11 @@ impl<'a> Mirror<'a> {
         let both = self.git(&["diff", "--name-only", "--diff-filter=U"])?;
         if both.trim().is_empty() {
             bail!("git merge: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        let unmerged = self.git(&["diff", "--name-only", "--diff-filter=U", "-z"])?;
+        if unmerged.split('\0').any(super::managed_area) {
+            let _ = self.git(&["merge", "--abort"]);
+            bail!("an older peer has conflicting managed-file data; ordinary sync left it unchanged");
         }
         let mut kept = Vec::new();
         for path in both.lines().filter(|l| !l.is_empty()) {
@@ -744,12 +760,18 @@ pub(crate) fn is_env(rel: &str) -> bool {
 pub(crate) fn kept(rel: &str, is_dir: bool, env: bool) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     if is_dir {
-        return name != ".pg" && name != ".git";
+        return !device_dir(name);
     }
     if rel == ".links" || name.ends_with(".tmp") {
         return false;
     }
     env || !is_env(name)
+}
+
+/// Reserved local metadata directories stay local even when the sending
+/// and receiving filesystems disagree about case.
+pub(super) fn device_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".pg") || name.eq_ignore_ascii_case(".git")
 }
 
 /// Files below `root`, by their path with '/', as `keep` allows.
@@ -784,6 +806,9 @@ pub(crate) fn take_files(home: &Home, files: &[(String, Vec<u8>)], local: &[Stri
     let names: std::collections::HashSet<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
     let mut n = 0;
     for (rel, bytes) in files {
+        if super::managed_area(rel) {
+            continue;
+        }
         let here = projects.join(rel);
         if super::fsx::read_optional(&here)?.as_deref() == Some(bytes.as_slice()) {
             continue;
@@ -800,7 +825,7 @@ pub(crate) fn take_files(home: &Home, files: &[(String, Vec<u8>)], local: &[Stri
         n += 1;
     }
     for rel in local {
-        if !names.contains(rel.as_str()) {
+        if !super::managed_area(rel) && !names.contains(rel.as_str()) {
             crate::sync::fsx::remove_gone(projects.join(rel))?;
             remove_empty_dirs(&projects, rel);
             n += 1;

@@ -60,6 +60,13 @@ pub const TOPIC: &str = "paragma-memory";
 /// The file that marks where the memory is in a repository.
 pub const MARKER: &str = ".paragma-memory";
 
+/// The managed file vault is not a legacy provider namespace. Check each
+/// component, including spelling aliases on case-insensitive filesystems.
+/// This is deliberately separate from the local backup/restore policy.
+pub(super) fn managed_area(rel: &str) -> bool {
+    rel.split(['/', '\\']).any(|p| p.trim_end_matches([' ', '.']).eq_ignore_ascii_case(".pg-files"))
+}
+
 /// Where the memory goes.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Config {
@@ -168,6 +175,9 @@ impl Config {
     /// Whether a file of the projects goes with the memory from this
     /// computer (its project is not one that stays here).
     pub fn goes(&self, rel: &str) -> bool {
+        if managed_area(rel) {
+            return false;
+        }
         let project = rel.split('/').next().unwrap_or(rel);
         !self.skip.iter().any(|s| s == project)
     }

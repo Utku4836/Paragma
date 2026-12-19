@@ -541,11 +541,23 @@ pub fn tidy(t: &Tend) -> Result<()> {
 pub fn agents_handoffs(note: &Note, n: usize) -> Vec<String> {
     plan::handoffs(note)
         .into_iter()
-        .rev()
         .filter(|h| !h.heading.ends_with("(written by pg)"))
         .take(n)
         .map(|h| format!("{}: {}", h.heading, h.text))
         .collect()
+}
+
+/// Revalidate provenance at read time: a stale, changed or newly disallowed
+/// input must never survive as evidence in a new conversation.
+pub(super) fn advice_source(note: &Note, next: &str, basis: &Value, at: i64, allow_code: bool) -> Option<usize> {
+    if basis["step"].as_str()? != next
+        || !(0..86_400).contains(&at.saturating_sub(basis["at"].as_i64()?))
+        || (basis["used_code"].as_bool()? && !allow_code)
+    {
+        return None;
+    }
+    let stamp = basis["source"].as_str()?;
+    agents_handoffs(note, 8).iter().position(|h| crate::project::files::digest(h.as_bytes()) == stamp)
 }
 
 /// The subjects of the linked code's commits since a time, newest first.
@@ -660,6 +672,14 @@ Commits of the last two weeks, newest first:
     match next.filter(|(_, p)| *p >= t.settings.act) {
         Some((s, p)) => {
             t.note("tidy", "next_step", p, "yes", &s, "said");
+            // A recommendation is a traceable hint, not a verified result or
+            // an authorization. Bind it to an actual, owner-requested handoff.
+            // A commit-only guess cannot stand in for a named current source.
+            let cited = handoffs.iter().find(|h| names(&s, h)).map(|h| {
+                serde_json::json!({"step":s,"source":crate::project::files::digest(h.as_bytes()),
+                    "at":now(),"used_code": !commits.is_empty()})
+            });
+            t.state.set("decide:next-basis", &serde_json::to_string(&cited)?)?;
             t.state.set("decide:next", &s)?;
         }
         None => t.state.set("decide:next", "")?,
@@ -1273,4 +1293,28 @@ pub(crate) fn waiting(t: &Tend, fp: &str) -> bool {
         )
         .unwrap_or(0)
         > 0
+}
+
+#[cfg(test)]
+mod advice_tests {
+    use super::*;
+    #[test]
+    fn advice_requires_a_current_permitted_handoff() {
+        let next = "Publish ferry map";
+        let mut n = Note::default();
+        plan::add_handoff(&mut n, "first", "Archive old charts", None);
+        plan::add_handoff(&mut n, "last", "Publish ferry map", None);
+        plan::add_handoff(&mut n, "latest (written by pg)", "Guess at the next action", None);
+        let h = agents_handoffs(&n, 1);
+        assert_eq!(h, ["last: Publish ferry map"]);
+        let basis =
+            json!({"step":next,"source":crate::project::files::digest(h[0].as_bytes()),"at":1000,"used_code":true});
+        assert_eq!(advice_source(&n, next, &basis, 1005, true), Some(0));
+        assert_eq!(advice_source(&n, next, &basis, 990, true), None);
+        assert_eq!(advice_source(&n, next, &basis, 1005, false), None);
+        assert_eq!(advice_source(&n, "Other step", &basis, 1005, true), None);
+        assert_eq!(advice_source(&n, next, &basis, 87400, true), None);
+        plan::add_handoff(&mut n, "last", "Review island hours instead", Some("last"));
+        assert_eq!(advice_source(&n, next, &basis, 1005, true), None);
+    }
 }

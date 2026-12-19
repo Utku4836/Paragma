@@ -4,6 +4,7 @@
 use super::{
     auth::{Client, Config, Principal},
     binding::{Binding, Candidate, Selection},
+    file_exchange::{self, Projection, Selection as FileSelection, View},
     github::GitHub,
     idle::{Idle, Key, Probe},
     policy::{self, Area, Brief},
@@ -65,6 +66,17 @@ enum Replica {
         binding_id: u64,
         mutation: Mutation,
     },
+    FileStatus {
+        binding_id: u64,
+        selection: FileSelection,
+    },
+    PublishFile {
+        binding_id: u64,
+        selection: FileSelection,
+        expected_revision: i64,
+        operation: String,
+        data: Projection,
+    },
     PublishBrief {
         binding_id: u64,
         expected_revision: i64,
@@ -125,6 +137,10 @@ fn tool_list(principal: &Principal<'_>) -> Vec<Value> {
             ));
         }
     }
+    if let Some(grant) = principal.client.project.as_ref().filter(|p| p.read && p.files.active()) {
+        out.push(file_exchange::catalog_schema());
+        out.push(file_tool_schema(&grant.files.views()));
+    }
     if let Some(user) = principal.client.user.as_ref().filter(|p| p.read) {
         out.extend([
             schema("Look up a preference in the separate User scope.", "pg_user_find", query, &["query"], true),
@@ -143,12 +159,18 @@ fn tool_list(principal: &Principal<'_>) -> Vec<Value> {
     out
 }
 
+fn file_tool_schema(views: &[View]) -> Value {
+    json!({"name":"pg_file_read","description":"Read one explicitly shared Project file view by stable reference. No source paths, commands, or User files.",
+       "inputSchema":file_exchange::selection_schema(views),"annotations":{"readOnlyHint":true,"openWorldHint":false}})
+}
+
 pub fn handle(config: &Config, idle: &Idle, principal: &Principal<'_>, msg: &Value, version: &str) -> Option<Value> {
     let id = msg.get("id")?.clone();
     let method = msg["method"].as_str().unwrap_or_default();
     let modern = version == CURRENT;
     let info = json!({"name":"paragma","title":"Paragma","version":env!("CARGO_PKG_VERSION"),"description":"Scoped project and owner memory"});
-    let caps = json!({"tools":{}});
+    let views = principal.client.project.as_ref().filter(|g| g.read).map(|g| g.files.views()).unwrap_or_default();
+    let caps = json!({"tools":{}, "experimental":{"paragma/files":file_exchange::capabilities(&views,true)}});
     let how = "Only configured scopes are available. Use pg_open to get current project continuity, not to search other stored projects. Use explicit User tools only if independently authorized. Writes require an operation identifier and the revision last read. Resolve an ambiguous binding through the owner's setup action.";
     let mut response = match method {
         "server/discover" if modern => result(
@@ -214,6 +236,23 @@ fn provider(config: &Config, client: &Client, user: bool, candidate: &Candidate)
     }
 }
 
+/// Each view is intentionally separate from ordinary note storage and from
+/// the other views. No ordinary find/brief/replica cursor can reveal file data.
+fn file_provider(
+    config: &Config,
+    client: &Client,
+    candidate: &Candidate,
+    view: View,
+) -> Result<(Scope, Box<dyn Provider>)> {
+    let scope = Scope::Project(candidate.id);
+    let provider: Box<dyn Provider> = if config.fixture {
+        Box::new(Sqlite::open(&config.storage.join(format!("files-{}-{}.sqlite", view.name(), candidate.id)))?)
+    } else {
+        Box::new(GitHub::connect(config, client, candidate, false)?.files_for(view))
+    };
+    Ok((scope, provider))
+}
+
 fn date(value: Option<i64>) -> Option<String> {
     let value = value.filter(|v| *v > 0)?;
     let t = value.rem_euclid(86_400);
@@ -255,7 +294,10 @@ pub fn replica(config: &Config, idle: &Idle, principal: &Principal<'_>, request:
     let request: Replica = serde_json::from_value(request)?;
     let user = match &request {
         Replica::Head { user } | Replica::Changes { user, .. } | Replica::Put { user, .. } => *user,
-        Replica::PublishBrief { .. } | Replica::RecheckProject { .. } => false,
+        Replica::PublishBrief { .. }
+        | Replica::RecheckProject { .. }
+        | Replica::FileStatus { .. }
+        | Replica::PublishFile { .. } => false,
     };
     let grant = granted(principal, user)?;
     ensure!(grant.replicate, "this device is not approved to replicate the scope");
@@ -265,6 +307,18 @@ pub fn replica(config: &Config, idle: &Idle, principal: &Principal<'_>, request:
             ensure!(grant.write, "this device cannot upload to this memory");
             mutation.validate()?;
             policy::ordinary(&mutation.path, &mutation.markdown, area)?;
+        }
+        Replica::FileStatus { selection, .. } | Replica::PublishFile { selection, .. } => {
+            selection.key()?;
+            ensure!(
+                grant.write
+                    && grant.files.publish
+                    && grant.files.allows(&selection.reference, selection.representation),
+                "this device may not publish that file view"
+            );
+            if let Replica::PublishFile { data, .. } = &request {
+                data.validate(selection)?;
+            }
         }
         Replica::PublishBrief { brief, .. } => {
             ensure!(grant.publish_brief, "this device cannot publish a work brief");
@@ -292,6 +346,60 @@ pub fn replica(config: &Config, idle: &Idle, principal: &Principal<'_>, request:
     let open = || provider(config, principal.client, user, candidate);
     Ok(match request {
         Replica::Head { .. } => unreachable!("head handled via immutable metadata lane"),
+        Replica::FileStatus { binding_id, selection } => {
+            ensure!(binding_id == candidate.id, "file binding changed");
+            let (scope, store) = file_provider(config, principal.client, candidate, selection.representation)?;
+            let record = store.read(&scope, &selection.key()?)?;
+            json!({"binding_id":candidate.id,"source_repository":principal.client.project_source_repository,
+                "destination":candidate.repository,"current_revision":record.as_ref().map_or(0,|r|r.revision),"digest":record.as_ref().map(|r|r.digest.as_str()),"publish":true})
+        }
+        Replica::PublishFile { binding_id, selection, expected_revision, operation, data } => {
+            ensure!(binding_id == candidate.id, "file binding changed");
+            let mutation = Mutation {
+                path: selection.key()?,
+                markdown: serde_json::to_string(&data)?,
+                expected_revision,
+                operation,
+            };
+            mutation.validate()?;
+            let (scope, mut store) = file_provider(config, principal.client, candidate, selection.representation)?;
+            if selection.chunk()?.is_some() {
+                ensure!(
+                    expected_revision == 0 && matches!(data, Projection::Original { .. }),
+                    "staged original chunks are immutable"
+                );
+            }
+            if let Projection::OriginalManifest { size, sha256, chunk_hashes, .. } = &data {
+                let previous = store.read(&scope, &mutation.path)?;
+                let current = previous.as_ref().map_or(0, |r| r.revision);
+                if current > expected_revision || previous.as_ref().is_some_and(|r| r.markdown == mutation.markdown) {
+                    // Monotonic revision prevents a stale mutation from replacing the
+                    // current edition. Let the store replay a durable acknowledgement
+                    // or return a conflict, without loading every immutable part again.
+                    return Ok(serde_json::to_value(store.put(&scope, &mutation)?)?);
+                }
+                if current < expected_revision {
+                    return Ok(serde_json::to_value(super::store::Put::Conflict { current_revision: current })?);
+                }
+                // A reader must not observe a partially assembled edition. Validate
+                // persisted immutable pieces before switching the current reference.
+                let keys = (0..chunk_hashes.len())
+                    .map(|i| selection.for_chunk(i, sha256).key())
+                    .collect::<Result<Vec<_>>>()?;
+                let mut combined = Vec::with_capacity(*size);
+                for (i, record) in store.read_many(&scope, &keys)?.into_iter().enumerate() {
+                    let record = record.context("original upload incomplete; resume the same share operation")?;
+                    let piece: Projection = serde_json::from_str(&record.markdown)?;
+                    combined.extend(file_exchange::matched_chunk(&data, &selection.for_chunk(i, sha256), &piece)?);
+                }
+                ensure!(
+                    combined.len() == *size && crate::project::files::digest(&combined) == *sha256,
+                    "incomplete original; previous edition retained"
+                );
+                file_exchange::check_original(&combined)?;
+            }
+            serde_json::to_value(store.put(&scope, &mutation)?)?
+        }
         Replica::Changes { binding_id, after, .. } => {
             ensure!(binding_id == candidate.id, "the device binding changed");
             let (scope, provider) = open()?;
@@ -351,6 +459,44 @@ fn run_tool(config: &Config, idle: &Idle, principal: &Principal<'_>, tool: &str,
             );
         }
         return Ok(describe(config, principal, user, grant));
+    }
+    if tool == "pg_file_list" {
+        let _: file_exchange::CatalogSelection = serde_json::from_value(args)?;
+        let grant = granted(principal, false)?;
+        ensure!(grant.files.active(), "file access not granted");
+        if !matches!(grant.pick(), Selection::Chosen(_)) {
+            return Ok(describe(config, principal, false, grant));
+        }
+        return Ok(grant.files.catalog());
+    }
+    if tool == "pg_file_read" {
+        let selection: FileSelection = serde_json::from_value(args)?;
+        let key = selection.key()?;
+        let grant = granted(principal, false)?;
+        ensure!(grant.files.allows(&selection.reference, selection.representation), "file view not authorized");
+        let Selection::Chosen(c) = grant.pick() else { return Ok(describe(config, principal, false, grant)) };
+        let (scope, store) = file_provider(config, principal.client, c, selection.representation)?;
+        if let Some((index, edition)) = selection.chunk()? {
+            let Some(record) = store.read(&scope, &selection.full().key()?)? else {
+                return Ok(json!({"status":"not_published"}));
+            };
+            let header: Projection = serde_json::from_str(&record.markdown)?;
+            header.validate(&selection.full())?;
+            ensure!(
+                matches!(&header,Projection::OriginalManifest{sha256,chunk_hashes,..} if sha256==edition && index<chunk_hashes.len()),
+                "requested part not in current committed edition"
+            );
+            let piece = store.read(&scope, &key)?.context("chunk missing from committed edition")?;
+            let data: Projection = serde_json::from_str(&piece.markdown)?;
+            file_exchange::matched_chunk(&header, &selection, &data)?;
+            return Ok(
+                json!({"scope":"project","reference":selection.reference,"revision":record.revision,"part":selection.part,"data":data}),
+            );
+        }
+        let Some(record) = store.read(&scope, &key)? else { return Ok(json!({"status":"not_published"})) };
+        let data: Projection = serde_json::from_str(&record.markdown)?;
+        data.validate(&selection)?;
+        return Ok(json!({"scope":"project","reference":selection.reference,"revision":record.revision,"data":data}));
     }
     let user = matches!(tool, "pg_user_read" | "pg_user_find" | "pg_user_write");
     ensure!(

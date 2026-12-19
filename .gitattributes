@@ -3,3 +3,6 @@
 
 # the benchmark (Go test project, Python and shell scripts) is not part of the program
 bench/** linguist-vendored
+
+# Preview specimens are binary, even when PDF streams use ASCII85.
+tests/fixtures/previews/*.pdf binary

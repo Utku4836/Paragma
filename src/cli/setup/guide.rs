@@ -53,6 +53,7 @@ Ask which agent and whether hooks should run here or in every conversation.
 Either agent supports both scopes. In Codex, ask the user to review and trust
 the new hooks in /hooks. A hook file does not prove that the client ran it.
 Start a new conversation in the linked folder and check the project brief.
+Later hook events stay silent. For local timing use pg doctor --hooks.
 Handoffs are only saved on explicit request.";
 
 const MCP: &str = "MCP · pg tools and the project brief

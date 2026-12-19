@@ -64,6 +64,7 @@ struct Receipt {
 type FakeTransport = Box<dyn Fn(&str, &str, &str, Option<&Value>) -> Result<(u16, Value)>>;
 
 pub struct GitHub {
+    file_view: Option<super::file_exchange::View>,
     #[cfg(test)]
     fake: Option<FakeTransport>,
     scope: Scope,
@@ -132,6 +133,7 @@ impl GitHub {
         let marker =
             Marker { format: 1, owner: destination.owner, source: destination.source, destination: destination.id };
         let api = Self {
+            file_view: None,
             repository: destination.repository.clone(),
             scope,
             destination_token: credentials.destination,
@@ -317,9 +319,27 @@ impl GitHub {
         Ok(())
     }
 
+    /// File views have independent indexes, heads and idempotency receipts.
+    /// Older clients reading the note index never load or preview a file.
+    pub(super) fn files_for(mut self, view: super::file_exchange::View) -> Self {
+        self.file_view = Some(view);
+        self
+    }
+
+    fn index_path(&self) -> String {
+        self.file_view.map_or_else(|| INDEX.to_string(), |v| format!("{}/index.json", v.root()))
+    }
+
     fn index(&self, tip: &str) -> Result<Index> {
-        let index: Index =
-            self.get_file(INDEX, tip)?.context("the explicitly initialized encrypted index is missing")?;
+        let index: Index = match self.get_file(&self.index_path(), tip)? {
+            Some(index) => index,
+            None if self.file_view.is_some() => {
+                // Still require the existing, explicitly initialized note store.
+                let _: Index = self.get_file(INDEX, tip)?.context("the initialized memory index is missing")?;
+                Index::default()
+            }
+            None => anyhow::bail!("the explicitly initialized encrypted index is missing"),
+        };
         ensure!(
             index.records.len() <= 8_000 && index.records.values().all(|m| (1..=index.head).contains(&m.revision)),
             "invalid index revision or size"
@@ -439,7 +459,8 @@ fn commit_id(value: &Value) -> Result<String> {
 impl GitHub {
     fn file_for(&self, lane: &str, key: &str) -> Result<String> {
         let id = self.sealer.locator(lane, key)?;
-        Ok(format!("{DATA}/{lane}/{}/{id}.json", &id[..2]))
+        let root = self.file_view.map_or(DATA, |v| v.root());
+        Ok(format!("{root}/{lane}/{}/{id}.json", &id[..2]))
     }
 }
 
@@ -471,6 +492,22 @@ impl Provider for GitHub {
         let tip = self.tip()?;
         let key = path_key(note)?;
         self.index(&tip)?.records.get(&key).map(|m| self.record(&tip, &key, m)).transpose()
+    }
+
+    fn read_many(&self, scope: &Scope, keys: &[String]) -> Result<Vec<Option<Record>>> {
+        self.check(scope)?;
+        ensure!(
+            keys.len() <= super::file_exchange::ORIGINAL_LIMIT.div_ceil(super::file_exchange::CHUNK_SIZE),
+            "too many file parts"
+        );
+        let tip = self.tip()?;
+        let index = self.index(&tip)?;
+        keys.iter()
+            .map(|k| {
+                let key = path_key(k)?;
+                index.records.get(&key).map(|m| self.record(&tip, &key, m)).transpose()
+            })
+            .collect()
     }
 
     fn work_snapshot(&self, scope: &Scope) -> Result<(super::store::Summary, Option<Record>)> {
@@ -554,7 +591,7 @@ impl Provider for GitHub {
                 &[
                     (self.file_for("notes", &key)?, serde_json::to_string(&record)?),
                     (operation.clone(), serde_json::to_string(&receipt)?),
-                    (INDEX.into(), encoded),
+                    (self.index_path(), encoded),
                 ],
             )? {
                 return Ok(Put::Written { revision, digest });
@@ -630,6 +667,7 @@ mod tests {
         ];
         for ((status, response), accepted) in observations {
             let api = GitHub {
+                file_view: None,
                 fake: Some(Box::new(move |method, path, bearer, body| {
                     assert_eq!((method, path, bearer), ("GET", INSTALLATION_REPOSITORIES, WRITE_DESTINATION));
                     assert!(body.is_none());
@@ -769,6 +807,7 @@ mod tests {
             });
         let scope = Scope::Project(42);
         let mut app = GitHub {
+            file_view: None,
             fake: Some(fake),
             scope: scope.clone(),
             repository: "example/Atlas-memory".into(),
@@ -834,5 +873,29 @@ mod tests {
         assert_eq!(result.path, write.path);
         assert_eq!(result.markdown, corrected.markdown);
         assert_eq!(state.borrow().commits, 2);
+        // File indexes, receipts and records are isolated from the ordinary
+        // note branch view even when the same logical key/operation is used.
+        for v in [
+            super::super::file_exchange::View::Metadata,
+            super::super::file_exchange::View::Extraction,
+            super::super::file_exchange::View::Original,
+        ] {
+            app.file_view = Some(v);
+            assert_eq!(app.head(&scope).unwrap(), 0);
+            assert!(app.read(&scope, &write.path).unwrap().is_none());
+            let file = Mutation {
+                markdown: format!("synthetic {} representation", v.name()),
+                operation: write.operation.clone(),
+                path: write.path.clone(),
+                expected_revision: 0,
+            };
+            assert!(matches!(app.put(&scope, &file).unwrap(), Put::Written { revision: 1, .. }));
+            assert!(matches!(app.put(&scope, &file).unwrap(), Put::Written { revision: 1, .. }));
+            let group = app.read_many(&scope, std::slice::from_ref(&file.path)).unwrap();
+            assert_eq!(group[0].as_ref().unwrap().markdown, file.markdown);
+        }
+        app.file_view = None;
+        assert_eq!(app.head(&scope).unwrap(), 2);
+        assert_eq!(app.read(&scope, &write.path).unwrap().unwrap().markdown, corrected.markdown);
     }
 }

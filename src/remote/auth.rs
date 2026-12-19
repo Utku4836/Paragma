@@ -208,6 +208,10 @@ impl Config {
                 );
                 project.verify(c.project_repository_owner_id.unwrap_or(c.github_owner_id), Some(source))?;
                 project_backings.extend(project.candidates.iter().map(|r| r.id));
+                ensure!(
+                    !project.files.publish || c.device_sha256.is_some(),
+                    "publishing files requires a separate enrolled device credential"
+                );
                 if project.publish_brief {
                     ensure!(
                         c.device_sha256.is_some(),

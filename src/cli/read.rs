@@ -31,6 +31,10 @@ pub struct Args {
 }
 
 impl Args {
+    pub(super) fn owner_file_operation(&self) -> bool {
+        self.target.starts_with("file:")
+            || self.target.split(['/', '\\']).any(|part| part.eq_ignore_ascii_case(".pg-files"))
+    }
     pub(super) fn run_user(self, home: &crate::project::Home, budget: usize) -> Result<()> {
         super::personal::scoped_read(home, budget, self.target)
     }
@@ -204,6 +208,18 @@ fn tail(project: Option<&crate::project::Project>) {
 fn read_attachment(cx: &Context, target: &str) -> Result<()> {
     use std::path::Path;
     let (given, selector) = target.split_once('#').unwrap_or((target, ""));
+    if given.starts_with("file:") {
+        let project = cx.need_project()?;
+        let asset = crate::project::assets::resolve(project, given)?;
+        let path = crate::project::assets::verified_path(project, &asset)?;
+        let source = format!(
+            "{}@{}{}",
+            asset.reference,
+            asset.revision,
+            if selector.is_empty() { String::new() } else { format!("#{selector}") }
+        );
+        return preview_attachment(cx, &path, selector, Some(&source));
+    }
     let requested = Path::new(given);
     let scope = crate::project::personal::ProjectBoundary::new(&cx.home.root);
     let no_home = std::fs::symlink_metadata(&cx.home.root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
@@ -234,11 +250,18 @@ fn read_attachment(cx: &Context, target: &str) -> Result<()> {
     let file = in_note
         .or_else(in_work)
         .ok_or_else(|| fail(NOT_FOUND, "choose an attachment in this project's notes or working directory"))?;
-    let result = crate::docs::local::inspect(&file, selector)?;
+    preview_attachment(cx, &file, selector, None)
+}
+
+fn preview_attachment(cx: &Context, file: &std::path::Path, selector: &str, reference: Option<&str>) -> Result<()> {
+    let result = crate::docs::local::inspect(file, selector)?;
     let name = preview_text(file.file_name().and_then(|x| x.to_str()).unwrap_or("attachment"), false);
     let label = if name.trim().is_empty() { "attachment" } else { name.trim() };
     let mut b = Budget::new(cx.budget);
     b.add(&format!("[{label}] {} · explicit local preview", result.kind));
+    if let Some(handle) = reference {
+        b.add(&format!("Source: {}", preview_text(handle, false)));
+    }
     for row in result.text.lines() {
         if !b.add(&preview_text(row, true)) {
             b.add("(cut to the budget; choose a smaller part or raise --budget)");

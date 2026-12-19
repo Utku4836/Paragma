@@ -52,6 +52,20 @@ enum Action {
         #[arg(long, hide = true)]
         fixture: bool,
     },
+    /// Explicitly publish just one managed Project file view to its approved destination.
+    /// No automatic file scan or upload. A retry is idempotent if the data is unchanged.
+    ShareFile {
+        /// Stable file:<note>:<id> reference; never a path.
+        reference: String,
+        #[arg(long, value_enum)]
+        representation: super::file_exchange::View,
+        /// Page/line/time selection for extraction, not a command.
+        #[arg(long)]
+        part: Option<String>,
+        /// Previously observed revision; zero only creates. Conflicts never overwrite.
+        #[arg(long, default_value_t = 0)]
+        if_revision: i64,
+    },
     /// Catch up now; automatic catch-up does not require this command.
     Now,
     /// Remove only this device's connection, not notes or provider state.
@@ -259,6 +273,17 @@ fn save<T: Serialize>(p: &Path, data: &T) -> Result<()> {
 pub fn run(home: &Home, cwd: &Path, args: Args) -> Result<()> {
     match args.action {
         None => show(home),
+        Some(Action::ShareFile { reference, representation, part, if_revision }) => share_file(
+            home,
+            cwd,
+            super::file_exchange::Selection {
+                scope: super::file_exchange::Area::Project,
+                reference,
+                representation,
+                part,
+            },
+            if_revision,
+        ),
         Some(Action::Now) => {
             worker(home, true)?;
             show(home)
@@ -403,6 +428,94 @@ pub fn run(home: &Home, cwd: &Path, args: Args) -> Result<()> {
             drop(_lock);
             kick(home, true);
             show(home)
+        }
+    }
+}
+
+fn share_file(home: &Home, cwd: &Path, selection: super::file_exchange::Selection, if_revision: i64) -> Result<()> {
+    ensure!(if_revision >= 0, "revision must be nonnegative");
+    selection.key()?;
+    let _lock = lock(home, true)?.context("remote connection is busy; try again shortly")?;
+    let link: Link = load(&link_path(home), 64 * 1024)?.context("no remote connection")?;
+    let binding = link.project.as_ref().context("no enrolled project")?;
+    crate::project::check_name(&binding.local)?;
+    let project = home.project(&binding.local).context("linked project does not exist")?;
+    ensure!(
+        crate::state::links::Links::load(home).projects_of(cwd).iter().any(|n| n == &project.name)
+            && source_repository(cwd)?.eq_ignore_ascii_case(&binding.source),
+        "use the enrolled project's verified checkout"
+    );
+    check_legacy(home, &binding.local)?;
+    // Reconfirm the exact view, binding, and publisher grant before opening local data.
+    let status = server(&link, json!({"action":"file_status","selection":selection,"binding_id":binding.binding}))?;
+    ensure!(
+        status["binding_id"].as_u64() == Some(binding.binding)
+            && status["publish"] == true
+            && status["destination"].as_str().is_some_and(|d| d.eq_ignore_ascii_case(&binding.destination))
+            && status["source_repository"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&binding.source)),
+        "destination or file grant changed; no local file was opened"
+    );
+    let (data, chunks) = super::file_exchange::plan(&project, &selection)?;
+    let current = status["current_revision"].as_i64().context("missing view revision")?;
+    let digest = |p: &super::file_exchange::Projection| {
+        Ok::<_, anyhow::Error>(files::digest(serde_json::to_string(p)?.as_bytes()))
+    };
+    if current > 0 && status["digest"].as_str() == Some(digest(&data)?.as_str()) {
+        // Exact committed edition: no network or provider scan per chunk.
+        println!("Published {} for {} at revision {}.", selection.representation.name(), selection.reference, current);
+        return Ok(());
+    }
+    ensure!(
+        current == if_revision,
+        "another file view already exists at revision {current}; inspect it before replacing"
+    );
+    for (part, projection) in chunks {
+        // Recover after interruption without re-sending acknowledged bytes.
+        let status = server(&link, json!({"action":"file_status","selection":part,"binding_id":binding.binding}))?;
+        ensure!(
+            status["binding_id"] == binding.binding
+                && status["publish"] == true
+                && status["destination"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&binding.destination))
+                && status["source_repository"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&binding.source)),
+            "publishing destination changed"
+        );
+        let previous = status["current_revision"].as_i64().context("missing chunk revision")?;
+        if previous > 0 {
+            ensure!(
+                status["digest"].as_str() == Some(digest(&projection)?.as_str()),
+                "previously staged chunk disagrees with this edition"
+            );
+        } else {
+            publish_file_view(&link, binding.binding, &part, 0, &projection)?;
+        }
+    }
+    let revision = publish_file_view(&link, binding.binding, &selection, if_revision, &data)?;
+    println!("Published {} for {} at revision {}.", selection.representation.name(), selection.reference, revision);
+    Ok(())
+}
+fn publish_file_view(
+    link: &Link,
+    binding: u64,
+    selection: &super::file_exchange::Selection,
+    expected: i64,
+    data: &super::file_exchange::Projection,
+) -> Result<i64> {
+    let operation = files::digest(&serde_json::to_vec(&(selection, binding, expected, data))?);
+    let ack: Put = serde_json::from_value(server(
+        link,
+        json!({"action":"publish_file","binding_id":binding,"selection":selection,
+        "operation":operation,"expected_revision":expected,"data":data}),
+    )?)?;
+    match ack {
+        Put::Written { revision, digest } => {
+            ensure!(
+                digest == files::digest(serde_json::to_string(data)?.as_bytes()),
+                "provider acknowledgement did not match the published view"
+            );
+            Ok(revision)
+        }
+        Put::Conflict { current_revision } => {
+            anyhow::bail!("another file view already exists at revision {current_revision}; no copy was replaced")
         }
     }
 }
@@ -838,7 +951,12 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
     {
         // The only control-plane publication is a typed read-only brief.
         // Current local canonical files are not themselves replica payloads.
-        let brief = Brief::collect(p, |path| stable_project(p, path))?;
+        let idx = Index::open(p)?;
+        let brief =
+            Brief::collect(
+                p,
+                |path| if idx.is_markdown_attachment(path)? { Ok(None) } else { stable_ordinary(p, path) },
+            )?;
         let encoded = serde_json::to_string(&brief)?;
         let digest = files::digest(encoded.as_bytes());
         if head["brief_digest"].as_str() != Some(&digest) {
@@ -880,7 +998,7 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
         let (display, local, stamp) = match (&snapshots, &resource) {
             (Snapshots::Project(records), Resource::Project(project)) => {
                 let (display, stamp) = &records.eligible[key];
-                (display, stable_project(project, display)?, Some(stamp))
+                (display, stable_ordinary(project, display)?, Some(stamp))
             }
             (Snapshots::User(notes), Resource::User) => (key, notes.get(key).cloned(), None),
             _ => unreachable!("a snapshot belongs to its resource"),
@@ -1109,6 +1227,8 @@ fn project_files(project: &Project) -> Result<ProjectFiles> {
     let root = project.dir.symlink_metadata()?;
     ensure!(root.is_dir() && not_link(&root), "project memory must be a real directory");
     visit(&project.dir, "", &mut out, boundary.as_ref(), 0)?;
+    let originals = Index::open(project)?.markdown_attachments()?;
+    out.eligible.retain(|k, _| !originals.contains(k));
     Ok(out)
 }
 
@@ -1157,7 +1277,15 @@ fn inside(project: &Project, path: &str, make: bool) -> Result<Option<PathBuf>> 
     Ok(None)
 }
 
-fn stable_project(project: &Project, path: &str) -> Result<Option<String>> {
+pub(crate) fn shareable_path(path: &str) -> Result<()> {
+    policy::ordinary_path(path, Area::Project)
+}
+
+pub(crate) fn stable_project_indexed(project: &Project, path: &str, index: &Index) -> Result<Option<String>> {
+    ensure!(!index.is_markdown_attachment(path)?, "managed file is not an ordinary note");
+    stable_ordinary(project, path)
+}
+fn stable_ordinary(project: &Project, path: &str) -> Result<Option<String>> {
     Ok(stable_project_snapshot(project, path)?.map(|(body, _)| body))
 }
 
@@ -1297,7 +1425,7 @@ fn project_spelling(display: String) -> ProjectDisplay {
 }
 
 fn observed_project_digest(project: &Project, display: &str) -> Result<Option<String>> {
-    Ok(stable_project(project, display)?.as_ref().map(|body| files::digest(body.as_bytes())))
+    Ok(stable_ordinary(project, display)?.as_ref().map(|body| files::digest(body.as_bytes())))
 }
 
 #[derive(PartialEq, Eq)]
@@ -1362,6 +1490,9 @@ fn apply(
                 ProjectDisplay::Ambiguous => return Ok(Applied::Ambiguous),
                 ProjectDisplay::Blocked => return Ok(Applied::Conflict(None)),
             };
+            if index.project(p)?.is_markdown_attachment(&display)? {
+                return Ok(Applied::Conflict(None));
+            }
             let actual = observed_project_digest(p, &display)?;
             if actual.as_deref() == Some(&note.digest) {
                 // This might be a retry after the durable file was

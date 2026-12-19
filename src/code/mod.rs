@@ -318,6 +318,7 @@ impl CodeIndex {
         std::fs::read_to_string(source)
     }
 
+    #[cfg(test)] // Used to recognize historical post-command snapshots in migration fixtures.
     pub(crate) fn source_scope(&self) -> &ProjectBoundary {
         &self.private
     }

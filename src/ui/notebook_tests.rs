@@ -201,6 +201,7 @@ fn wrapped_read_view_reaches_last_word_and_file_cards_are_local_metadata() {
         date: "2026-01-01".into(),
         versions: 2,
         source: "only/a/card".into(),
+        ..Default::default()
     }];
     let pdf = screen(&mut app, 112, 25);
     assert!(
@@ -727,4 +728,229 @@ fn home_latest_decision_uses_current_records_and_recorded_order() {
     std::fs::rename(project.dir.join("import-a.md"), project.dir.join("relabelled.md")).unwrap();
     app.reload();
     assert_eq!(app.catalog.latest_decision.as_ref().unwrap().2, "d12");
+}
+
+#[test]
+fn file_actions_keep_the_reference_and_preview_metadata_changes_before_saving() {
+    let (_library, mut app, project) = library();
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("specimen.txt");
+    std::fs::write(&input, "first line\nsecond line\n").unwrap();
+    crate::project::attach::keep(&project, "field", &input).unwrap();
+    app.reload();
+    app.go(Section::Files);
+    let reference = app.files[0].reference.clone().expect("the file has a reference");
+    for (w, h) in [(110, 32), (44, 12)] {
+        assert!(screen(&mut app, w, h).contains("specimen"), "file must be selectable on both terminal sizes");
+        press(&mut app, KeyCode::Char('i'));
+        assert!(matches!(&app.modal,Some(Modal::Message{lines,..}) if lines.iter().any(|s| s.contains(&reference))));
+        press(&mut app, KeyCode::Esc);
+    }
+    press(&mut app, KeyCode::Char('e'));
+    let Some(Modal::Input { text, .. }) = &mut app.modal else { panic!("expected the file title prompt") };
+    *text = "Reviewed field report".into();
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
+    press(&mut app, KeyCode::Esc);
+    assert_ne!(crate::project::assets::resolve(&project, &reference).unwrap().title, "Reviewed field report");
+    press(&mut app, KeyCode::Char('t'));
+    let Some(Modal::Input { text, .. }) = &mut app.modal else { panic!("expected tags") };
+    *text = "report, draft".into();
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('y'));
+    let current = crate::project::assets::resolve(&project, &reference).unwrap();
+    assert_eq!(current.tags, ["report", "draft"]);
+    assert_eq!(std::fs::read(project.dir.join(&current.rel)).unwrap(), b"first line\nsecond line\n");
+    press(&mut app, KeyCode::Char('r'));
+    let Some(Modal::Input { text, .. }) = &mut app.modal else { panic!("expected destination") };
+    *text = "field-renamed.txt".into();
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('y'));
+    let moved = crate::project::assets::resolve(&project, &reference).unwrap();
+    assert_eq!(moved.rel, "field-renamed.txt");
+    assert!(!project.dir.join("specimen.txt").exists());
+    assert_eq!(std::fs::read(project.dir.join(&moved.rel)).unwrap(), std::fs::read(input).unwrap());
+    assert_eq!(app.files[app.cur()].reference.as_ref(), Some(&reference));
+}
+
+#[test]
+fn file_edit_detects_competing_annotation_and_delayed_preview_stays_in_its_project() {
+    let (_library, mut app, project) = library();
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("draft.txt");
+    std::fs::write(&input, "sample").unwrap();
+    crate::project::attach::keep(&project, "field", &input).unwrap();
+    app.reload();
+    app.go(Section::Files);
+    let reference = app.files[0].reference.clone().unwrap();
+    press(&mut app, KeyCode::Char('d'));
+    let Some(Modal::Input { text, .. }) = &mut app.modal else { panic!("expected description") };
+    *text = "Earlier review".into();
+    press(&mut app, KeyCode::Enter);
+    crate::project::assets::annotate(&project, &reference, None, Some("Latest review"), None).unwrap();
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(crate::project::assets::resolve(&project, &reference).unwrap().description, "Latest review");
+    assert!(app.status.as_ref().is_some_and(|(msg, bad, _)| *bad && msg.contains("changed")));
+    app.finish_file_preview("Another project", &reference, data::Ran { ok: true, out: "foreign line".into() });
+    assert!(app.modal.is_none());
+    app.finish_file_preview(&project.name, &reference, data::Ran { ok: true, out: "explicit line".into() });
+    assert!(
+        matches!(&app.modal,Some(Modal::Message{title,lines}) if title=="Local file preview" && lines.iter().any(|s|s=="explicit line"))
+    );
+    press(&mut app, KeyCode::Esc);
+    app.go(Section::User);
+    app.finish_file_preview(&project.name, &reference, data::Ran { ok: true, out: "old line".into() });
+    assert!(app.modal.is_none());
+}
+
+#[test]
+fn unmanaged_file_cards_show_only_metadata_without_launching_a_program() {
+    let (_tmp, mut app, _project) = library();
+    app.go(Section::Files);
+    app.files = vec![data::FileRow { rel: "old.pdf".into(), note: "field".into(), ..Default::default() }];
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(&app.modal,Some(Modal::Message{title,lines}) if title=="File details" && lines.iter().any(|s|s.contains("No file was opened")))
+    );
+    assert!(app.jobs.is_empty());
+}
+
+#[test]
+fn files_line_edit_preserves_bytes_and_requires_confirmation() {
+    let (_home, mut app, project) = library();
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("specimen.py");
+    let original = b"alpha\r\n\tbeta  \r\nlast";
+    std::fs::write(&input, original).unwrap();
+    let reference =
+        crate::project::assets::import_many(&project, "field", std::slice::from_ref(&input), true).unwrap().remove(0);
+    let before = crate::project::assets::resolve(&project, &reference).unwrap();
+    app.reload();
+    app.go(Section::Files);
+    assert_eq!(app.files[0].rel, "specimen.py");
+    assert!(!screen(&mut app, 110, 32).contains(".pg-files"));
+    let request = |app: &mut App, replacement: &str| {
+        press(app, KeyCode::Char('u'));
+        let Some(Modal::Input { text, .. }) = &mut app.modal else { panic!("line selection missing") };
+        *text = "2".into();
+        press(app, KeyCode::Enter);
+        let Some(Modal::Input { text, .. }) = &mut app.modal else { panic!("editable text missing") };
+        assert_eq!(text, "\tbeta  ");
+        *text = replacement.into();
+        press(app, KeyCode::Enter);
+        assert!(matches!(&app.modal,Some(Modal::Confirm{lines,..}) if lines.iter().any(|s|s.contains("#line=2"))));
+    };
+    request(&mut app, "  revised  ");
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(crate::project::assets::resolve(&project, &reference).unwrap().revision, before.revision);
+    request(&mut app, "  revised  ");
+    press(&mut app, KeyCode::Char('y'));
+    let after = crate::project::assets::resolve(&project, &reference).unwrap();
+    assert_ne!(after.revision, before.revision);
+    assert_eq!(std::fs::read(project.dir.join(after.rel)).unwrap(), b"alpha\r\n  revised  \r\nlast");
+    let prior = crate::project::assets::resolve(&project, &format!("{reference}@{}", before.revision)).unwrap();
+    assert_eq!(std::fs::read(project.dir.join(prior.rel)).unwrap(), original);
+    assert_eq!(std::fs::read(input).unwrap(), original);
+    assert_eq!(app.files[app.cur()].rel, "specimen.py");
+}
+
+#[test]
+fn files_line_edit_rejects_concurrent_changes_and_non_text() {
+    let (_home, mut app, project) = library();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("markers.txt");
+    std::fs::write(&path, "first\n").unwrap();
+    let reference = crate::project::assets::import_many(&project, "field", &[path], true).unwrap().remove(0);
+    app.reload();
+    app.go(Section::Files);
+    press(&mut app, KeyCode::Char('u'));
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Enter);
+    let Some(Modal::Input { text, .. }) = &mut app.modal else { panic!("expected a line") };
+    *text = String::new();
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
+    let asset = crate::project::assets::resolve(&project, &reference).unwrap();
+    crate::project::assets::revise_text(&project, &format!("{reference}@{}", asset.revision), "a newer revision\n")
+        .unwrap();
+    press(&mut app, KeyCode::Char('y'));
+    assert!(app.status.as_ref().is_some_and(|(msg, bad, _)| *bad && msg.contains("changed")));
+    let latest = crate::project::assets::resolve(&project, &reference).unwrap();
+    assert_eq!(std::fs::read(project.dir.join(latest.rel)).unwrap(), b"a newer revision\n");
+    let path = tmp.path().join("cover.png");
+    std::fs::write(&path, [0x89, b'P', b'N', b'G', 0]).unwrap();
+    let picture = crate::project::assets::import_many(&project, "field", &[path], true).unwrap().remove(0);
+    app.reload();
+    app.set_cur(app.files.iter().position(|f| f.reference.as_ref() == Some(&picture)).unwrap());
+    press(&mut app, KeyCode::Char('u'));
+    assert!(app.modal.is_none() && app.jobs.is_empty());
+    assert!(app.status.as_ref().is_some_and(|(msg, _, _)| msg.contains("not editable text")));
+}
+
+#[test]
+fn files_batch_preview_cancel_and_changed_input_never_partially_import() {
+    let (_home, mut app, project) = library();
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("first.txt");
+    let b = tmp.path().join("second.txt");
+    std::fs::write(&a, "one").unwrap();
+    std::fs::write(&b, "two").unwrap();
+    let paths = vec![a.display().to_string(), b.display().to_string()];
+    app.go(Section::Files);
+    app.attach("field", &paths);
+    app.finish_jobs();
+    assert!(
+        matches!(&app.modal,Some(Modal::Confirm{lines,..}) if lines.iter().any(|l|l.contains("first.txt")) && lines.iter().any(|l|l.contains("second.txt")))
+    );
+    assert!(crate::project::assets::list(&project).unwrap().is_empty());
+    press(&mut app, KeyCode::Esc);
+    assert!(crate::project::assets::list(&project).unwrap().is_empty());
+    app.attach("field", &paths);
+    app.finish_jobs();
+    std::fs::write(&b, "changed after preview").unwrap();
+    press(&mut app, KeyCode::Char('y'));
+    app.finish_jobs();
+    assert!(app.status.as_ref().is_some_and(|(_, bad, _)| *bad));
+    assert!(crate::project::assets::list(&project).unwrap().is_empty());
+    app.attach("field", &paths);
+    app.finish_jobs();
+    press(&mut app, KeyCode::End);
+    assert!(screen(&mut app, 60, 12).contains("second.txt"));
+    press(&mut app, KeyCode::Char('y'));
+    app.finish_jobs();
+    assert_eq!(app.files.len(), 2);
+    assert!(!app.files.iter().any(|f| f.rel.contains(".pg-files")));
+}
+
+#[test]
+fn files_find_searches_project_metadata_without_opening_payloads() {
+    let (_tmp, mut app, project) = library();
+    app.go(Section::Files);
+    app.files = vec![
+        data::FileRow {
+            reference: Some("file:n1:a".into()),
+            rel: "alpha.bin".into(),
+            note: "proposal".into(),
+            ..Default::default()
+        },
+        data::FileRow {
+            reference: Some("file:n2:b".into()),
+            rel: "beta.bin".into(),
+            title: "Meeting".into(),
+            tags: vec!["route".into()],
+            note: "planning".into(),
+            ..Default::default()
+        },
+    ];
+    press(&mut app, KeyCode::Char('f'));
+    let Some(Modal::Input { text, .. }) = &mut app.modal else { panic!("missing file search") };
+    *text = "route meeting".into();
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.cur(), 1);
+    assert!(app.jobs.is_empty() && app.modal.is_none());
+    app.find_file(&project.name, ".bin");
+    assert!(matches!(&app.modal,Some(Modal::Choose{options,..}) if options.len()==2));
+    press(&mut app, KeyCode::Esc);
+    app.select_found_file("different project", "file:n1:a");
+    assert_eq!(app.cur(), 1);
 }

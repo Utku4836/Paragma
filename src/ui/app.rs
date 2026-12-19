@@ -67,6 +67,8 @@ pub enum Ask {
     Question,
     Attach,
     AttachTo(String),
+    FileValue(super::file_actions::Edit),
+    FileFind(String),
     /// A note to every conversation here (pg write --tell).
     Tell,
     /// The name of a new private repository; moving the memory there or not.
@@ -100,6 +102,8 @@ pub enum Confirm {
     CloseUnsaved,
     QuitUnsaved,
     FilesOn,
+    FileChange(super::file_actions::Edit, String),
+    FileBatch(Batch, String),
     Undo(i64),
     /// A note (or folder) dragged onto a folder.
     MoveInto(String, String),
@@ -110,6 +114,7 @@ pub enum Confirm {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
     Nothing,
+    SelectFile(String, String),
     /// A pg command in the background; for the project shown or not; what
     /// is done with what it said.
     Pg {
@@ -185,6 +190,8 @@ pub enum Then {
     Status,
     /// All of it in a window with this title.
     Message(String),
+    /// Never deliver a preview into a different project or row.
+    FilePreview(String, String),
     /// Its first line, then the agents' setup read again.
     Setup,
     /// All of it in a window; the Sync section back to its settings.
@@ -438,8 +445,20 @@ pub struct Job {
     pub started: Instant,
 }
 
+/// The exact UI origin for a batch. A preview completed after leaving this
+/// project/tab is discarded; no input or attachment list follows the user.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Batch {
+    pub project: String,
+    pub note: String,
+    paths: Vec<PathBuf>,
+    section: Section,
+    open: Option<String>,
+}
 pub enum JobDone {
     Ran(data::Ran, Then),
+    FileReview(Batch, Result<(String, Vec<String>), String>),
+    FileApplied(Batch, Result<usize, String>),
     /// The GitHub account, its repositories, and a memory found in one.
     Account(Result<Option<Accounted>, String>, bool),
     /// A git repository read for the folder picker (None: empty).
@@ -1092,6 +1111,7 @@ impl App {
     }
 
     pub fn confirm(&mut self, what: Confirm, title: &str, lines: Vec<String>) {
+        self.message_scroll = 0;
         self.modal = Some(Modal::Confirm { what, title: title.into(), lines });
     }
 
@@ -1203,25 +1223,7 @@ impl App {
                 }
             }
             Section::Plan => self.plan_key(c, row),
-            Section::Files => match c {
-                '\n' => {
-                    if let (Some(f), Some(p)) = (self.files.get(row), &self.project) {
-                        let path = p.dir.join(&f.rel);
-                        match data::open_with_system(&path) {
-                            Ok(()) => self.say(format!("opened {}", f.rel), false),
-                            Err(e) => self.say(e.to_string(), true),
-                        }
-                    }
-                }
-                'a' => self.ask(Ask::Attach, "Keep a file: its path (or drop the file on the window)", ""),
-                'g' => {
-                    if let Some(f) = self.files.get(row).cloned() {
-                        self.select_section(Section::Notes);
-                        self.reveal(&format!("{}.md", f.note));
-                    }
-                }
-                _ => {}
-            },
+            Section::Files => self.file_key(c, row),
             Section::Agents => self.agents_key(c, row),
             Section::Activity => {
                 if let Some(p) = &self.project {
@@ -1747,8 +1749,7 @@ impl App {
         let rel = o.rel.clone();
         let resolving = o.resolving.clone();
         let result = crate::index::update_note_checked(&p, &rel, expected, |n, _, _| {
-            n.body = body;
-            Ok(())
+            crate::project::attach::write_prose(n, &body, false)
         });
         match result {
             Ok((id, (), saved)) => {
@@ -1882,7 +1883,8 @@ impl App {
                 KeyCode::Esc => self.modal = None,
                 KeyCode::Enter => {
                     self.modal = None;
-                    self.answer(ask, text.trim().to_string());
+                    let literal = matches!(&ask, Ask::FileValue(edit) if edit.literal());
+                    self.answer(ask, if literal { text } else { text.trim().to_string() });
                 }
                 KeyCode::Backspace => {
                     text.pop();
@@ -1900,6 +1902,12 @@ impl App {
                 _ => {}
             },
             Modal::Confirm { what, .. } => match k.code {
+                KeyCode::Down => self.message_scroll = self.message_scroll.saturating_add(1),
+                KeyCode::Up => self.message_scroll = self.message_scroll.saturating_sub(1),
+                KeyCode::PageDown => self.message_scroll = self.message_scroll.saturating_add(8),
+                KeyCode::PageUp => self.message_scroll = self.message_scroll.saturating_sub(8),
+                KeyCode::Home => self.message_scroll = 0,
+                KeyCode::End => self.message_scroll = usize::MAX,
                 KeyCode::Char('y') | KeyCode::Enter => {
                     self.modal = None;
                     self.confirmed(what);
@@ -1969,13 +1977,15 @@ impl App {
             app.reload();
             ran.ok
         };
-        if text.is_empty() && ask != Ask::UserQuery {
+        if text.is_empty() && ask != Ask::UserQuery && !matches!(&ask, Ask::FileValue(_)) {
             return;
         }
         match ask {
             Ask::UserQuery | Ask::UserDisplayName | Ask::UserNewTitle | Ask::UserNewBody(_) => {
                 self.user_answer(ask, text);
             }
+            Ask::FileValue(edit) => self.file_input(edit, text),
+            Ask::FileFind(project) => self.find_file(&project, &text),
             Ask::Goal => {
                 if let Some(n) = name.clone() {
                     run(self, vec!["open".into(), n, "--goal".into(), text]);
@@ -2133,7 +2143,7 @@ impl App {
         }
     }
 
-    /// Keeps files with a note (pg write --file --attach), one by one.
+    /// Review the whole batch before exposing a single attachment on its note.
     pub fn attach(&mut self, note: &str, paths: &[String]) {
         // A parked tab can belong to a project other than the active library.
         let name = self.open.as_ref().map(|o| o.project.clone()).or_else(|| self.project_name());
@@ -2144,14 +2154,84 @@ impl App {
                 return; // save rejected or a conflict must be resolved
             }
         }
-        let mut said = Vec::new();
-        let mut ok = true;
-        for f in paths {
-            let ran = data::pg(&self.exe, &self.home.root, name.as_deref(), &["write", note, "--file", f, "--attach"]);
-            ok &= ran.ok;
-            said.push(data::first(&ran.out));
+        let Some(project) = name.as_ref().and_then(|n| self.home.project(n)) else { return };
+        const REVIEW: &str = "Reviewing selected files…";
+        if self.jobs.iter().any(|j| j.what == REVIEW) {
+            self.say("A file review is already running", false);
+            return;
         }
-        self.say(said.join("; "), !ok);
+        let batch = Batch {
+            project: project.name.clone(),
+            note: note.into(),
+            paths: paths.iter().map(PathBuf::from).collect(),
+            section: self.section,
+            open: self.open.as_ref().map(|o| o.rel.clone()),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let review =
+                crate::project::assets::preview_import(&project, &batch.note, &batch.paths).map_err(|e| e.to_string());
+            let _ = tx.send(JobDone::FileReview(batch, review));
+        });
+        self.jobs.push(Job { what: REVIEW.into(), rx, started: Instant::now() });
+    }
+
+    fn batch_is_current(&self, b: &Batch) -> bool {
+        let name = self.open.as_ref().map(|o| o.project.clone()).or_else(|| self.project_name());
+        name.as_deref() == Some(b.project.as_str())
+            && self.section == b.section
+            && self.open.as_ref().map(|o| o.rel.as_str()) == b.open.as_deref()
+    }
+
+    pub(super) fn file_reviewed(&mut self, b: Batch, review: Result<(String, Vec<String>), String>) {
+        if !self.batch_is_current(&b) || self.modal.is_some() || self.open.as_ref().is_some_and(|o| o.ed.dirty) {
+            return;
+        }
+        match review {
+            Ok((receipt, preview)) => {
+                let mut lines = vec![
+                    format!(
+                        "Project: {} · note: {}",
+                        super::file_actions::visible(&b.project, 80),
+                        super::file_actions::visible(&b.note, 160)
+                    ),
+                    "Review with ↑ / ↓. Esc cancels; changed inputs are never substituted.".into(),
+                ];
+                lines.extend(preview.iter().map(|s| super::file_actions::visible(s, 1024)));
+                self.confirm(Confirm::FileBatch(b, receipt), "Keep these files?", lines);
+            }
+            Err(e) => self.say(super::file_actions::visible(&e, 256), true),
+        }
+    }
+
+    fn commit_batch(&mut self, b: Batch, receipt: String) {
+        if !self.batch_is_current(&b) || self.open.as_ref().is_some_and(|o| o.ed.dirty) {
+            self.say("Project or draft changed; review the import again", true);
+            return;
+        }
+        let Some(project) = self.home.project(&b.project) else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = crate::project::assets::apply_import(&project, &b.note, &b.paths, &receipt)
+                .map(|rs| rs.len())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(JobDone::FileApplied(b, result));
+        });
+        self.jobs.push(Job { what: "Keeping selected files…".into(), rx, started: Instant::now() });
+    }
+
+    pub(super) fn file_applied(&mut self, b: Batch, result: Result<usize, String>) {
+        if !self.batch_is_current(&b) {
+            return;
+        }
+        match result {
+            Ok(count) => self.say(format!("{count} file(s) linked to the note"), false),
+            Err(e) => {
+                self.say(super::file_actions::visible(&e, 256), true);
+                return;
+            }
+        }
+        let name = Some(b.project);
         if let Some((rel, reading)) = self.open.as_ref().map(|o| (o.rel.clone(), o.reading)) {
             // read again with its new card
             let text = name
@@ -2177,6 +2257,8 @@ impl App {
             then: Then::Status,
         };
         match what {
+            Confirm::FileChange(edit, text) => self.apply_file_input(edit, &text),
+            Confirm::FileBatch(b, receipt) => self.commit_batch(b, receipt),
             Confirm::Archive(rel) => {
                 let what = rel.trim_end_matches(".md").trim_end_matches('/').to_string();
                 self.act(pg(&["rm", &what]));

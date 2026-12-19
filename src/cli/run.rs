@@ -629,6 +629,7 @@ pub(super) fn changed_files(code: &CodeIndex) -> Vec<String> {
 
 /// Hooks observe only the result after a shell command. Keep
 /// their snapshots useful for history without treating them as a check.
+#[cfg(test)] // Historical single-sided snapshot, not v1 completion evidence.
 pub(super) fn code_state(code: &CodeIndex) -> String {
     fingerprint(code.folders.iter().map(|f| f.key.clone()).collect(), None, code.source_scope())
         .map(|s| s.code)

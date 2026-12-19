@@ -113,34 +113,45 @@ struct Server<'a> {
 }
 impl<'a> Server<'a> {
     fn start(files: &'a Files) -> Self {
-        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = socket.local_addr().unwrap().port();
-        drop(socket);
-        let config = files.path("service.json");
-        let mut s = Self {
-            files,
-            port,
-            child: {
-                write_config(files, port, grants(None));
-                files
-                    .child(Path::new(env!("CARGO_BIN_EXE_pg")))
-                    .args(["mcp", "--remote-config"])
-                    .arg(config)
-                    .stdout(Stdio::null())
-                    .stderr(File::create(files.path("server.log")).unwrap())
-                    .spawn()
-                    .unwrap()
-            },
-        };
-        let until = Instant::now() + Duration::from_secs(6);
-        while Instant::now() < until {
-            assert!(s.child.try_wait().unwrap().is_none(), "{}", fs::read_to_string(files.path("server.log")).unwrap());
-            if s.post("mcp", None, None, json!({})).0 == 401 {
-                return s;
+        // Keep in-process test servers from being assigned the same transient
+        // port before the child takes it. Another process may still win the
+        // OS bind race: retry *only* that child startup error, never a test.
+        static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _startup = START.lock().unwrap_or_else(|err| err.into_inner());
+        for attempt in 0..4 {
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = socket.local_addr().unwrap().port();
+            write_config(files, port, grants(None));
+            let mut cmd = files.child(Path::new(env!("CARGO_BIN_EXE_pg")));
+            cmd.args(["mcp", "--remote-config"])
+                .arg(files.path("service.json"))
+                .stdout(Stdio::null())
+                .stderr(File::create(files.path("server.log")).unwrap());
+            drop(socket);
+            let mut s = Self { files, port, child: cmd.spawn().unwrap() };
+            let until = Instant::now() + Duration::from_secs(6);
+            loop {
+                if let Some(status) = s.child.try_wait().unwrap() {
+                    let log = fs::read_to_string(files.path("server.log")).unwrap();
+                    let occupied = log.contains("listen on the configured loopback address")
+                        && ["os error 98)", "os error 48)", "os error 10048)"].iter().any(|e| log.contains(e));
+                    if occupied && attempt + 1 < 4 {
+                        break;
+                    }
+                    panic!("fixture exited ({status}): {log}");
+                }
+                if s.post("mcp", None, None, json!({})).0 == 401 && s.child.try_wait().unwrap().is_none() {
+                    return s;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "fixture listener did not start: {}",
+                    fs::read_to_string(files.path("server.log")).unwrap()
+                );
+                std::thread::sleep(Duration::from_millis(35));
             }
-            std::thread::sleep(Duration::from_millis(35));
         }
-        panic!("fixture listener did not start")
+        unreachable!()
     }
     fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}/{path}", self.port)
@@ -631,4 +642,529 @@ fn resolved_project_aliases_catch_up_without_overwriting_a_divergent_survivor() 
     publish("ramp-after-rejoin", "Notes/Ramp.md", current_ramp, "Next ramp status after reconciliation.");
     local.pg(&["sync", "remote", "now"]);
     assert_eq!(fs::read_to_string(&ramp).unwrap(), "Next ramp status after reconciliation.");
+}
+
+#[test]
+fn selected_file_views_publish_independently_of_notes_and_revoke_immediately() {
+    let host = Files::new();
+    let server = Server::start(&host);
+    let device = Files::new();
+    private_file(&host.path("device-token"), OWNER.as_bytes());
+    for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/fixture-account/Atlas.git"]] {
+        assert!(device.out(Path::new("git"), args).status.success());
+    }
+    device.pg(&["open", "atlas", "--goal", "Synthetic evidence comparison"]);
+    let payload = "Only in the original: cobalt-ridge.\nSecond line stays local.\n";
+    fs::write(device.path("checkout/evidence.txt"), payload).unwrap();
+    device.pg(&["write", "survey", "--file", "evidence.txt", "--attach"]);
+    let listed = device.pg(&["ls", "--files"]);
+    let reference =
+        listed.split_whitespace().find(|s| s.starts_with("file:")).unwrap_or_else(|| panic!("listing: {listed}"));
+    device.pg(&[
+        "sync",
+        "remote",
+        "connect",
+        &server.url("mcp"),
+        "--device-token-file",
+        host.path("device-token").to_str().unwrap(),
+        "--local-project",
+        "atlas",
+        "--fixture",
+    ]);
+    let head = || server.post("replica", Some(OWNER), None, json!({"action":"head"})).1["revision"].clone();
+    let before = head();
+    let list = || {
+        server.post("mcp", Some(READER), Some("2025-11-25"), json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).1
+    };
+    let selection = |view: &str| json!({"scope":"project","reference":reference,"representation":view});
+    assert!(!list().to_string().contains("pg_file_read"));
+    assert_eq!(server.tool(OWNER, "pg_file_read", selection("metadata"))["isError"], true);
+    let mut clients = grants(None);
+    clients[0]["project"]["files"] =
+        json!({"references":[reference],"metadata":true,"extraction":true,"original":true,"publish":true});
+    clients[1]["project"]["files"] = json!({"references":[reference],"metadata":true});
+    write_config(&host, server.port, clients);
+    assert!(list().to_string().contains("pg_file_read"));
+    assert_eq!(
+        server.tool(READER, "pg_file_list", json!({"scope":"project"}))["structuredContent"]["granted_references"],
+        json!([reference])
+    );
+    assert_eq!(server.tool(READER, "pg_file_list", json!({"scope":"user"}))["isError"], true);
+    assert_eq!(
+        server.tool(OWNER, "pg_file_read", selection("original"))["structuredContent"]["status"],
+        "not_published"
+    );
+    let share = |view: &str, extra: &[&str]| {
+        let mut args = vec!["sync", "remote", "share-file", reference, "--representation", view];
+        args.extend_from_slice(extra);
+        device.pg(&args)
+    };
+    let first = share("metadata", &[]);
+    assert_eq!(first, share("metadata", &[]));
+    let m = server.tool(READER, "pg_file_read", selection("metadata"))["structuredContent"].clone();
+    assert_eq!(m["data"]["name"], "evidence.txt");
+    assert!(
+        m["revision"].as_i64().unwrap() > 0 && m["data"].get("base64").is_none() && m["data"].get("text").is_none()
+    );
+    assert!(!m.to_string().contains("cobalt-ridge"));
+    assert_eq!(server.tool(READER, "pg_file_read", selection("original"))["isError"], true);
+    assert_eq!(server.tool(READER, "pg_file_read", selection("extraction"))["isError"], true);
+    let mut extract = selection("extraction");
+    extract["part"] = json!("line=1-1");
+    share("extraction", &["--part", "line=1-1"]);
+    let e = server.tool(OWNER, "pg_file_read", extract)["structuredContent"]["data"].clone();
+    assert!(e["text"].as_str().unwrap().contains("cobalt-ridge"));
+    assert!(!e.to_string().contains("Second line") && e.get("base64").is_none());
+    share("original", &[]);
+    let o = server.tool(OWNER, "pg_file_read", selection("original"))["structuredContent"]["data"].clone();
+    assert_eq!(o["size"], payload.len());
+    assert_eq!(o["sha256"], digest(payload));
+    assert_eq!(before, head());
+    assert!(
+        !server.tool(OWNER, "pg_find", json!({"query":"cobalt-ridge"})).to_string().contains("Only in the original")
+    );
+    let mut stale = selection("metadata");
+    stale["scope"] = json!("user");
+    assert_eq!(server.tool(OWNER, "pg_file_read", stale)["isError"], true);
+    let edits = device.pg(&["write", reference, "--title", "Updated title"]);
+    assert!(!edits.is_empty());
+    let collision = device.out(
+        Path::new(env!("CARGO_BIN_EXE_pg")),
+        &["sync", "remote", "share-file", reference, "--representation", "metadata"],
+    );
+    assert!(!collision.status.success(), "must not silently replace published metadata");
+    assert_eq!(server.tool(READER, "pg_file_read", selection("metadata"))["structuredContent"], m);
+    let rev = m["revision"].as_i64().unwrap().to_string();
+    share("metadata", &["--if-revision", &rev]);
+    assert_eq!(
+        server.tool(READER, "pg_file_read", selection("metadata"))["structuredContent"]["data"]["title"],
+        "Updated title"
+    );
+    write_config(&host, server.port, grants(None));
+    assert_eq!(server.tool(OWNER, "pg_file_read", selection("original"))["isError"], true);
+    assert!(!list().to_string().contains("pg_file_read"));
+}
+
+#[test]
+fn chunked_original_resumes_and_only_complete_editions_are_readable() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let host = Files::new();
+    let server = Server::start(&host);
+    let dev = Files::new();
+    let token = host.path("token");
+    private_file(&token, OWNER.as_bytes());
+    assert!(dev.out(Path::new("git"), &["init", "-q"]).status.success());
+    assert!(
+        dev.out(Path::new("git"), &["remote", "add", "origin", "https://github.com/fixture-account/Atlas.git"])
+            .status
+            .success()
+    );
+    dev.pg(&["open", "atlas", "--goal", "Chunked fixture"]);
+    // Inert synthetic file. Never need a real recording or project data.
+    const UNIT: usize = 48 * 1024;
+    let mut bytes = vec![0u8; UNIT + 517];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = ((i * 19 + i / 13) % 251) as u8;
+    }
+    fs::write(dev.path("checkout/signal.bin"), &bytes).unwrap();
+    dev.pg(&["write", "signal-card", "--file", "signal.bin", "--attach"]);
+    let ls = dev.pg(&["ls", "--files"]);
+    let id = ls.split_whitespace().find(|s| s.starts_with("file:")).expect("registered file");
+    dev.pg(&[
+        "sync",
+        "remote",
+        "connect",
+        &server.url("mcp"),
+        "--device-token-file",
+        token.to_str().unwrap(),
+        "--local-project",
+        "atlas",
+        "--fixture",
+    ]);
+    let mut cfg = grants(None);
+    cfg[0]["project"]["files"] = json!({"references":[id],"original":true,"publish":true});
+    cfg[1]["project"]["files"] = json!({"references":[id],"original":true});
+    write_config(&host, server.port, cfg);
+    let sha = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+    let edition = sha(&bytes);
+    let selection = json!({"scope":"project","reference":id,"representation":"original"});
+    let selected = |i: usize| {
+        let mut q = selection.clone();
+        q["part"] = json!(format!("chunk:{i}:{edition}"));
+        q
+    };
+    let tail = &bytes[UNIT..];
+    // Stage only the shorter piece. No current edition or partial bytes should be available.
+    let staged = server.post(
+        "replica",
+        Some(OWNER),
+        None,
+        json!({"action":"publish_file","binding_id":80,
+        "selection":selected(1),"expected_revision":0,"operation":"test-partial-stage-one",
+        "data":{"representation":"original","size":tail.len(),"sha256":sha(tail),"base64":STANDARD.encode(tail)}}),
+    );
+    assert_eq!(staged.0, 200, "{staged:?}");
+    assert_eq!(server.tool(READER, "pg_file_read", selection.clone())["structuredContent"]["status"], "not_published");
+    assert_eq!(server.tool(READER, "pg_file_read", selected(1))["structuredContent"]["status"], "not_published");
+    let incomplete = server.post(
+        "replica",
+        Some(OWNER),
+        None,
+        json!({"action":"publish_file","binding_id":80,
+        "selection":selection,"expected_revision":0,"operation":"test-partial-commit-one",
+        "data":{"representation":"original_manifest","size":bytes.len(),"sha256":edition,"chunk_bytes":UNIT,
+        "chunk_hashes":[sha(&bytes[..UNIT]),sha(tail)]}}),
+    );
+    assert_ne!(incomplete.0, 200, "must not commit an incomplete original");
+    let check_stage = || {
+        server
+            .post("replica", Some(OWNER), None, json!({"action":"file_status","binding_id":80,"selection":selected(1)}))
+            .1["current_revision"]
+            .clone()
+    };
+    let old = check_stage();
+    let share = || dev.pg(&["sync", "remote", "share-file", id, "--representation", "original"]);
+    let first = share();
+    assert_eq!(share(), first);
+    assert_eq!(old, check_stage());
+    let root = server.tool(READER, "pg_file_read", selection.clone())["structuredContent"].clone();
+    assert_eq!(root["data"]["representation"], "original_manifest");
+    assert_eq!(root["data"]["size"], bytes.len());
+    assert_eq!(root["data"]["sha256"], edition);
+    let hashes = root["data"]["chunk_hashes"].as_array().unwrap();
+    assert_eq!(hashes.len(), 2);
+    let mut recovered = Vec::new();
+    for (i, expected) in hashes.iter().enumerate() {
+        let part = server.tool(READER, "pg_file_read", selected(i))["structuredContent"].clone();
+        assert_eq!(part["revision"], root["revision"]);
+        let decoded = STANDARD.decode(part["data"]["base64"].as_str().unwrap()).unwrap();
+        assert_eq!(sha(&decoded), expected.as_str().unwrap());
+        recovered.extend_from_slice(&decoded);
+    }
+    assert_eq!(recovered, bytes);
+    write_config(&host, server.port, grants(None));
+    assert_eq!(server.tool(READER, "pg_file_read", selected(0))["isError"], true);
+}
+
+#[test]
+fn stdio_file_catalog_requires_a_pinned_project_reference_and_explicit_view() {
+    let device = Files::new();
+    device.pg(&["open", "atlas", "--goal", "Typed file capabilities"]);
+    fs::write(device.path("checkout/evidence.txt"), "selected excerpt without publishing\n").unwrap();
+    device.pg(&["write", "card", "--file", "evidence.txt", "--attach"]);
+    let listed = device.pg(&["ls", "--files"]);
+    let r = listed.split_whitespace().find(|s| s.starts_with("file:")).unwrap();
+    let request =
+        |id: i64, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+    let run = |enabled: bool| {
+        let mut cmd = device.child(Path::new(env!("CARGO_BIN_EXE_pg")));
+        cmd.args(["-p", "atlas", "mcp"]);
+        if enabled {
+            cmd.args(["--file-ref", r, "--file-access", "metadata"]);
+        }
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        {
+            let mut input = child.stdin.take().unwrap();
+            for req in [
+                request(1, "initialize", json!({"protocolVersion":"2025-11-25"})),
+                request(2, "tools/list", json!({})),
+                request(
+                    3,
+                    "tools/call",
+                    json!({"name":"pg_file_read","arguments":{"scope":"project","reference":r,"representation":"metadata"}}),
+                ),
+                request(
+                    4,
+                    "tools/call",
+                    json!({"name":"pg_file_read","arguments":{"scope":"project","reference":r,"representation":"original"}}),
+                ),
+                request(5, "tools/call", json!({"name":"pg_file_list","arguments":{"scope":"project"}})),
+                request(
+                    6,
+                    "tools/call",
+                    json!({"name":"pg_file_read","arguments":{"scope":"user","reference":r,"representation":"metadata"}}),
+                ),
+            ] {
+                writeln!(input, "{req}").unwrap();
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                (v["id"].as_i64().unwrap(), v)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let off = run(false);
+    assert!(!off[&2].to_string().contains("pg_file_read"));
+    assert_eq!(off[&1]["result"]["capabilities"]["experimental"]["paragma/files"]["read"], json!([]));
+    let on = run(true);
+    assert!(on[&2].to_string().contains("pg_file_list"));
+    assert_eq!(on[&3]["result"]["structuredContent"]["data"]["name"], "evidence.txt");
+    assert!(on[&3]["result"]["structuredContent"]["data"].get("base64").is_none());
+    assert_eq!(on[&4]["result"]["isError"], true);
+    assert_eq!(on[&5]["result"]["structuredContent"]["granted_references"], json!([r]));
+    assert_eq!(on[&6]["result"]["isError"], true);
+}
+
+#[test]
+fn legacy_markdown_payload_and_history_are_neither_notes_nor_overwritten_by_replica() {
+    let host = Files::new();
+    let server = Server::start(&host);
+    let dev = Files::new();
+    let token = host.path("device-token");
+    private_file(&token, OWNER.as_bytes());
+    assert!(dev.out(Path::new("git"), &["init", "-q"]).status.success());
+    assert!(
+        dev.out(Path::new("git"), &["remote", "add", "origin", "https://github.com/fixture-account/Atlas.git"])
+            .status
+            .success()
+    );
+    dev.pg(&["open", "atlas", "--goal", "Legacy attached notes"]);
+    let root = dev.path("memory/projects/atlas");
+    fs::write(root.join("archive-card.md"),"# Archive\n\n## Attachments\n\n- [payload.md](payload.md) · 8 B · 2026-10-01 · hash af00000000000000\n  - v1: [payload.v1.md](payload.v1.md) · 6 B · 2026-09-01 · hash ab00000000000000\n").unwrap();
+    fs::write(root.join("payload.md"), "original contents").unwrap();
+    fs::write(root.join("payload.v1.md"), "earlier contents").unwrap();
+    dev.pg(&["ls"]);
+    // Shape of a pre-1.0 populated index: only ordinary note/chunk rows exist.
+    let db = rusqlite::Connection::open(root.join(".pg/index.db")).unwrap();
+    db.execute_batch("DROP TABLE file_owners; DELETE FROM meta WHERE key='file_scope_v1';").unwrap();
+    drop(db);
+    dev.pg(&[
+        "sync",
+        "remote",
+        "connect",
+        &server.url("mcp"),
+        "--device-token-file",
+        token.to_str().unwrap(),
+        "--local-project",
+        "atlas",
+        "--fixture",
+    ]);
+    dev.pg(&["sync", "remote", "now"]);
+    for name in ["archive-card.md", "payload.md", "payload.v1.md"] {
+        assert_eq!(
+            server.tool(OWNER, "pg_read", json!({"path":name}))["structuredContent"],
+            json!({"note":null}),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        server.tool(OWNER, "pg_write", write_args("legacy-copy", "payload.md", 0, "Different ordinary note"))["structuredContent"]
+            ["status"],
+        "written"
+    );
+    dev.pg(&["sync", "remote", "now"]);
+    assert_eq!(fs::read_to_string(root.join("payload.md")).unwrap(), "original contents");
+}
+
+#[test]
+fn metadata_only_file_read_leaves_an_unrelated_changed_office_attachment_unopened() {
+    use std::io::{BufRead, BufReader};
+    let dev = Files::new();
+    dev.pg(&["open", "atlas", "--goal", "Source isolation"]);
+    fs::write(dev.path("checkout/selected.txt"), "Explicitly selected content").unwrap();
+    dev.pg(&["write", "selected", "--file", "selected.txt", "--attach"]);
+    let ls = dev.pg(&["ls", "--files"]);
+    let id = ls.split_whitespace().find(|s| s.starts_with("file:")).unwrap();
+    let mut c = dev.child(Path::new(env!("CARGO_BIN_EXE_pg")));
+    let mut child = c
+        .args(["-p", "atlas", "mcp", "--file-ref", id, "--file-access", "metadata"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut io = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    writeln!(io, "{}", json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}))
+        .unwrap();
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert!(line.contains("paragma/files"));
+    let project = dev.path("memory/projects/atlas");
+    let marker = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let original = project.join("unrelated.docx");
+    let bytes = b"Not an actual Office document; fixture bytes only.";
+    fs::write(&original, bytes).unwrap();
+    let mut h = 0xcbf29ce484222325u64;
+    for b in bytes {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+    }
+    fs::write(project.join("other-office-card.md"),format!("---\nid: n75\ntype: note\n---\n## Attachments\n- [unrelated.docx](unrelated.docx) · 49 B · 2026-09-01 · hash {h:016x}\n")).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&original)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_accessed(marker))
+        .unwrap();
+    writeln!(io,"{}",json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pg_file_read","arguments":{"scope":"project","reference":id,"representation":"metadata"}}})).unwrap();
+    line.clear();
+    output.read_line(&mut line).unwrap();
+    let result: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(result["result"]["structuredContent"]["data"]["name"], "selected.txt");
+    drop(io);
+    assert!(child.wait().unwrap().success());
+    // The file was never opened, and no background index reconciliation ran.
+    assert_eq!(fs::metadata(&original).unwrap().accessed().unwrap(), marker);
+    let db =
+        rusqlite::Connection::open_with_flags(project.join(".pg/index.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM notes WHERE path='other-office-card.md'", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn legacy_folder_mirrors_notes_but_never_copies_or_prunes_the_managed_namespace() {
+    let f = Files::new();
+    f.pg(&["open", "atlas", "--goal", "Ordinary transport boundary"]);
+    let root = f.path("memory/projects/atlas");
+    let provider = f.path("store");
+    fs::write(root.join("ordinary.md"), "ordinary confirmed content").unwrap();
+    fs::write(f.path("checkout/paper.md"), "managed original retained locally").unwrap();
+    f.pg(&["write", "card", "--import-files", "paper.md", "--apply-files"]);
+    assert!(root.join(".pg-files").is_dir());
+    fs::write(root.join(".pg-files/orphan.bin"), "local only").unwrap();
+    f.pg(&["sync", "connect", "folder", provider.to_str().unwrap()]);
+    assert_eq!(fs::read(provider.join("atlas/ordinary.md")).unwrap(), b"ordinary confirmed content");
+    assert!(!provider.join("atlas/.pg-files").exists());
+    let old = provider.join("atlas/nested/.Pg-FiLeS");
+    let local = root.join("nested/.Pg-FiLeS");
+    fs::create_dir_all(&old).unwrap();
+    fs::create_dir_all(&local).unwrap();
+    fs::write(old.join("both"), "old peer never replaced").unwrap();
+    fs::write(local.join("both"), "local bytes survive").unwrap();
+    fs::write(old.join("incoming"), "not a project note").unwrap();
+    fs::write(local.join("outgoing"), "not for the old peer").unwrap();
+    for choice in ["on", "off"] {
+        f.pg(&["sync", "files", choice]);
+        f.pg(&["sync", "now"]);
+        assert!(!provider.join("atlas/.pg-files").exists());
+        assert_eq!(fs::read(root.join(".pg-files/orphan.bin")).unwrap(), b"local only");
+        assert!(!local.join("incoming").exists());
+        assert!(!old.join("outgoing").exists());
+        assert_eq!(fs::read(old.join("both")).unwrap(), b"old peer never replaced");
+        assert_eq!(fs::read(local.join("both")).unwrap(), b"local bytes survive");
+    }
+}
+
+#[test]
+fn full_local_zip_restores_registered_managed_editions_but_not_orphan_bytes() {
+    let source = Files::new();
+    source.pg(&["open", "atlas", "--goal", "Archive scoped files"]);
+    fs::write(source.path("checkout/paper.md"), "verified first edition\n").unwrap();
+    let out = source.pg(&["write", "card", "--import-files", "paper.md", "--apply-files"]);
+    let id = out.split_whitespace().find(|s| s.starts_with("file:")).unwrap();
+    let read = source.pg(&["read", "--attachment", id]);
+    let pinned = read.lines().find_map(|l| l.strip_prefix("Source: ")).unwrap().split('#').next().unwrap();
+    fs::write(source.path("checkout/replacement.txt"), "verified second edition\n").unwrap();
+    let replaced = source
+        .child(Path::new(env!("CARGO_BIN_EXE_pg")))
+        .args(["write", pinned, "--replace-text", "-"])
+        .stdin(Stdio::from(File::open(source.path("checkout/replacement.txt")).unwrap()))
+        .output()
+        .unwrap();
+    assert!(replaced.status.success(), "{}", String::from_utf8_lossy(&replaced.stderr));
+    fs::write(source.path("memory/projects/atlas/.pg-files/orphan"), "unregistered staging bytes").unwrap();
+    fs::write(source.path("checkout/archived.md"), "retained through archive").unwrap();
+    let archived = source.pg(&["write", "archived-card", "--import-files", "archived.md", "--apply-files"]);
+    let archived_id = archived.split_whitespace().find(|s| s.starts_with("file:")).unwrap();
+    let src_project = source.path("memory/projects/atlas");
+    fs::create_dir_all(src_project.join(".archive")).unwrap();
+    fs::rename(src_project.join("archived-card.md"), src_project.join(".archive/archived-card.md")).unwrap();
+    let zips = source.path("zips");
+    source.pg(&["sync", "backup", zips.to_str().unwrap()]);
+    let zip = fs::read_dir(&zips)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "zip"))
+        .unwrap();
+    let archive = zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap();
+    assert!(archive.file_names().map(Result::unwrap).filter(|p| p.contains("/.pg-files/")).count() >= 2);
+    assert!(!archive.file_names().map(Result::unwrap).any(|p| p.ends_with("/orphan")));
+    let dest = Files::new();
+    dest.pg(&["open", "atlas", "--goal", "Disposable restore"]);
+    let orphans = dest.path("memory/projects/atlas/.pg-files");
+    fs::create_dir_all(&orphans).unwrap();
+    fs::write(orphans.join("unrelated"), "local-only").unwrap();
+    dest.pg(&["sync", "restore", zip.to_str().unwrap(), "--replace", "--yes"]);
+    assert_eq!(fs::read(orphans.join("unrelated")).unwrap(), b"local-only");
+    assert!(dest.pg(&["read", "--attachment", id]).contains("verified second edition"));
+    assert!(dest.pg(&["read", "--attachment", pinned]).contains("verified first edition"));
+    let target = dest.path("memory/projects/atlas");
+    fs::rename(target.join(".archive/archived-card.md"), target.join("archived-card.md")).unwrap();
+    assert!(dest.pg(&["read", "--attachment", archived_id]).contains("retained through archive"));
+    let src_root = source.path("memory/projects");
+    fs::create_dir_all(src_root.join(".archive")).unwrap();
+    fs::rename(&src_project, src_root.join(".archive/atlas")).unwrap();
+    let second = source.path("whole-project-zip");
+    source.pg(&["sync", "backup", second.to_str().unwrap()]);
+    let zip = fs::read_dir(&second)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "zip"))
+        .unwrap();
+    let recovered = Files::new();
+    recovered.pg(&["open", "temporary", "--goal", "ZIP recovery"]);
+    recovered.pg(&["sync", "restore", zip.to_str().unwrap(), "--replace", "--yes"]);
+    let rr = recovered.path("memory/projects");
+    assert!(rr.join(".archive/atlas/.pg-files").is_dir());
+    fs::rename(rr.join(".archive/atlas"), rr.join("atlas")).unwrap();
+    assert!(recovered.pg(&["-p", "atlas", "read", "--attachment", pinned]).contains("verified first edition"));
+}
+
+#[test]
+fn legacy_git_namespace_is_not_staged_from_the_clone_or_applied_from_an_old_peer() {
+    let f = Files::new();
+    let git = |args: &[&str]| {
+        let o = f.out(Path::new("git"), args);
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let bare = f.path("store/git");
+    let url = bare.to_str().unwrap();
+    git(&["init", "--bare", "--initial-branch=main", url]);
+    f.pg(&["open", "atlas", "--goal", "Legacy namespace"]);
+    f.pg(&["sync", "connect", "--remote", url]);
+    f.pg(&["sync", "files", "on"]);
+    let local = f.path("memory/projects/atlas");
+    fs::create_dir_all(local.join(".pg-files")).unwrap();
+    fs::write(local.join(".pg-files/local-only"), "not publishable").unwrap();
+    let internal = f.path("memory/git/checkout/atlas/.Pg-FiLeS");
+    fs::create_dir_all(&internal).unwrap();
+    fs::write(internal.join("unregistered"), "unregistered scratch mirror bytes").unwrap();
+    fs::write(local.join("share-me.md"), "shared ordinary note").unwrap();
+    f.pg(&["sync", "now"]);
+    let tree = git(&["--git-dir", url, "ls-tree", "-r", "--name-only", "main"]);
+    assert!(tree.contains("atlas/share-me.md") && !tree.to_ascii_lowercase().contains(".pg-files"));
+    let peer = f.path("old-peer");
+    let at = peer.to_str().unwrap();
+    git(&["clone", "-q", url, at]);
+    let theirs = peer.join("atlas/.PG-FILES");
+    fs::create_dir_all(&theirs).unwrap();
+    fs::write(theirs.join("peer-only.md"), "from an older peer").unwrap();
+    git(&["-C", at, "add", "."]);
+    git(&[
+        "-C",
+        at,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "old client",
+    ]);
+    git(&["-C", at, "push", "-q", "origin", "main"]);
+    f.pg(&["sync", "now"]);
+    assert!(!local.join(".PG-FILES/peer-only.md").exists());
+    assert_eq!(fs::read(local.join(".pg-files/local-only")).unwrap(), b"not publishable");
+    assert_eq!(git(&["--git-dir", url, "show", "main:atlas/.PG-FILES/peer-only.md"]), "from an older peer");
 }

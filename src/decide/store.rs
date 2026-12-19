@@ -255,6 +255,7 @@ pub struct Ask {
     pub text: String,
     pub action: serde_json::Value,
     /// The conversation whose work it is about (empty: none).
+    #[cfg(test)] // Historical per-conversation hook delivery; always kept in the database.
     pub conversation: String,
 }
 
@@ -322,6 +323,7 @@ pub fn open_asks(state: &State) -> Vec<Ask> {
             id: r.get(0)?,
             text: r.get(1)?,
             action: serde_json::from_str(&action).unwrap_or_default(),
+            #[cfg(test)]
             conversation: r.get(3)?,
         })
     })

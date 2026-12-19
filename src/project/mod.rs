@@ -8,6 +8,7 @@
 //!     .pg/index.db  .pg/state.db  .pg/lock
 //! ```
 
+pub(crate) mod assets;
 pub mod attach;
 pub mod env;
 pub mod files;

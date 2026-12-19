@@ -1024,13 +1024,17 @@ fn draw_plan(f: &mut Frame, app: &mut App, area: Rect) {
     draw_list(f, app, inner, Section::Plan, lines, "");
 }
 
-/// Metadata only: opening the file remains an explicit Enter. Never run a
-/// PDF/image decoder or read the original source path while browsing.
+/// Display category only. Actual preview capabilities come from the local adapter;
+/// drawing a row never opens the file or its original source.
 fn file_kind(rel: &str) -> &'static str {
     let ext = std::path::Path::new(rel).extension().and_then(|s| s.to_str()).unwrap_or("");
     match ext.to_ascii_lowercase().as_str() {
         "pdf" => "PDF",
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "tif" | "tiff" | "bmp" | "svg" | "heic" => "Image",
+        "wav" | "flac" | "ogg" | "mp3" | "m4a" => "Audio",
+        "txt" | "md" | "markdown" => "Text",
+        "xlsx" | "xlsm" | "pptx" | "docx" => "Office",
+        _ if crate::code::lang::Lang::of(rel).is_some() => "Code",
         _ => "File",
     }
 }
@@ -1052,19 +1056,39 @@ fn draw_files(f: &mut Frame, app: &mut App, area: Rect) {
         let body = frame.inner(card);
         f.render_widget(frame, card);
         let mut details = vec![
-            Line::from(Span::styled(file.rel.as_str(), theme::heading())),
+            Line::from(Span::styled(
+                super::file_actions::visible(if file.title.is_empty() { &file.rel } else { &file.title }, 256),
+                theme::heading(),
+            )),
             Line::from(Span::styled(
                 format!("{}  ·  {}  ·  v{}", size(file.size), file.date, file.versions + 1),
                 theme::dim(),
             )),
             Line::from(""),
             Line::from(Span::styled("With note", theme::faint())),
-            Line::from(Span::styled(file.note.as_str(), theme::link())),
+            Line::from(Span::styled(super::file_actions::visible(&file.note, 256), theme::link())),
         ];
+        if !file.description.is_empty() {
+            details.push(Line::from(Span::styled(super::file_actions::visible(&file.description, 256), theme::text())));
+        }
+        if !file.tags.is_empty() {
+            details.push(Line::from(Span::styled(
+                super::file_actions::visible(&file.tags.join(" · "), 160),
+                theme::accent(),
+            )));
+        }
         if !file.source.is_empty() {
             details.push(Line::from(""));
             details.push(Line::from(Span::styled("Original path", theme::faint())));
-            details.push(Line::from(Span::styled(file.source.as_str(), theme::dim())));
+            details.push(Line::from(Span::styled(super::file_actions::visible(&file.source, 256), theme::dim())));
+        }
+        if file.reference.is_some() {
+            details.push(Line::from(""));
+            details.push(Line::from(Span::styled("Local preview", theme::faint())));
+            details.push(Line::from(Span::styled(
+                crate::docs::local::capabilities(std::path::Path::new(&file.rel)),
+                theme::dim(),
+            )));
         }
         f.render_widget(Paragraph::new(details).wrap(Wrap { trim: false }), body);
     }
@@ -1084,10 +1108,22 @@ fn draw_files(f: &mut Frame, app: &mut App, area: Rect) {
             let w = inner.width.saturating_sub(19).clamp(8, 40) as usize;
             Line::from(vec![
                 Span::styled(format!("{:<6}", file_kind(&file.rel)), theme::accent()),
-                Span::styled(format!("{:<w$}", ellipsis(&file.rel, w)), theme::text()),
+                Span::styled(
+                    format!(
+                        "{:<w$}",
+                        ellipsis(
+                            &super::file_actions::visible(
+                                if file.title.is_empty() { &file.rel } else { &file.title },
+                                256
+                            ),
+                            w
+                        )
+                    ),
+                    theme::text(),
+                ),
                 Span::styled(format!("{:>9}  ", size(file.size)), theme::dim()),
                 Span::styled(format!("{}  ", file.date), theme::faint()),
-                Span::styled(format!("with {}", file.note), theme::dim()),
+                Span::styled(format!("with {}", super::file_actions::visible(&file.note, 128)), theme::dim()),
                 Span::styled(
                     if file.versions > 0 { format!("  v{}", file.versions + 1) } else { String::new() },
                     theme::accent(),
@@ -1095,7 +1131,7 @@ fn draw_files(f: &mut Frame, app: &mut App, area: Rect) {
                 Span::styled(
                     std::path::Path::new(&file.source)
                         .parent()
-                        .map(|d| format!("   from {}", d.display()))
+                        .map(|d| format!("   from {}", super::file_actions::visible(&d.to_string_lossy(), 256)))
                         .unwrap_or_default(),
                     theme::faint(),
                 ),
@@ -1754,7 +1790,16 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
                 ("Enter", "answer a question"),
             ],
             Section::Files => {
-                vec![("Enter", "open"), ("a", "keep a file"), ("g", "go to its note"), ("drop", "a file")]
+                vec![
+                    ("Enter", "preview"),
+                    ("i", "details"),
+                    ("p", "part"),
+                    ("f", "find file"),
+                    ("u", "edit line"),
+                    ("r", "move"),
+                    ("e", "title"),
+                    ("a", "add"),
+                ]
             }
             Section::Agents => vec![("Enter", "what it did"), ("t", "tell them all"), ("F5", "refresh")],
             Section::Activity => {
@@ -1863,10 +1908,25 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
             let b = block(&title, true);
             let inner = b.inner(r);
             f.render_widget(b, r);
+            // Input is end-edited, so show its tail and keep the cursor inside
+            // narrow windows. File contents are data, not terminal controls.
+            let printable = super::file_actions::visible(&text, usize::MAX);
+            let width = inner.width.saturating_sub(4) as usize;
+            let mut shown = 0;
+            let mut start = printable.len();
+            for (i, ch) in printable.char_indices().rev() {
+                let mut bytes = [0; 4];
+                let cells = Span::raw(&*ch.encode_utf8(&mut bytes)).width();
+                if shown + cells > width {
+                    break;
+                }
+                shown += cells;
+                start = i;
+            }
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(format!(" {} ", mark::BAR), theme::accent().add_modifier(Modifier::BOLD)),
-                    Span::styled(text.clone(), theme::text()),
+                    Span::styled(&printable[start..], theme::text()),
                 ])),
                 Rect { height: 1, ..inner },
             );
@@ -1874,7 +1934,9 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
                 Paragraph::new(Span::styled(" Enter ok · Esc cancel · Ctrl+V paste", theme::faint())),
                 Rect { y: inner.y + 2.min(inner.height.saturating_sub(1)), height: 1, ..inner },
             );
-            f.set_cursor_position((inner.x + 3 + text.chars().count() as u16, inner.y));
+            if !inner.is_empty() {
+                f.set_cursor_position((inner.x + (3 + shown as u16).min(inner.width - 1), inner.y));
+            }
         }
         Modal::Confirm { title, lines, .. } => {
             let r = centered(area, 76, lines.len() as u16 + 5);
@@ -1882,8 +1944,14 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
             let b = block(&title, true);
             let inner = b.inner(r);
             f.render_widget(b, r);
-            let body: Vec<Line> =
-                lines.iter().map(|l| Line::from(Span::styled(format!(" {l}"), theme::dim()))).collect();
+            // Scroll by source line instead of clipping later inputs in a large
+            // batch. The last entry can always become the first visible one.
+            app.message_scroll = app.message_scroll.min(lines.len().saturating_sub(1));
+            let body: Vec<Line> = lines
+                .iter()
+                .skip(app.message_scroll)
+                .map(|l| Line::from(Span::styled(format!(" {l}"), theme::dim())))
+                .collect();
             f.render_widget(
                 Paragraph::new(body).wrap(Wrap { trim: false }),
                 Rect { height: inner.height.saturating_sub(1), ..inner },
@@ -2009,6 +2077,11 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
                 ("Notes open", ""),
                 ("Ctrl+G, Ctrl+B", "browse without closing; hide / show library on wide screens"),
                 ("Ctrl+N, l", "create a note; in Notes, follow a link or backlink"),
+                ("Files: Enter, p, i", "local preview, named part, or file details; opening never runs the file"),
+                ("Files: u", "edit a supported text line, review and confirm; older revisions stay readable"),
+                ("Files: f", "find files by scoped metadata; no file is opened or extracted"),
+                ("Files: e, d, t", "review a title, description or tags; the original is unchanged"),
+                ("Files: r, g, a", "rename/move within this project, go to the owning note or attach"),
                 ("Activity: w, r", "review agent writes; copy a release draft from completed steps"),
                 ("Ctrl+PgDn / PgUp", "the next / last tab;  Ctrl+W closes one;  a section shown keeps them open"),
                 ("Ctrl+S", "save (when an agent changed the note meanwhile: merge, reload or keep yours)"),
@@ -2075,7 +2148,12 @@ fn finder(
         ])),
         Rect { height: 1, ..inner },
     );
-    f.set_cursor_position((inner.x + 3 + text.chars().count() as u16, inner.y));
+    if !inner.is_empty() {
+        f.set_cursor_position((
+            inner.x + (3usize + Span::raw(text).width()).min(usize::from(inner.width - 1)) as u16,
+            inner.y,
+        ));
+    }
     if inner.height < 3 {
         return;
     }

@@ -10,6 +10,10 @@ use anyhow::Result;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Inspect local hook timing and replay protection without opening source files
+    #[arg(long, conflicts_with_all = ["rebuild", "experts", "usage", "maintenance"])]
+    pub(super) hooks: bool,
+
     /// Rebuild the indexes from the note files and the code
     #[arg(long)]
     rebuild: bool,
@@ -209,6 +213,9 @@ fn experts(cx: &Context, project: &crate::project::Project) -> Result<()> {
 }
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
+    if a.hooks {
+        return super::hook::diagnostics(cx.need_project()?);
+    }
     if a.usage {
         return usage(cx);
     }
