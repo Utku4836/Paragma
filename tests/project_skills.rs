@@ -382,6 +382,55 @@ fn an_ambiguous_worktree_does_not_pick_a_project_by_recent_activity() {
 }
 
 #[test]
+fn native_hooks_do_not_guess_when_link_identity_lookup_exceeds_its_budget() {
+    let f = Fixture::new();
+    let file = f.home().join("projects/.links");
+    let mut rows: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for i in 0..257 {
+        rows[f.0.path().join(format!("fixture-link-{i}")).to_str().unwrap()] = json!([{"project":"other","used":1}]);
+    }
+    fs::write(file, rows.to_string()).unwrap();
+    let open = json!({"hook_event_name":"SessionStart","session_id":"over-budget","cwd":f.0.path().join("invoice")});
+    assert!(f.raw_hook("invoice", "codex", &open.to_string()).is_empty());
+    let explicit = f.pg("invoice", "explicit", &["-p", "invoice", "open"], true);
+    assert!(explicit.contains("invoice"));
+}
+
+#[cfg(unix)]
+#[test]
+fn aliases_of_the_same_worktree_are_resolved_before_observing_or_giving_context() {
+    let f = Fixture::new();
+    let a = f.0.path().join("native-spelling");
+    let b = f.0.path().join("other-link-spelling");
+    for alias in [&a, &b] {
+        std::os::unix::fs::symlink(f.0.path().join("invoice"), alias).unwrap();
+    }
+    let start = |session| json!({"hook_event_name":"SessionStart","session_id":session,"cwd":a});
+    let native = |agent, v: Value| f.raw_hook("invoice", agent, &v.to_string());
+    let opened: Value = serde_json::from_str(&native("claude", start("first"))).unwrap();
+    assert!(opened["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("invoice"));
+    f.pg("invoice", "same-link", &["link", a.to_str().unwrap()], true);
+    let opened: Value = serde_json::from_str(&native("codex", start("again"))).unwrap();
+    assert!(opened["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("invoice"));
+    let run = |session| {
+        json!({"hook_event_name":"PostToolUse","session_id":session,"cwd":a,
+        "tool_use_id":"check","tool_name":"Bash","tool_input":{"command":"test refund window"},
+        "tool_response":{"exit_code":1,"stderr":ERROR}})
+    };
+    assert!(native("codex", run("check")).is_empty());
+    let count = |name| {
+        let db = rusqlite::Connection::open(f.home().join("projects").join(name).join(".pg/state.db")).unwrap();
+        db.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    assert_eq!(count("invoice"), 1);
+    f.pg("other", "separate-link", &["link", b.to_str().unwrap()], true);
+    assert!(native("claude", start("ambiguous")).is_empty());
+    assert!(native("codex", run("ambiguous")).is_empty());
+    assert_eq!(count("invoice"), 1);
+    assert_eq!(count("other"), 0);
+}
+
+#[test]
 fn a_statusless_diagnostic_neither_speaks_nor_invents_a_run() {
     let f = Fixture::new();
     f.add_skill();

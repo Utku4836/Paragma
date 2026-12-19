@@ -24,7 +24,7 @@ For scripts, `pg setup codex --global` and `pg setup claude --dir .` select a sc
 
 Claude Code and Codex can load a project brief at session start. The brief is local context for that opening, never a new chat message. Subsequent edits and checks can leave project-local observations but cannot send a message, ask a question, block the edit or save a handoff. Use `pg run`, `pg find` or `pg open` when you want the evidence. Retries with native delivery IDs are deduplicated within the latest 1,024 receipts in that project. Clients without IDs do not guarantee replay detection.
 
-Choose a folder or global scope in `pg setup`. Use `pg setup hooks` to see the commands for both scopes. In Codex, review the hooks with `/hooks`. If a folder belongs to multiple projects, the hook stays silent rather than guessing; run `pg -p <project> open` for the one you intend. `pg doctor --hooks` shows the last observed client event and local timing, not prompt text or file contents. Hooks and the MCP server work independently.
+Choose a folder or global scope in `pg setup`. Use `pg setup hooks` to see the commands for both scopes. In Codex, review the hooks with `/hooks`. If a folder belongs to multiple projects, the hook stays silent rather than guessing; run `pg -p <project> open` for the one you intend. Native hooks also stay silent when the profile has more than 256 linked folder entries; explicit commands still work. `pg doctor --hooks` shows the last observed client event and local timing, not prompt text or file contents. Hooks and the MCP server work independently.
 
 ## MCP
 

@@ -180,7 +180,13 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
     {
         return Ok(None);
     }
-    let Some(cwd) = event["cwd"].as_str().map(Path::new).filter(|p| p.is_absolute() && p.is_dir()) else {
+    let Some(cwd) = event["cwd"]
+        .as_str()
+        .map(Path::new)
+        .filter(|p| p.is_absolute())
+        .and_then(|p| p.canonicalize().ok())
+        .filter(|p| p.is_dir())
+    else {
         return Ok(None);
     };
     if matches!(kind, Event::Tool | Event::ToolFailed)
@@ -191,28 +197,17 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
     // Do not let an ambient PARAGMA_PROJECT turn an unrelated worktree's
     // event into a read of another project's brief or a write of its history.
     let home = Home::locate();
-    let mut projects = Links::load(&home)
-        .projects_of(cwd)
-        .into_iter()
-        .filter(|n| crate::project::check_name(n).is_ok())
-        .filter_map(|n| home.project(&n));
-    let project = projects.next().or_else(|| super::memory_folder_project(&home, cwd).and_then(|n| home.project(&n)));
-    let Some(project) = project else { return Ok(None) };
-    // A folder may be linked to several projects. Recency isn't user
-    // selection. Stay quiet rather than reading or recording for a guess.
-    if projects.next().is_some() {
+    if crate::project::personal::ProjectBoundary::new(&home.root).excludes(&cwd) {
         return Ok(None);
     }
-    if crate::project::personal::ProjectBoundary::new(&home.root).excludes(cwd) {
-        return Ok(None);
-    }
+    let Some(project) = unique_project(&home, &cwd) else { return Ok(None) };
     let Some(session) = id(&event["session_id"]) else { return Ok(None) };
-    if std::env::set_current_dir(cwd).is_err() {
+    if std::env::set_current_dir(&cwd).is_err() {
         return Ok(None);
     }
     // SAFETY: pg hook is a standalone process; no worker has been started.
     unsafe { std::env::set_var("PARAGMA_SESSION", conversation::of_agent(agent.id(), session)) };
-    let cx = Context { home, project: Some(project.clone()), budget: 1200, cwd: cwd.to_owned() };
+    let cx = Context { home, project: Some(project.clone()), budget: 1200, cwd };
     let started = std::time::Instant::now();
     let state = if kind == Event::Open { State::open(&project)? } else { State::open_for_hook(&project)? };
     let tx = rusqlite::Transaction::new_unchecked(state.conn(), rusqlite::TransactionBehavior::Immediate)?;
@@ -255,6 +250,50 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
         crate::decide::start_detached(&cx.home, &project, &state);
     }
     Ok(response)
+}
+
+/// Native hosts may use a different spelling for the same worktree (e.g.
+/// macOS /var and /private/var). Resolve both sides, including links saved
+/// under a second alias. A repeated spelling of the same project is fine;
+/// two different projects sharing that real directory are not.
+fn unique_project(home: &Home, cwd: &Path) -> Option<Project> {
+    use crate::state::links::folder_key;
+    const ROOT_LIMIT: usize = 256;
+    let ancestors: std::collections::HashSet<_> = cwd.ancestors().map(folder_key).collect();
+    let links = Links::load(home);
+    let roots = links.linked_roots();
+    // A lookup that did not inspect every link cannot prove uniqueness.
+    // Leave explicit pg open available rather than interrupting the host.
+    if roots.len() > ROOT_LIMIT {
+        return None;
+    }
+    let mut current: Option<Project> = None;
+    for (root, projects) in roots {
+        let path = Path::new(root);
+        if !path.is_absolute() || !path.canonicalize().is_ok_and(|p| ancestors.contains(&folder_key(&p))) {
+            continue;
+        }
+        for (name, _) in projects {
+            if crate::project::check_name(name).is_err() || current.as_ref().is_some_and(|p| p.name == *name) {
+                continue;
+            }
+            if let Some(project) = home.project(name) {
+                if current.is_some() {
+                    return None;
+                }
+                current = Some(project);
+            }
+        }
+    }
+    let memory = home
+        .root
+        .canonicalize()
+        .ok()
+        .and_then(|root| super::memory_folder_project(&Home { root }, cwd).and_then(|p| home.project(&p)));
+    match (current, memory) {
+        (Some(linked), Some(in_memory)) if linked.name != in_memory.name => None,
+        (linked, in_memory) => linked.or(in_memory),
+    }
 }
 
 fn session_start(cx: &Context, project: &crate::project::Project) -> Result<String> {

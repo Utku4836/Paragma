@@ -86,6 +86,11 @@ impl Links {
         self.folders.iter().filter(|(_, list)| list.iter().any(|(p, _)| p == project)).map(|(f, _)| f.clone()).collect()
     }
 
+    /// All saved directory spellings with their project links, without rewriting or refreshing any link.
+    pub(crate) fn linked_roots(&self) -> impl ExactSizeIterator<Item = (&str, &[(String, i64)])> + '_ {
+        self.folders.iter().map(|(root, projects)| (root.as_str(), projects.as_slice()))
+    }
+
     /// Load, change and save under the links lock, so parallel `pg open`s
     /// do not drop each other's links.
     fn change(home: &Home, f: impl FnOnce(&mut Links)) -> Result<()> {
