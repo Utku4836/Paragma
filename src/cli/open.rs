@@ -424,6 +424,10 @@ fn brief(
             .filter(|h| {
                 if h.kind == Kind::Decision {
                     h.status.is_current()
+                        && index.props_at(&h.path)["date"]
+                            .as_str()
+                            .and_then(crate::output::parse_date)
+                            .is_none_or(|at| at <= facts.now)
                 } else {
                     h.status != crate::search::RecordStatus::Superseded
                 }

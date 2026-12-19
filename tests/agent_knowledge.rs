@@ -116,6 +116,7 @@ fn brief_finds_imported_decision_and_names_its_reason_and_open_step() {
     for n in 10..40 {
         fs::write(p.join(format!("future-{n}.md")),format!("---\nid: d{n}\ntype: decision\ntitle: Ferry maps\ndate: 2090-01-01\nstatus: active\n---\n## Decision\nUse a future ferry instead\n")).unwrap();
     }
+    assert!(c.pg("orchard", &["read", "d10"], true).contains("Use a future ferry instead"));
     let future_only = c.pg("orchard", &["open"], true);
     assert!(
         !future_only.contains("Recent recorded decision:") && !future_only.contains("Use a future ferry instead"),
