@@ -74,6 +74,10 @@ impl std::fmt::Display for ProviderBackoff {
 }
 impl std::error::Error for ProviderBackoff {}
 
+pub fn retry_delay(err: &anyhow::Error) -> Option<Duration> {
+    err.chain().find_map(|source| source.downcast_ref::<ProviderBackoff>().map(|v| v.0))
+}
+
 #[derive(Default)]
 struct Entry {
     last: Option<Probe>,
@@ -111,8 +115,8 @@ impl Idle {
             Arc::clone(entries.entry(key).or_default())
         };
         let mut e = entry.lock().ok().context("idle scope unavailable")?;
-        if e.retry.is_some_and(|until| now < until) {
-            bail!("scoped provider is waiting before another check");
+        if let Some(until) = e.retry.filter(|until| now < *until) {
+            return Err(ProviderBackoff(until.duration_since(now)).into());
         }
         if e.fresh_until.is_some_and(|until| now < until)
             && let Some(last) = &e.last
@@ -136,10 +140,7 @@ impl Idle {
                 e.fresh_until = None;
                 e.failures = e.failures.saturating_add(1);
                 let local = Duration::from_secs((8 << e.failures.min(4)).min(128));
-                let provider = err
-                    .chain()
-                    .find_map(|source| source.downcast_ref::<ProviderBackoff>().map(|v| v.0))
-                    .unwrap_or_default();
+                let provider = retry_delay(&err).unwrap_or_default();
                 e.retry = Some(completed + local.max(provider));
                 Err(err)
             }
@@ -291,13 +292,12 @@ mod tests {
             Err(ProviderBackoff(Duration::from_secs(79)).into())
         });
         assert!(errored.is_err());
-        assert!(
-            cache
-                .inspect_at(key(4, false), start + Duration::from_secs(52), |_| panic!(
-                    "must wait on declared provider retry"
-                ))
-                .is_err()
-        );
+        let waiting = cache
+            .inspect_at(key(4, false), start + Duration::from_secs(52), |_| {
+                panic!("must wait on declared provider retry")
+            })
+            .unwrap_err();
+        assert!(retry_delay(&waiting).unwrap() >= Duration::from_secs(43));
         assert_eq!(
             cache
                 .inspect_at(key(4, false), start + Duration::from_secs(96), |previous| {

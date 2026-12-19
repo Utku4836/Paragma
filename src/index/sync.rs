@@ -12,7 +12,7 @@ use super::Index;
 use crate::embed;
 use crate::note::{self, Note};
 use crate::project::{Project, files, scan};
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Transaction, params};
 use std::collections::HashMap;
 
@@ -102,6 +102,26 @@ pub(super) fn reindex_file(tx: &Transaction, project: &Project, rel: &str) -> Re
     Ok(())
 }
 
+pub(super) fn reindex_received(
+    tx: &Transaction,
+    project: &Project,
+    rel: &str,
+    expected: &str,
+    load: impl FnOnce() -> Result<Option<(String, std::fs::Metadata)>>,
+) -> Result<()> {
+    let path = project.dir.join(rel);
+    let private = crate::project::personal::ProjectBoundary::for_project(&project.dir);
+    ensure!(!private.as_ref().is_some_and(|scope| scope.excludes(&path)), "received note is outside the project index");
+    let (text, meta) = load()?.context("received note could not be indexed")?;
+    ensure!(text == expected, "received note changed before indexing");
+    // Metadata belongs to the same verified open file as these bytes. A
+    // later external edit must not give earlier text a newer index stamp.
+    ensure!(meta.is_file() && meta.len() == text.len() as u64, "received note has an incomplete index snapshot");
+    let wanted = prepare_contents(project, rel, &meta, &text, private.as_ref());
+    remove_file(tx, rel)?;
+    store(tx, &wanted)
+}
+
 /// A note read and cut into pieces with their vectors, ready to insert.
 struct Prepared {
     rel: String,
@@ -139,7 +159,17 @@ fn prepare(project: &Project, rel: &str) -> Option<Prepared> {
     }
     let meta = std::fs::metadata(&path).ok()?;
     let text = files::read_text(&path).ok()?;
-    let mut n = Note::parse(&text);
+    Some(prepare_contents(project, rel, &meta, &text, private.as_ref()))
+}
+
+fn prepare_contents(
+    project: &Project,
+    rel: &str,
+    meta: &std::fs::Metadata,
+    text: &str,
+    private: Option<&crate::project::personal::ProjectBoundary>,
+) -> Prepared {
+    let mut n = Note::parse(text);
     // the rules file is the rules, also written by hand without a type
     if rel == crate::record::RULES_FILE && n.props.text("type").is_none() {
         n.props.set_text("type", note::Kind::Rule.as_str());
@@ -170,7 +200,7 @@ fn prepare(project: &Project, rel: &str) -> Option<Prepared> {
     let folder = std::path::Path::new(rel).parent().map(|p| project.dir.join(p)).unwrap_or_else(|| project.dir.clone());
     for card in crate::project::attach::cards(&n) {
         let file = folder.join(&card.name);
-        if crate::docs::Kind::of(&file).is_none() || private.as_ref().is_some_and(|scope| scope.excludes(&file)) {
+        if crate::docs::Kind::of(&file).is_none() || private.is_some_and(|scope| scope.excludes(&file)) {
             continue;
         }
         for part in crate::docs::parts(&file).unwrap_or_default().into_iter().take(50) {
@@ -189,7 +219,7 @@ fn prepare(project: &Project, rel: &str) -> Option<Prepared> {
             (c, v)
         })
         .collect();
-    Some(Prepared {
+    Prepared {
         rel: rel.to_string(),
         id: n.id().map(str::to_string),
         kind: n.kind().as_str(),
@@ -199,7 +229,7 @@ fn prepare(project: &Project, rel: &str) -> Option<Prepared> {
         size: meta.len(),
         props: serde_json::Value::Object(props).to_string(),
         pieces,
-    })
+    }
 }
 
 fn store(tx: &Transaction, p: &Prepared) -> Result<()> {

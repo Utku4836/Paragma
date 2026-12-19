@@ -196,6 +196,28 @@ struct Status {
     #[serde(default)]
     path_reviews: usize,
     unavailable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<bool>,
+    #[serde(default, skip_serializing_if = "Retry::is_clear")]
+    project_retry: Retry,
+    #[serde(default, skip_serializing_if = "Retry::is_clear")]
+    user_retry: Retry,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Retry {
+    until: Option<i64>,
+    unavailable: bool,
+}
+
+impl Retry {
+    fn is_clear(&self) -> bool {
+        self.until.is_none()
+    }
+
+    fn waiting(&self, manual: bool) -> bool {
+        (!self.unavailable || !manual) && self.until.is_some_and(|at| now() < at)
+    }
 }
 
 const CHECK_AFTER: Duration = Duration::from_secs(8);
@@ -277,6 +299,13 @@ pub fn run(home: &Home, cwd: &Path, args: Args) -> Result<()> {
             status.local_collisions = journal.project.local_collisions.len();
             status.pending_paths = journal.project.pending_paths.values().filter(|p| !p.needs_review).count();
             status.path_reviews = journal.project.pending_paths.values().filter(|p| p.needs_review).count();
+            if remove_project {
+                status.project_retry = Retry::default();
+            }
+            if remove_user {
+                status.user_retry = Retry::default();
+            }
+            status.unavailable = status.project_retry.unavailable || status.user_retry.unavailable;
             if !connected {
                 status = Status::default();
             }
@@ -359,7 +388,15 @@ pub fn run(home: &Home, cwd: &Path, args: Args) -> Result<()> {
                 journal.user = Lane::default();
             }
             save(&journal_path(home), &journal)?;
-            let status: Status = load(&status_path(home), 64 * 1024)?.unwrap_or_default();
+            let mut status: Status = load(&status_path(home), 64 * 1024)?.unwrap_or_default();
+            if adding_project {
+                status.project_retry = Retry::default();
+            }
+            if user {
+                status.user_retry = Retry::default();
+            }
+            status.pending = Some(true);
+            status.unavailable = status.project_retry.unavailable || status.user_retry.unavailable;
             save(&status_path(home), &status)?;
             save(&link_path(home), &link)?;
             let _ = fs::remove_file(stamp_path(home));
@@ -412,6 +449,8 @@ pub fn summary(home: &Home) -> Option<(String, bool)> {
         "offline or authorization unavailable".into()
     } else if status.conflicts > 0 {
         format!("{} preserved conflicts; run pg sync remote", status.conflicts)
+    } else if status.pending == Some(true) {
+        "catch-up pending".into()
     } else {
         status
             .successful
@@ -445,7 +484,16 @@ fn show(home: &Home) -> Result<()> {
         println!("Last successful sync: unknown");
     }
     if s.unavailable {
-        println!("Provider unavailable. Local notes are unchanged and the device will retry while Paragma is open.");
+        println!("Provider unavailable. Local notes remain available; this device retries while Paragma is open.");
+    }
+    if s.pending == Some(true) {
+        println!("Catch-up pending. Delivery continues while Paragma is open.");
+        if s.project_retry.waiting(true) {
+            println!("Project is waiting for the provider's retry interval.");
+        }
+        if s.user_retry.waiting(true) {
+            println!("User is waiting for the provider's retry interval.");
+        }
     }
     if s.conflicts > 0 {
         println!(
@@ -580,9 +628,6 @@ fn worker(home: &Home, manual: bool) -> Result<()> {
         "remote link changed before this sync started"
     );
     let mut status: Status = load(&status_path(home), 64 * 1024)?.unwrap_or_default();
-    if !manual && status.unavailable && now().saturating_sub(status.tried) < RETRY_AFTER.as_secs() as i64 {
-        return Ok(());
-    }
     status.tried = now();
     let mut j: Journal = load(&journal_path(home), 12 * 1024 * 1024)?.unwrap_or_default();
     if manual {
@@ -592,24 +637,36 @@ fn worker(home: &Home, manual: bool) -> Result<()> {
     }
     let mut pulled = 0;
     let mut pushed = 0;
+    let mut pending = false;
     let mut diagnostics = Vec::new();
     if let Some(p) = &fresh.project {
         match check_legacy(home, &p.local)
             .and_then(|()| home.project(&p.local).context("linked project not found"))
-            .and_then(|project| cycle(home, &fresh, Resource::Project(project), p.binding, &mut j.project))
-        {
-            Ok((i, o)) => {
-                pulled += i;
-                pushed += o;
+            .and_then(|project| {
+                cycle_with_retry(
+                    home,
+                    &fresh,
+                    Resource::Project(project),
+                    p.binding,
+                    &mut j.project,
+                    &mut status.project_retry,
+                    manual,
+                )
+            }) {
+            Ok(outcome) => {
+                pulled += outcome.received;
+                pushed += outcome.sent;
+                pending |= outcome.pending;
             }
             Err(e) => diagnostics.push(e),
         }
     }
     if let Some(id) = fresh.user_binding {
-        match cycle(home, &fresh, Resource::User, id, &mut j.user) {
-            Ok((i, o)) => {
-                pulled += i;
-                pushed += o;
+        match cycle_with_retry(home, &fresh, Resource::User, id, &mut j.user, &mut status.user_retry, manual) {
+            Ok(outcome) => {
+                pulled += outcome.received;
+                pushed += outcome.sent;
+                pending |= outcome.pending;
             }
             Err(e) => diagnostics.push(e),
         }
@@ -621,8 +678,9 @@ fn worker(home: &Home, manual: bool) -> Result<()> {
     status.local_collisions = j.project.local_collisions.len();
     status.pending_paths = j.project.pending_paths.values().filter(|p| !p.needs_review).count();
     status.path_reviews = j.project.pending_paths.values().filter(|p| p.needs_review).count();
-    status.unavailable = !diagnostics.is_empty();
-    if !status.unavailable {
+    status.unavailable = !diagnostics.is_empty() || status.project_retry.unavailable || status.user_retry.unavailable;
+    status.pending = pending.then_some(true);
+    if !status.unavailable && !pending {
         status.successful = Some(now());
     }
     save(&status_path(home), &status)?;
@@ -658,7 +716,42 @@ enum Snapshots {
     User(BTreeMap<String, String>),
 }
 
-fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut Lane) -> Result<(usize, usize)> {
+struct Delivery {
+    received: usize,
+    sent: usize,
+    pending: bool,
+}
+
+fn cycle_with_retry(
+    home: &Home,
+    link: &Link,
+    resource: Resource,
+    binding: u64,
+    lane: &mut Lane,
+    retry: &mut Retry,
+    manual: bool,
+) -> Result<Delivery> {
+    if retry.waiting(manual) {
+        return Ok(Delivery { received: 0, sent: 0, pending: true });
+    }
+    *retry = Retry::default();
+    match cycle(home, link, resource, binding, lane) {
+        Err(e) => {
+            if let Some(delay) = super::idle::retry_delay(&e) {
+                let seconds = (delay.as_secs() + u64::from(delay.subsec_nanos() != 0)).clamp(1, 86_400);
+                retry.until = Some(now().saturating_add(seconds as i64));
+                Ok(Delivery { received: 0, sent: 0, pending: true })
+            } else {
+                retry.until = Some(now().saturating_add(RETRY_AFTER.as_secs() as i64));
+                retry.unavailable = true;
+                Err(e)
+            }
+        }
+        success => success,
+    }
+}
+
+fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut Lane) -> Result<Delivery> {
     let user = resource.user();
     lane.use_portable_keys()?;
     let head = server(link, json!({"action":"head","user":user}))?;
@@ -673,6 +766,7 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
     ensure!(newest >= lane.cursor, "remote revision went backward; inspect the history before reconnecting");
     let mut pulled = 0;
     let mut pushed = 0;
+    let mut index = IncomingIndex::default();
     for _ in 0..MAX_CATCHUP_PAGES {
         if lane.cursor >= newest {
             break;
@@ -709,7 +803,7 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
                     "provider changed an already acknowledged note revision"
                 );
             } else {
-                pulled += remember_incoming(home, &resource, lane, key, item)?;
+                pulled += remember_incoming(home, &resource, &mut index, lane, key, item)?;
             }
             lane.cursor = revision;
         }
@@ -718,6 +812,11 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
             break;
         }
     }
+    if lane.cursor < newest {
+        // The bounded pull did not reach the observed head. Do not claim
+        // a completed delivery or upload from a partial local baseline.
+        return Ok(Delivery { received: pulled, sent: 0, pending: true });
+    }
     // The steady TUI poll only checks the provider's head. Walk eligible
     // local files after a known local edit, initial enrollment, or bounded
     // reconciliation to catch a disabled/dropped filesystem notification.
@@ -725,11 +824,14 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
         .map_or(0, |t| t.as_secs() as i64);
     let scan_at = now();
-    let recheck = recheck_pending(home, link, &resource, binding, lane, (scan_at, dirty));
+    let recheck = match recheck_pending(home, link, &resource, &mut index, binding, lane, (scan_at, dirty)) {
+        Err(e) if super::idle::retry_delay(&e).is_some() => return Err(e),
+        other => other,
+    };
     // A receive-only grant checks pending incoming identities, but never
     // inspects the general local upload inventory or submits local notes.
     if !upload || (lane.last_scan > dirty && scan_at.saturating_sub(lane.last_scan) < RECONCILE_AFTER) {
-        return recheck.map(|n| (pulled + n, pushed));
+        return recheck.map(|n| Delivery { received: pulled + n, sent: 0, pending: false });
     }
     if head["publish_brief"].as_bool() == Some(true)
         && let Resource::Project(p) = &resource
@@ -773,7 +875,7 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
             .map(|(key, _)| key)
             .collect(),
     };
-    let backlog = keys.len() > 160;
+    let mut backlog = keys.len() > 160;
     for key in keys.into_iter().take(160) {
         let (display, local, stamp) = match (&snapshots, &resource) {
             (Snapshots::Project(records), Resource::Project(project)) => {
@@ -805,7 +907,10 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
                     lane.seen.insert(key.clone(), Seen { revision, digest, local_digest: None, conflict: false });
                     pushed += 1;
                 }
-                Put::Conflict { .. } => continue,
+                Put::Conflict { .. } => {
+                    backlog = true;
+                    continue;
+                }
             }
         }
         if let Some(s) = stamp {
@@ -815,16 +920,23 @@ fn cycle(home: &Home, link: &Link, resource: Resource, binding: u64, lane: &mut 
     if !backlog {
         lane.last_scan = scan_at;
     }
-    recheck.map(|n| (pulled + n, pushed))
+    recheck.map(|n| Delivery { received: pulled + n, sent: pushed, pending: backlog })
 }
 
-fn remember_incoming(home: &Home, resource: &Resource, lane: &mut Lane, key: String, item: Record) -> Result<usize> {
+fn remember_incoming(
+    home: &Home,
+    resource: &Resource,
+    index: &mut IncomingIndex,
+    lane: &mut Lane,
+    key: String,
+    item: Record,
+) -> Result<usize> {
     let previous = lane.seen.get(&key);
     let waiting = lane.pending_paths.get(&key);
     let already_diverged = previous.is_some_and(|s| s.conflict);
     let accept_write = !already_diverged && !waiting.is_some_and(|p| p.needs_review);
     let before = previous.filter(|s| !s.conflict).map(Seen::local_digest);
-    let applied = apply(home, resource, &item, before, accept_write)?;
+    let applied = apply(home, resource, index, &item, before, accept_write, &mut lane.scanned)?;
     let (local, wrote) = match applied {
         Applied::Wrote(digest) => (Some(digest), 1),
         Applied::Same(digest) => (Some(digest), 0),
@@ -867,6 +979,7 @@ fn recheck_pending(
     home: &Home,
     link: &Link,
     resource: &Resource,
+    index: &mut IncomingIndex,
     binding: u64,
     lane: &mut Lane,
     (at, dirty): (i64, i64),
@@ -877,7 +990,7 @@ fn recheck_pending(
     {
         return Ok(0);
     }
-    lane.last_recheck = at;
+    let old_recheck = std::mem::replace(&mut lane.last_recheck, at);
     let after = lane.recheck_after.as_ref();
     let keys: Vec<_> = lane
         .pending_paths
@@ -890,7 +1003,7 @@ fn recheck_pending(
     let mut pulled = 0;
     let mut diagnostic = None;
     for key in keys {
-        lane.recheck_after = Some(key.clone());
+        let old_cursor = lane.recheck_after.replace(key.clone());
         let result = (|| {
             let pending = &lane.pending_paths[&key];
             let ProjectDisplay::Unique(display) = project_display(project, &pending.path)? else { return Ok(0) };
@@ -926,10 +1039,17 @@ fn recheck_pending(
                 "provider did not confirm the parked note identity and revision"
             );
             // This private lookup does not advance the global receive cursor.
-            remember_incoming(home, resource, lane, key, note)
+            remember_incoming(home, resource, index, lane, key, note)
         })();
         match result {
             Ok(n) => pulled += n,
+            Err(e) if super::idle::retry_delay(&e).is_some() => {
+                // Leave the waiting identity next in order. Earlier
+                // successful repairs in this pass remain durable.
+                lane.last_recheck = old_recheck;
+                lane.recheck_after = old_cursor;
+                return Err(e);
+            }
             Err(e) => diagnostic = Some(e),
         }
     }
@@ -986,10 +1106,8 @@ fn project_files(project: &Project) -> Result<ProjectFiles> {
         }
         Ok(())
     }
-    ensure!(
-        project.dir.symlink_metadata()?.is_dir() && not_link(&project.dir.symlink_metadata()?),
-        "project memory must be a real directory"
-    );
+    let root = project.dir.symlink_metadata()?;
+    ensure!(root.is_dir() && not_link(&root), "project memory must be a real directory");
     visit(&project.dir, "", &mut out, boundary.as_ref(), 0)?;
     Ok(out)
 }
@@ -1020,10 +1138,8 @@ fn ordinary(m: &fs::Metadata) -> bool {
 
 fn inside(project: &Project, path: &str, make: bool) -> Result<Option<PathBuf>> {
     path_key(path)?;
-    ensure!(
-        project.dir.symlink_metadata()?.is_dir() && not_link(&project.dir.symlink_metadata()?),
-        "project memory must be a real directory"
-    );
+    let root = project.dir.symlink_metadata()?;
+    ensure!(root.is_dir() && not_link(&root), "project memory must be a real directory");
     let mut dir = project.dir.clone();
     let mut names = path.split('/').peekable();
     while let Some(name) = names.next() {
@@ -1042,6 +1158,10 @@ fn inside(project: &Project, path: &str, make: bool) -> Result<Option<PathBuf>> 
 }
 
 fn stable_project(project: &Project, path: &str) -> Result<Option<String>> {
+    Ok(stable_project_snapshot(project, path)?.map(|(body, _)| body))
+}
+
+fn stable_project_snapshot(project: &Project, path: &str) -> Result<Option<(String, fs::Metadata)>> {
     let Some(p) = inside(project, path, false)? else { return Ok(None) };
     let pre = match p.symlink_metadata() {
         Ok(m) => m,
@@ -1078,7 +1198,7 @@ fn stable_project(project: &Project, path: &str) -> Result<Option<String>> {
             && text.len() as u64 == after.len(),
         "replica note is incomplete or changed while reading"
     );
-    Ok(Some(text))
+    Ok(Some((text, after)))
 }
 
 fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
@@ -1124,7 +1244,7 @@ fn project_display(project: &Project, path: &str) -> Result<ProjectDisplay> {
                 }
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
-                if crate::project::personal::fold(name) != key {
+                if !has_folded_name(name, &key) {
                     continue;
                 }
                 let metadata = entry.path().symlink_metadata()?;
@@ -1159,6 +1279,15 @@ fn project_display(project: &Project, path: &str) -> Result<ProjectDisplay> {
     Ok(ProjectDisplay::Blocked)
 }
 
+fn has_folded_name(name: &str, folded: &str) -> bool {
+    let name = name.trim();
+    if name.is_ascii() && folded.is_ascii() {
+        name.eq_ignore_ascii_case(folded)
+    } else {
+        crate::project::personal::fold(name) == folded
+    }
+}
+
 fn project_spelling(display: String) -> ProjectDisplay {
     if policy::ordinary_path(&display, Area::Project).is_ok() {
         ProjectDisplay::Unique(display)
@@ -1178,12 +1307,49 @@ enum Applied {
     Ambiguous,
     Conflict(Option<String>),
 }
+
+/// One canonical index per Project receive cycle. The first open reconciles
+/// the on-disk project; subsequent arrivals affect only their own entry.
+#[derive(Default)]
+struct IncomingIndex(Option<Index>);
+
+impl IncomingIndex {
+    fn project(&mut self, project: &Project) -> Result<&mut Index> {
+        if self.0.is_none() {
+            self.0 = Some(Index::open(project)?);
+        }
+        Ok(self.0.as_mut().expect("project index opened"))
+    }
+}
+
+fn index_project_receipt(
+    index: &mut Index,
+    project: &Project,
+    display: &str,
+    markdown: &str,
+    arrival: bool,
+    scanned: &mut BTreeMap<String, Stamp>,
+) -> Result<()> {
+    let mut stamp = None;
+    index.refresh_received(project, display, markdown, arrival, || {
+        let snapshot = stable_project_snapshot(project, display)?;
+        stamp = snapshot.as_ref().map(|(_, meta)| inspect(meta)).transpose()?;
+        Ok(snapshot)
+    })?;
+    // The upload scan can skip this exact edition, not the path's next
+    // edit. Record only the same file stamp that the index accepted.
+    scanned.insert(display.into(), stamp.context("indexed note has no verified file stamp")?);
+    Ok(())
+}
+
 fn apply(
     home: &Home,
     resource: &Resource,
+    index: &mut IncomingIndex,
     note: &Record,
     previous: Option<&str>,
     allow_write: bool,
+    scanned: &mut BTreeMap<String, Stamp>,
 ) -> Result<Applied> {
     let area = if resource.user() { Area::User } else { Area::Project };
     note.verify()?;
@@ -1198,11 +1364,16 @@ fn apply(
             };
             let actual = observed_project_digest(p, &display)?;
             if actual.as_deref() == Some(&note.digest) {
+                // This might be a retry after the durable file was
+                // written but indexing did not finish. Never checkpoint
+                // the receipt while its matching note is unindexed.
+                index_project_receipt(index.project(p)?, p, &display, &note.markdown, false, scanned)?;
                 return Ok(Applied::Same(note.digest.clone()));
             }
             if !allow_write || actual.as_deref() != previous {
                 return Ok(Applied::Conflict(actual));
             }
+            let index = index.project(p)?;
             // Keep the chosen spelling and the edition checked under the
             // cooperating write lock. An observable external change is a
             // conflict rather than a newly created sibling.
@@ -1217,7 +1388,7 @@ fn apply(
             }
             let dest = inside(p, &display, true)?.context("note has no destination")?;
             files::write_private_durable(&dest, note.markdown.as_bytes())?;
-            Index::open(p)?.refresh(p, &display)?;
+            index_project_receipt(index, p, &display, &note.markdown, true, scanned)?;
             Ok(Applied::Wrote(note.digest.clone()))
         }
         Resource::User => {
@@ -1254,6 +1425,92 @@ fn keep_conflict(home: &Home, user: bool, note: &Record) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_snapshot_keeps_its_own_stamp_when_an_editor_changes_equal_length_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = Project { name: "atlas".into(), dir: dir.path().to_path_buf() };
+        let path = project.dir.join("overview.md");
+        let earlier = "# Quay A is ready.\n";
+        let later = "# Quay B is ready.\n";
+        assert_eq!(earlier.len(), later.len());
+        fs::write(&path, earlier)?;
+        let mut index = Index::open(&project)?;
+        let before = stable_project_snapshot(&project, "overview.md")?.expect("regular fixture note");
+        let later_at = before.1.modified()? + Duration::from_secs(5);
+        index.refresh_received(&project, "overview.md", earlier, true, || {
+            fs::write(&path, later)?;
+            OpenOptions::new().write(true).open(&path)?.set_modified(later_at)?;
+            Ok(Some(before))
+        })?;
+        let title = |index: &Index| -> Result<String> {
+            Ok(index.db.query_row("SELECT title FROM notes WHERE path = 'overview.md'", [], |row| row.get(0))?)
+        };
+        assert!(title(&index)?.contains("Quay A"));
+        index.sync(&project)?;
+        assert!(title(&index)?.contains("Quay B"));
+        Ok(())
+    }
+
+    #[test]
+    fn each_arrival_is_indexed_and_matching_file_repairs_a_missing_index_entry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = Home { root: dir.path().to_path_buf() };
+        let project = Project { name: "atlas".into(), dir: dir.path().join("atlas") };
+        fs::create_dir(&project.dir)?;
+        fs::write(project.dir.join("overview.md"), "The quay inventory.")?;
+        let path = project.dir.clone();
+        let resource = Resource::Project(project);
+        let mut index = IncomingIndex::default();
+        let mut scanned = BTreeMap::new();
+        for (name, text, revision, already_saved) in [
+            ("quay.md", "The second quay report.", 1, false),
+            ("signal.md", "The flood signal checklist.", 2, false),
+            ("berth.md", "The southern berth is open.", 3, true),
+        ] {
+            if already_saved {
+                // Only the file save completed on the earlier attempt.
+                fs::write(path.join(name), text)?;
+                assert!(index.0.as_ref().unwrap().note_by_path(name)?.is_none());
+            }
+            let digest = files::digest(text.as_bytes());
+            let item =
+                Record { path: name.into(), markdown: text.into(), digest: digest.clone(), revision, updated_at: 1 };
+            let applied = apply(&home, &resource, &mut index, &item, None, true, &mut scanned)?;
+            assert!(if already_saved {
+                matches!(applied, Applied::Same(d) if d == digest)
+            } else {
+                matches!(applied, Applied::Wrote(d) if d == digest)
+            });
+            assert!(index.0.as_ref().unwrap().note_by_path(name)?.is_some());
+            assert_eq!(fs::read_to_string(path.join(name))?, text);
+            assert!(scanned.get(name) == Some(&inspect(&path.join(name).symlink_metadata()?)?));
+        }
+        let arrived = index.0.as_ref().unwrap().arrived_since(0)?;
+        assert!(arrived.iter().any(|(name, gone)| name == "quay.md" && !gone));
+        assert!(arrived.iter().any(|(name, gone)| name == "signal.md" && !gone));
+        let Resource::Project(project) = resource else { unreachable!() };
+        let connection = index.project(&project)?;
+        fs::remove_file(path.join("quay.md"))?;
+        assert!(connection.refresh_received(&project, "quay.md", "new receipt", true, || Ok(None)).is_err());
+        assert!(connection.note_by_path("quay.md")?.is_some());
+        assert_eq!(connection.arrived_since(0)?, arrived);
+        Ok(())
+    }
+
+    #[test]
+    fn replica_name_matching_retains_unicode_and_ascii_identity() {
+        for (a, b) in [
+            ("Harbor.md", "harbor.md"),
+            (" ＨＡＲＢＯＲ.md ", "harbor.md"),
+            ("İş.md", "i\u{307}ş.md"),
+            ("Harbors.md", "harbor.md"),
+            ("港.md", "harbor.md"),
+        ] {
+            let key = crate::project::personal::fold(b);
+            assert_eq!(has_folded_name(a, &key), crate::project::personal::fold(a) == key);
+        }
+    }
     #[test]
     fn ambiguous_full_local_note_is_parked_without_hiding_an_unrelated_note() {
         let dir = tempfile::tempdir().unwrap();
@@ -1306,7 +1563,18 @@ mod tests {
         })
         .unwrap();
         let ordinary_next_phase = || -> Result<()> {
-            assert!(matches!(apply(&home, &Resource::User, &record, None, true)?, Applied::Wrote(_)));
+            assert!(matches!(
+                apply(
+                    &home,
+                    &Resource::User,
+                    &mut IncomingIndex::default(),
+                    &record,
+                    None,
+                    true,
+                    &mut BTreeMap::new()
+                )?,
+                Applied::Wrote(_)
+            ));
             anyhow::bail!("synthetic subsequent provider outage")
         };
         assert!(ordinary_next_phase().is_err());
@@ -1314,7 +1582,18 @@ mod tests {
         let note = Personal::read_note(&home, 1).unwrap();
         let local = files::digest(encode_user(&note).unwrap().as_bytes());
         assert_ne!(local, record.digest);
-        assert!(matches!(apply(&home, &Resource::User, &record, None, true).unwrap(), Applied::Same(d) if d == local));
+        assert!(matches!(
+            apply(
+                &home,
+                &Resource::User,
+                &mut IncomingIndex::default(),
+                &record,
+                None,
+                true,
+                &mut BTreeMap::new()
+            ).unwrap(),
+            Applied::Same(d) if d == local
+        ));
         assert!(scan_user_stamp(&home).is_some());
         assert_eq!(note.category, "shipping");
         assert_eq!(note.text, p.text);

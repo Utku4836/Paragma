@@ -44,6 +44,7 @@ CREATE TABLE chunks(
 CREATE INDEX chunks_path ON chunks(path);
 CREATE INDEX chunks_ref ON chunks(ref);
 CREATE VIRTUAL TABLE chunks_fts USING fts5(title, heading, text, tokenize = 'unicode61 remove_diacritics 2');
+CREATE TABLE IF NOT EXISTS arrived(path TEXT PRIMARY KEY, at INTEGER NOT NULL, gone INTEGER NOT NULL DEFAULT 0);
 ";
 
 pub struct Index {
@@ -300,6 +301,30 @@ impl Index {
     pub fn refresh(&mut self, project: &Project, rel: &str) -> Result<()> {
         let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         sync::reindex_file(&tx, project, rel)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Keep the same arrival evidence as a normal sync without walking
+    /// the entire project again for each received note.
+    pub(crate) fn refresh_received(
+        &mut self,
+        project: &Project,
+        rel: &str,
+        expected: &str,
+        arrival: bool,
+        load: impl FnOnce() -> Result<Option<(String, std::fs::Metadata)>>,
+    ) -> Result<()> {
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing = arrival && tx.query_row("SELECT EXISTS (SELECT 1 FROM notes)", [], |r| r.get::<_, bool>(0))?;
+        sync::reindex_received(&tx, project, rel, expected, load)?;
+        if existing {
+            tx.execute(
+                "INSERT INTO arrived(path, at, gone) VALUES (?1, ?2, 0)
+                 ON CONFLICT(path) DO UPDATE SET at = ?2, gone = 0",
+                params![rel, crate::output::now()],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }

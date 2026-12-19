@@ -278,6 +278,13 @@ fn dispatch(guard: InFlight, headers: &HeaderMap, body: &[u8], is_replica: bool)
     if is_replica {
         return match rpc::replica(&config, &guard.0.idle, &who, msg) {
             Ok(v) => reply(StatusCode::OK, Some(v)),
+            Err(e) if idle::retry_delay(&e).is_some() => {
+                let wait = idle::retry_delay(&e).expect("reply has a retry delay");
+                let seconds = (wait.as_secs() + u64::from(wait.subsec_nanos() != 0)).clamp(1, 86_400);
+                let mut response = reply(StatusCode::TOO_MANY_REQUESTS, Some(json!({"status":"unavailable"})));
+                response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(seconds as u32));
+                response
+            }
             Err(_) => reply(StatusCode::FORBIDDEN, Some(json!({"status":"unavailable"}))),
         };
     }

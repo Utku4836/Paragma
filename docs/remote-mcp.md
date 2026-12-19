@@ -6,6 +6,41 @@ inspect a checkout, read application secrets, change a project binding on
 an agent's behalf, or start autonomous jobs. Local stdio and the existing
 `pg sync` providers retain their previous behavior.
 
+## Run a disposable local check
+
+On Linux or macOS, at the root of the source checkout, run:
+
+```sh
+python3 bench/perf/remote_delivery.py "$(command -v pg)"
+```
+
+Use an absolute path to a candidate binary instead of the installed one to
+check that build. Use Paragma 0.9.9 or newer for the complete test. The script starts two loopback services and two real
+Paragma terminals in temporary directories, using a synthetic provider
+and fixture credentials. It exercises distinct devices, authorized notes,
+reconnect, replay, scope separation and preserved edits, without a manual
+sync or sign-in. It then checks bounded catch-up and provider retry across
+separate device invocations. It exits with a failure if an asserted result is missing,
+and stops the test processes when finished. Neither the regular Paragma
+profile nor any external account or service is used.
+
+| Path | Availability and boundary |
+| --- | --- |
+| Local MCP over stdio | Does not require a hosted service or an external account. |
+| Loopback remote MCP | Runs the actual service and device code against disposable local storage. It does not verify browser OAuth or a hosted provider. |
+| Hosted remote MCP | Uses the approved GitHub backing and a separate HTTPS OAuth issuer. Browser sign-in, hosted MCP writes and hosted device delivery are not verified for this release. |
+| Git addresses, WebDAV and folders | Available through the existing local `pg sync` paths. These are not alternative backings for this hosted MCP service. |
+| OneDrive, Google Drive, Dropbox and iCloud shortcuts | Use an installed provider's local folder when available on that device. They do not call cloud provider APIs or make a sleeping device remotely accessible. |
+
+The [MCP transport](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports)
+and [authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+specifications describe the HTTP and OAuth boundary. Managed clients
+document their own setup and redirect requirements:
+[Codex](https://learn.chatgpt.com/docs/extend/mcp) and
+[Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
+Those documented capabilities are not proof that a particular hosted
+Paragma deployment has been connected successfully.
+
 ## Deployment and identity
 
 - Run `pg mcp --remote-config /absolute/path/service.json` on a supported
@@ -204,6 +239,14 @@ GitHub identity. No password or token belongs inside this JSON.
   does not automatically resolve a conflict or propagate deletes. A conflict does not turn a failed transfer into
   a successful overwrite. Archived copies and arbitrary directory trees
   are not treated as incoming notes.
+- A bounded receive pass may show catch-up pending while more changes
+  remain. It does not replace the last completed sync time or start pushing
+  edits using only a partial view. The device retains each scope's provider
+  retry interval independently and continues when that interval expires.
+- GitHub backing only publishes an object that the bounded Contents
+  reader can load again. If a scoped index grows beyond that bound, the
+  write is rejected and the local edition remains available; the
+  service does not publish a new unreadable revision.
 - `pg sync remote disconnect --user` and `pg sync remote disconnect
   --local-project` disconnect those scopes independently. With neither
   switch, both are disconnected. Notes, conflicts, and provider copies

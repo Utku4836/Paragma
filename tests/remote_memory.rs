@@ -246,6 +246,13 @@ fn modern_and_legacy_remote_tools_use_the_enrolled_scope_and_owner_choice() {
     assert_eq!(result["status"], "choice_required");
     assert!(result["candidates"][0]["last_successful_sync_utc"].as_str().unwrap().ends_with('Z'));
     assert!(result["candidates"][1]["last_successful_sync_utc"].is_null());
+    let choice_reader_write = server.tool(
+        UNCERTAIN,
+        "pg_write",
+        write_args("choice-reader-draft", "notes/choice-draft.md", 0, "A normal draft waiting for its owner."),
+    );
+    assert_eq!(choice_reader_write["isError"], true);
+    assert!(choice_reader_write.get("structuredContent").is_none());
     assert_eq!(server.tool(UNCERTAIN, "bind_memory", json!({}))["structuredContent"]["status"], "choice_required");
     write_config(&host, server.port, grants(Some(80)));
     assert_eq!(server.tool(UNCERTAIN, "pg_open", json!({}))["structuredContent"]["status"], "connected");
