@@ -63,6 +63,9 @@ pub fn run(home: crate::project::Home, project: Option<crate::project::Project>)
     // the moment pg is typed
     let _ = term.draw(draw::opening);
     let mut app = app::App::new(home, project);
+    crate::remote::local::kick(&app.home, false);
+    let mut remote_poll = std::time::Instant::now();
+    let mut remote_user = crate::remote::local::scan_user_stamp(&app.home);
     let result = (|| -> Result<()> {
         while !app.quit {
             // the frame shown whole: the terminal holds what is drawn until
@@ -97,6 +100,15 @@ pub fn run(home: crate::project::Home, project: Option<crate::project::Project>)
             let _ = execute!(stdout(), style);
             // the background's answers, the search typed, what agents changed
             app.tick();
+            if remote_poll.elapsed() >= Duration::from_millis(900) {
+                remote_poll = std::time::Instant::now();
+                crate::remote::local::kick(&app.home, false);
+                let received = crate::remote::local::scan_user_stamp(&app.home);
+                if received != remote_user && app.section == app::Section::User {
+                    app.refresh_user();
+                }
+                remote_user = received;
+            }
             if app.quit && app.unsaved() {
                 app.quit = false;
                 app.modal = Some(app::Modal::Confirm {

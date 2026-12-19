@@ -22,6 +22,31 @@ const USER_BYTES: u64 = 8 * 1024 * 1024;
 const MANIFEST_BYTES: u64 = 6 * 1024 * 1024;
 const MANIFEST: &str = ".manifest.json";
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct StoreStamp {
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    size: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+pub(crate) fn stamp(home: &Home) -> Option<StoreStamp> {
+    let meta = fs::symlink_metadata(home.root.join("user").join(MANIFEST)).ok()?;
+    if !single(&meta) {
+        return None;
+    }
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(StoreStamp {
+        modified: meta.modified().ok(),
+        created: meta.created().ok(),
+        size: meta.len(),
+        #[cfg(unix)]
+        inode: meta.ino(),
+    })
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Ref {

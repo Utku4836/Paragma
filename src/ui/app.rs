@@ -1766,6 +1766,7 @@ impl App {
                     });
                 }
                 crate::sync::trigger(&self.home);
+                crate::remote::local::kick(&self.home, true);
                 self.say(format!("saved {}", rel.trim_end_matches(".md")), false);
                 // the other computer's copy is merged in now: taken out
                 if let Some(copy) = resolving {

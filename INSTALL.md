@@ -34,7 +34,13 @@ Choose **one** MCP installation per client. If `pg setup --list` already shows
 a server for that app, keep it or remove that registration with
 `pg setup <app> --no-mcp` before switching. Hooks and normal CLI instructions
 still work independently. The packages include their own pg executable.
-Use the archive for your OS and CPU and check its SHA-256 against the release.
+Use the archive for your OS and CPU. For a release download, check its
+SHA-256 against the release manifest.
+
+GitHub releases include the Claude Desktop bundle. For Claude Code and
+Codex, use `pg setup` for the standard connection. To use a plugin ZIP with
+one of those clients instead, build it locally as shown below. Older release
+archives are unchanged.
 
 | Client | Installation |
 | --- | --- |
@@ -56,8 +62,10 @@ extension in Claude Desktop. Removing a bundle leaves project memory intact.
 
 ### Build packages locally
 
-The release workflow uses Python 3.12 and the same pg binary for the CLI
-and all three archives. For example, on Windows x64, after building pg:
+The release workflow uses Python 3.12 to build the Claude Desktop bundle
+from the same pg binary as the CLI. Without `--desktop-only`, the packaging
+script also builds the Claude Code and Codex ZIPs. For example, on Windows
+x64, after building pg:
 
 ```sh
 python tools/package-plugins.py target/release/pg.exe windows-x64

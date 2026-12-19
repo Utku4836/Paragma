@@ -14,6 +14,7 @@ mod note;
 mod output;
 mod project;
 mod record;
+mod remote;
 mod search;
 mod skills;
 mod state;

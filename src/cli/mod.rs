@@ -183,6 +183,14 @@ enum Command {
 }
 
 impl Command {
+    fn remote_admin(&self) -> bool {
+        match self {
+            Self::Sync(a) | Self::Git(a) => a.remote(),
+            Self::Mcp(a) => a.remote_config.is_some(),
+            _ => false,
+        }
+    }
+
     fn private_user(&self) -> bool {
         match self {
             Self::Personal(_) => true,
@@ -195,6 +203,14 @@ impl Command {
             _ => false,
         }
     }
+}
+
+fn remote_admin_args(argv: &[String]) -> bool {
+    if !argv.iter().any(|s| s == "remote" || s == "--remote-config" || s.starts_with("--remote-config=")) {
+        return false;
+    }
+    Cli::try_parse_from(std::iter::once("pg").chain(argv.iter().map(String::as_str)))
+        .is_ok_and(|cli| cli.command.is_some_and(|command| command.remote_admin()))
 }
 
 fn private_user_args(argv: &[String]) -> bool {
@@ -293,8 +309,11 @@ pub const NOT_FOUND: u8 = 3;
 
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
-    let result =
-        if cli.command.as_ref().is_some_and(Command::private_user) { dispatch(cli) } else { order::dispatch(cli) };
+    let result = if cli.command.as_ref().is_some_and(|c| c.private_user() || c.remote_admin()) {
+        dispatch(cli)
+    } else {
+        order::dispatch(cli)
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => match e.downcast_ref::<Exit>() {
@@ -363,6 +382,32 @@ fn dispatch(cli: Cli) -> Result<()> {
     {
         return Ok(());
     }
+    if command.remote_admin() && std::env::var_os(personal::PROJECT_MCP).is_some() {
+        return Err(fail(USAGE, "remote configuration is a local owner operation, not a project MCP tool"));
+    }
+    if let Command::Mcp(a) = &command
+        && let Some(config) = &a.remote_config
+    {
+        if cli.project.is_some() || cli.order.is_some() {
+            return Err(fail(USAGE, "remote MCP uses explicit service grants, not a local checkout or command order"));
+        }
+        if let Some(client) = &a.owner_setup {
+            return crate::remote::owner_setup(config, client, a.owner_user);
+        }
+        return match a.remote_initialize {
+            Some(id) => crate::remote::initialize(config, id),
+            None => crate::remote::serve(config),
+        };
+    }
+    let command = match command {
+        Command::Sync(a) | Command::Git(a) if a.remote() => {
+            if cli.project.is_some() || cli.order.is_some() {
+                return Err(fail(USAGE, "remote sync is configured independently of local command options"));
+            }
+            return a.run_remote();
+        }
+        command => command,
+    };
     let user_args = || -> Result<Home> {
         if cli.project.is_some() || cli.order.is_some() {
             return Err(fail(USAGE, "User scope cannot be combined with a project or an ordered project action"));
@@ -372,16 +417,36 @@ fn dispatch(cli: Cli) -> Result<()> {
     // Owner-local commands do not enter project resolution, activity,
     // backups, sync, hooks, or autonomous jobs.
     let command = match command {
-        Command::Personal(a) => return personal::run(&user_args()?, cli.budget, a),
+        Command::Personal(a) => {
+            let home = user_args()?;
+            let result = personal::run(&home, cli.budget, a);
+            crate::remote::local::kick(&home, result.is_ok());
+            return result;
+        }
         Command::Find(a) if a.user => return a.run_user(&user_args()?, cli.budget),
         Command::Read(a) if a.user => return a.run_user(&user_args()?, cli.budget),
         // This preview uses local input only. Unlike an ordinary project
         // read, it must not schedule upgrades, backup, look or Decision.
         Command::Read(a) if a.attachment => return a.run_attachment(&context(cli.project.as_deref(), cli.budget)?),
-        Command::Write(a) if a.user => return a.run_user(&user_args()?),
+        Command::Write(a) if a.user => {
+            let home = user_args()?;
+            let result = a.run_user(&home);
+            crate::remote::local::kick(&home, result.is_ok());
+            return result;
+        }
         Command::Ls(a) if a.user => return a.run_user(&user_args()?, cli.budget),
-        Command::Mv(a) if a.user => return a.run_user(&user_args()?),
-        Command::Rm(a) if a.user => return a.run_user(&user_args()?),
+        Command::Mv(a) if a.user => {
+            let home = user_args()?;
+            let result = a.run_user(&home);
+            crate::remote::local::kick(&home, result.is_ok());
+            return result;
+        }
+        Command::Rm(a) if a.user => {
+            let home = user_args()?;
+            let result = a.run_user(&home);
+            crate::remote::local::kick(&home, result.is_ok());
+            return result;
+        }
         command => command,
     };
     let cli = Parsed { project: cli.project, budget: cli.budget, command };
@@ -435,6 +500,7 @@ fn dispatch(cli: Cli) -> Result<()> {
     if syncs {
         crate::sync::trigger(&cx.home);
     }
+    crate::remote::local::kick(&cx.home, syncs && result.is_ok());
     result
 }
 
