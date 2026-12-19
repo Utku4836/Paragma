@@ -306,7 +306,8 @@ impl GitHub {
         let data: String = value["content"].as_str().context("missing file body")?.lines().collect();
         let bytes = STANDARD.decode(data)?;
         let length = value["size"].as_u64().context("missing file size")?;
-        ensure!(bytes.len() as u64 == length && length <= 1_000_000, "provider file is incomplete or too large");
+        ensure!(bytes.len() as u64 == length, "provider file is incomplete");
+        bounded_provider_file(bytes.len())?;
         let bytes = if path == MARKER { bytes } else { self.sealer.unseal(path, &bytes)? };
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
@@ -379,6 +380,7 @@ impl GitHub {
             .iter()
             .map(|(path, content)| {
                 let protected = self.sealer.seal(path, content.as_bytes())?;
+                bounded_provider_file(protected.len())?;
                 Ok(json!({"path":path,"content":protected,"type":"blob","mode":"100644"}))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -404,6 +406,13 @@ impl GitHub {
             _ => bail!("GitHub did not acknowledge the scoped update"),
         }
     }
+}
+
+fn bounded_provider_file(bytes: usize) -> Result<()> {
+    // The same bounded Contents reader must be able to load every
+    // published encrypted object, including the complete scoped index.
+    ensure!(bytes <= 1_000_000, "scoped GitHub memory object is too large");
+    Ok(())
 }
 
 fn safe_ref(name: &str) -> bool {
@@ -462,6 +471,16 @@ impl Provider for GitHub {
         let tip = self.tip()?;
         let key = path_key(note)?;
         self.index(&tip)?.records.get(&key).map(|m| self.record(&tip, &key, m)).transpose()
+    }
+
+    fn work_snapshot(&self, scope: &Scope) -> Result<(super::store::Summary, Option<Record>)> {
+        self.check(scope)?;
+        ensure!(matches!(scope, Scope::Project(_)), "invalid work scope");
+        let tip = self.tip()?;
+        let index = self.index(&tip)?;
+        let key = path_key(super::policy::BRIEF)?;
+        let brief = index.records.get(&key).map(|m| self.record(&tip, &key, m)).transpose()?;
+        Ok((index.summary()?, brief))
     }
 
     fn page(&self, scope: &Scope, after: i64, limit: u32) -> Result<Page> {
@@ -635,6 +654,8 @@ mod tests {
         reported_push: Option<bool>,
         metadata_gets: usize,
         installation_gets: usize,
+        reference_gets: usize,
+        contents_gets: usize,
         installation_available: bool,
         commits: usize,
     }
@@ -656,6 +677,8 @@ mod tests {
             reported_push: Some(false),
             metadata_gets: 0,
             installation_gets: 0,
+            reference_gets: 0,
+            contents_gets: 0,
             installation_available: true,
             commits: 0,
         }));
@@ -695,6 +718,7 @@ mod tests {
                 }
                 let mut state = access.borrow_mut();
                 if let Some(object) = path.strip_prefix("/contents/") {
+                    state.contents_gets += 1;
                     assert_eq!(method, "GET");
                     let (file, tip) = object.split_once("?ref=").unwrap();
                     assert_eq!(tip, state.tip);
@@ -704,7 +728,10 @@ mod tests {
                 }
                 let body = body.cloned().unwrap_or(Value::Null);
                 Ok(match (method, path) {
-                    ("GET", "/git/ref/heads/paragma-memory-v1") => (200, json!({"object":{"sha":state.tip}})),
+                    ("GET", "/git/ref/heads/paragma-memory-v1") => {
+                        state.reference_gets += 1;
+                        (200, json!({"object":{"sha":state.tip}}))
+                    }
                     ("GET", path) if path == format!("/git/commits/{}", state.tip) => {
                         (200, json!({"tree":{"sha": if state.tip == TIP { TREE } else { NEXT_TREE }}}))
                     }
@@ -781,6 +808,16 @@ mod tests {
         assert!(matches!(app.put(&scope, &write).unwrap(), Put::Written { revision: 1, .. }));
         assert_eq!(state.borrow().commits, 1);
         assert_eq!(app.read(&scope, &write.path).unwrap().unwrap().markdown, write.markdown);
+        let before = {
+            let s = state.borrow();
+            (s.reference_gets, s.contents_gets)
+        };
+        let (summary, brief) = app.work_snapshot(&scope).unwrap();
+        assert_eq!(summary.revision, 1);
+        assert!(brief.is_none());
+        let after = state.borrow();
+        assert_eq!((after.reference_gets - before.0, after.contents_gets - before.1), (1, 2));
+        drop(after);
         let delta = app.page(&scope, 0, 8).unwrap();
         assert_eq!(delta.through, 1);
         assert!(!delta.more);

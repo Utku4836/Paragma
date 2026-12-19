@@ -107,6 +107,7 @@ pub trait Provider {
     }
     fn head(&self, scope: &Scope) -> Result<i64>;
     fn read(&self, scope: &Scope, path: &str) -> Result<Option<Record>>;
+    fn work_snapshot(&self, scope: &Scope) -> Result<(Summary, Option<Record>)>;
     fn page(&self, scope: &Scope, after: i64, limit: u32) -> Result<Page>;
     fn recent(&self, scope: &Scope, limit: u32) -> Result<Vec<Record>>;
     fn put(&mut self, scope: &Scope, mutation: &Mutation) -> Result<Put>;
@@ -228,6 +229,16 @@ impl Provider for Sqlite {
             record.verify()?;
         }
         Ok(result)
+    }
+
+    fn work_snapshot(&self, scope: &Scope) -> Result<(Summary, Option<Record>)> {
+        ensure!(matches!(scope, Scope::Project(_)), "invalid work scope");
+        // Both reads use the same SQLite read transaction.
+        let tx = self.0.unchecked_transaction()?;
+        let brief = self.read(scope, super::policy::BRIEF)?;
+        let summary = self.summary(scope)?;
+        tx.commit()?;
+        Ok((summary, brief))
     }
 
     fn page(&self, scope: &Scope, after: i64, limit: u32) -> Result<Page> {

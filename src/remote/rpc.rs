@@ -259,6 +259,19 @@ pub fn replica(config: &Config, idle: &Idle, principal: &Principal<'_>, request:
     };
     let grant = granted(principal, user)?;
     ensure!(grant.replicate, "this device is not approved to replicate the scope");
+    let area = if user { Area::User } else { Area::Project };
+    match &request {
+        Replica::Put { mutation, .. } => {
+            ensure!(grant.write, "this device cannot upload to this memory");
+            mutation.validate()?;
+            policy::ordinary(&mutation.path, &mutation.markdown, area)?;
+        }
+        Replica::PublishBrief { brief, .. } => {
+            ensure!(grant.publish_brief, "this device cannot publish a work brief");
+            brief.validate()?;
+        }
+        _ => (),
+    }
     let Selection::Chosen(candidate) = grant.pick() else { return Ok(describe(config, principal, user, grant)) };
     if matches!(&request, Replica::Head { .. }) {
         let key = Key::new(config, principal.client, user, candidate)?;
@@ -276,12 +289,12 @@ pub fn replica(config: &Config, idle: &Idle, principal: &Principal<'_>, request:
             "brief_revision":grant.publish_brief.then_some(head.brief_revision),
             "brief_digest":if grant.publish_brief{head.brief_digest}else{None}}));
     }
-    let (scope, mut provider) = provider(config, principal.client, user, candidate)?;
-    let area = if user { Area::User } else { Area::Project };
+    let open = || provider(config, principal.client, user, candidate);
     Ok(match request {
         Replica::Head { .. } => unreachable!("head handled via immutable metadata lane"),
         Replica::Changes { binding_id, after, .. } => {
             ensure!(binding_id == candidate.id, "the device binding changed");
+            let (scope, provider) = open()?;
             let mut page = provider.page(&scope, after, 8)?;
             // A revision can carry a derived brief or an outdated file
             // classification. Neither is a local replica record. Keep the
@@ -292,25 +305,25 @@ pub fn replica(config: &Config, idle: &Idle, principal: &Principal<'_>, request:
         Replica::RecheckProject { binding_id, path } => {
             ensure!(binding_id == candidate.id, "the device binding changed");
             policy::ordinary_path(&path, Area::Project)?;
+            let (scope, provider) = open()?;
             let note =
                 provider.read(&scope, &path)?.filter(|r| policy::ordinary(&r.path, &r.markdown, Area::Project).is_ok());
             json!({"note":note})
         }
         Replica::Put { binding_id, mutation, .. } => {
-            ensure!(grant.write && binding_id == candidate.id, "this device cannot upload to this memory");
-            mutation.validate()?;
-            policy::ordinary(&mutation.path, &mutation.markdown, area)?;
+            ensure!(binding_id == candidate.id, "this device cannot upload to this memory");
+            let (scope, mut provider) = open()?;
             record_put(idle, candidate.id, provider.as_mut(), &scope, &mutation)?
         }
         Replica::PublishBrief { binding_id, expected_revision, operation, brief } => {
-            ensure!(grant.publish_brief && binding_id == candidate.id, "this device cannot publish a work brief");
-            brief.validate()?;
+            ensure!(binding_id == candidate.id, "this device cannot publish a work brief");
             let mutation = Mutation {
                 operation,
                 path: policy::BRIEF.into(),
                 expected_revision,
                 markdown: serde_json::to_string(&brief)?,
             };
+            let (scope, mut provider) = open()?;
             record_put(idle, candidate.id, provider.as_mut(), &scope, &mutation)?
         }
     })
@@ -324,7 +337,7 @@ fn record_put(idle: &Idle, id: u64, provider: &mut dyn Provider, scope: &Scope, 
     Ok(serde_json::to_value(result)?)
 }
 
-fn run_tool(config: &Config, idle: &Idle, principal: &Principal<'_>, tool: &str, args: Value) -> Result<Value> {
+fn run_tool(config: &Config, idle: &Idle, principal: &Principal<'_>, tool: &str, mut args: Value) -> Result<Value> {
     if matches!(tool, "memory_candidates" | "bind_memory" | "sync_status") {
         let user = serde_json::from_value::<Selector>(args)?.user;
         let grant = granted(principal, user)?;
@@ -348,13 +361,26 @@ fn run_tool(config: &Config, idle: &Idle, principal: &Principal<'_>, tool: &str,
         "unknown tool"
     );
     let grant = granted(principal, user)?;
-    let Selection::Chosen(candidate) = grant.pick() else { return Ok(describe(config, principal, user, grant)) };
-    let (scope, mut store) = provider(config, principal.client, user, candidate)?;
     let area = if user { Area::User } else { Area::Project };
+    let mutation = if matches!(tool, "pg_write" | "pg_user_write") {
+        ensure!(grant.write, "write permission was not granted");
+        let mutation: Mutation = serde_json::from_value(std::mem::take(&mut args))?;
+        mutation.validate()?;
+        policy::ordinary(&mutation.path, &mutation.markdown, area)?;
+        if user {
+            policy::user_stated(&mutation.path, &mutation.markdown)?;
+        }
+        Some(mutation)
+    } else {
+        None
+    };
+    let Selection::Chosen(candidate) = grant.pick() else { return Ok(describe(config, principal, user, grant)) };
+    let open = || provider(config, principal.client, user, candidate);
     match tool {
         "pg_read" | "pg_user_read" => {
             let path = serde_json::from_value::<Read>(args)?.path;
             policy::ordinary_path(&path, area)?;
+            let (scope, store) = open()?;
             let result = store.read(&scope, &path)?.filter(|r| policy::ordinary(&r.path, &r.markdown, area).is_ok());
             Ok(json!({"note":result}))
         }
@@ -363,6 +389,7 @@ fn run_tool(config: &Config, idle: &Idle, principal: &Principal<'_>, tool: &str,
             ensure!((1..=512).contains(&query.len()), "invalid query");
             let terms = terms(&query);
             ensure!(!terms.is_empty(), "invalid query");
+            let (scope, store) = open()?;
             let recent = store.recent(&scope, 32)?;
             let count = recent.len();
             let mut found = recent
@@ -382,24 +409,19 @@ fn run_tool(config: &Config, idle: &Idle, principal: &Principal<'_>, tool: &str,
             Ok(json!({"matches":found,"examined_recent_notes":count,"search":"recent synced text"}))
         }
         "pg_write" | "pg_user_write" => {
-            ensure!(grant.write, "write permission was not granted");
-            let mutation: Mutation = serde_json::from_value(args)?;
-            mutation.validate()?;
-            policy::ordinary(&mutation.path, &mutation.markdown, area)?;
-            if user {
-                policy::user_stated(&mutation.path, &mutation.markdown)?;
-            }
+            let mutation = mutation.expect("write was validated before resolving a binding");
+            let (scope, mut store) = open()?;
             record_put(idle, candidate.id, store.as_mut(), &scope, &mutation)
         }
         "pg_open" => {
             let request: Open = serde_json::from_value(args)?;
             ensure!(request.task.as_ref().is_none_or(|s| s.len() <= 512), "task hint is too long");
-            let snapshot = store.read(&scope, policy::BRIEF)?;
+            let (scope, store) = open()?;
+            let (head, snapshot) = store.work_snapshot(&scope)?;
             let brief = snapshot.as_ref().map(|r| serde_json::from_str::<Brief>(&r.markdown)).transpose()?;
             if let Some(brief) = &brief {
                 brief.validate()?;
             }
-            let head = store.summary(&scope)?;
             let mut relevant = Vec::new();
             if principal.client.user_context
                 && let Some(task) = request.task.as_deref()
