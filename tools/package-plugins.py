@@ -1,4 +1,4 @@
-"""Build three self-contained plugins from one pg release binary (Python 3.11+)."""
+"""Build self-contained plugins from one pg release binary (Python 3.11+)."""
 import argparse
 import hashlib
 import json
@@ -36,7 +36,7 @@ def archive(path, entries):
     print(hashlib.sha256(path.read_bytes()).hexdigest(), path.name)
 
 
-def build(binary, target, out):
+def build(binary, target, out, *, desktop_only=False):
     platform, arch = target.split("-")
     program = binary.read_bytes()
     if not program or (program.startswith(b"MZ") != (platform == "windows")):
@@ -61,6 +61,9 @@ def build(binary, target, out):
                                            "args": ["mcp", "--client", "claude-desktop"]}})
     archive(out / f"paragma-desktop-{target}.mcpb",
             {**common, entry: program, "manifest.json": encode(manifest)})
+
+    if desktop_only:
+        return
 
     for skill in ("coding", "projects", "knowledge"):
         common[f"skills/paragma-{skill}/SKILL.md"] = (ROOT / f"src/skills/{skill}.md").read_bytes()
@@ -92,5 +95,6 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("target", choices=[f"{p}-{a}" for p in PLATFORMS for a in ("x64", "arm64")])
     parser.add_argument("--out", type=Path, default=ROOT / "target/plugins")
+    parser.add_argument("--desktop-only", action="store_true", help="Build only the Claude Desktop MCP bundle.")
     args = parser.parse_args()
-    build(args.binary, args.target, args.out)
+    build(args.binary, args.target, args.out, desktop_only=args.desktop_only)
