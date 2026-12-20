@@ -25,7 +25,8 @@ async function check(root) {
     PARAGMA_AUTONOMY: "off", PARAGMA_NO_SYNC: "1", PARAGMA_LOOK: "off" };
   const npm = (cwd, args) => execFileSync("npm", [...args, "--offline", "--ignore-scripts", "--no-audit", "--no-fund"],
     { cwd, encoding: "utf8", env: { ...env, npm_config_cache: path.join(root, ".npm") } });
-  const [packed] = JSON.parse(npm(stage, ["pack", "--json"]));
+  // npm 11 prints a list of packages, npm 12 an object keyed by package name.
+  const [packed] = Object.values(JSON.parse(npm(stage, ["pack", "--json"])));
   assert.equal(packed.version, version);
   assert.ok(packed.files.some(f => f.path === "SHA256SUMS"));
   assert.ok(!packed.files.some(f => f.path.endsWith(".tmp") || f.path === "bin/" + name));
