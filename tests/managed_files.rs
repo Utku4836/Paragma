@@ -114,6 +114,37 @@ fn file_citations_survive_annotation_relocation_and_versioned_edit() {
     assert_eq!(fs::read_to_string(s.work.join("model.py")).unwrap(), "one\nunique_evidence_line\n");
 }
 #[test]
+fn file_search_matches_equivalent_spellings_without_changing_source_evidence() {
+    let s = Sandbox::new();
+    fs::write(s.work.join("sample.txt"), "İzmir re\u{301}sume\u{301} kıyısı\nUnselected line\n").unwrap();
+    let imported = s.pg(&["write", "sources", "--import-files", "sample.txt", "--apply-files"], None, true);
+    let id = handle(&imported);
+    s.pg(&["write", &id, "--title", "İstanbul Café", "--file-tags", "plan"], None, true);
+    for query in ["istanbul", "İstanbul", "cafe\u{301}", "café", "plan istanbul"] {
+        assert!(s.pg(&["find", "--files", query], None, true).contains(&id), "{query}");
+    }
+    assert!(!s.pg(&["find", "--files", "izmir"], None, true).contains(&id));
+    s.pg(&["write", &id, "--excerpt", "line=1-1"], None, true);
+    let pin = pinned(&s.pg(&["read", "--attachment", &id], None, true));
+    for query in ["izmir résumé", "re\u{301}sume\u{301}", "kıyısı", "re\u{301}sum"] {
+        let result = s.pg(&["find", "--files", query], None, true);
+        assert!(result.contains(&format!("{pin}#line=1-1")), "{query}: {result}");
+        assert!(result.contains("local adapter"));
+    }
+    let source = s.pg(&["read", "--attachment", &format!("{pin}#line=1-1")], None, true);
+    assert!(source.contains("İzmir re\u{301}sume\u{301} kıyısı"));
+    // Do not remove accents, conflate dotted and dotless i, combine distinct
+    // evidence fields, or search arbitrary original bytes.
+    for query in ["cafe", "kiyisi", "plan résumé", "unselected", "absent"] {
+        assert!(!s.pg(&["find", "--files", query], None, true).contains(&id), "{query}");
+    }
+    // A query's alternate spelling also works against an entirely ASCII card.
+    fs::write(s.work.join("izmit.txt"), "plain source").unwrap();
+    let ascii = handle(&s.pg(&["write", "ascii", "--import-files", "izmit.txt", "--apply-files"], None, true));
+    assert!(s.pg(&["find", "--files", "İZMİT"], None, true).contains(&ascii));
+}
+
+#[test]
 fn import_is_scoped_and_unknown_payloads_stay_inert() {
     let s = Sandbox::new();
     fs::write(s.work.join("opaque.bin"), [0, 4, 7, 255]).unwrap();

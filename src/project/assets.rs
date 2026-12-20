@@ -597,8 +597,62 @@ fn retains_path(project: &Project, index: &Index, target: &str) -> Result<bool> 
     Ok(false)
 }
 
+/// Only comparison keys are folded; file names, identities, citations and
+/// excerpt text retain their original bytes. In particular, do not strip
+/// accents or merge Turkish dotless ı with dotted i.
+fn file_search_key(lower: &str) -> std::borrow::Cow<'_, str> {
+    use unicode_normalization::UnicodeNormalization;
+    if lower.is_ascii() {
+        return lower.into();
+    }
+    // Unicode lowercase turns uppercase İ into i + COMBINING DOT ABOVE.
+    let composed: String = lower.nfc().collect();
+    if composed.contains("i\u{307}") { composed.replace("i\u{307}", "i").into() } else { composed.into() }
+}
+
+struct FileSearchTerm {
+    literal: String,
+    alternate: Option<String>,
+    plain: bool,
+}
+
+impl FileSearchTerm {
+    fn new(raw: &str) -> Self {
+        let literal = raw.to_lowercase();
+        let key = file_search_key(&literal);
+        let alternate = (key != literal).then(|| key.into_owned());
+        let plain = literal.bytes().all(|c| c.is_ascii_alphanumeric());
+        Self { literal, alternate, plain }
+    }
+}
+
+fn file_matches(text: &str, terms: &[FileSearchTerm]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let lower = text.to_lowercase();
+    let key = std::cell::OnceCell::new();
+    let dotted = std::cell::OnceCell::new();
+    // Keep every literal substring match. Try ASCII words first: NFC does
+    // not introduce a new ASCII letter/digit in lowercase text. Only the
+    // special dotted-i mapping can create another match for these words.
+    terms.iter().all(|t| {
+        if lower.contains(&t.literal) {
+            return true;
+        }
+        if t.plain {
+            return t.literal.contains('i')
+                && lower.contains("i\u{307}")
+                && dotted.get_or_init(|| lower.replace("i\u{307}", "i")).contains(&t.literal);
+        }
+        (!lower.is_ascii() || t.alternate.is_some())
+            && key.get_or_init(|| file_search_key(&lower)).contains(t.alternate.as_ref().unwrap_or(&t.literal))
+    })
+}
+
 pub(crate) fn show(project: &Project, query: Option<&str>, budget: usize) -> Result<()> {
-    let terms = query.unwrap_or("").split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
+    let mut terms = query.unwrap_or("").split_whitespace().map(FileSearchTerm::new).collect::<Vec<_>>();
+    terms.sort_by_key(|t| !t.plain);
     let mut output = crate::output::Budget::new(budget);
     let mut matches = 0;
     // One pass through approved evidence, with one lowercasing per excerpt.
@@ -606,8 +660,7 @@ pub(crate) fn show(project: &Project, query: Option<&str>, budget: usize) -> Res
     let mut by_source = std::collections::HashMap::<(String, String), Vec<excerpts::Excerpt>>::new();
     if !terms.is_empty() {
         for e in excerpts::load(project)? {
-            let hay = e.text.to_lowercase();
-            if terms.iter().all(|term| hay.contains(term)) {
+            if file_matches(&e.text, &terms) {
                 by_source.entry((e.source.clone(), e.revision.clone())).or_default().push(e);
             }
         }
@@ -620,9 +673,8 @@ pub(crate) fn show(project: &Project, query: Option<&str>, budget: usize) -> Res
             asset.title,
             asset.description,
             asset.tags.join(" ")
-        )
-        .to_lowercase();
-        if !terms.iter().all(|s| hay.contains(s)) {
+        );
+        if !file_matches(&hay, &terms) {
             if let Some(group) = by_source.remove(&(asset.reference.clone(), asset.revision.clone())) {
                 for e in group {
                     matches += 1;
