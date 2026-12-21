@@ -202,6 +202,32 @@ fn brief_filters_incomplete_sources_before_the_shortlist_and_updates_after_edits
 }
 
 #[test]
+fn early_complete_legacy_winner_does_not_hide_a_conflict_below_incomplete_imports() {
+    let c = Case::new();
+    c.pg("orchard", &["open", "orchard"], true);
+    imported(&c, 1, "Cargo", "## Decision\nHold cargo for 30 days");
+    partial_imports(&c, 2, 24);
+    imported(&c, 25, "Cargo", "## Decision\nHold cargo for 45 days\n## Why\nThe ferry is late");
+
+    let evidence = || {
+        c.pg("orchard", &["open"], true)
+            .lines()
+            .filter(|s| {
+                ["Recent recorded decision:", "Why:", "Possible conflict:"].iter().any(|label| s.starts_with(label))
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let fresh = evidence();
+    assert!(fresh.iter().any(|s| s.starts_with("Possible conflict: d25 and d1")), "{fresh:?}");
+    let db = rusqlite::Connection::open(c.record("orchard", ".pg/index.db")).unwrap();
+    db.execute_batch("ALTER TABLE notes DROP COLUMN has_decision").unwrap();
+    let first = evidence();
+    let second = evidence();
+    assert_eq!((first, second), (fresh.clone(), fresh));
+}
+
+#[test]
 fn legacy_index_refills_once_then_resumes_without_rebuilding_or_claiming_an_empty_history() {
     let c = cargo_project();
     partial_imports(&c, 3, 27);
@@ -211,8 +237,12 @@ fn legacy_index_refills_once_then_resumes_without_rebuilding_or_claiming_an_empt
     // A pre-upgrade index has vectors, but not the optional derived column.
     let vector: Vec<u8> =
         db.query_row("SELECT vec FROM chunks WHERE path='decisions/d2.md' LIMIT 1", [], |r| r.get(0)).unwrap();
-    db.execute_batch("ALTER TABLE notes DROP COLUMN has_decision").unwrap();
+    db.execute_batch("CREATE TABLE chunk_writes(n INTEGER); CREATE TRIGGER witness_chunk_write AFTER INSERT ON chunks BEGIN INSERT INTO chunk_writes VALUES(1); END; ALTER TABLE notes DROP COLUMN has_decision").unwrap();
     assert_cargo(&c);
+    // A rebuild would drop the trigger or write new chunks, even if the
+    // recomputed vectors happened to contain the same bytes.
+    let retained: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='witness_chunk_write') AND NOT EXISTS(SELECT 1 FROM chunk_writes)", [], |r|r.get(0)).unwrap();
+    assert!(retained);
     let after: Vec<u8> =
         db.query_row("SELECT vec FROM chunks WHERE path='decisions/d2.md' LIMIT 1", [], |r| r.get(0)).unwrap();
     assert_eq!(vector, after);
