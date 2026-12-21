@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 128" width="960" height="256" role="img" aria-labelledby="title">
+<title id="title">A search finds three records among many project notes: one by keyword, one by meaning and a recorded fix</title>
+<style>path,rect{fill:none}.bg{fill:#14111f}.rim{fill:#2a2342}.faint{fill:#221c38}.line{fill:#3e3569}.mute{fill:#746596}.lilac{fill:#a88beb}.soft{fill:#c7b6f7}.ink{fill:#ede9ff}.warm{fill:#ffd7a1}.deep{fill:#0e0c17}.violet{fill:#7c5cd6}.s-bg{stroke:#14111f}.s-rim{stroke:#2a2342}.s-faint{stroke:#221c38}.s-line{stroke:#3e3569}.s-mute{stroke:#746596}.s-lilac{stroke:#a88beb}.s-soft{stroke:#c7b6f7}.s-ink{stroke:#ede9ff}.s-warm{stroke:#ffd7a1}.s-deep{stroke:#0e0c17}.s-violet{stroke:#7c5cd6}.t{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace}.l7{font-size:7px}.l8{font-size:8px}.draw{stroke-dasharray:1;stroke-dashoffset:0}.m0{opacity:1}.g0{opacity:1}.d0{opacity:1}.m1{opacity:1}.g1{opacity:1}.d1{opacity:1}.m2{opacity:1}.g2{opacity:1}.d2{opacity:1}.res{opacity:1}.scan{opacity:0}@media (prefers-reduced-motion:no-preference){@keyframes m0{0%,14.214%{opacity:0}15.714%,88.000%{opacity:1}93.000%,100%{opacity:0}}.m0{animation:m0 10.0s linear infinite}@keyframes g0{0%,54.000%{opacity:0}56.000%,88.000%{opacity:1}93.000%,100%{opacity:0}}.g0{animation:g0 10.0s linear infinite}@keyframes d0{0%,39.000%{stroke-dashoffset:1;opacity:1}49.000%{stroke-dashoffset:0;opacity:1}88.000%{stroke-dashoffset:0;opacity:1}93.000%,100%{stroke-dashoffset:0;opacity:0}}.d0{animation:d0 10.0s cubic-bezier(.4,0,.2,1) infinite}@keyframes m1{0%,23.857%{opacity:0}25.357%,88.000%{opacity:1}93.000%,100%{opacity:0}}.m1{animation:m1 10.0s linear infinite}@keyframes g1{0%,56.500%{opacity:0}58.500%,88.000%{opacity:1}93.000%,100%{opacity:0}}.g1{animation:g1 10.0s linear infinite}@keyframes d1{0%,42.000%{stroke-dashoffset:1;opacity:1}52.000%{stroke-dashoffset:0;opacity:1}88.000%{stroke-dashoffset:0;opacity:1}93.000%,100%{stroke-dashoffset:0;opacity:0}}.d1{animation:d1 10.0s cubic-bezier(.4,0,.2,1) infinite}@keyframes m2{0%,30.286%{opacity:0}31.786%,88.000%{opacity:1}93.000%,100%{opacity:0}}.m2{animation:m2 10.0s linear infinite}@keyframes g2{0%,59.000%{opacity:0}61.000%,88.000%{opacity:1}93.000%,100%{opacity:0}}.g2{animation:g2 10.0s linear infinite}@keyframes d2{0%,45.000%{stroke-dashoffset:1;opacity:1}55.000%{stroke-dashoffset:0;opacity:1}88.000%{stroke-dashoffset:0;opacity:1}93.000%,100%{stroke-dashoffset:0;opacity:0}}.d2{animation:d2 10.0s cubic-bezier(.4,0,.2,1) infinite}@keyframes res{0%,64.000%{opacity:0}67.000%,88.000%{opacity:1}93.000%,100%{opacity:0}}.res{animation:res 10.0s linear infinite}@keyframes scan{0%,6.000%{transform:translateX(210px);opacity:1;animation-timing-function:steps(126,end)}36.000%{transform:translateX(462px);opacity:1}39.000%,100%{transform:translateX(462px);opacity:0}}.scan{animation:scan 10.0s infinite}}</style>
+<rect class="bg s-rim" x=".5" y=".5" width="479" height="127" rx="8"/>
+<text class="t l7 mute" x="24" y="48">pg find</text>
+<text class="t l7 mute" x="456" y="22" text-anchor="end">notes, rules, decisions, errors, skills</text>
+<g shape-rendering="crispEdges">
+<rect class="deep s-rim" x="24.5" y="56.5" width="156" height="22" rx="3"/>
+<path class="lilac" d="M34 63h4v1h-4ZM33 64h1v4h-1ZM38 64h1v4h-1ZM34 68h4v1h-4ZM39 69h1v1h-1ZM40 70h1v1h-1Z"/>
+<text class="t l8 ink" x="46" y="70.5">"timeout on login"</text>
+<rect class="bg s-line" x="216.5" y="30.5" width="18" height="13"/><path class="faint" d="M219 34h11v1h-11ZM219 38h8v1h-8Z"/>
+<rect class="bg s-line" x="243.5" y="30.5" width="18" height="13"/><path class="faint" d="M246 34h11v1h-11ZM246 38h8v1h-8Z"/>
+<rect class="bg s-line" x="270.5" y="30.5" width="18" height="13"/><path class="faint" d="M273 34h11v1h-11ZM273 38h8v1h-8Z"/>
+<rect class="bg s-line" x="297.5" y="30.5" width="18" height="13"/><path class="faint" d="M300 34h11v1h-11ZM300 38h8v1h-8Z"/>
+<rect class="bg s-line" x="324.5" y="30.5" width="18" height="13"/><path class="faint" d="M327 34h11v1h-11ZM327 38h8v1h-8Z"/>
+<rect class="bg s-line" x="351.5" y="30.5" width="18" height="13"/><path class="faint" d="M354 34h11v1h-11ZM354 38h8v1h-8Z"/>
+<rect class="bg s-line" x="378.5" y="30.5" width="18" height="13"/><path class="faint" d="M381 34h11v1h-11ZM381 38h8v1h-8Z"/>
+<rect class="bg s-line" x="405.5" y="30.5" width="18" height="13"/><path class="faint" d="M408 34h11v1h-11ZM408 38h8v1h-8Z"/>
+<rect class="bg s-line" x="432.5" y="30.5" width="18" height="13"/><path class="faint" d="M435 34h11v1h-11ZM435 38h8v1h-8Z"/>
+<rect class="bg s-line" x="216.5" y="52.5" width="18" height="13"/><path class="faint" d="M219 56h11v1h-11ZM219 60h8v1h-8Z"/>
+<rect class="bg s-line" x="243.5" y="52.5" width="18" height="13"/><path class="faint" d="M246 56h11v1h-11ZM246 60h8v1h-8Z"/>
+<rect class="bg s-line" x="270.5" y="52.5" width="18" height="13"/><path class="faint" d="M273 56h11v1h-11ZM273 60h8v1h-8Z"/>
+<rect class="bg s-line" x="297.5" y="52.5" width="18" height="13"/><path class="faint" d="M300 56h11v1h-11ZM300 60h8v1h-8Z"/>
+<rect class="bg s-line" x="324.5" y="52.5" width="18" height="13"/><path class="faint" d="M327 56h11v1h-11ZM327 60h8v1h-8Z"/>
+<rect class="bg s-line" x="351.5" y="52.5" width="18" height="13"/><path class="faint" d="M354 56h11v1h-11ZM354 60h8v1h-8Z"/>
+<rect class="bg s-line" x="378.5" y="52.5" width="18" height="13"/><path class="faint" d="M381 56h11v1h-11ZM381 60h8v1h-8Z"/>
+<rect class="bg s-line" x="405.5" y="52.5" width="18" height="13"/><path class="faint" d="M408 56h11v1h-11ZM408 60h8v1h-8Z"/>
+<rect class="bg s-line" x="432.5" y="52.5" width="18" height="13"/><path class="faint" d="M435 56h11v1h-11ZM435 60h8v1h-8Z"/>
+<rect class="bg s-line" x="216.5" y="74.5" width="18" height="13"/><path class="faint" d="M219 78h11v1h-11ZM219 82h8v1h-8Z"/>
+<rect class="bg s-line" x="243.5" y="74.5" width="18" height="13"/><path class="faint" d="M246 78h11v1h-11ZM246 82h8v1h-8Z"/>
+<rect class="bg s-line" x="270.5" y="74.5" width="18" height="13"/><path class="faint" d="M273 78h11v1h-11ZM273 82h8v1h-8Z"/>
+<rect class="bg s-line" x="297.5" y="74.5" width="18" height="13"/><path class="faint" d="M300 78h11v1h-11ZM300 82h8v1h-8Z"/>
+<rect class="bg s-line" x="324.5" y="74.5" width="18" height="13"/><path class="faint" d="M327 78h11v1h-11ZM327 82h8v1h-8Z"/>
+<rect class="bg s-line" x="351.5" y="74.5" width="18" height="13"/><path class="faint" d="M354 78h11v1h-11ZM354 82h8v1h-8Z"/>
+<rect class="bg s-line" x="378.5" y="74.5" width="18" height="13"/><path class="faint" d="M381 78h11v1h-11ZM381 82h8v1h-8Z"/>
+<rect class="bg s-line" x="405.5" y="74.5" width="18" height="13"/><path class="faint" d="M408 78h11v1h-11ZM408 82h8v1h-8Z"/>
+<rect class="bg s-line" x="432.5" y="74.5" width="18" height="13"/><path class="faint" d="M435 78h11v1h-11ZM435 82h8v1h-8Z"/>
+<rect class="bg s-line" x="216.5" y="96.5" width="18" height="13"/><path class="faint" d="M219 100h11v1h-11ZM219 104h8v1h-8Z"/>
+<rect class="bg s-line" x="243.5" y="96.5" width="18" height="13"/><path class="faint" d="M246 100h11v1h-11ZM246 104h8v1h-8Z"/>
+<rect class="bg s-line" x="270.5" y="96.5" width="18" height="13"/><path class="faint" d="M273 100h11v1h-11ZM273 104h8v1h-8Z"/>
+<rect class="bg s-line" x="297.5" y="96.5" width="18" height="13"/><path class="faint" d="M300 100h11v1h-11ZM300 104h8v1h-8Z"/>
+<rect class="bg s-line" x="324.5" y="96.5" width="18" height="13"/><path class="faint" d="M327 100h11v1h-11ZM327 104h8v1h-8Z"/>
+<rect class="bg s-line" x="351.5" y="96.5" width="18" height="13"/><path class="faint" d="M354 100h11v1h-11ZM354 104h8v1h-8Z"/>
+<rect class="bg s-line" x="378.5" y="96.5" width="18" height="13"/><path class="faint" d="M381 100h11v1h-11ZM381 104h8v1h-8Z"/>
+<rect class="bg s-line" x="405.5" y="96.5" width="18" height="13"/><path class="faint" d="M408 100h11v1h-11ZM408 104h8v1h-8Z"/>
+<rect class="bg s-line" x="432.5" y="96.5" width="18" height="13"/><path class="faint" d="M435 100h11v1h-11ZM435 104h8v1h-8Z"/>
+<g class="m0"><rect class="faint s-lilac" x="270.5" y="30.5" width="18" height="13"/><path class="soft" d="M273 34h11v1h-11ZM273 38h8v1h-8Z"/></g>
+<g class="g0"><rect class="deep s-warm" x="260.5" y="44.5" width="37" height="9" rx="2"/><text class="t l7 warm" x="279.5" y="51.5" text-anchor="middle">keyword</text></g>
+<path class="s-lilac draw d0" shape-rendering="auto" pathLength="1" d="M181 67.0C215.5 67.0 215.5 36.5 270 36.5"/>
+<g class="m1"><rect class="faint s-lilac" x="351.5" y="74.5" width="18" height="13"/><path class="soft" d="M354 78h11v1h-11ZM354 82h8v1h-8Z"/></g>
+<g class="g1"><rect class="deep s-warm" x="341.5" y="88.5" width="37" height="9" rx="2"/><text class="t l7 warm" x="360.5" y="95.5" text-anchor="middle">meaning</text></g>
+<path class="s-lilac draw d1" shape-rendering="auto" pathLength="1" d="M181 67.0C256.0 67.0 256.0 80.5 351 80.5"/>
+<g class="m2"><rect class="faint s-lilac" x="405.5" y="52.5" width="18" height="13"/><path class="soft" d="M408 56h11v1h-11ZM408 60h8v1h-8Z"/></g>
+<g class="g2"><rect class="deep s-warm" x="404.5" y="66.5" width="21" height="9" rx="2"/><text class="t l7 warm" x="414.5" y="73.5" text-anchor="middle">fix</text></g>
+<path class="s-lilac draw d2" shape-rendering="auto" pathLength="1" d="M181 67.0C283.0 67.0 283.0 58.5 405 58.5"/>
+<text class="t l7 soft res" x="24" y="92">3 found, by keyword and by meaning</text>
+<g class="scan"><rect class="lilac" x="-6" y="24" width="12" height="94" opacity=".08"/><rect class="lilac" x="0" y="24" width="1" height="94" opacity=".7"/></g>
+</g>
+</svg>
