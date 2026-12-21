@@ -520,7 +520,7 @@ fn gated_modules(root: &Path, files: &[PathBuf], crate_name: &str) -> HashMap<St
 }
 
 static PUB_USE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*((?:#\[[^\]]*\][ \t]*\n?[ \t]*)*)pub use ([\w:]+?)(?:::\{([^}]*)\})?(?: as (\w+))?;")
+    Regex::new(r"(?m)^[ \t]*((?:#\[[^\]]*\][ \t]*\n?[ \t]*)*)pub use ([\w:*]+?)(?:::\{([^}]*)\})?(?: as (\w+))?;")
         .expect("regex")
 });
 

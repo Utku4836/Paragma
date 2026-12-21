@@ -1679,8 +1679,17 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
             let w =
                 (o.links.iter().map(|l| l.chars().count()).max().unwrap_or(10).min(50) as u16 + 4).min(text_area.width);
             let x = (text_area.x + cc as u16).min(text_area.x + text_area.width.saturating_sub(w));
-            let y = text_area.y + (cr - o.ed.scroll) as u16 + 1;
-            let h = (o.links.len() as u16 + 2).min(text_area.height.saturating_sub(y - text_area.y));
+            // below the line, or above it when there is more room there: a
+            // list not seen would still take the Enter
+            let line = (cr - o.ed.scroll) as u16;
+            let (above, below) = (line, text_area.height.saturating_sub(line + 1));
+            let want = o.links.len() as u16 + 2;
+            let (y, h) = if below >= want || below >= above {
+                (text_area.y + line + 1, want.min(below))
+            } else {
+                let h = want.min(above);
+                (text_area.y + line - h, h)
+            };
             let r = Rect { x, y, width: w, height: h };
             f.render_widget(Clear, r);
             let lines: Vec<Line> = o
@@ -1851,7 +1860,8 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-/// Text in lines of at most `width` characters, broken between words.
+/// Text in lines of at most `width` characters, broken between words (a
+/// longer word, a path, inside it).
 fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut line = String::new();
@@ -1863,6 +1873,10 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
             line.push(' ');
         }
         line.push_str(word);
+        while let Some((cut, _)) = line.char_indices().nth(width.max(1)) {
+            let rest = line.split_off(cut);
+            out.push(std::mem::replace(&mut line, rest));
+        }
     }
     out.push(line);
     out
@@ -2217,10 +2231,10 @@ fn folders(f: &mut Frame, app: &mut App, area: Rect, p: &super::folders::Picker)
     f.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(
-                format!(" {}", fit(&p.shown(), inner.width as usize - 2)),
+                format!(" {}", fit(&p.shown(), (inner.width as usize).saturating_sub(2))),
                 theme::text().add_modifier(Modifier::BOLD),
             )),
-            Line::from(Span::styled(format!(" {}", fit(&p.said(), inner.width as usize - 2)), state)),
+            Line::from(Span::styled(format!(" {}", fit(&p.said(), (inner.width as usize).saturating_sub(2))), state)),
         ]),
         Rect { height: 2, ..inner },
     );
@@ -2234,7 +2248,7 @@ fn folders(f: &mut Frame, app: &mut App, area: Rect, p: &super::folders::Picker)
             Row::Up => ("..", "Up".to_string(), theme::dim()),
             Row::Dir(d) => (mark::FOLDER, d.clone(), theme::text()),
         };
-        let line = format!(" {icon} {}", fit(&label, list.width as usize - 4));
+        let line = format!(" {icon} {}", fit(&label, (list.width as usize).saturating_sub(4)));
         let style = if i == p.cur { theme::chosen() } else { style };
         f.render_widget(Paragraph::new(Span::styled(line, style)), rr);
         app.hits.push((rr, Hit::ModalButton(i)));

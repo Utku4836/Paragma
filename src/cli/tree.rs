@@ -35,7 +35,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         ));
     };
     let notes = CodeNotes::load(&Index::open(project)?)?;
-    let given = a.path.as_deref().unwrap_or("").trim().trim_matches('/').replace('\\', "/");
+    let given = a.path.as_deref().unwrap_or("").trim().replace('\\', "/").trim_matches('/').to_string();
     if !given.is_empty()
         && let Some((folder, path)) = code.file(&given)?
     {

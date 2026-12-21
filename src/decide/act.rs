@@ -450,10 +450,26 @@ fn apply_inner(project: &Project, a: &Value) -> Result<Value> {
             let rel = s("rel");
             let original = action_stamp(project, a, &rel)?;
             let body = original.verify(&project.dir.join(&rel))?.body;
-            let (head, sections) = match body.split_once("\n## ") {
-                Some((h, rest)) => (h.trim().to_string(), rest.split("\n## ").map(str::to_string).collect::<Vec<_>>()),
-                None => bail!("{rel} has no headings to split at"),
-            };
+            // the first heading may be the first line; one in a code block
+            // is none
+            let mut parts_of = vec![String::new()];
+            for (line, plain) in crate::note::marked(&body) {
+                let line = match line.strip_prefix("## ").filter(|_| plain) {
+                    Some(heading) => {
+                        parts_of.push(String::new());
+                        heading
+                    }
+                    None => line,
+                };
+                let part = parts_of.last_mut().expect("never empty");
+                part.push_str(line);
+                part.push('\n');
+            }
+            let head = parts_of.remove(0).trim().to_string();
+            let sections = parts_of;
+            if sections.is_empty() {
+                bail!("{rel} has no headings to split at");
+            }
             if sections.len() < 2 {
                 bail!("{rel} has one heading");
             }
@@ -967,6 +983,20 @@ mod tests {
         assert!(project.dir.join(archived).is_file());
         assert!(!project.note_file("handbook.md").exists());
     }
+
+    #[test]
+    fn a_note_is_split_at_every_heading_and_only_there() {
+        let (_tmp, project) = demo();
+        let text = "## Refunds\n\nUse receipts.\n\n```sh\n## not a heading\nrun\n```\n\n## Orders\n\nUse order ids.";
+        crate::cli::write::write_note(&project, "handbook.md", text, false).unwrap();
+        let journal = apply(&project, &json!({"op":"split","rel":"handbook.md"})).unwrap();
+        let parts: Vec<_> = journal["parts"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        let first = body_of(&project, parts[0]);
+        assert!(first.starts_with("## Refunds") && first.contains("## not a heading\nrun\n```"), "{first}");
+        assert!(body_of(&project, parts[1]).starts_with("## Orders"));
+    }
+
     #[test]
     fn undo_keeps_an_edited_rule_with_the_same_words() {
         let (_tmp, project) = demo();

@@ -122,6 +122,17 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     write_atomic_with_access(path, data, false, false)
 }
 
+/// Replaces a settings file of another program: behind a link (settings
+/// kept in a dotfiles folder) the file it points to, the link stays.
+pub fn write_settings(path: &Path, data: &[u8]) -> Result<()> {
+    let linked = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+    if !linked {
+        return write_atomic(path, data);
+    }
+    let real = path.canonicalize().with_context(|| format!("follow the link {}", path.display()))?;
+    write_atomic(&real, data)
+}
+
 /// Replaces a private text file without first creating a world-readable copy.
 pub(crate) fn write_private_atomic(path: &Path, data: &[u8]) -> Result<()> {
     write_atomic_with_access(path, data, true, false)
@@ -142,12 +153,20 @@ fn write_atomic_with_access(path: &Path, data: &[u8], _private: bool, durable: b
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
+    // a file only its owner may read stays so: the replacement is made with
+    // the permissions of the file it replaces
     #[cfg(unix)]
-    if _private || name.to_ascii_lowercase().ends_with(".env") {
-        use std::os::unix::fs::OpenOptionsExt;
+    let mode = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let was = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.permissions().mode() & 0o777);
         // Restrict at creation, including copies arriving through sync.
-        options.mode(0o600);
-    }
+        let private = _private || name.to_ascii_lowercase().ends_with(".env");
+        let mode = if private { Some(0o600) } else { was };
+        if let Some(m) = mode {
+            options.mode(m);
+        }
+        mode
+    };
     let (tmp, mut file) = loop {
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = dir.join(format!(".{name}.{seq}.{}.tmp", std::process::id()));
@@ -157,7 +176,14 @@ fn write_atomic_with_access(path: &Path, data: &[u8], _private: bool, durable: b
             Err(e) => return Err(e).with_context(|| format!("write {}", path.display())),
         }
     };
-    let written = file.write_all(data).and_then(|_| file.sync_all());
+    let written = file.write_all(data);
+    #[cfg(unix)]
+    let written = written.and_then(|_| match mode {
+        // (the umask may have taken some away at creation)
+        Some(m) => file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(m)),
+        None => Ok(()),
+    });
+    let written = written.and_then(|_| file.sync_all());
     drop(file);
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
@@ -292,6 +318,21 @@ mod concurrent_io {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_settings_file_keeps_its_link_and_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (real, link) = (d.path().join("kept.json"), d.path().join("settings.json"));
+        std::fs::write(&real, "{}").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_settings(&link, b"{\"a\": 1}").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&real).unwrap(), b"{\"a\": 1}");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

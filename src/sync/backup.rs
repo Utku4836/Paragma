@@ -341,9 +341,9 @@ fn apply(home: &Home, entries: &[(String, Vec<u8>)], mode: Mode, env: bool) -> R
     let names: std::collections::HashSet<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
     for (rel, bytes) in entries {
         let to = projects.join(rel);
-        match std::fs::read(&to) {
-            Ok(here) if here == *bytes => r.same += 1,
-            Ok(_) if mode == Mode::Merge => {
+        match crate::sync::fsx::read_optional(&to)? {
+            Some(here) if here == *bytes => r.same += 1,
+            Some(_) if mode == Mode::Merge => {
                 let side = free(&projects, &super::repo::conflict_name(rel));
                 write_atomic(&projects.join(&side), bytes)?;
                 r.conflicts.push(side);
@@ -390,8 +390,13 @@ fn free(projects: &Path, name: &str) -> String {
     if !projects.join(name).exists() {
         return name.to_string();
     }
-    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
-    (2..).map(|i| format!("{stem}-{i}.{ext}")).find(|n| !projects.join(n).exists()).unwrap_or_default()
+    // the dot of the file's own name: a folder may have one too
+    let own = name.rfind('/').map_or(0, |i| i + 1);
+    let (stem, ext) = match name[own..].rfind('.').filter(|i| *i > 0) {
+        Some(i) => name.split_at(own + i),
+        None => (name, ""),
+    };
+    (2..).map(|i| format!("{stem}-{i}{ext}")).find(|n| !projects.join(n).exists()).unwrap_or_default()
 }
 
 /// The backups on this computer: in Downloads, Desktop, Documents, the

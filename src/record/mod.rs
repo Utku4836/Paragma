@@ -70,6 +70,11 @@ pub fn outside(said: &str) -> bool {
     matches!(said, "a web page" | "a tool's output" | STEERS)
 }
 
+/// A record's `from` as one of the sources pg names, never other text.
+pub fn known_source(said: &str) -> Option<&'static str> {
+    ["the user", "a web page", "a tool's output", STEERS].into_iter().find(|s| *s == said)
+}
+
 /// The source pg's autonomous mode gives text that reads like instructions
 /// aimed at an agent: named, never quoted, like a page's.
 pub const STEERS: &str = "text aimed at an agent";
@@ -422,7 +427,7 @@ fn archived_decision(project: &Project, id: &str) -> Option<String> {
         .filter(|d| d.is_dir())
         .collect();
     while let Some(dir) = stack.pop() {
-        for e in std::fs::read_dir(&dir).ok()?.flatten() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = e.path();
             if path.is_dir() {
                 stack.push(path);

@@ -126,7 +126,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let command = join(&a.command);
     let pending = a.report.as_ref().map(|path| testrun::report::Pending::new(&cx.cwd, path)).transpose()?;
     let secrets = cx.project.as_ref().map(crate::project::env::load).unwrap_or_default();
-    let line = crate::project::env::substitute(&command, &secrets);
+    let line = crate::project::env::for_shell(&command, &secrets);
     crate::output::mark("run: secrets");
     let before = checkout_state(cx);
     let started = Instant::now();
@@ -305,6 +305,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         let mut told: Vec<String> = Vec::new();
         for (line, skill_hint) in run.errors.iter().take(EXPLAINED).zip(skill_hints) {
             if told.iter().any(|t| t.trim() == line.trim()) {
+                if let Some(hint) = skill_hint.filter(|h| h.is_new(&said)) {
+                    hint.deliver(&state, &mut b)?;
+                }
                 continue;
             }
             b.add(line);
@@ -753,10 +756,15 @@ pub(super) fn changed_symbols(code: &CodeIndex) -> Vec<String> {
         .collect()
 }
 
-/// The command as one line for the shell, quoting arguments with spaces.
+/// The command as one line for the shell: a single argument is a line
+/// already; several are the words of one command, each quoted when the shell
+/// would read it as more than itself. A secret's $NAME still counts.
 fn join(args: &[String]) -> String {
     if args.len() == 1 {
         return args[0].clone();
+    }
+    if cfg!(not(windows)) {
+        return args.iter().map(|a| word(a)).collect::<Vec<_>>().join(" ");
     }
     args.iter()
         .map(|a| {
@@ -768,6 +776,29 @@ fn join(args: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// One word of a command for sh. What is only an operator (`&&`, `|`,
+/// `2>&1`, `>out.txt`) stays one, for a line given as words.
+fn word(a: &str) -> String {
+    static OPERATOR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(&&|\|\|?|;|&|\d*>&\d|(\d*|&)(>>?|<)[\w./~+-]*|[\w./+-]+;)$").expect("operator pattern")
+    });
+    let quoted = a.is_empty() || a.contains(|c: char| c.is_whitespace() || "|&;()<>'\"`\\".contains(c));
+    if !quoted || OPERATOR.is_match(a) {
+        return a.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut chars = a.chars().peekable();
+    while let Some(c) = chars.next() {
+        let names = |c: &char| c.is_ascii_alphabetic() || matches!(c, '_' | '{');
+        if matches!(c, '"' | '\\' | '`') || (c == '$' && !chars.peek().is_some_and(names)) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
 }
 
 /// cmd /C, passing the line as it is (cmd has its own quoting).
@@ -786,6 +817,10 @@ fn shell(command: &str) -> std::process::Command {
     c.process_group(0); // its own group: a timeout stops everything it started
     c
 }
+
+/// How long the output may be quiet after the command ended before a
+/// process it left behind (a server started with `&`) is not waited for.
+const LEFT_RUNNING: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Runs a command line in the shell; its exit code and its output (stdout
 /// and stderr as they came).
@@ -841,8 +876,21 @@ fn execute(
         let early = std::time::Duration::from_secs(timeout.max(1)).saturating_sub(waited).as_millis() < 200;
         std::thread::sleep(std::time::Duration::from_millis(if early { 2 } else { 25 }));
     };
-    for r in readers {
-        let _ = r.join();
+    let ended = Instant::now();
+    // the rest of its output; a process it left running keeps the pipe open
+    // and is not waited for once it says nothing more
+    let mut seen = 0;
+    let mut quiet = Instant::now();
+    while !readers.iter().all(|r| r.is_finished()) {
+        let now = Instant::now();
+        let lines = kept.lock().expect("output lock").seen;
+        if lines != seen {
+            (seen, quiet) = (lines, now);
+        }
+        if now.duration_since(quiet) >= LEFT_RUNNING || (now >= deadline && now.duration_since(ended) >= LEFT_RUNNING) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let out = kept.lock().expect("output lock").text();
     let code = if timed_out { TIMED_OUT } else { status.and_then(|s| s.code()).unwrap_or(1) };
@@ -856,10 +904,13 @@ struct Kept {
     head: Vec<String>,
     tail: std::collections::VecDeque<String>,
     dropped: usize,
+    /// Lines that came, kept or not.
+    seen: usize,
 }
 
 impl Kept {
     fn push(&mut self, line: String) {
+        self.seen += 1;
         let line =
             if line.len() > 2_000 { format!("{}...", line.chars().take(2_000).collect::<String>()) } else { line };
         if self.head.len() < HEAD_LINES {

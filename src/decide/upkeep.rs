@@ -234,16 +234,17 @@ fn merge(t: &Tend) -> Result<bool> {
                 let ab = a.get("ab").map_or(0.0, |x| x.yes());
                 let ba = a.get("ba").map_or(0.0, |x| x.yes());
                 // the one that holds the other stays; the held one goes
-                let (keep, gone, gone_rel, sure) = if ab >= ba {
-                    (piece.id.clone(), id.clone(), rel.clone(), ab)
+                // (with the question that was answered: the model is tried on it later)
+                let (keep, gone, gone_rel, sure, asked_of) = if ab >= ba {
+                    (piece.id.clone(), id.clone(), rel.clone(), ab, &qs[0])
                 } else {
-                    (id.clone(), piece.id.clone(), piece.path.clone(), ba)
+                    (id.clone(), piece.id.clone(), piece.path.clone(), ba, &qs[1])
                 };
                 if sure >= t.settings.ask {
                     let action =
                         json!({"op": "archive", "rel": gone_rel, "reason": format!("everything it says is in {keep}")});
                     let p = Proposal::new("upkeep", "contains", sure, "yes", action)
-                        .on(&input, &qs[0])
+                        .on(&input, asked_of)
                         .evidence(true)
                         .because(&format!("close in meaning to {keep}"))
                         .again()
@@ -531,7 +532,7 @@ fn task(t: &Tend) -> Result<bool> {
 fn archived_text(t: &Tend, id: &str) -> Option<String> {
     let mut stack = vec![t.project.dir.join(crate::cli::rm::ARCHIVE)];
     while let Some(dir) = stack.pop() {
-        for e in std::fs::read_dir(&dir).ok()?.flatten() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let p = e.path();
             if p.is_dir() {
                 stack.push(p);

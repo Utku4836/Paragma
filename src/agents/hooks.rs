@@ -192,7 +192,7 @@ fn write_if_changed(path: &Path, before: &Value, after: &Value) -> Result<Change
         return Ok(Change::Unchanged);
     }
     let text = serde_json::to_string_pretty(after)? + "\n";
-    crate::project::files::write_atomic(path, text.as_bytes())?;
+    crate::project::files::write_settings(path, text.as_bytes())?;
     Ok(Change::Written)
 }
 

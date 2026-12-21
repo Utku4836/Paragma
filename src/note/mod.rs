@@ -93,24 +93,26 @@ impl Note {
 
     /// The text of the "## name" section, without its heading.
     pub fn section(&self, name: &str) -> Option<String> {
-        let mut lines = self.body.lines().skip_while(|l| !is_heading(l, name));
+        let mut lines = marked(&self.body).skip_while(|(l, plain)| !(*plain && is_heading(l, name)));
         lines.next()?;
-        let text: Vec<&str> = lines.take_while(|l| !l.starts_with("## ")).collect();
+        let text: Vec<&str> =
+            lines.take_while(|(l, plain)| !(*plain && l.starts_with("## "))).map(|(l, _)| l).collect();
         Some(text.join("\n").trim().to_string())
     }
 
     /// Replaces the "## name" section's text, adding the section at the end
-    /// when the note has none.
+    /// when the note has none. A heading in the text that would end the
+    /// section goes a level down.
     pub fn set_section(&mut self, name: &str, text: &str) {
-        let text = text.trim();
+        let text = &below(text.trim(), 2);
         let mut out = String::new();
-        let mut lines = self.body.lines().peekable();
+        let mut lines = marked(&self.body).peekable();
         let mut found = false;
-        while let Some(l) = lines.next() {
-            if !found && is_heading(l, name) {
+        while let Some((l, plain)) = lines.next() {
+            if !found && plain && is_heading(l, name) {
                 found = true;
                 out.push_str(&format!("{l}\n{text}\n")); // the heading as it was written
-                while lines.peek().is_some_and(|l| !l.starts_with("## ")) {
+                while lines.peek().is_some_and(|(l, plain)| !(*plain && l.starts_with("## "))) {
                     lines.next();
                 }
                 if lines.peek().is_some() {
@@ -126,17 +128,17 @@ impl Note {
             out = if kept.is_empty() { String::new() } else { format!("{kept}\n\n") };
             out.push_str(&format!("## {name}\n{text}\n"));
         }
+        drop(lines);
         self.body = out;
     }
 
-    /// The title: the `title` property, else the first heading, else "".
     /// Takes a section out, its heading too (pg undo of one pg added).
     pub fn remove_section(&mut self, name: &str) {
         let mut out: Vec<&str> = Vec::new();
-        let mut lines = self.body.lines().peekable();
-        while let Some(l) = lines.next() {
-            if is_heading(l, name) {
-                while lines.peek().is_some_and(|l| !l.starts_with("## ")) {
+        let mut lines = marked(&self.body).peekable();
+        while let Some((l, plain)) = lines.next() {
+            if plain && is_heading(l, name) {
+                while lines.peek().is_some_and(|(l, plain)| !(*plain && l.starts_with("## "))) {
                     lines.next();
                 }
                 continue;
@@ -146,15 +148,71 @@ impl Note {
         while out.last().is_some_and(|l| l.trim().is_empty()) {
             out.pop();
         }
+        drop(lines);
         self.body = if out.is_empty() { String::new() } else { format!("{}\n", out.join("\n")) };
     }
 
+    /// The title: the `title` property, else the first heading, else "".
     pub fn title(&self) -> String {
         if let Some(t) = self.props.text("title") {
             return t.to_string();
         }
-        self.body.lines().find_map(|l| l.strip_prefix("# ")).map(|t| t.trim().to_string()).unwrap_or_default()
+        marked(&self.body)
+            .filter(|(_, plain)| *plain)
+            .find_map(|(l, _)| l.strip_prefix("# "))
+            .map(|t| t.trim().to_string())
+            .unwrap_or_default()
     }
+}
+
+/// A fence's mark and length when the line opens (or, bare, closes) a code
+/// block: ``` or ~~~, three or more.
+fn fence(line: &str) -> Option<(char, usize, bool)> {
+    let t = line.trim();
+    let mark = t.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let n = t.chars().take_while(|c| *c == mark).count();
+    let rest = &t[n..];
+    (n >= 3 && !(mark == '`' && rest.contains('`'))).then_some((mark, n, rest.is_empty()))
+}
+
+/// The lines of a text, each with whether it is Markdown: false inside a
+/// code block, where `## x` is a shell comment and no heading. A block that
+/// is never closed is taken for none, so it hides nothing below it.
+pub fn marked(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut plain = vec![true; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some((mark, n, _)) = fence(lines[i])
+            && let Some(len) =
+                lines[i + 1..].iter().position(|l| fence(l).is_some_and(|(m, k, bare)| m == mark && k >= n && bare))
+        {
+            plain[i..=i + 1 + len].fill(false);
+            i += len + 2;
+            continue;
+        }
+        i += 1;
+    }
+    lines.into_iter().zip(plain)
+}
+
+/// A text to go under a heading of `level`: its own headings of that level
+/// or above made one below it, a code block left open closed.
+pub fn below(text: &str, level: usize) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut open: Option<(char, usize)> = None;
+    for (line, plain) in marked(text) {
+        let depth = line.chars().take_while(|c| *c == '#').count();
+        let heading = plain && (1..=level).contains(&depth) && line[depth..].starts_with(' ');
+        out.push(if heading { format!("{}{}", "#".repeat(level + 1), &line[depth..]) } else { line.to_string() });
+        if plain && let Some((mark, n, _)) = fence(line) {
+            open = Some((mark, n));
+        }
+    }
+    if let Some((mark, n)) = open {
+        out.push(mark.to_string().repeat(n));
+    }
+    out.join("\n")
 }
 
 fn is_heading(line: &str, name: &str) -> bool {

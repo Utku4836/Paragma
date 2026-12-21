@@ -99,8 +99,8 @@ impl Links {
         // a file pg cannot read (edited by hand, a disk error) is not
         // written over with only the new link: it is kept aside
         let path = dir.join(".links");
-        if let Ok(text) = std::fs::read_to_string(&path)
-            && !matches!(serde_json::from_str::<Value>(&text), Ok(Value::Object(_)))
+        if let Some(bytes) = crate::sync::fsx::read_optional(&path)?
+            && !matches!(serde_json::from_slice::<Value>(&bytes), Ok(Value::Object(_)))
         {
             let aside = dir.join(format!(".links.broken-{}", crate::output::now()));
             std::fs::rename(&path, &aside)?;

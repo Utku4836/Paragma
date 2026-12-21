@@ -30,9 +30,18 @@ impl Dep {
     /// crate's Cargo.toml, so only when a feature is to be shown.
     pub fn features_on(&self) -> Option<HashSet<String>> {
         let (asked, defaults) = self.features.as_ref()?;
-        let mut on: HashSet<String> = asked.iter().cloned().collect();
-        if *defaults && let Some(d) = &self.dir {
-            on.extend(crate_defaults(d));
+        let table = self.dir.as_ref().map(|d| crate_features(d)).unwrap_or_default();
+        let mut on: HashSet<String> = HashSet::new();
+        let mut next: Vec<String> = asked.clone();
+        if *defaults {
+            next.push("default".into());
+        }
+        // a feature turns others on
+        while let Some(f) = next.pop() {
+            if let Some(more) = table.get(&f).filter(|_| !on.contains(&f)) {
+                next.extend(more.iter().filter(|m| !m.contains([':', '/'])).cloned());
+            }
+            on.insert(f);
         }
         Some(on)
     }
@@ -126,46 +135,101 @@ fn crate_dir(name: &str, version: &str) -> Option<PathBuf> {
     None
 }
 
-/// The dependency tables of a Cargo.toml, line by line: what it names,
-/// with the package each name stands for and the features asked for.
+/// What a Cargo.toml names: the package each name stands for and the
+/// features asked for.
+#[derive(Clone)]
 struct Named {
     package: String,
     features: Vec<String>,
     default_features: bool,
+    /// `workspace = true`: the rest is in the workspace's own Cargo.toml.
+    workspace: bool,
 }
 
+/// The dependencies of a Cargo.toml.
+#[derive(Default)]
+struct Deps {
+    own: HashMap<String, Named>,
+    /// `[workspace.dependencies]`: for the members to name.
+    shared: HashMap<String, Named>,
+}
+
+/// Every dependency a Cargo.toml names, for itself or for its members.
 fn cargo_deps(toml: &str) -> HashMap<String, Named> {
-    let mut out = HashMap::new();
+    let Deps { mut own, shared } = manifest(toml);
+    for (k, n) in shared {
+        own.entry(k).or_insert(n);
+    }
+    own
+}
+
+/// The lines of a TOML file without comments, a list over several lines
+/// joined into one.
+fn toml_lines(toml: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut open = 0i32;
+    for raw in toml.lines() {
+        let mut quote = None;
+        let mut end = raw.len();
+        let mut depth = 0i32;
+        for (i, c) in raw.char_indices() {
+            match (quote, c) {
+                (Some(q), c) if q == c => quote = None,
+                (Some(_), _) => {}
+                (None, '"' | '\'') => quote = Some(c),
+                (None, '#') => {
+                    end = i;
+                    break;
+                }
+                (None, '[') => depth += 1,
+                (None, ']') => depth -= 1,
+                _ => {}
+            }
+        }
+        let line = raw[..end].trim();
+        match out.last_mut().filter(|_| open > 0) {
+            Some(last) => {
+                last.push(' ');
+                last.push_str(line);
+            }
+            None => out.push(line.to_string()),
+        }
+        open = (open + depth).max(0);
+    }
+    out
+}
+
+fn manifest(toml: &str) -> Deps {
+    fn put(e: &mut Named, key: &str, value: &str) {
+        let value = value.trim();
+        match key.trim() {
+            "package" => e.package = value.trim_matches('"').to_string(),
+            "features" => e.features = list(value),
+            "default-features" | "default_features" => e.default_features = value != "false",
+            "workspace" => e.workspace = value == "true",
+            _ => {}
+        }
+    }
+    let mut out = Deps::default();
     let mut section = String::new();
     // [dependencies.name] tables
     let mut table: Option<String> = None;
-    for raw in toml.lines() {
-        let line = raw.split(" #").next().unwrap_or(raw).trim();
+    for line in toml_lines(toml) {
         if line.starts_with('[') {
             section = line.trim_matches(|c| c == '[' || c == ']').trim().to_string();
-            table = None;
-            for key in ["dependencies.", "dev-dependencies.", "build-dependencies."] {
-                if let Some(i) = section.find(key) {
-                    let name = section[i + key.len()..].trim_matches('"').to_string();
-                    out.entry(name.clone()).or_insert(Named {
-                        package: name.clone(),
-                        features: Vec::new(),
-                        default_features: true,
-                    });
-                    table = Some(name);
-                }
-            }
-            continue;
+            table = ["dependencies.", "dev-dependencies.", "build-dependencies."]
+                .iter()
+                .find_map(|key| section.find(key).map(|i| section[i + key.len()..].trim_matches('"').to_string()));
         }
+        let shared = section.starts_with("workspace.");
+        let map = if shared { &mut out.shared } else { &mut out.own };
+        let new = |n: &str| Named { package: n.into(), features: Vec::new(), default_features: true, workspace: false };
         if let Some(name) = &table {
-            if let Some((k, v)) = line.split_once('=') {
-                let e = out.get_mut(name).expect("entry");
-                match k.trim() {
-                    "package" => e.package = v.trim().trim_matches('"').to_string(),
-                    "features" => e.features = list(v),
-                    "default-features" | "default_features" => e.default_features = v.trim() != "false",
-                    _ => {}
-                }
+            let e = map.entry(name.clone()).or_insert_with(|| new(name));
+            if !line.starts_with('[')
+                && let Some((k, v)) = line.split_once('=')
+            {
+                put(e, k, v);
             }
             continue;
         }
@@ -178,36 +242,32 @@ fn cargo_deps(toml: &str) -> HashMap<String, Named> {
             continue;
         }
         let Some((k, v)) = line.split_once('=') else { continue };
-        let name = k.trim().trim_matches('"').to_string();
+        let k = k.trim();
+        // serde.workspace = true, serde.version = "1"
+        let (name, key) =
+            if k.starts_with('"') { (k, None) } else { k.split_once('.').map_or((k, None), |(n, k)| (n, Some(k))) };
+        let name = name.trim().trim_matches('"');
         if name.is_empty() || name.contains(' ') {
             continue;
         }
-        let v = v.trim();
-        let mut n = Named { package: name.clone(), features: Vec::new(), default_features: true };
-        if v.starts_with('{') {
-            if let Some(p) = field(v, "package") {
-                n.package = p;
-            }
-            if let Some(i) = v.find("features") {
-                let rest = &v[i..];
-                if let (Some(a), Some(b)) = (rest.find('['), rest.find(']')) {
-                    n.features = list(&rest[a..=b]);
-                }
-            }
-            n.default_features = !v.contains("default-features = false") && !v.contains("default_features = false");
+        if let Some(key) = key {
+            put(map.entry(name.to_string()).or_insert_with(|| new(name)), key, v);
+            continue;
         }
-        out.insert(name, n);
+        let mut n = new(name);
+        if let Some(inside) = v.trim().strip_prefix('{') {
+            let mut depth = 0;
+            let parts = inside.trim_end_matches('}').split(|c| {
+                depth += i32::from(c == '[') - i32::from(c == ']');
+                c == ',' && depth == 0
+            });
+            for (k, v) in parts.filter_map(|p| p.split_once('=')) {
+                put(&mut n, k, v);
+            }
+        }
+        map.insert(name.to_string(), n);
     }
     out
-}
-
-/// `key = "value"` inside an inline table.
-fn field(table: &str, key: &str) -> Option<String> {
-    let i = table.find(&format!("{key} ="))?;
-    let rest = &table[i..];
-    let a = rest.find('"')?;
-    let b = rest[a + 1..].find('"')?;
-    Some(rest[a + 1..a + 1 + b].to_string())
 }
 
 /// `["a", "b"]` as its strings.
@@ -251,10 +311,28 @@ fn highest<'a>(vs: impl Iterator<Item = &'a String>) -> Option<&'a String> {
 fn rust(dir: &Path) -> Vec<Dep> {
     let Ok(toml) = std::fs::read_to_string(dir.join("Cargo.toml")) else { return Vec::new() };
     // the lock of a workspace is at its root
-    let lock = dir.ancestors().take(4).map(|d| d.join("Cargo.lock")).find(|p| p.is_file());
-    let Some(lock) = lock.and_then(|p| std::fs::read_to_string(p).ok()) else { return Vec::new() };
+    let Some(root) = dir.ancestors().take(4).find(|d| d.join("Cargo.lock").is_file()) else { return Vec::new() };
+    let Ok(lock) = std::fs::read_to_string(root.join("Cargo.lock")) else { return Vec::new() };
     let locked = cargo_lock(&lock);
-    let named = cargo_deps(&toml);
+    let Deps { own: mut named, mut shared } = manifest(&toml);
+    if root != dir
+        && let Ok(t) = std::fs::read_to_string(root.join("Cargo.toml"))
+    {
+        shared = manifest(&t).shared;
+    } else {
+        for (k, n) in &shared {
+            named.entry(k.clone()).or_insert_with(|| n.clone());
+        }
+    }
+    // what a member takes from its workspace, with what it adds
+    for (k, n) in named.iter_mut().filter(|(_, n)| n.workspace) {
+        if let Some(of) = shared.get(k) {
+            n.package = of.package.clone();
+            n.features.extend(of.features.iter().cloned());
+            n.default_features = of.default_features;
+            n.workspace = false;
+        }
+    }
     let mut by_name: HashMap<&str, Vec<&String>> = HashMap::new();
     for (n, v) in &locked {
         by_name.entry(n.as_str()).or_default().push(v);
@@ -265,26 +343,26 @@ fn rust(dir: &Path) -> Vec<Dep> {
             continue;
         };
         let dir = crate_dir(&n.package, version);
-        let features = dir.as_ref().map(|_| (n.features.clone(), n.default_features));
+        let features = dir.as_ref().filter(|_| !n.workspace).map(|_| (n.features.clone(), n.default_features));
         out.push(Dep { eco: "rust", name: n.package.clone(), version: version.clone(), dir, direct: true, features });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
-/// A crate's default features, as its Cargo.toml lists them.
-fn crate_defaults(dir: &Path) -> Vec<String> {
-    let Ok(t) = std::fs::read_to_string(dir.join("Cargo.toml")) else { return Vec::new() };
-    let mut in_features = false;
-    for line in t.lines() {
-        let l = line.trim();
+/// A crate's features, each with what it turns on.
+fn crate_features(dir: &Path) -> HashMap<String, Vec<String>> {
+    let Ok(t) = std::fs::read_to_string(dir.join("Cargo.toml")) else { return HashMap::new() };
+    let mut out = HashMap::new();
+    let mut inside = false;
+    for l in toml_lines(&t) {
         if l.starts_with('[') {
-            in_features = l == "[features]";
-        } else if in_features && l.starts_with("default") && l.contains('=') {
-            return list(l.split_once('=').map(|x| x.1).unwrap_or(""));
+            inside = l == "[features]";
+        } else if inside && let Some((k, v)) = l.split_once('=') {
+            out.insert(k.trim().trim_matches('"').to_string(), list(v));
         }
     }
-    Vec::new()
+    out
 }
 
 // ---- npm
@@ -457,3 +535,51 @@ fn python_named(dir: &Path) -> HashSet<String> {
 #[rustfmt::skip]
 #[path = "../../unit/src/libs/deps.rs"]
 mod tests;
+
+#[cfg(test)]
+mod manifests {
+    use super::*;
+
+    #[test]
+    fn a_manifest_is_read_as_cargo_reads_it() -> std::io::Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = "[workspace]\nmembers = [\"a\"]\n\n[workspace.dependencies]\nwide = { version = \"1\", features = [\"x\"], default-features=false }\n";
+        let member = "[dependencies]\nwide.workspace = true\nother = { version = \"2\", features = [\n  \"net\", # the network\n  \"tls\",\n] }\n\"quoted\" = \"1\"\n\n[dependencies.table]\nversion = \"1\"\nfeatures = [\n  \"one\",\n]\n";
+        let lock: String = ["wide", "other", "quoted", "table"]
+            .iter()
+            .map(|n| format!("[[package]]\nname = \"{n}\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\n\n"))
+            .collect();
+        std::fs::create_dir(d.path().join("a"))?;
+        std::fs::write(d.path().join("Cargo.toml"), root)?;
+        std::fs::write(d.path().join("Cargo.lock"), lock)?;
+        std::fs::write(d.path().join("a/Cargo.toml"), member)?;
+        let names: Vec<String> = rust(&d.path().join("a")).into_iter().map(|d| d.name).collect();
+        assert_eq!(names, ["other", "quoted", "table", "wide"]);
+        let deps = manifest(member).own;
+        assert_eq!(deps["other"].features, ["net", "tls"]);
+        assert_eq!(deps["table"].features, ["one"]);
+        assert!(deps["wide"].workspace && !manifest(root).shared["wide"].default_features);
+        Ok(())
+    }
+
+    #[test]
+    fn a_feature_turns_on_those_it_names() -> std::io::Result<()> {
+        let d = tempfile::tempdir()?;
+        std::fs::write(
+            d.path().join("Cargo.toml"),
+            "[features]\ndefault = [\n    \"std\",\n]\nstd = [\"alloc\", \"dep:thing\"]\nalloc = []\nextra = []\n",
+        )?;
+        let dep = |defaults| Dep {
+            eco: "rust",
+            name: "x".into(),
+            version: "1.0.0".into(),
+            dir: Some(d.path().to_path_buf()),
+            direct: true,
+            features: Some((Vec::new(), defaults)),
+        };
+        let on = dep(true).features_on().unwrap();
+        assert!(on.contains("std") && on.contains("alloc") && !on.contains("extra"));
+        assert!(dep(false).features_on().unwrap().is_empty());
+        Ok(())
+    }
+}

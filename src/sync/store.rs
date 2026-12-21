@@ -34,6 +34,22 @@ pub struct Listed {
     pub settled: bool,
 }
 
+/// Files a place holds other than they were written: a write cut short, or
+/// another computer's written over it at the same moment.
+#[derive(Debug)]
+pub struct ReadBack {
+    pub rels: Vec<String>,
+    pub place: String,
+}
+
+impl std::fmt::Display for ReadBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} in {} reads back other than written", self.rels.join(", "), self.place)
+    }
+}
+
+impl std::error::Error for ReadBack {}
+
 /// A place that holds files.
 pub trait Store {
     /// Every file below the root.
@@ -120,7 +136,7 @@ impl Store for Folder {
             .with_context(|| format!("write {rel} in {}", self.root.display()))?;
         tmp.persist(&to).with_context(|| format!("put {rel} in place in {}", self.root.display()))?;
         if std::fs::read(&to).ok().as_deref() != Some(bytes) {
-            bail!("{rel} in {} reads back other than written", self.root.display());
+            return Err(ReadBack { rels: vec![rel.to_string()], place: self.place() }.into());
         }
         Ok(stamp(&crate::sync::fsx::metadata(&to)?))
     }
@@ -324,11 +340,37 @@ impl<'a> Mirror<'a> {
         let aside: BTreeMap<String, Was> =
             base.iter().filter(|(k, _)| !self.config.goes(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
         base.retain(|k, _| self.config.goes(k));
+        let before = base.clone();
+        let done = self.sync_files(&mut base, &mut out);
+        self.fetched.borrow_mut().clear();
+        let unsent = std::mem::take(&mut *self.sending.borrow_mut());
+        if let Err(e) = &done {
+            // a sync cut short keeps what it did: a file it took in or sent
+            // is synced. Else the next change to it, on any computer, would
+            // be taken as both sides changing it
+            self.settle_unsent(e, &unsent, &mut base);
+        }
+        if out.moved_to.is_none() && (done.is_ok() || base != before) {
+            base.extend(aside);
+            let saved = self.save_base(&base);
+            if done.is_ok() {
+                saved?;
+            }
+        }
+        done.map(|()| out)
+    }
+
+    /// The sync itself, `base` kept up to date file by file.
+    fn sync_files(&self, base: &mut BTreeMap<String, Was>, out: &mut Outcome) -> Result<()> {
+        if !self.home.projects_dir().is_dir() {
+            // the whole folder gone is not every note taken out by someone
+            base.clear();
+        }
         match self.marker_checked()? {
             Some(m) => {
                 if let Some(to) = m.get("moved_to").filter(|v| !v.is_null()) {
                     out.moved_to = Some(to.to_string());
-                    return Ok(out);
+                    return Ok(());
                 }
                 self.settle_env(&m)?;
             }
@@ -341,6 +383,11 @@ impl<'a> Mirror<'a> {
             None => self.mark(None)?,
         }
         let listed = self.store.list()?;
+        // the marker is there: a listing without it is not the whole one,
+        // and what it leaves out was not taken out
+        if !listed.iter().any(|l| l.rel == MARKER) {
+            bail!("{} did not list all its files: nothing was changed", self.store.place());
+        }
         // the .env files turned off: taken out of the place (each time:
         // another computer may send them again until it knows)
         if !self.env.get() {
@@ -380,7 +427,7 @@ impl<'a> Mirror<'a> {
             }
         }
         // a cloud program's copies of a file two computers changed at once
-        for (copy, of) in client_copies(&there, &base) {
+        for (copy, of) in client_copies(&there, base) {
             let bytes = self.store.read(&copy)?;
             let side = free_name(&conflict_name(&of), &there, &projects, &busy)?;
             let s = self.store.write(&side, &bytes)?;
@@ -430,26 +477,69 @@ impl<'a> Mirror<'a> {
                 Some(WriteLock::take(&projects.join(&project).join(".pg"))?)
             };
             for rel in files {
-                self.one(&rel, &projects, &busy, &mut base, &mut there, &mut out)?;
+                self.one(&rel, &projects, &busy, base, &mut there, out)?;
                 done += 1;
                 super::progress::set(self.home, "syncing", done, total);
             }
         }
         self.fetched.borrow_mut().clear();
-        // what changed only here, written together
-        let sending = std::mem::take(&mut *self.sending.borrow_mut());
+        // what changed only here, written together (kept in `sending` until
+        // it is there, for `settle_unsent` should the writing fail)
+        let sending = self.sending.borrow().clone();
         if !sending.is_empty() {
             super::progress::set(self.home, "sending", 0, sending.len());
             let stamps = self.store.write_many(&sending)?;
+            self.sending.borrow_mut().clear();
             for ((rel, bytes), s) in sending.iter().zip(stamps) {
                 there.insert(rel.clone(), s.clone());
                 base.insert(rel.clone(), Was { hash: fingerprint(bytes), stamp: s });
                 self.keep_base_text(rel, Some(bytes));
             }
         }
-        base.extend(aside);
-        self.save_base(&base)?;
-        Ok(out)
+        Ok(())
+    }
+
+    /// After a sync cut short: each file it was sending that is there now
+    /// as this computer sent it counts as synced. One that is there only
+    /// in part counts as not changed there, so the next sync sends it again
+    /// and does not take the damaged one in.
+    fn settle_unsent(&self, err: &anyhow::Error, unsent: &[(String, Vec<u8>)], base: &mut BTreeMap<String, Was>) {
+        let wrong: BTreeSet<String> = err
+            .chain()
+            .find_map(|e| e.downcast_ref::<ReadBack>())
+            .map(|r| r.rels.iter().cloned().collect())
+            .unwrap_or_default();
+        if unsent.is_empty() && wrong.is_empty() {
+            return;
+        }
+        let Ok(listed) = self.store.list() else { return };
+        let stamps: BTreeMap<String, String> = listed.into_iter().map(|l| (l.rel, l.stamp)).collect();
+        let projects = self.home.projects_dir();
+        for rel in &wrong {
+            let (Some(stamp), Ok(here)) = (stamps.get(rel), std::fs::read(projects.join(rel))) else { continue };
+            // anything but the start of what was sent is another computer's
+            // version: joined by the next sync, never written over
+            if !self.store.read(rel).is_ok_and(|there| there.len() < here.len() && here.starts_with(&there)) {
+                continue;
+            }
+            // (a base that is not this computer's version: it still has to go)
+            let now = fingerprint(&here);
+            let hash = base.get(rel).map(|w| w.hash).filter(|h| *h != now).unwrap_or(!now);
+            base.insert(rel.clone(), Was { hash, stamp: stamp.clone() });
+        }
+        let mine: Vec<&(String, Vec<u8>)> =
+            unsent.iter().filter(|(rel, _)| !wrong.contains(rel) && stamps.contains_key(rel)).collect();
+        if mine.is_empty() {
+            return;
+        }
+        let rels: Vec<String> = mine.iter().map(|(rel, _)| rel.clone()).collect();
+        let Ok(there) = self.store.read_many(&rels) else { return };
+        for ((rel, bytes), got) in mine.into_iter().zip(there) {
+            if got.as_deref() == Some(bytes.as_slice()) {
+                base.insert(rel.clone(), Was { hash: fingerprint(bytes), stamp: stamps[rel].clone() });
+                self.keep_base_text(rel, Some(bytes));
+            }
+        }
     }
 
     /// A file of the place: read ahead with the others, else now.
@@ -470,7 +560,8 @@ impl<'a> Mirror<'a> {
         there: &mut BTreeMap<String, String>,
         out: &mut Outcome,
     ) -> Result<()> {
-        let local = std::fs::read(projects.join(rel)).ok();
+        // (a file that cannot be read is not one taken out)
+        let local = super::fsx::read_optional(projects.join(rel))?;
         let was = base.get(rel).cloned();
         let stamp = there.get(rel).cloned();
         let here_changed = local.as_ref().map(|b| fingerprint(b)) != was.as_ref().map(|w| w.hash);
@@ -702,7 +793,7 @@ impl<'a> Mirror<'a> {
         }
         let mut sent = 0;
         for rel in &here {
-            let Ok(bytes) = std::fs::read(projects.join(rel)) else { continue };
+            let Some(bytes) = super::fsx::read_optional(projects.join(rel))? else { continue };
             if self.store.read(rel).ok().as_deref() != Some(bytes.as_slice()) {
                 self.store.write(rel, &bytes)?;
                 sent += 1;
@@ -767,7 +858,7 @@ impl<'a> Mirror<'a> {
         for (i, rel) in local.into_iter().enumerate() {
             super::progress::set(self.home, "checking", i + 1, total);
             // a file taken out here meanwhile is not one that went wrong
-            let Ok(here) = std::fs::read(projects.join(&rel)) else { continue };
+            let Some(here) = super::fsx::read_optional(projects.join(&rel))? else { continue };
             if !there.contains(&rel) || self.store.read(&rel).ok().as_deref() != Some(here.as_slice()) {
                 wrong.push(rel);
             }

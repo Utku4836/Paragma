@@ -75,9 +75,15 @@ pub(super) fn write(b: &mut Budget, f: Input<'_>) {
     }
     match decision(&f) {
         Some(Decision::Found(d)) => {
-            let title = one_line(&d.statement, 105);
+            // text from a page or a tool is named, not put before the agent
+            // as the project's own
+            let title = match d.from {
+                Some(from) => format!("(from {from}; pg read {})", d.id),
+                None => one_line(&d.statement, 105),
+            };
             b.add(&format!("Recent recorded decision: {} · {title} [{}#Decision]", d.id, d.path));
             match d.why {
+                Some(_) if d.from.is_some() => {}
                 Some(why) => {
                     b.add(&format!("Why: {} [{}#Why]", one_line(&why, 100), d.path));
                 }
@@ -111,6 +117,8 @@ struct DecisionSource {
     path: String,
     statement: String,
     why: Option<String>,
+    /// Where its text came from, when that is outside the project.
+    from: Option<&'static str>,
     conflict: Option<String>,
 }
 
@@ -256,6 +264,7 @@ fn decision_window(f: &Input<'_>, hints: &mut Vec<LegacyHint>, more: &mut bool) 
                 path: path.clone(),
                 statement,
                 why: n.section("Why").filter(|s| !s.is_empty()),
+                from: n.props.text("from").filter(|f| crate::record::outside(f)).and_then(crate::record::known_source),
                 conflict: None,
             });
         }

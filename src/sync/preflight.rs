@@ -125,7 +125,10 @@ pub fn free_space(p: &Path) -> Option<u64> {
     let at = p.ancestors().find(|a| a.is_dir())?;
     let out = std::process::Command::new("df").arg("-Pk").arg(at).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let kb: u64 = text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()?;
+    // the column before "Capacity": the disk's own name may have spaces
+    let columns: Vec<&str> = text.lines().nth(1)?.split_whitespace().collect();
+    let capacity = columns.iter().position(|c| c.strip_suffix('%').is_some_and(|n| n.parse::<u64>().is_ok()))?;
+    let kb: u64 = columns.get(capacity.checked_sub(1)?)?.parse().ok()?;
     Some(kb * 1024)
 }
 

@@ -29,6 +29,7 @@ use anyhow::Result;
 #[derive(clap::Args)]
 pub struct Args {
     /// What was done, and what the next conversation should know
+    #[arg(value_parser = super::text_value)]
     summary: Vec<String>,
 
     /// The steps done: their numbers (1,3; pg steps lists them), words only that step has, or all
@@ -157,7 +158,7 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
         let left = a
             .left
             .iter()
-            .filter(|s| plan::add_step(n, s) || plan::steps(n).iter().any(|x| !x.done && x.text == **s))
+            .filter(|s| plan::add_step(n, s) || plan::steps(n).iter().any(|x| !x.done && x.text == plan::one_line(s)))
             .count();
         let mut text = summary.clone();
         // the steps it took and leaves open: the next one knows they were begun

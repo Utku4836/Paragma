@@ -118,11 +118,19 @@ impl Index {
         // one process builds it; the others wait for the write lock and find it done
         let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if version(&tx).as_deref() != Some(wanted.as_str()) {
+            // the highest ids ever given stay: no other file has them
+            let given: Vec<(String, String)> = tx
+                .prepare("SELECT key, value FROM meta WHERE key LIKE 'maxid:%'")
+                .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+                .unwrap_or_default();
             tx.execute_batch(
                 "DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS notes; DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS chunks_fts;",
             )?;
             tx.execute_batch(SCHEMA)?;
             tx.execute("INSERT INTO meta(key, value) VALUES ('schema', ?1)", [&wanted])?;
+            for (key, value) in given {
+                tx.execute("INSERT INTO meta(key, value) VALUES (?1, ?2)", [key, value])?;
+            }
         }
         tx.commit()?;
         Ok(())

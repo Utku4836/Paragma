@@ -59,6 +59,7 @@ pub struct Args {
     path: Option<String>,
 
     /// The note's text ("-" reads it from stdin)
+    #[arg(value_parser = super::text_value)]
     text: Vec<String>,
 
     /// Add the text at the end instead of replacing the body
@@ -416,6 +417,12 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
         println!("ok {}/{rel}/ (folder)", project.name);
         return Ok(());
     }
+    if text.trim().is_empty() && project.note_file(&rel).exists() {
+        return Err(fail(
+            USAGE,
+            format!("no text given: {rel} stays as it is (pg write {path} \"text\", or pg rm {path} to take it out)"),
+        ));
+    }
     let (id, what) = write_note(&project, &rel, &text, a.append)?;
     State::open(&project)?.touch_session(&cx.cwd.to_string_lossy())?;
     crate::decide::queue(
@@ -644,8 +651,7 @@ fn note_items(cx: &Context, a: &Args) -> Result<()> {
         let mut new = t.clone();
         let msg = match action.as_str() {
             "add" => {
-                let row: Vec<String> =
-                    value.trim().trim_matches('|').split('|').map(|c| c.trim().to_string()).collect();
+                let row = items::cells(&value);
                 if row.iter().all(|c| c.is_empty()) {
                     return Ok(Err("give the row: --table add \"a | b | c\"".to_string()));
                 }

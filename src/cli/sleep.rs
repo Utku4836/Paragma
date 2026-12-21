@@ -133,7 +133,11 @@ fn outdated_skills(stale: &mut Staleness<'_>, project: &Project) -> Result<Vec<(
                 Some((folder, path)) => {
                     code.symbols_of(&folder, &path)?.iter().any(|x| x.qualified == sym || x.name == sym)
                 }
-                None => false,
+                // several files of that name: the one with the symbol
+                None => {
+                    let end = format!("/{file}");
+                    code.named(&sym)?.iter().any(|x| x.path == file || x.path.ends_with(&end))
+                }
             };
             if !there {
                 gone.push(format!("{file}#{sym}"));
@@ -180,8 +184,8 @@ fn facts_of(project: &Project, id: &str, rel: &str) -> Option<NoteFacts> {
             pieces.push((heading.to_string(), enc.encode(&format!("{heading}. {body}"))));
         }
     };
-    for line in note.body.lines() {
-        if let Some(h) = line.strip_prefix("## ") {
+    for (line, plain) in crate::note::marked(&note.body) {
+        if let Some(h) = line.strip_prefix("## ").filter(|_| plain) {
             flush(&heading, &body, &mut pieces);
             heading = h.trim().to_string();
             body.clear();

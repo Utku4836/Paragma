@@ -2,9 +2,9 @@
 //! another of any kind (GitHub, another git host, a cloud folder, WebDAV)
 //! with nothing lost:
 //!
-//! 1. the whole memory is copied first (a backup zip in pg's folder);
-//! 2. what is new here goes to the old place, then the memory to the new
-//!    one (joined with a memory already there);
+//! 1. what is new goes to and comes from the old place, then the whole
+//!    memory is copied (a backup zip in pg's folder);
+//! 2. the memory goes to the new place (joined with one already there);
 //! 3. two checks: the connection (a file written there, read back; for git
 //!    the branch there is what was pushed) and the content (every file
 //!    there, byte for byte as here);
@@ -313,13 +313,14 @@ pub fn transfer(home: &Home, old: &Config, new: &Config, remove_old: bool, there
     }
     let _done = super::progress::Done(home);
     let mut out = Vec::new();
-    // 1. the copy
+    // 1. what is new to the old place and from it; then the copy, so that
+    // going back to it takes out nothing that sync just brought in
+    let _ = super::sync_now(home);
     super::progress::set(home, "copying the memory first", 0, 0);
     let safety = dir(home).join(backup::name("before-transfer-", crate::output::now()));
     backup::write(home, &safety, true).context("copy the memory before moving it")?;
     out.push("ok copied the memory first".to_string());
-    // 2. what is new here to the old place, then the new place
-    let _ = super::sync_now(home);
+    // 2. the new place
     let mut new = new.clone();
     if new.id.is_empty() {
         new.id = old.id.clone();

@@ -3,13 +3,14 @@
 //! PUT (folders with MKCOL), removed with DELETE, through curl, as the
 //! GitHub calls are. Many files go in one curl, `PARALLEL` at a time over
 //! connections it keeps open (TLS once); a server that says it is busy
-//! (429, 503) is waited for and asked again. The whole tree is listed in one
+//! (429, 503) is waited for and asked again, and so is a file another client
+//! holds locked while it writes it (423). The whole tree is listed in one
 //! PROPFIND when the server allows it (Depth: infinity), else folder by
 //! folder, each level at once. The password is kept by git's credential
 //! helper (the system's key store) when there is one, else in pg's own
 //! folder, never in the memory.
 
-use super::store::{Listed, Store};
+use super::store::{Listed, ReadBack, Store};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -34,6 +35,7 @@ struct Answer {
 }
 
 /// One request of many sent together.
+#[derive(Clone)]
 struct Req {
     method: &'static str,
     url: String,
@@ -47,6 +49,10 @@ const PARALLEL: usize = 8;
 const CHUNK: usize = 200;
 /// Seconds one request (one try of it) may take.
 const TIMEOUT: u64 = 120;
+/// A file another client is writing is locked (423): asked again this many
+/// times, the wait doubling from `LOCKED_WAIT` each time.
+const LOCKED_TRIES: u32 = 3;
+const LOCKED_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 const PROPS: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"#;
 
@@ -74,8 +80,23 @@ impl WebDav {
         format!("{}/{}", self.url, path.join("/"))
     }
 
-    /// One request; the body sent from a file, the answer read from one.
+    /// One request, asked again while the file is locked.
     fn call(&self, method: &str, url: &str, headers: &[&str], body: Option<&[u8]>) -> Result<Answer> {
+        let mut wait = LOCKED_WAIT;
+        let mut a = self.call_once(method, url, headers, body)?;
+        for _ in 0..LOCKED_TRIES {
+            if a.code != 423 {
+                break;
+            }
+            std::thread::sleep(wait);
+            wait *= 2;
+            a = self.call_once(method, url, headers, body)?;
+        }
+        Ok(a)
+    }
+
+    /// One request; the body sent from a file, the answer read from one.
+    fn call_once(&self, method: &str, url: &str, headers: &[&str], body: Option<&[u8]>) -> Result<Answer> {
         crate::sync::fsx::create_dir_all(&self.scratch)?;
         let n = format!("{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')', ' '], "");
         let out = self.scratch.join(format!("dav-out-{n}"));
@@ -131,16 +152,36 @@ impl WebDav {
         let mut reqs = reqs.into_iter().peekable();
         while reqs.peek().is_some() {
             let chunk: Vec<Req> = reqs.by_ref().take(CHUNK).collect();
-            out.extend(self.many_at_once(chunk)?);
+            out.extend(self.many_unlocked(chunk)?);
         }
         Ok(out)
     }
 
-    fn many_at_once(&self, reqs: Vec<Req>) -> Result<Vec<Answer>> {
+    /// Requests sent at once; those a lock refused (423) asked again, the
+    /// answers kept in their order.
+    fn many_unlocked(&self, reqs: Vec<Req>) -> Result<Vec<Answer>> {
+        let mut answers = self.many_at_once(&reqs)?;
+        let mut wait = LOCKED_WAIT;
+        for _ in 0..LOCKED_TRIES {
+            let locked: Vec<usize> = (0..answers.len()).filter(|&i| answers[i].code == 423).collect();
+            if locked.is_empty() {
+                break;
+            }
+            std::thread::sleep(wait);
+            wait *= 2;
+            let again: Vec<Req> = locked.iter().map(|&i| reqs[i].clone()).collect();
+            for (i, a) in locked.into_iter().zip(self.many_at_once(&again)?) {
+                answers[i] = a;
+            }
+        }
+        Ok(answers)
+    }
+
+    fn many_at_once(&self, reqs: &[Req]) -> Result<Vec<Answer>> {
         if reqs.len() == 1 {
             let r = &reqs[0];
             let headers: Vec<&str> = r.headers.iter().map(String::as_str).collect();
-            return Ok(vec![self.call(r.method, &r.url, &headers, r.body.as_deref())?]);
+            return Ok(vec![self.call_once(r.method, &r.url, &headers, r.body.as_deref())?]);
         }
         crate::sync::fsx::create_dir_all(&self.scratch)?;
         let n = format!("{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')', ' '], "");
@@ -209,7 +250,7 @@ impl WebDav {
                 .iter()
                 .map(|r| {
                     let headers: Vec<&str> = r.headers.iter().map(String::as_str).collect();
-                    self.call(r.method, &r.url, &headers, r.body.as_deref())
+                    self.call_once(r.method, &r.url, &headers, r.body.as_deref())
                 })
                 .collect();
         }
@@ -243,8 +284,10 @@ impl WebDav {
         if a.code != 207 {
             bail!("{} answered {} to listing {rel:?}", self.place(), a.code);
         }
-        let root = path_of(&self.url);
+        // (an address may be given encoded, /files/me%40example.com)
+        let root = decode(&path_of(&self.url));
         Ok(multistatus(&a.body)
+            .with_context(|| format!("the listing of {rel:?} from {}", self.place()))?
             .into_iter()
             .filter_map(|(href, dir, stamp)| {
                 let path = decode(&path_of(&href));
@@ -429,10 +472,14 @@ impl Store for WebDav {
         }
         // each read back, then its stamp there now
         let back = self.read_many(&files.iter().map(|f| f.0.clone()).collect::<Vec<_>>())?;
-        for ((rel, bytes), b) in files.iter().zip(back) {
-            if b.as_deref() != Some(bytes.as_slice()) {
-                bail!("{rel} in {} reads back other than written", self.place());
-            }
+        let wrong: Vec<String> = files
+            .iter()
+            .zip(back)
+            .filter(|((_, bytes), b)| b.as_deref() != Some(bytes.as_slice()))
+            .map(|((rel, _), _)| rel.clone())
+            .collect();
+        if !wrong.is_empty() {
+            return Err(ReadBack { rels: wrong, place: self.place() }.into());
         }
         // their stamps: from one listing of everything when there are many
         if files.len() > 8 {
@@ -478,7 +525,7 @@ impl Store for WebDav {
             bail!("{} answered {} to writing {rel}", self.place(), a.code);
         }
         if self.read(rel)? != bytes {
-            bail!("{rel} in {} reads back other than written", self.place());
+            return Err(ReadBack { rels: vec![rel.to_string()], place: self.place() }.into());
         }
         Ok(self.propfind(rel, "0")?.into_iter().next().map(|(_, _, s)| s).unwrap_or_default())
     }
@@ -526,11 +573,11 @@ pub fn decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
+        let digit = |at: usize| b.get(at).and_then(|c| (*c as char).to_digit(16));
         if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let (Some(high), Some(low)) = (digit(i + 1), digit(i + 2))
         {
-            out.push(v);
+            out.push((high * 16 + low) as u8);
             i += 3;
             continue;
         }
@@ -541,8 +588,9 @@ pub fn decode(s: &str) -> String {
 }
 
 /// A multistatus answer: each entry's address, whether it is a folder,
-/// and its stamp (ETag, else time and size).
-pub fn multistatus(xml: &[u8]) -> Vec<(String, bool, String)> {
+/// and its stamp (ETag, else time and size). An answer that is broken or cut
+/// off is an error: the files it leaves out were not taken out.
+pub fn multistatus(xml: &[u8]) -> Result<Vec<(String, bool, String)>> {
     use quick_xml::events::Event;
     let mut r = quick_xml::Reader::from_reader(xml);
     let mut out = Vec::new();
@@ -550,9 +598,10 @@ pub fn multistatus(xml: &[u8]) -> Vec<(String, bool, String)> {
         (String::new(), false, String::new(), String::new(), String::new());
     let mut field = String::new();
     let mut buf = Vec::new();
+    let mut whole = false;
     loop {
-        match r.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
+        match r.read_event_into(&mut buf).context("not a WebDAV answer")? {
+            Event::Start(e) => {
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
                 if name == "response" {
                     (href, dir, etag, size, modified) =
@@ -563,13 +612,13 @@ pub fn multistatus(xml: &[u8]) -> Vec<(String, bool, String)> {
                 }
                 field = name;
             }
-            Ok(Event::Empty(e)) => {
+            Event::Empty(e) => {
                 if e.local_name().as_ref().eq_ignore_ascii_case(b"collection") {
                     dir = true;
                 }
             }
-            Ok(Event::Text(t)) => {
-                let text = t.unescape().map(|c| c.into_owned()).unwrap_or_default();
+            Event::Text(t) => {
+                let text = t.unescape().context("not a WebDAV answer")?;
                 match field.as_str() {
                     "href" => href.push_str(text.trim()),
                     "getetag" => etag.push_str(text.trim()),
@@ -578,7 +627,8 @@ pub fn multistatus(xml: &[u8]) -> Vec<(String, bool, String)> {
                     _ => {}
                 }
             }
-            Ok(Event::End(e)) => {
+            Event::End(e) => {
+                whole |= e.local_name().as_ref().eq_ignore_ascii_case(b"multistatus");
                 if e.local_name().as_ref().eq_ignore_ascii_case(b"response") && !href.is_empty() {
                     let stamp =
                         if etag.is_empty() { format!("{modified}-{size}") } else { etag.trim_matches('"').to_string() };
@@ -586,12 +636,15 @@ pub fn multistatus(xml: &[u8]) -> Vec<(String, bool, String)> {
                 }
                 field.clear();
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Event::Eof => break,
             _ => {}
         }
         buf.clear();
     }
-    out
+    if !whole {
+        bail!("the WebDAV answer is cut off");
+    }
+    Ok(out)
 }
 
 // ---------- the password, kept out of the memory ----------

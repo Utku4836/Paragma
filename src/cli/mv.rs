@@ -247,31 +247,45 @@ fn follow_links(project: &Project, before: &[String], moved: &[(String, String)]
         // where this note was: what its links were resolved from
         let was = moved.iter().find(|(_, new)| *new == f.rel).map(|(old, _)| old.as_str()).unwrap_or(&f.rel);
         let mut out = String::with_capacity(text.len());
-        let mut rest = text.as_str();
-        while let Some(i) = rest.find("[[") {
-            let after = &rest[i + 2..];
-            let Some(j) = after.find("]]") else { break };
-            out.push_str(&rest[..i + 2]);
-            let inner = &after[..j];
-            let cut = inner.find(['|', '#', '^']).unwrap_or(inner.len());
-            let (target, tail) = inner.split_at(cut);
-            let new_target = paths
-                .resolve(target.trim(), was)
-                .and_then(|p| moved.iter().find(|(old, _)| old == p))
-                .map(|(_, new)| {
-                    let new = new.trim_end_matches(".md");
-                    if target.contains('/') {
-                        new.to_string()
-                    } else {
-                        new.rsplit('/').next().unwrap_or(new).to_string()
-                    }
-                });
-            out.push_str(new_target.as_deref().unwrap_or(target));
-            out.push_str(tail);
-            out.push_str("]]");
-            rest = &after[j + 2..];
+        // a link in code is an example: left as it is
+        let plain: Vec<bool> = crate::note::marked(&text).map(|(_, plain)| plain).collect();
+        for (line, plain) in text.split_inclusive('\n').zip(plain) {
+            if !plain {
+                out.push_str(line);
+                continue;
+            }
+            let start = out.len();
+            let mut rest = line;
+            while let Some(i) = rest.find("[[") {
+                let after = &rest[i + 2..];
+                let Some(j) = after.find("]]") else { break };
+                out.push_str(&rest[..i + 2]);
+                let inner = &after[..j];
+                // in a code span: bash's `[[ -f x ]]`
+                if out[start..].matches('`').count() % 2 == 1 {
+                    rest = after;
+                    continue;
+                }
+                let cut = inner.find(['|', '#', '^']).unwrap_or(inner.len());
+                let (target, tail) = inner.split_at(cut);
+                let new_target = paths
+                    .resolve(target.trim(), was)
+                    .and_then(|p| moved.iter().find(|(old, _)| old == p))
+                    .map(|(_, new)| {
+                        let new = new.trim_end_matches(".md");
+                        if target.contains('/') {
+                            new.to_string()
+                        } else {
+                            new.rsplit('/').next().unwrap_or(new).to_string()
+                        }
+                    });
+                out.push_str(new_target.as_deref().unwrap_or(target));
+                out.push_str(tail);
+                out.push_str("]]");
+                rest = &after[j + 2..];
+            }
+            out.push_str(rest);
         }
-        out.push_str(rest);
         if out != text {
             files::write_atomic(&path, out.as_bytes())?;
         }

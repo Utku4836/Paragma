@@ -49,7 +49,8 @@ pub fn keep(cx: &Context, question: &str) -> Result<()> {
         new_note(n, exists, project);
         Ok(plan::add_question(n, &question))
     })?;
-    let number = plan::questions(&read(project)).iter().position(|q| q.answer.is_none() && q.text == question);
+    let kept = plan::one_line(&question);
+    let number = plan::questions(&read(project)).iter().position(|q| q.answer.is_none() && q.text == kept);
     match (added, number) {
         (true, Some(i)) => {
             println!("ok question {} (it shows in the brief until pg write --answer {} \"<the answer>\")", i + 1, i + 1)

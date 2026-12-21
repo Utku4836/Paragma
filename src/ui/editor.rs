@@ -169,6 +169,8 @@ impl Editor {
 
     pub fn select_all(&mut self) {
         self.anchor = Some(Pos::default());
+        // what is typed over it is an undo step of its own
+        self.last = Kind::Other;
         let last = self.lines.len() - 1;
         self.cur = Pos { row: last, col: self.line_len(last) };
     }
@@ -261,6 +263,14 @@ impl Editor {
             self.cur.col = len(indent);
             return;
         }
+        // before the item's own text, the line only moves down
+        let at = self.selection().map_or(self.cur, |(a, _)| a);
+        let (indent, marker) = if at.row != self.cur.row {
+            (indent, marker)
+        } else {
+            let kept = &indent[..byte(indent, at.col)];
+            (kept, marker.filter(|m| at.col >= len(indent) + len(m)))
+        };
         let next = match marker {
             Some(m) => format!("\n{indent}{}", next_marker(&m)),
             None => format!("\n{indent}"),
@@ -656,6 +666,7 @@ impl Editor {
                 pattern.find_at(line, cutoff)
             };
             if let Some(m) = hit {
+                self.last = Kind::Other;
                 self.anchor = Some(Pos { row: r, col: len(&line[..m.start()]) });
                 self.cur = Pos { row: r, col: len(&line[..m.end()]) };
                 return true;

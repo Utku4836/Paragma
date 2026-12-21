@@ -579,17 +579,17 @@ fn git_layout(url: &str, t: &Target) -> Result<(String, String)> {
     }
     // the memory's own branch there already: used, unless the main branch
     // was asked for
-    if text.contains(&format!("refs/heads/{BRANCH}")) && !t.no_branch {
+    let own_branch = format!("refs/heads/{BRANCH}");
+    if text.lines().any(|l| l.split_whitespace().nth(1) == Some(own_branch.as_str())) && !t.no_branch {
         return Ok((FOLDER.to_string(), BRANCH.to_string()));
     }
     // a memory's own repository: the marker at its root
-    let tmp = std::env::temp_dir().join(format!("paragma-look-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp);
-    let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&tmp).output();
+    let tmp = tempfile::Builder::new().prefix("paragma-look-").tempdir().context("a folder to look at it in")?;
+    let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(tmp.path()).output();
     let own = git(&["init", "-q"]).is_ok()
         && git(&["fetch", "-q", "--depth", "1", url, &default]).is_ok_and(|o| o.status.success())
         && git(&["cat-file", "-e", &format!("FETCH_HEAD:{}", sync::MARKER)]).is_ok_and(|o| o.status.success());
-    let _ = sync::remove_clone(&tmp);
+    let _ = sync::remove_clone(tmp.path());
     Ok(if own {
         (String::new(), default)
     } else if t.no_branch {

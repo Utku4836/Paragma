@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 /// Bumped when what is read from a library changes: read again.
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -79,6 +79,9 @@ impl Store {
             return Ok((state == "ok").then_some(id));
         }
         let read = api::items(dep);
+        if matches!(read, Err(Skip::NotHere)) {
+            return Ok(None); // it may be here the next time: not kept
+        }
         let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // another pg may have read it meanwhile
         if let Some((id, state)) = tx
