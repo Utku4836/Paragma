@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 176" width="960" height="352" role="img" aria-labelledby="title">
+<title id="title">What Paragma keeps: notes, rules and decisions, errors and fixes, skills, hooks and MCP, files, sync and backups, and an optional autonomous mode</title>
+<style>path,rect{fill:none}.bg{fill:#14111f}.rim{fill:#2a2342}.faint{fill:#221c38}.line{fill:#3e3569}.mute{fill:#746596}.lilac{fill:#a88beb}.soft{fill:#c7b6f7}.ink{fill:#ede9ff}.warm{fill:#ffd7a1}.deep{fill:#0e0c17}.violet{fill:#7c5cd6}.s-bg{stroke:#14111f}.s-rim{stroke:#2a2342}.s-faint{stroke:#221c38}.s-line{stroke:#3e3569}.s-mute{stroke:#746596}.s-lilac{stroke:#a88beb}.s-soft{stroke:#c7b6f7}.s-ink{stroke:#ede9ff}.s-warm{stroke:#ffd7a1}.s-deep{stroke:#0e0c17}.s-violet{stroke:#7c5cd6}.t{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace}.l7{font-size:7px}.l9{font-size:8.5px;font-weight:600}@media (prefers-reduced-motion:no-preference){}</style>
+<rect class="bg s-rim" x=".5" y=".5" width="479" height="175" rx="8"/>
+<rect class="deep s-rim" x="12.0" y="12.0" width="108.0" height="72.0" rx="4"/>
+<g shape-rendering="crispEdges"><path class="lilac" d="M24 24h2v2h-2ZM26 24h2v2h-2ZM28 24h2v2h-2ZM30 24h2v2h-2ZM32 24h2v2h-2ZM34 24h2v2h-2ZM24 26h2v2h-2ZM34 26h2v2h-2ZM36 26h2v2h-2ZM24 28h2v2h-2ZM28 28h2v2h-2ZM30 28h2v2h-2ZM36 28h2v2h-2ZM24 30h2v2h-2ZM36 30h2v2h-2ZM24 32h2v2h-2ZM28 32h2v2h-2ZM30 32h2v2h-2ZM32 32h2v2h-2ZM36 32h2v2h-2ZM24 34h2v2h-2ZM36 34h2v2h-2ZM24 36h2v2h-2ZM28 36h2v2h-2ZM30 36h2v2h-2ZM36 36h2v2h-2ZM24 38h2v2h-2ZM26 38h2v2h-2ZM28 38h2v2h-2ZM30 38h2v2h-2ZM32 38h2v2h-2ZM34 38h2v2h-2ZM36 38h2v2h-2Z"/></g>
+<text class="t l9 ink" x="24.0" y="56.0">Notes</text>
+<text class="t l7 mute" x="24.0" y="68.0">Markdown, linked,</text>
+<text class="t l7 mute" x="24.0" y="77.0">one memory a project</text>
+<rect class="deep s-rim" x="128.0" y="12.0" width="108.0" height="72.0" rx="4"/>
+<g shape-rendering="crispEdges"><path class="lilac" d="M146 24h2v2h-2ZM148 24h2v2h-2ZM146 26h2v2h-2ZM148 26h2v2h-2ZM146 28h2v2h-2ZM148 28h2v2h-2ZM144 30h2v2h-2ZM146 30h2v2h-2ZM148 30h2v2h-2ZM150 30h2v2h-2ZM142 32h2v2h-2ZM144 32h2v2h-2ZM150 32h2v2h-2ZM152 32h2v2h-2ZM140 34h2v2h-2ZM142 34h2v2h-2ZM152 34h2v2h-2ZM154 34h2v2h-2ZM154 36h2v2h-2ZM154 38h2v2h-2Z"/><path class="warm" d="M140 36h2v2h-2ZM140 38h2v2h-2Z"/></g>
+<text class="t l9 ink" x="140.0" y="56.0">Rules &amp; decisions</text>
+<text class="t l7 mute" x="140.0" y="68.0">kept with the reason</text>
+<text class="t l7 mute" x="140.0" y="77.0">they were made</text>
+<rect class="deep s-rim" x="244.0" y="12.0" width="108.0" height="72.0" rx="4"/>
+<g shape-rendering="crispEdges"><path class="lilac" d="M268 24h2v2h-2ZM270 24h2v2h-2ZM266 26h2v2h-2ZM268 26h2v2h-2ZM264 28h2v2h-2ZM266 28h2v2h-2ZM256 30h2v2h-2ZM262 30h2v2h-2ZM264 30h2v2h-2ZM256 32h2v2h-2ZM258 32h2v2h-2ZM260 32h2v2h-2ZM262 32h2v2h-2ZM258 34h2v2h-2ZM260 34h2v2h-2ZM260 36h2v2h-2Z"/><path class="warm" d="M256 36h2v2h-2ZM256 38h2v2h-2ZM258 38h2v2h-2Z"/></g>
+<text class="t l9 ink" x="256.0" y="56.0">Errors &amp; fixes</text>
+<text class="t l7 mute" x="256.0" y="68.0">the fix comes back</text>
+<text class="t l7 mute" x="256.0" y="77.0">when the error does</text>
+<rect class="deep s-rim" x="360.0" y="12.0" width="108.0" height="72.0" rx="4"/>
+<g shape-rendering="crispEdges"><path class="lilac" d="M378 24h2v2h-2ZM378 26h2v2h-2ZM374 28h2v2h-2ZM376 28h2v2h-2ZM378 28h2v2h-2ZM380 28h2v2h-2ZM382 28h2v2h-2ZM376 30h2v2h-2ZM378 30h2v2h-2ZM380 30h2v2h-2ZM374 32h2v2h-2ZM376 32h2v2h-2ZM380 32h2v2h-2ZM382 32h2v2h-2Z"/><path class="warm" d="M374 36h2v2h-2ZM378 36h2v2h-2ZM382 36h2v2h-2Z"/></g>
+<text class="t l9 ink" x="372.0" y="56.0">Skills</text>
+<text class="t l7 mute" x="372.0" y="68.0">lessons and</text>
+<text class="t l7 mute" x="372.0" y="77.0">repeatable workflows</text>
+<rect class="deep s-rim" x="12.0" y="92.0" width="108.0" height="72.0" rx="4"/>
+<g shape-rendering="crispEdges"><path class="lilac" d="M28 104h2v2h-2ZM34 104h2v2h-2ZM28 106h2v2h-2ZM34 106h2v2h-2ZM26 108h2v2h-2ZM28 108h2v2h-2ZM30 108h2v2h-2ZM32 108h2v2h-2ZM34 108h2v2h-2ZM36 108h2v2h-2ZM26 110h2v2h-2ZM28 110h2v2h-2ZM30 110h2v2h-2ZM32 110h2v2h-2ZM34 110h2v2h-2ZM36 110h2v2h-2ZM26 112h2v2h-2ZM28 112h2v2h-2ZM30 112h2v2h-2ZM32 112h2v2h-2ZM34 112h2v2h-2ZM36 112h2v2h-2ZM28 114h2v2h-2ZM30 114h2v2h-2ZM32 114h2v2h-2ZM34 114h2v2h-2ZM30 116h2v2h-2ZM32 116h2v2h-2Z"/><path class="warm" d="M30 118h2v2h-2ZM32 118h2v2h-2Z"/></g>
+<text class="t l9 ink" x="24.0" y="136.0">Hooks &amp; MCP</text>
+<text class="t l7 mute" x="24.0" y="148.0">Claude Code, Codex,</text>
+<text class="t l7 mute" x="24.0" y="157.0">OpenCode, Antigravity</text>
+<rect class="deep s-rim" x="128.0" y="92.0" width="108.0" height="72.0" rx="4"/>
+<g shape-rendering="crispEdges"><path class="lilac" d="M144 104h2v2h-2ZM146 104h2v2h-2ZM148 104h2v2h-2ZM150 104h2v2h-2ZM142 106h2v2h-2ZM152 106h2v2h-2ZM142 108h2v2h-2ZM146 108h2v2h-2ZM148 108h2v2h-2ZM152 108h2v2h-2ZM142 110h2v2h-2ZM146 110h2v2h-2ZM148 110h2v2h-2ZM152 110h2v2h-2ZM142 112h2v2h-2ZM146 112h2v2h-2ZM148 112h2v2h-2ZM152 112h2v2h-2ZM142 114h2v2h-2ZM152 114h2v2h-2ZM144 116h2v2h-2ZM150 116h2v2h-2ZM146 118h2v2h-2ZM148 118h2v2h-2Z"/></g>
+<text class="t l9 ink" x="140.0" y="136.0">Files</text>
+<text class="t l7 mute" x="140.0" y="148.0">PDFs, images and</text>
+<text class="t l7 mute" x="140.0" y="157.0">recordings, cited</text>
+<rect class="deep s-rim" x="244.0" y="92.0" width="108.0" height="72.0" rx="4"/>
+<g shape-rendering="crispEdges"><path class="lilac" d="M260 104h2v2h-2ZM262 104h2v2h-2ZM264 104h2v2h-2ZM266 104h2v2h-2ZM258 106h2v2h-2ZM268 106h2v2h-2ZM256 108h2v2h-2ZM256 110h2v2h-2ZM270 112h2v2h-2ZM270 114h2v2h-2ZM258 116h2v2h-2ZM268 116h2v2h-2ZM260 118h2v2h-2ZM262 118h2v2h-2ZM264 118h2v2h-2ZM266 118h2v2h-2Z"/><path class="warm" d="M270 106h2v2h-2ZM268 108h2v2h-2ZM270 108h2v2h-2ZM256 114h2v2h-2ZM258 114h2v2h-2ZM256 116h2v2h-2Z"/></g>
+<text class="t l9 ink" x="256.0" y="136.0">Sync &amp; backups</text>
+<text class="t l7 mute" x="256.0" y="148.0">GitHub, git, cloud</text>
+<text class="t l7 mute" x="256.0" y="157.0">folders or WebDAV</text>
+<rect class="deep s-rim" x="360.0" y="92.0" width="108.0" height="72.0" rx="4"/>
+<g shape-rendering="crispEdges"><path class="lilac" d="M374 106h2v2h-2ZM376 106h2v2h-2ZM378 106h2v2h-2ZM380 106h2v2h-2ZM382 106h2v2h-2ZM384 106h2v2h-2ZM372 108h2v2h-2ZM386 108h2v2h-2ZM372 110h2v2h-2ZM376 110h2v2h-2ZM382 110h2v2h-2ZM386 110h2v2h-2ZM372 112h2v2h-2ZM386 112h2v2h-2ZM372 114h2v2h-2ZM376 114h2v2h-2ZM378 114h2v2h-2ZM380 114h2v2h-2ZM382 114h2v2h-2ZM386 114h2v2h-2ZM374 116h2v2h-2ZM376 116h2v2h-2ZM378 116h2v2h-2ZM380 116h2v2h-2ZM382 116h2v2h-2ZM384 116h2v2h-2ZM376 118h2v2h-2ZM382 118h2v2h-2Z"/><path class="warm" d="M378 104h2v2h-2ZM380 104h2v2h-2Z"/></g>
+<text class="t l9 ink" x="372.0" y="136.0">Autonomous mode</text>
+<text class="t l7 mute" x="372.0" y="148.0">optional; you pick</text>
+<text class="t l7 mute" x="372.0" y="157.0">what the model sees</text>
+</svg>

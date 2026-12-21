@@ -169,7 +169,7 @@ jobs:
           blob="https://github.com/$repo/blob/$GITHUB_SHA"
           sed -E \
             -e "s|src=\"\\.github/|src=\"https://raw.githubusercontent.com/$repo/$GITHUB_SHA/.github/|g" \
-            -e "s@(\]\(|href=\")((INSTALL|GUIDE)\.md|LICENSE|bench/)@\1$blob/\2@g" \
+            -e "s@(\]\(|href=\")((INSTALL|GUIDE)\.md|LICENSE|bench/|docs/)@\1$blob/\2@g" \
             ../README.md > README.md
           # a pre-release goes to the "next" tag, so npm install paragma keeps the last release
           tag=latest; case "$v" in *-*) tag=next;; esac

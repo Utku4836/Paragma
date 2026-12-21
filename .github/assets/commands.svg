@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 139" width="960" height="278" role="img" aria-labelledby="title">
+<title id="title">Everyday commands: pg setup, pg open, pg write, pg find and pg finish</title>
+<style>path,rect{fill:none}.bg{fill:#14111f}.rim{fill:#2a2342}.faint{fill:#221c38}.line{fill:#3e3569}.mute{fill:#746596}.lilac{fill:#a88beb}.soft{fill:#c7b6f7}.ink{fill:#ede9ff}.warm{fill:#ffd7a1}.deep{fill:#0e0c17}.violet{fill:#7c5cd6}.s-bg{stroke:#14111f}.s-rim{stroke:#2a2342}.s-faint{stroke:#221c38}.s-line{stroke:#3e3569}.s-mute{stroke:#746596}.s-lilac{stroke:#a88beb}.s-soft{stroke:#c7b6f7}.s-ink{stroke:#ede9ff}.s-warm{stroke:#ffd7a1}.s-deep{stroke:#0e0c17}.s-violet{stroke:#7c5cd6}.t{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace}.l7{font-size:7px}.l8{font-size:8px}.l9{font-size:9px}.hl0{opacity:0}.hl1{opacity:0}.hl2{opacity:0}.hl3{opacity:0}.hl4{opacity:0}@media (prefers-reduced-motion:no-preference){@keyframes hl0{0%,5.000%{opacity:0}8.000%,20.000%{opacity:1}23.000%,100%{opacity:0}}.hl0{animation:hl0 10.0s linear infinite}@keyframes hl1{0%,23.000%{opacity:0}26.000%,38.000%{opacity:1}41.000%,100%{opacity:0}}.hl1{animation:hl1 10.0s linear infinite}@keyframes hl2{0%,41.000%{opacity:0}44.000%,56.000%{opacity:1}59.000%,100%{opacity:0}}.hl2{animation:hl2 10.0s linear infinite}@keyframes hl3{0%,59.000%{opacity:0}62.000%,74.000%{opacity:1}77.000%,100%{opacity:0}}.hl3{animation:hl3 10.0s linear infinite}@keyframes hl4{0%,77.000%{opacity:0}80.000%,92.000%{opacity:1}95.000%,100%{opacity:0}}.hl4{animation:hl4 10.0s linear infinite}}</style>
+<rect class="bg s-rim" x=".5" y=".5" width="479" height="138" rx="8"/>
+<g shape-rendering="crispEdges">
+<rect class="line" x="20" y="16" width="4" height="4"/>
+<rect class="line" x="28" y="16" width="4" height="4"/>
+<rect class="line" x="36" y="16" width="4" height="4"/>
+<text class="t l7 mute" x="460" y="21" text-anchor="end">in your project folder</text>
+<path class="s-rim" d="M12 28.5H468"/>
+<rect class="faint hl0" x="14" y="29" width="452" height="15" rx="3"/>
+<rect class="lilac hl0" x="14" y="29" width="2" height="15"/>
+<text class="t l9 warm" x="22" y="40">$</text>
+<text class="t l9 ink" x="34" y="40">pg setup</text>
+<text class="t l8 mute" x="196" y="40">connect Claude Code, Codex, Antigravity or OpenCode</text>
+<rect class="faint hl1" x="14" y="46" width="452" height="15" rx="3"/>
+<rect class="lilac hl1" x="14" y="46" width="2" height="15"/>
+<text class="t l9 warm" x="22" y="57">$</text>
+<text class="t l9 ink" x="34" y="57">pg open my-project</text>
+<text class="t l8 mute" x="196" y="57">link this folder once; later, pg open resumes it</text>
+<rect class="faint hl2" x="14" y="63" width="452" height="15" rx="3"/>
+<rect class="lilac hl2" x="14" y="63" width="2" height="15"/>
+<text class="t l9 warm" x="22" y="74">$</text>
+<text class="t l9 ink" x="34" y="74">pg write notes/idea &quot;text&quot;</text>
+<text class="t l8 mute" x="196" y="74">save a note; --rule, --decision, --error for the rest</text>
+<rect class="faint hl3" x="14" y="80" width="452" height="15" rx="3"/>
+<rect class="lilac hl3" x="14" y="80" width="2" height="15"/>
+<text class="t l9 warm" x="22" y="91">$</text>
+<text class="t l9 ink" x="34" y="91">pg find &quot;idea&quot;</text>
+<text class="t l8 mute" x="196" y="91">search offline, by keyword or meaning</text>
+<rect class="faint hl4" x="14" y="97" width="452" height="15" rx="3"/>
+<rect class="lilac hl4" x="14" y="97" width="2" height="15"/>
+<text class="t l9 warm" x="22" y="108">$</text>
+<text class="t l9 ink" x="34" y="108">pg finish</text>
+<text class="t l8 mute" x="196" y="108">hand off to the next session</text>
+</g>
+</svg>
