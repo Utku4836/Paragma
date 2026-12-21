@@ -489,9 +489,13 @@ fn users(
         let camel: String = f
             .split('_')
             .enumerate()
-            .map(
-                |(i, p)| if i == 0 { p.to_string() } else { p[..1.min(p.len())].to_uppercase() + &p[1.min(p.len())..] },
-            )
+            .map(|(i, p)| {
+                let mut chars = p.chars();
+                match chars.next() {
+                    Some(c) if i > 0 => c.to_uppercase().collect::<String>() + chars.as_str(),
+                    _ => p.to_string(),
+                }
+            })
             .collect();
         if camel != *f {
             words.push(camel);
@@ -627,7 +631,9 @@ fn named_at(
 /// Languages that call each other's names: JS and TS, C and C++, the JVM ones.
 fn family(l: Lang) -> u8 {
     match l {
-        Lang::JavaScript | Lang::TypeScript => 1,
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx | Lang::Vue | Lang::Svelte => 1,
+        Lang::C | Lang::Cpp => 2,
+        Lang::Java | Lang::Kotlin => 3,
         _ => l as u8 + 16,
     }
 }

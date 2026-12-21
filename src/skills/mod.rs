@@ -51,7 +51,7 @@ pub fn install(path: &std::path::Path) -> Result<Written> {
         Err(e) => return Err(e.into()),
     };
     let Some((text, kept)) = with_section(&old) else { return Ok(Written::Unchanged) };
-    files::write_atomic(path, text.as_bytes())?;
+    files::write_settings(path, text.as_bytes())?;
     Ok(Written::Written { kept })
 }
 

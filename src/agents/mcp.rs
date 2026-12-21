@@ -257,7 +257,7 @@ fn write_json(path: &Path, before: &Value, after: &Value) -> Result<Change> {
     if before == after {
         return Ok(Change::Unchanged);
     }
-    crate::project::files::write_atomic(path, (serde_json::to_string_pretty(after)? + "\n").as_bytes())?;
+    crate::project::files::write_settings(path, (serde_json::to_string_pretty(after)? + "\n").as_bytes())?;
     Ok(Change::Written)
 }
 
@@ -269,10 +269,15 @@ fn json_install(c: &Client, path: &Path, exe: &Path) -> Result<Change> {
     let Some(servers) = servers.as_object_mut() else {
         bail!("{}: \"mcpServers\" is not an object; it was left as it is", path.display());
     };
-    let mut entry = json!({ "command": exe.to_string_lossy(), "args": args(c) });
+    // what else the entry says (env, a timeout) is the user's
+    let mut entry = servers.get(NAME).filter(|e| e.is_object()).cloned().unwrap_or_else(|| json!({}));
+    entry["command"] = json!(exe.to_string_lossy());
+    entry["args"] = json!(args(c));
     if c.id == "claude" {
         entry["type"] = json!("stdio");
-        entry["env"] = json!({});
+        if !entry["env"].is_object() {
+            entry["env"] = json!({});
+        }
     }
     servers.insert(NAME.into(), entry);
     write_json(path, &before, &doc)
@@ -301,6 +306,9 @@ fn toml_block(text: &str) -> Option<(usize, usize)> {
         .find(|(_, l)| l.trim_start().starts_with('[') && !l.trim_start().starts_with(&sub))
         .map(|(i, _)| i)
         .unwrap_or(lines.len());
+    // a comment right above the next table is that table's
+    let own = |l: &str| !l.trim().is_empty() && !l.trim_start().starts_with('#');
+    let end = lines[start..end].iter().rposition(|l| own(l)).map_or(start + 1, |i| start + i + 1);
     Some((start, end))
 }
 
@@ -314,21 +322,35 @@ fn toml_install(path: &Path, exe: &Path, args: &[String]) -> Result<Change> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    let table = format!(
-        "[mcp_servers.{NAME}]\ncommand = {}\nargs = [{}]\n",
-        toml_string(&exe.to_string_lossy()),
-        args.iter().map(|a| toml_string(a)).collect::<Vec<_>>().join(", ")
-    );
+    let keys = [
+        ("command", format!("command = {}", toml_string(&exe.to_string_lossy()))),
+        ("args", format!("args = [{}]", args.iter().map(|a| toml_string(a)).collect::<Vec<_>>().join(", "))),
+    ];
+    let table = format!("[mcp_servers.{NAME}]\n{}\n{}\n", keys[0].1, keys[1].1);
     let lines: Vec<&str> = before.lines().collect();
     let mut out: Vec<String> = Vec::new();
     match toml_block(&before) {
         Some((a, b)) => {
             out.extend(lines[..a].iter().map(|l| l.to_string()));
             out.extend(table.lines().map(str::to_string));
-            if b < lines.len() {
-                out.push(String::new());
-                out.extend(lines[b..].iter().map(|l| l.to_string()));
+            // what else the table says (env, a timeout) is the user's
+            let mut in_list = false;
+            let mut sub = false;
+            for l in &lines[a + 1..b] {
+                sub |= l.trim_start().starts_with('[') && !in_list;
+                if in_list {
+                    in_list = !l.trim_end().ends_with(']');
+                    continue;
+                }
+                let key = l.split_once('=').map(|(k, _)| k.trim());
+                if !sub && keys.iter().any(|(k, _)| key == Some(k)) {
+                    let value = l.split_once('=').map_or("", |(_, v)| v.trim());
+                    in_list = value.starts_with('[') && !value.contains(']');
+                    continue;
+                }
+                out.push(l.to_string());
             }
+            out.extend(lines[b..].iter().map(|l| l.to_string()));
         }
         None => {
             out.extend(lines.iter().map(|l| l.to_string()));
@@ -345,7 +367,7 @@ fn toml_install(path: &Path, exe: &Path, args: &[String]) -> Result<Change> {
     if after == before {
         return Ok(Change::Unchanged);
     }
-    crate::project::files::write_atomic(path, after.as_bytes())?;
+    crate::project::files::write_settings(path, after.as_bytes())?;
     Ok(Change::Written)
 }
 
@@ -357,14 +379,15 @@ fn toml_remove(path: &Path) -> Result<Change> {
     while out.last().is_some_and(|l| l.trim().is_empty()) {
         out.pop();
     }
-    if b < lines.len() {
+    let rest: Vec<&str> = lines[b..].iter().copied().skip_while(|l| l.trim().is_empty()).collect();
+    if !rest.is_empty() {
         if !out.is_empty() {
             out.push("");
         }
-        out.extend(&lines[b..]);
+        out.extend(rest);
     }
     let after = if out.is_empty() { String::new() } else { out.join("\n") + "\n" };
-    crate::project::files::write_atomic(path, after.as_bytes())?;
+    crate::project::files::write_settings(path, after.as_bytes())?;
     Ok(Change::Written)
 }
 
@@ -376,4 +399,38 @@ pub fn hooks_give_the_brief(client: &str, cwd: &Path) -> bool {
     }
     super::hooks::installed(&super::hooks::file(client, None))
         || cwd.ancestors().any(|d| super::hooks::installed(&super::hooks::file(client, Some(d))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_update_keeps_what_the_user_added_to_the_entry() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let args = ["mcp".to_string(), "--client".into(), "codex".into()];
+        let toml = d.path().join("config.toml");
+        let text = "model = \"m\"\n\n[mcp_servers.paragma]\ncommand = \"/old/pg\"\nargs = [\n  \"mcp\",\n]\nstartup_timeout_sec = 30\n\n[mcp_servers.paragma.env]\nPARAGMA_HOME = \"/m\"\n\n# about the next one\n[mcp_servers.other]\ncommand = \"x\"\n";
+        std::fs::write(&toml, text)?;
+        assert!(toml_install(&toml, Path::new("/new/pg"), &args)? == Change::Written);
+        let wanted = "model = \"m\"\n\n[mcp_servers.paragma]\ncommand = \"/new/pg\"\nargs = [\"mcp\", \"--client\", \"codex\"]\nstartup_timeout_sec = 30\n\n[mcp_servers.paragma.env]\nPARAGMA_HOME = \"/m\"\n\n# about the next one\n[mcp_servers.other]\ncommand = \"x\"\n";
+        assert_eq!(std::fs::read_to_string(&toml)?, wanted);
+        assert!(toml_install(&toml, Path::new("/new/pg"), &args)? == Change::Unchanged);
+        toml_remove(&toml)?;
+        assert_eq!(
+            std::fs::read_to_string(&toml)?,
+            "model = \"m\"\n\n# about the next one\n[mcp_servers.other]\ncommand = \"x\"\n"
+        );
+        let file = d.path().join("mcp.json");
+        std::fs::write(
+            &file,
+            r#"{"mcpServers":{"paragma":{"command":"/old/pg","args":[],"env":{"PARAGMA_HOME":"/m"}}}}"#,
+        )?;
+        let c = Client { id: "claude", name: "x", files: vec![file.clone()], cli: None, installed: true };
+        json_install(&c, &file, Path::new("/new/pg"))?;
+        let v = read_json(&file)?;
+        let entry = &v["mcpServers"][NAME];
+        assert_eq!((&entry["command"], &entry["env"]["PARAGMA_HOME"]), (&json!("/new/pg"), &json!("/m")));
+        Ok(())
+    }
 }

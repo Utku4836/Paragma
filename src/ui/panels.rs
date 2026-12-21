@@ -1057,6 +1057,9 @@ impl App {
                 self.select_section(Section::Notes);
                 self.reveal(&note);
                 self.open_note(&note, false);
+                if self.open.as_ref().is_some_and(|o| o.ed.dirty) {
+                    return self.say("this note has changes not saved: Ctrl+S first, then merge", true);
+                }
                 if let Some(o) = self.open.as_mut() {
                     o.ed.insert_whole(&joined);
                     o.resolving = Some(copy);

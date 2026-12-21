@@ -78,3 +78,6 @@ Keeping it right:
 - Something pg wrote by itself is wrong: `pg undo`.
 
 Commands: open · find · read · write · run · finish · steps · ls · mv · rm · undo · batch. Exit 1: nothing found. More: `pg skill coding | projects | knowledge`.
+
+- Coordinate with `pg steps --take` and `pg write --tell`. Use `pg finish` to record an explicit handoff and completed steps. Do not mark work done without evidence.
+- At the start, if personal context matters, use `pg personal find "<topic>"` and `pg personal show <id>` for current, relevant information only. Keep user-stated personal facts, tastes, likes, and dislikes in Personal Brain, not project records. Save only at the owner's request with `pg personal add - --origin stated --source "<brief source>"` (local standard input); do not collect or preload personal information. Honor existing outbound sharing permissions before sending it to a model provider.

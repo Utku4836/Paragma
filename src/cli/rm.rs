@@ -64,7 +64,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 // the archive is not indexed: a plain file, written under the lock
                 let _lock = files::WriteLock::take(&project.meta_dir())?;
                 let file = project.dir.join(ARCHIVE).join(&rel);
-                let old = files::read_text(&file).unwrap_or_else(|_| "# Removed rules\n".to_string());
+                let old = if file.exists() { files::read_text(&file)? } else { "# Removed rules\n".to_string() };
                 let line = format!("- {id}: {removed} (removed {})", date(now()));
                 files::write_atomic(&file, format!("{}\n{line}\n", old.trim_end()).as_bytes())?;
             }

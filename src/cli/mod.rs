@@ -223,21 +223,18 @@ fn remote_admin_args(argv: &[String]) -> bool {
     {
         return false;
     }
-    Cli::try_parse_from(std::iter::once("pg").chain(argv.iter().map(String::as_str)))
-        .is_ok_and(|cli| cli.command.is_some_and(|command| command.remote_admin()))
+    parse_args(argv).is_ok_and(|cli| cli.command.is_some_and(|command| command.remote_admin()))
 }
 
 fn owner_file_args(argv: &[String]) -> bool {
-    Cli::try_parse_from(std::iter::once("pg").chain(argv.iter().map(String::as_str)))
-        .is_ok_and(|cli| cli.command.is_some_and(|command| command.owner_file_operation()))
+    parse_args(argv).is_ok_and(|cli| cli.command.is_some_and(|command| command.owner_file_operation()))
 }
 
 fn private_user_args(argv: &[String]) -> bool {
     if !argv.iter().any(|arg| matches!(arg.as_str(), "--user" | "personal")) {
         return false;
     }
-    Cli::try_parse_from(std::iter::once("pg").chain(argv.iter().map(String::as_str)))
-        .is_ok_and(|cli| cli.command.is_some_and(|command| command.private_user()))
+    parse_args(argv).is_ok_and(|cli| cli.command.is_some_and(|command| command.private_user()))
 }
 
 #[derive(clap::Args)]
@@ -252,6 +249,45 @@ struct TendArgs {
     /// Look up npm's newest pg (once a day, in the background, for the brief)
     #[arg(long)]
     latest: bool,
+}
+
+/// Before a text argument that begins with a dash, for clap: it would take
+/// "- a list line" for an option. `text_value` takes it off again.
+const TEXT: char = '\u{1}';
+
+/// The commands whose own words are a text.
+const TEXTS: [&str; 3] = ["write", "find", "finish"];
+
+/// Reads a command line (without the program's name). A text of several
+/// words that begins with a dash is a text, never an option; what clap
+/// says of the line as it was given is the error.
+fn parse_args(args: &[String]) -> std::result::Result<Cli, clap::Error> {
+    let read = |args: &[String]| Cli::try_parse_from(std::iter::once("pg").chain(args.iter().map(String::as_str)));
+    let error = match read(args) {
+        Ok(cli) => return Ok(cli),
+        Err(e) => e,
+    };
+    let texts = batch::command_args(args).first().is_some_and(|c| TEXTS.contains(&c.as_str()));
+    if error.kind() != clap::error::ErrorKind::UnknownArgument || !texts {
+        return Err(error);
+    }
+    // "--name=a value" is an option; so may be the word after an option
+    let is_text = |s: &str| {
+        let first = s.split(char::is_whitespace).next().unwrap_or(s);
+        s.starts_with('-') && first.len() < s.len() && !(first.starts_with("--") && first.contains('='))
+    };
+    let mut marked = args.to_vec();
+    for i in (0..args.len()).filter(|&i| is_text(&args[i])) {
+        marked[i].insert(0, TEXT);
+        if i > 0 && args[i - 1].starts_with("--") && !is_text(&args[i - 1]) && read(&marked).is_err() {
+            marked[i].remove(0);
+        }
+    }
+    read(&marked).map_err(|_| error)
+}
+
+fn text_value(s: &str) -> std::result::Result<String, std::convert::Infallible> {
+    Ok(s.strip_prefix(TEXT).unwrap_or(s).to_string())
 }
 
 /// The arguments of a command that is gone: whatever they were.
@@ -327,7 +363,8 @@ pub const USAGE: u8 = 2;
 pub const NOT_FOUND: u8 = 3;
 
 pub fn run() -> ExitCode {
-    let cli = Cli::parse();
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let cli = parse_args(&args).unwrap_or_else(|e| e.exit());
     let result = if cli.command.as_ref().is_some_and(|c| c.private_user() || c.remote_admin()) {
         dispatch(cli)
     } else {

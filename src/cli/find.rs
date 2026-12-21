@@ -25,7 +25,7 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["user", "in_project", "all", "why", "contains", "mcp_result"])]
     bridges: bool,
     /// What to look for: a topic, a question, an error line, a file or a code name
-    #[arg(required = true)]
+    #[arg(required = true, value_parser = super::text_value)]
     query: Vec<String>,
 
     /// Search another project

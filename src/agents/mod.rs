@@ -160,8 +160,13 @@ pub fn short(p: &Path) -> String {
     match std::env::home_dir() {
         Some(h) => {
             let h = h.to_string_lossy().replace('\\', "/");
-            match s.get(..h.len()) {
-                Some(head) if !h.is_empty() && head.eq_ignore_ascii_case(&h) => format!("~{}", &s[h.len()..]),
+            match (s.get(..h.len()), s.get(h.len()..)) {
+                // the folder itself or what is in it, not /home/ann2
+                (Some(head), Some(rest))
+                    if !h.is_empty() && head.eq_ignore_ascii_case(&h) && (rest.is_empty() || rest.starts_with('/')) =>
+                {
+                    format!("~{rest}")
+                }
                 _ => s,
             }
         }

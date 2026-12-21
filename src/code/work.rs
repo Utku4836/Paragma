@@ -6,13 +6,15 @@ use super::{CodeIndex, Sym};
 use anyhow::Result;
 use std::path::Path;
 
-/// A change since the last commit: a symbol whose lines changed, or a new
-/// file (no symbol).
+/// A change since the last commit: a symbol whose lines changed, or a file
+/// with none (new, deleted, or not code).
 #[derive(Clone, Debug)]
 pub struct Change {
     pub folder: String,
     pub path: String,
     pub symbol: Option<Sym>,
+    /// Of a file with no symbol: "new", "deleted" or "changed".
+    pub how: &'static str,
 }
 
 impl Change {
@@ -20,7 +22,7 @@ impl Change {
         let file = code.display(&self.folder, &self.path);
         match &self.symbol {
             Some(s) => format!("{file}#{}", s.qualified),
-            None => format!("{file} (new)"),
+            None => format!("{file} ({})", self.how),
         }
     }
 }
@@ -32,7 +34,8 @@ pub fn changed(code: &CodeIndex) -> Result<Vec<Change>> {
     for f in &code.folders {
         for (path, ranges) in code.changed(f) {
             let Some(ranges) = ranges else {
-                out.push(Change { folder: f.key.clone(), path, symbol: None });
+                let how = if f.dir.join(&path).symlink_metadata().is_ok() { "new" } else { "deleted" };
+                out.push(Change { folder: f.key.clone(), path, symbol: None, how });
                 continue;
             };
             let symbols = code.symbols_of(&f.key, &path)?;
@@ -54,9 +57,10 @@ pub fn changed(code: &CodeIndex) -> Result<Vec<Change>> {
                 continue; // only blank lines, comments or imports changed
             }
             if hit.is_empty() {
-                out.push(Change { folder: f.key.clone(), path: path.clone(), symbol: None });
+                out.push(Change { folder: f.key.clone(), path: path.clone(), symbol: None, how: "changed" });
             }
-            out.extend(hit.into_iter().map(|s| Change { folder: f.key.clone(), path: path.clone(), symbol: Some(s) }));
+            let change = |s| Change { folder: f.key.clone(), path: path.clone(), symbol: Some(s), how: "changed" };
+            out.extend(hit.into_iter().map(change));
         }
     }
     Ok(out)
@@ -71,7 +75,12 @@ pub fn narrow_test(cmd: &str, dir: &Path, file: &str) -> Option<String> {
         "go test ./..." => {
             Some(if folder.is_empty() { "go test .".to_string() } else { format!("go test ./{folder}/") })
         }
-        "cargo test" => Some(format!("cargo test {stem}")),
+        "cargo test" => match stem {
+            // a crate's root names no test of its own; mod.rs is its folder
+            "lib" | "main" | "build" => None,
+            "mod" => folder.rsplit('/').next().filter(|f| !f.is_empty()).map(|f| format!("cargo test {f}")),
+            _ => Some(format!("cargo test {stem}")),
+        },
         "pytest" => {
             let stem = stem.trim_start_matches("test_");
             [format!("tests/test_{stem}.py"), format!("test_{stem}.py"), format!("{folder}/test_{stem}.py")]

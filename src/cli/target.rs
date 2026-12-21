@@ -13,7 +13,8 @@ pub enum Target {
 }
 
 pub fn resolve(cx: &Context, given: &str) -> Result<Target> {
-    let s = given.trim().trim_matches('/');
+    let s = given.trim().replace('\\', "/");
+    let s = s.trim_matches('/');
     if is_id(s.rsplit(':').next().unwrap_or(s)) {
         let (project, row) = read::locate(cx, s)?;
         let id = s.rsplit(':').next().unwrap_or(s).to_string();

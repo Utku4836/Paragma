@@ -52,7 +52,9 @@ impl Args {
     }
 }
 
-pub fn run(cx: &Context, a: Args) -> Result<()> {
+pub fn run(cx: &Context, mut a: Args) -> Result<()> {
+    // as Windows writes a path
+    a.path = a.path.map(|p| p.replace('\\', "/"));
     if a.files {
         return crate::project::assets::show(cx.need_project()?, None, cx.budget);
     }

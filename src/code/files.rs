@@ -75,13 +75,18 @@ pub fn forget() {
 }
 
 fn list_now(dir: &Path) -> Vec<String> {
-    if dir.join(".git").is_dir() {
-        if let Some(files) = kept::load(dir) {
+    let git = dir.join(".git");
+    if git.exists() {
+        // (a worktree's index is elsewhere: its listing is not kept)
+        let keeps = git.is_dir();
+        if let Some(files) = kept::load(dir).filter(|_| keeps) {
             return files;
         }
         if let Some(all) = from_git(dir) {
             let files = worth_showing(all.clone());
-            kept::store(dir, &all, &files);
+            if keeps {
+                kept::store(dir, &all, &files);
+            }
             return files;
         }
     }

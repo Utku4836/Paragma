@@ -47,33 +47,83 @@ pub fn create(project: &Project) -> Result<()> {
     Ok(())
 }
 
-pub fn load(project: &Project) -> Vec<Secret> {
-    let Ok(text) = files::read_text(&path(project)) else { return Vec::new() };
-    let mut out = Vec::new();
-    let mut title = String::new();
+/// A line of the file that sets a variable: its name and value.
+fn assignment(line: &str) -> Option<(&str, String)> {
+    let line = line.trim();
+    if line.starts_with('#') {
+        return None;
+    }
+    let (name, value) = line.split_once('=')?;
+    let name = name.trim();
+    let name = name.strip_prefix("export ").unwrap_or(name).trim();
+    (!name.is_empty()).then(|| (name, unquote(value.trim())))
+}
+
+/// The title a comment right above a variable gives it: not one of the
+/// file's own first lines, and not a variable commented out (its value
+/// would be shown).
+fn title_of(above: Option<&str>) -> Option<&str> {
+    let t = above?.trim().strip_prefix('#')?.trim();
+    let own = HEADER.lines().any(|h| h.trim_start_matches('#').trim() == t);
+    let commented_out = t.split_once('=').is_some_and(|(name, _)| {
+        let name = name.trim();
+        !name.trim_start_matches("export ").contains(char::is_whitespace)
+    });
+    (!t.is_empty() && !own && !commented_out).then_some(t)
+}
+
+fn parse(text: &str) -> Vec<Secret> {
+    let mut out: Vec<Secret> = Vec::new();
+    let mut above = None;
     for line in text.lines() {
-        let line = line.trim();
-        if let Some(t) = line.strip_prefix('#') {
-            title = t.trim().to_string();
-        } else if let Some((name, value)) = line.split_once('=') {
-            let name = name.trim().trim_start_matches("export ").trim().to_string();
-            let title = if title.is_empty() { name.clone() } else { std::mem::take(&mut title) };
-            out.push(Secret { title, name, value: unquote(value.trim()) });
+        if let Some((name, value)) = assignment(line) {
+            let title = title_of(above).map(str::to_string);
+            // set twice (two computers' lines joined): the last counts, as a shell has it
+            match out.iter_mut().find(|s| s.name == name) {
+                Some(s) => {
+                    s.value = value;
+                    if let Some(t) = title {
+                        s.title = t;
+                    }
+                }
+                None => out.push(Secret { title: title.unwrap_or_else(|| name.into()), name: name.into(), value }),
+            }
         }
+        above = Some(line);
     }
     out
 }
 
-/// Adds a secret, or replaces the one with the same title. Returns it and
-/// whether it was new.
+pub fn load(project: &Project) -> Vec<Secret> {
+    files::read_text(&path(project)).map(|text| parse(&text)).unwrap_or_default()
+}
+
+/// Adds a secret, or replaces the one with the same title; every other line
+/// of the file stays as it is. Returns it and whether it was new.
 pub fn set(project: &Project, title: &str, value: &str) -> Result<(Secret, bool)> {
     let _lock = files::WriteLock::take(&project.meta_dir())?;
-    let mut all = load(project);
+    let p = path(project);
+    // (a file that cannot be read is not an empty one)
+    let old = if p.exists() { files::read_text(&p)? } else { HEADER.to_string() };
+    let all = parse(&old);
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    let (secret, new) = match all.iter_mut().find(|s| s.title.eq_ignore_ascii_case(&title)) {
+    let found = all.iter().find(|s| s.title.eq_ignore_ascii_case(&title));
+    let mut text = String::new();
+    let (secret, new) = match found {
         Some(s) => {
-            s.value = value.to_string();
-            (s.clone(), false)
+            let s = Secret { value: value.to_string(), ..s.clone() };
+            let mut written = false;
+            for line in old.lines() {
+                if assignment(line).is_some_and(|(name, _)| name == s.name) {
+                    if !std::mem::replace(&mut written, true) {
+                        text.push_str(&format!("{}={}\n", s.name, quote(&s.value)));
+                    }
+                    continue;
+                }
+                text.push_str(line);
+                text.push('\n');
+            }
+            (s, false)
         }
         None => {
             let base = var_name(&title);
@@ -84,15 +134,10 @@ pub fn set(project: &Project, title: &str, value: &str) -> Result<(Secret, bool)
                 n += 1;
             }
             let s = Secret { title, name, value: value.to_string() };
-            all.push(s.clone());
+            text = format!("{}\n\n# {}\n{}={}\n", old.trim_end(), s.title, s.name, quote(&s.value));
             (s, true)
         }
     };
-    let mut text = HEADER.to_string();
-    for s in &all {
-        text.push_str(&format!("\n# {}\n{}={}\n", s.title, s.name, quote(&s.value)));
-    }
-    let p = path(project);
     files::write_atomic(&p, text.as_bytes())?;
     private(&p);
     Ok((secret, new))
@@ -174,26 +219,72 @@ pub fn matching<'a>(secrets: &'a [Secret], query: &str) -> Vec<&'a Secret> {
 }
 
 /// A command line with $NAME and ${NAME} of the secrets put in, the same
-/// on every system (cmd would want %NAME%).
+/// on every system (cmd would want %NAME%). Read once from left to right:
+/// a $ inside a value put in is that value's own.
 pub fn substitute(command: &str, secrets: &[Secret]) -> String {
-    let mut sorted: Vec<&Secret> = secrets.iter().collect();
-    sorted.sort_by_key(|s| std::cmp::Reverse(s.name.len())); // NPM_API_2 before NPM_API
-    let mut out = command.to_string();
-    for s in sorted {
-        out = out.replace(&format!("${{{}}}", s.name), &s.value);
-        let mut rest = out.as_str();
-        let mut done = String::new();
-        let mark = format!("${}", s.name);
-        while let Some(i) = rest.find(&mark) {
-            let after = &rest[i + mark.len()..];
-            let whole = !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
-            done.push_str(&rest[..i]);
-            done.push_str(if whole { &s.value } else { &mark });
-            rest = after;
+    let mut out = String::with_capacity(command.len());
+    let mut rest = command;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + 1..];
+        let used = secrets
+            .iter()
+            .filter_map(|s| {
+                let after = match rest.strip_prefix('{') {
+                    Some(inner) => inner.strip_prefix(s.name.as_str())?.strip_prefix('}')?,
+                    None => rest
+                        .strip_prefix(s.name.as_str())
+                        .filter(|a| !a.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))?,
+                };
+                Some((s, after))
+            })
+            .max_by_key(|(s, _)| s.name.len());
+        match used {
+            Some((s, after)) => {
+                out.push_str(&s.value);
+                rest = after;
+            }
+            None => out.push('$'),
         }
-        done.push_str(rest);
-        out = done;
     }
+    out.push_str(rest);
+    out
+}
+
+/// A command line for the shell with the secrets it names. sh has them as
+/// variables and reads $NAME itself, whatever the value holds; it does not
+/// inside single quotes, where the value is put in, quoted.
+pub fn for_shell(command: &str, secrets: &[Secret]) -> String {
+    // cmd knows no $NAME; the text of a <<'heredoc' follows other rules
+    if cfg!(windows) || command.contains("<<") {
+        return substitute(command, secrets);
+    }
+    let quoted: Vec<Secret> =
+        secrets.iter().map(|s| Secret { value: s.value.replace('\'', r"'\''"), ..s.clone() }).collect();
+    let mut out = String::with_capacity(command.len());
+    let mut single = String::new();
+    let (mut in_single, mut in_double, mut escaped) = (false, false, false);
+    for c in command.chars() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+                out.push_str(&substitute(&std::mem::take(&mut single), &quoted));
+                out.push(c);
+            } else {
+                single.push(c);
+            }
+            continue;
+        }
+        out.push(c);
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => in_double = !in_double,
+            '\'' if !in_double => in_single = true,
+            _ => {}
+        }
+    }
+    out.push_str(&single); // never closed: sh says so
     out
 }
 
@@ -264,7 +355,11 @@ fn unquote(v: &str) -> String {
     if let Some(inner) = v.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
         return inner.to_string();
     }
-    v.to_string()
+    // a comment after an unquoted value (pg quotes a value that holds a #)
+    match v.find(" #") {
+        Some(i) => v[..i].trim_end().to_string(),
+        None => v.to_string(),
+    }
 }
 
 /// Only its owner may read it (where the system has such permissions).

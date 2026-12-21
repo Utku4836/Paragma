@@ -954,3 +954,32 @@ fn files_find_searches_project_metadata_without_opening_payloads() {
     app.select_found_file("different project", "file:n1:a");
     assert_eq!(app.cur(), 1);
 }
+
+#[test]
+fn altgr_types_its_character_and_ctrl_still_commands() {
+    let (_tmp, mut app, _project) = library();
+    press(&mut app, KeyCode::Enter);
+    app.open.as_mut().unwrap().ed = Editor::new("");
+    // Windows: AltGr is Ctrl+Alt
+    for c in ['[', '@', '€'] {
+        app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL | KeyModifiers::ALT));
+    }
+    assert_eq!(app.open.as_ref().unwrap().ed.text(), "[@€");
+    ctrl(&mut app, 'z');
+    assert_ne!(app.open.as_ref().unwrap().ed.text(), "[@€");
+}
+
+#[test]
+fn a_merge_git_refuses_keeps_the_draft() {
+    let (_tmp, mut app, project) = library();
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('Z'));
+    let (rel, draft) = app.open.as_ref().map(|o| (o.rel.clone(), o.ed.text())).unwrap();
+    // git merges no text with a NUL in it
+    std::fs::write(project.dir.join(&rel), "changed\0outside\n").unwrap();
+    ctrl(&mut app, 's');
+    assert!(matches!(app.modal, Some(Modal::Changed { .. })));
+    press(&mut app, KeyCode::Char('m'));
+    assert_eq!(app.open.as_ref().unwrap().ed.text(), draft);
+    assert!(app.status.as_ref().is_some_and(|(said, bad, _)| *bad && said.starts_with("could not merge")));
+}

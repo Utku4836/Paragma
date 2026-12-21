@@ -31,13 +31,13 @@ fn patterns() -> &'static [(&'static str, Regex)] {
     })
 }
 
-/// `password: hunter22`, `API_KEY="abc..."`, `token = ...`: the value is
+/// `password: hunter22`, `DB_PASSWORD=...`, `API_KEY="abc..."`, `token = ...`: the value is
 /// masked unless it is a placeholder (<...>, ${...}, ***, "see vault").
 fn assignment() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
         Regex::new(
-            r#"(?i)\b(password|passwd|pwd|secret|client_secret|api[_-]?key|access[_-]?key|auth[_-]?token|token|private[_-]?key)\b(["']?\s*[:=]\s*["']?)([^\s"',;]{8,})"#,
+            r#"(?i)\b((?:[a-z0-9]+[_-])*(?:password|passwd|pwd|secret)|api[_-]?key|access[_-]?key|auth[_-]?token|token|private[_-]?key)\b(["']?\s*[:=]\s*["']?)([^\s"',;]{8,})"#,
         )
         .expect("assignment pattern")
     })
@@ -93,7 +93,13 @@ pub fn mask(text: &str) -> (String, Vec<&'static str>) {
         if re.is_match(&out) {
             found.push(*what);
             out = if *what == "a password in a connection string" {
-                re.replace_all(&out, |c: &regex::Captures| c[0].replace(&c[1], MASK)).into_owned()
+                // only where the password stands: "postgres://postgres:postgres@"
+                re.replace_all(&out, |c: &regex::Captures| {
+                    let (whole, password) = (c.get(0).expect("the match"), c.get(1).expect("its password"));
+                    let (from, to) = (password.start() - whole.start(), password.end() - whole.start());
+                    format!("{}{MASK}{}", &c[0][..from], &c[0][to..])
+                })
+                .into_owned()
             } else {
                 re.replace_all(&out, MASK).into_owned()
             };

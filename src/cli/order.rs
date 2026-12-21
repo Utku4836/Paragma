@@ -4,7 +4,6 @@
 
 use super::{Cli, Command, USAGE, batch, fail};
 use anyhow::{Result, bail};
-use clap::Parser;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -227,7 +226,7 @@ fn split(args: &[String]) -> Result<Option<(Order, Vec<String>)>> {
     if !args.iter().take_while(|s| *s != "--").any(|s| s == "--order" || s.starts_with("--order=")) {
         return Ok(None);
     }
-    let parsed = Cli::try_parse_from(std::iter::once("pg").chain(args.iter().map(String::as_str)))?;
+    let parsed = super::parse_args(args)?;
     let Some(order) = parsed.order else { return Ok(None) };
     let mut rest = args.to_vec();
     let mut candidates = rest.iter().take_while(|s| *s != "--").enumerate().filter_map(|(i, s)| {

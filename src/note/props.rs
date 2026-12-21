@@ -195,10 +195,15 @@ fn parse(block: &str) -> Props {
         if !original.ends_with('\n') {
             original.push('\n');
         }
-        let key = key.to_string();
-        props.original.insert(key.clone(), original);
-        props.entries.push((key, value));
         i = j;
+        // a key written twice (two computers' lines joined): the first one
+        // counts, the other's lines stay with it until the key is changed
+        if let Some(first) = props.original.get_mut(key) {
+            first.push_str(&original);
+            continue;
+        }
+        props.original.insert(key.to_string(), original);
+        props.entries.push((key.to_string(), value));
     }
     props.tail = prefix;
     props

@@ -25,8 +25,9 @@ use std::path::{Path, PathBuf};
 /// Bumped whenever the tables, the parsing or the files read change
 /// (4: files marked linguist-vendored or -generated are left out; 5: Rust
 /// constants, statics and macros; 6: `new X()`, struct literals and
-/// generic calls `f::<T>()` are calls; 8: exclude the active data tree).
-const SCHEMA_VERSION: &str = "8";
+/// generic calls `f::<T>()` are calls; 8: exclude the active data tree;
+/// 9: sources not in UTF-8).
+const SCHEMA_VERSION: &str = "9";
 
 const SCHEMA: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
@@ -315,7 +316,7 @@ impl CodeIndex {
         if self.excludes_source(source) {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not a checkout source"));
         }
-        std::fs::read_to_string(source)
+        crate::project::files::read_text(source)
     }
 
     #[cfg(test)] // Used to recognize historical post-command snapshots in migration fixtures.
@@ -357,23 +358,24 @@ impl CodeIndex {
         // the first exact match. A unique suffix is only a fallback.
         let mut st = self.db.prepare_cached("SELECT folder, path FROM files ORDER BY folder, path")?;
         let mut rows = st.query([])?;
-        let mut suffix = None;
-        let mut ambiguous = false;
+        let mut whole = (None, false);
+        let mut part = (None, false);
         while let Some(row) = rows.next()? {
             let folder = row.get_ref(0)?.as_str()?;
             let path = row.get_ref(1)?.as_str()?;
             if path == given || (given.ends_with(path) && self.display(folder, path) == given) {
                 return Ok(Some((folder.to_string(), path.to_string())));
             }
-            if path.ends_with(&given) {
-                if suffix.is_some() {
-                    ambiguous = true;
-                } else {
-                    suffix = Some((folder.to_string(), path.to_string()));
-                }
-            }
+            let Some(before) = path.strip_suffix(given.as_str()) else { continue };
+            // "main.rs" is src/main.rs before it is src/domain.rs
+            let (found, several) = if before.ends_with('/') { &mut whole } else { &mut part };
+            *several |= found.is_some();
+            found.get_or_insert_with(|| (folder.to_string(), path.to_string()));
         }
-        Ok(if ambiguous { None } else { suffix })
+        Ok(match (whole, part) {
+            ((Some(found), several), _) | ((None, _), (Some(found), several)) => (!several).then_some(found),
+            _ => None,
+        })
     }
 
     /// A file named in tool output: its path may be absolute or relative to
@@ -597,8 +599,10 @@ fn parse_all(folders: &[Folder], changed: &[Stale], private: &ProjectBoundary) -
         if private.excludes_checkout(&source) {
             return Vec::new();
         }
-        match std::fs::read_to_string(source) {
-            Ok(src) => {
+        // (a source in another encoding still has its functions; a file
+        // with zero bytes is no text)
+        match crate::project::files::read_text(&source) {
+            Ok(src) if !src.contains('\0') => {
                 let enc = embed::encoder();
                 let file = path.replace(['/', '_', '.'], " ");
                 parse::symbols(lang, &src)
@@ -614,7 +618,7 @@ fn parse_all(folders: &[Folder], changed: &[Stale], private: &ProjectBoundary) -
                     })
                     .collect()
             }
-            Err(_) => Vec::new(),
+            _ => Vec::new(),
         }
     };
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
@@ -625,7 +629,9 @@ fn parse_all(folders: &[Folder], changed: &[Stale], private: &ProjectBoundary) -
     std::thread::scope(|s| {
         let handles: Vec<_> =
             changed.chunks(size).map(|part| s.spawn(move || part.iter().map(one).collect::<Vec<_>>())).collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        // each file keeps its place, also when a parser failed on a part
+        let parts = handles.into_iter().zip(changed.chunks(size));
+        parts.flat_map(|(h, part)| h.join().unwrap_or_else(|_| part.iter().map(|_| Vec::new()).collect())).collect()
     })
 }
 

@@ -71,6 +71,12 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     }
     if a.changes() {
         let text = a.text.join(" ");
+        if a.edit.is_some() && text.trim().is_empty() {
+            return Err(fail(
+                USAGE,
+                "give the step's new text: pg steps --edit <number> \"new text\" (--drop takes it out)",
+            ));
+        }
         let defer = numbers(&a.defer, "--defer")?;
         let resume = numbers(&a.resume, "--resume")?;
         let reopen = numbers(&a.reopen, "--reopen")?;

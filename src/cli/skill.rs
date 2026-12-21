@@ -91,8 +91,10 @@ pub(super) struct ErrorHint {
 }
 
 impl ErrorHint {
+    /// A skill not named in this conversation yet (that there is none for an
+    /// error is no news about it).
     pub(super) fn is_new(&self, shown: &std::collections::HashSet<String>) -> bool {
-        !shown.contains(&self.key)
+        self.source.is_some() && !shown.contains(&self.key)
     }
 
     pub(super) fn deliver(&self, state: &crate::state::State, budget: &mut crate::output::Budget) -> Result<bool> {

@@ -81,8 +81,10 @@ pub fn run(cx: &Context, a: Args, explicit_project: bool) -> Result<()> {
     let mut running = Vec::new();
     let mut upkeep = None;
     let mut legacy = false;
-    for line in stdin.lock().lines() {
-        let line = line?;
+    // bytes, not lines of text: a message that is not UTF-8 is answered as
+    // an error, the server goes on
+    for line in stdin.lock().split(b'\n') {
+        let line = String::from_utf8_lossy(&line?).into_owned();
         if line.trim().is_empty() {
             continue;
         }

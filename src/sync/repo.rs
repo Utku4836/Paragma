@@ -38,6 +38,24 @@ fn changes(n: usize) -> String {
     if n == 1 { "1 change".into() } else { format!("{n} changes") }
 }
 
+/// In the clone's .git while it is being made: one left half made (its
+/// first fetch failed) is made again, never used.
+const SETUP: &str = "paragma-setup";
+/// In the clone's .git until its files and this computer's were joined
+/// once. A new clone says nothing about what was removed here: what only
+/// the repository has is brought in, never taken out of it.
+const JOIN: &str = "paragma-join";
+/// The commit before a merge, kept until what the merge brought is in the
+/// projects. A sync cut short between the two starts again from it: the
+/// projects do not have the other computers' changes yet, and copying them
+/// over the merged clone would undo those.
+const BEFORE: &str = "refs/paragma/before";
+/// A git lock older than this (seconds) was left by a git that died: the
+/// sync lock is held, no other git of pg's works in the clone.
+const STALE_LOCK: u64 = 60;
+/// Pushes tried while other computers push too.
+const PUSHES: usize = 3;
+
 /// Where pg keeps the clone, and what it mirrors.
 pub struct Mirror<'a> {
     home: &'a Home,
@@ -69,7 +87,10 @@ impl<'a> Mirror<'a> {
     pub fn at(home: &'a Home, config: &'a Config, dir: PathBuf) -> Result<Mirror<'a>> {
         let m = Mirror { home, config, dir, env: std::cell::Cell::new(config.env && !config.public) };
         let ours = m.dir.join(".git").is_dir()
-            && m.git(&["config", "--get", "remote.origin.url"]).map(|u| u.trim() == config.remote).unwrap_or(false);
+            && !m.pending(SETUP).exists()
+            && m.git(&["config", "--get", "remote.origin.url"]).map(|u| u.trim() == config.remote).unwrap_or(false)
+            && m.git(&["symbolic-ref", "-q", "HEAD"])
+                .is_ok_and(|b| b.trim() == format!("refs/heads/{}", config.branch));
         if !ours {
             super::remove_clone(&m.dir)?;
             m.setup()?;
@@ -83,10 +104,16 @@ impl<'a> Mirror<'a> {
         if self.config.prefix.is_empty() { self.dir.clone() } else { self.dir.join(&self.config.prefix) }
     }
 
+    /// A file in the clone's .git that says what is not finished.
+    fn pending(&self, what: &str) -> PathBuf {
+        self.dir.join(".git").join(what)
+    }
+
     fn setup(&self) -> Result<()> {
         crate::sync::fsx::create_dir_all(&self.dir)?;
         let c = self.config;
         self.git(&["init", "-q"])?;
+        crate::sync::fsx::write(self.pending(SETUP), "")?;
         for (k, v) in [
             // the files are copied byte for byte: git changes nothing in them
             ("core.autocrlf", "false"),
@@ -115,6 +142,28 @@ impl<'a> Mirror<'a> {
             self.git(&["checkout", "-q", "-B", &c.branch, &format!("origin/{}", c.branch)])?;
         } else {
             self.git(&["checkout", "-q", "--orphan", &c.branch])?;
+        }
+        std::fs::rename(self.pending(SETUP), self.pending(JOIN)).context("finish pg's clone")?;
+        Ok(())
+    }
+
+    /// What a sync that was cut short left behind: a git lock nobody
+    /// holds, a merge whose changes did not all reach the projects.
+    fn recover(&self) -> Result<()> {
+        let lock = self.pending("index.lock");
+        let old = std::fs::metadata(&lock)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() >= STALE_LOCK));
+        if old {
+            crate::sync::fsx::remove_gone(&lock)?;
+        }
+        if self.pending("MERGE_HEAD").exists() {
+            let _ = self.git(&["merge", "--abort"]);
+        }
+        if let Ok(before) = self.git(&["rev-parse", "-q", "--verify", BEFORE]) {
+            // never pushed: the ref is taken out before the push
+            self.git(&["reset", "-q", "--hard", before.trim()])?;
+            self.git(&["update-ref", "-d", BEFORE])?;
         }
         Ok(())
     }
@@ -244,17 +293,17 @@ impl<'a> Mirror<'a> {
     }
 
     /// Copies the projects into the clone, removing there what is gone here.
-    /// Returns what each file was, to see later whether it changed here.
-    fn copy_in(&self, remove: bool) -> Result<HashMap<String, u64>> {
+    fn copy_in(&self) -> Result<()> {
         let projects = self.home.projects_dir();
         let root = self.root();
-        let mut seen = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
         let local = self.local_files()?;
         let total = local.len();
         for (i, rel) in local.into_iter().enumerate() {
             super::progress::set(self.home, "copying", i + 1, total);
-            let bytes = super::fsx::read(projects.join(&rel))?;
-            seen.insert(rel.clone(), fingerprint(&bytes));
+            // (taken out since it was listed: gone)
+            let Some(bytes) = super::fsx::read_optional(projects.join(&rel))? else { continue };
+            seen.insert(rel.clone());
             let to = root.join(&rel);
             if super::fsx::read_optional(&to)?.as_deref() != Some(bytes.as_slice()) {
                 if let Some(d) = to.parent() {
@@ -263,16 +312,14 @@ impl<'a> Mirror<'a> {
                 crate::sync::fsx::write(&to, &bytes)?;
             }
         }
-        if remove {
-            let held = self.held();
-            for rel in self.clone_files()? {
-                if !seen.contains_key(&rel) && !held.contains(&rel) {
-                    crate::sync::fsx::remove_file(root.join(&rel))?;
-                    remove_empty_dirs(&root, &rel);
-                }
+        let held = self.held();
+        for rel in self.clone_files()? {
+            if !seen.contains(&rel) && !held.contains(&rel) {
+                crate::sync::fsx::remove_file(root.join(&rel))?;
+                remove_empty_dirs(&root, &rel);
             }
         }
-        Ok(seen)
+        Ok(())
     }
 
     /// Commits what is staged and changed; how many files.
@@ -338,6 +385,15 @@ impl<'a> Mirror<'a> {
 
     /// One sync: send, bring in, push.
     pub fn sync(&self) -> Result<Outcome> {
+        self.recover()?;
+        // a clone just made (the memory moved, or the clone was lost), or no
+        // projects folder at all: a file missing here was not removed here
+        if self.has_memory() && (self.pending(JOIN).exists() || !self.home.projects_dir().is_dir()) {
+            if let Some(to) = self.moved_to() {
+                return Ok(Outcome { moved_to: Some(to), ..Outcome::default() });
+            }
+            return self.restore();
+        }
         let mut out = Outcome::default();
         let host = host();
         if !self.has_memory() {
@@ -345,38 +401,53 @@ impl<'a> Mirror<'a> {
         }
         self.settle_env()?;
         self.rejoin()?;
-        let seen = self.copy_in(true)?;
+        self.copy_in()?;
         out.sent = self.commit(&format!("Paragma: {host}"))?;
         if self.fetch()? {
-            let theirs = format!("origin/{}", self.config.branch);
-            let before = self.head();
-            let behind = match &before {
-                Some(h) => self.git(&["rev-list", "--count", &format!("{h}..{theirs}")])?.trim() != "0",
-                None => true,
-            };
-            if behind {
-                match &before {
-                    Some(_) => out.conflicts = self.merge(&theirs)?,
-                    None => {
-                        self.git(&["reset", "-q", "--hard", &theirs])?;
-                    }
+            self.take_in(&mut out)?;
+        }
+        if out.moved_to.is_none() {
+            self.push(&mut out)?;
+            crate::sync::fsx::remove_gone(self.pending(JOIN))?;
+        }
+        Ok(out)
+    }
+
+    /// Where the memory moved, when its marker says it did.
+    fn moved_to(&self) -> Option<String> {
+        self.marker()?.get("moved_to").filter(|m| !m.is_null()).map(|m| m.to_string())
+    }
+
+    /// What was fetched, merged and brought into the projects.
+    fn take_in(&self, out: &mut Outcome) -> Result<()> {
+        let theirs = format!("origin/{}", self.config.branch);
+        let before = self.head();
+        match &before {
+            Some(h) => {
+                if self.git(&["rev-list", "--count", &format!("{h}..{theirs}")])?.trim() == "0" {
+                    return Ok(());
                 }
-                if let Some(to) = self.marker().and_then(|m| m.get("moved_to").cloned()).filter(|m| !m.is_null()) {
-                    out.moved_to = Some(to.to_string());
-                    return Ok(out);
-                }
-                // turned on (or off) on another computer
-                let had = self.env.get();
-                self.settle_env()?;
-                if self.env.get() && !had {
-                    // the .env files that were there before count as new here
-                    out.got += self.copy_out(None, &seen)?;
-                }
-                out.got += self.copy_out(before.as_deref(), &seen)?;
+                self.git(&["update-ref", BEFORE, h])?;
+                out.conflicts.extend(self.merge(&theirs)?);
+            }
+            None => {
+                self.git(&["reset", "-q", "--hard", &theirs])?;
             }
         }
-        self.push()?;
-        Ok(out)
+        if let Some(to) = self.moved_to() {
+            // followed by the caller; this clone goes then. Should it stay
+            // (the new place cannot be reached), `recover` undoes the merge
+            out.moved_to = Some(to);
+            return Ok(());
+        }
+        // turned on (or off) on another computer
+        let had = self.env.get();
+        self.settle_env()?;
+        out.got += self.copy_out(before.as_deref(), self.env.get() && !had)?;
+        if before.is_some() {
+            self.git(&["update-ref", "-d", BEFORE])?;
+        }
+        Ok(())
     }
 
     /// Projects sent again after staying on this computer: the clone took
@@ -397,8 +468,11 @@ impl<'a> Mirror<'a> {
             let there = super::fsx::read_optional(root.join(&rel))?;
             let joined = match (&here, &there) {
                 (Some(h), Some(t)) if h != t => {
-                    let text = [".md", ".env", ".txt"].iter().any(|e| rel.ends_with(e));
-                    if text { union(h, t, &self.dir)? } else { h.clone() }
+                    if lines(Path::new(&rel), &[h, t]) {
+                        union(h, t, &self.dir)?
+                    } else {
+                        h.clone()
+                    }
                 }
                 (None, Some(t)) => t.clone(),
                 _ => continue,
@@ -419,35 +493,71 @@ impl<'a> Mirror<'a> {
         if out.status.success() {
             return Ok(Vec::new());
         }
-        let both = self.git(&["diff", "--name-only", "--diff-filter=U"])?;
-        if both.trim().is_empty() {
+        let unmerged = self.git(&["diff", "--name-only", "--diff-filter=U", "-z"])?;
+        if unmerged.is_empty() {
             bail!("git merge: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
-        let unmerged = self.git(&["diff", "--name-only", "--diff-filter=U", "-z"])?;
         if unmerged.split('\0').any(super::managed_area) {
             let _ = self.git(&["merge", "--abort"]);
             bail!("an older peer has conflicting managed-file data; ordinary sync left it unchanged");
         }
         let mut kept = Vec::new();
-        for path in both.lines().filter(|l| !l.is_empty()) {
-            if let Ok(theirs) = self.git(&["show", &format!(":3:{path}")]) {
-                let side = conflict_name(path);
-                crate::sync::fsx::write(self.dir.join(&side), theirs)?;
-                self.git(&["add", "-f", "--", &side])?;
-                kept.push(side);
+        for path in unmerged.split('\0').filter(|l| !l.is_empty()) {
+            let (ours, theirs) = (self.held_at(&format!(":2:{path}"))?, self.held_at(&format!(":3:{path}"))?);
+            match (ours, theirs) {
+                (Some(_), theirs) => {
+                    self.git(&["checkout", "-q", "--ours", "--", path])?;
+                    self.git(&["add", "-f", "--", path])?;
+                    // (removed there, changed here: the change stays)
+                    if let Some(bytes) = theirs {
+                        let side = self.beside(path, &bytes)?;
+                        self.git(&["add", "-f", "--", &side])?;
+                        kept.push(side);
+                    }
+                }
+                // removed here, changed there: the change stays
+                (None, Some(_)) => {
+                    self.git(&["checkout", "-q", "--theirs", "--", path])?;
+                    self.git(&["add", "-f", "--", path])?;
+                }
+                // moved to a name of its own on each side: this one is gone
+                (None, None) => {
+                    self.git(&["rm", "-q", "--cached", "--ignore-unmatch", "--", path])?;
+                    crate::sync::fsx::remove_gone(self.dir.join(path))?;
+                }
             }
-            let _ = self.git(&["checkout", "-q", "--ours", "--", path]);
-            self.git(&["add", "-f", "--", path])?;
         }
         self.git(&["commit", "-q", "--no-edit", "-m", "Paragma: merge"])?;
         Ok(kept)
     }
 
-    /// Copies what other computers changed into the projects: each file
-    /// only when it did not change here since it was copied in (it goes in
-    /// the next sync then). `before`: the commit before the merge, None
-    /// when everything is new here. How many files.
-    fn copy_out(&self, before: Option<&str>, seen: &HashMap<String, u64>) -> Result<usize> {
+    /// A file's bytes as git holds them ("HEAD:shop/a.md", ":3:shop/a.md"),
+    /// None when it is not there.
+    fn held_at(&self, spec: &str) -> Result<Option<Vec<u8>>> {
+        if self.git(&["rev-parse", "-q", "--verify", spec]).is_err() {
+            return Ok(None);
+        }
+        let out = self.git_output(&["cat-file", "blob", spec])?;
+        if !out.status.success() {
+            bail!("git cat-file: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(Some(out.stdout))
+    }
+
+    /// Another version of the clone's file `path` written beside it, under
+    /// a name nothing else has (one with the same bytes is that copy).
+    fn beside(&self, path: &str, bytes: &[u8]) -> Result<String> {
+        let side = free_copy(&self.dir, path, bytes)?;
+        crate::sync::fsx::write(self.dir.join(&side), bytes)?;
+        Ok(side)
+    }
+
+    /// Copies what other computers changed into the projects. `before`: the
+    /// commit before the merge, which holds each file as it was copied in
+    /// (None when everything is new here). A file changed here since then
+    /// has both changes joined. `env`: the .env files start to go with this
+    /// sync, all of them are looked at. How many files.
+    fn copy_out(&self, before: Option<&str>, env: bool) -> Result<usize> {
         let root_path = if self.config.prefix.is_empty() { String::new() } else { format!("{}/", self.config.prefix) };
         let mut changed: Vec<(String, bool)> = Vec::new(); // project path, gone
         match before {
@@ -456,14 +566,24 @@ impl<'a> Mirror<'a> {
                 let mut parts = list.split('\0').filter(|s| !s.is_empty());
                 while let (Some(st), Some(path)) = (parts.next(), parts.next()) {
                     let Some(rel) = path.strip_prefix(&root_path) else { continue };
-                    if rel == MARKER || !kept(rel, false, self.env.get()) || !self.config.goes(rel) {
+                    if rel == MARKER
+                        || !kept(rel, false, self.env.get())
+                        || !self.config.goes(rel)
+                        || (env && is_env(rel))
+                    {
                         continue;
                     }
                     changed.push((rel.to_string(), st.starts_with('D')));
                 }
+                if env {
+                    changed.extend(self.clone_files()?.into_iter().filter(|r| is_env(r)).map(|r| (r, false)));
+                }
             }
-            None => changed.extend(self.clone_files()?.into_iter().map(|r| (r, false))),
+            None => changed
+                .extend(self.clone_files()?.into_iter().filter(|r| kept(r, false, self.env.get())).map(|r| (r, false))),
         }
+        let held = self.held();
+        changed.retain(|(rel, _)| !held.contains(rel));
         let projects = self.home.projects_dir();
         let root = self.root();
         let mut by_project: HashMap<String, Vec<(String, bool)>> = HashMap::new();
@@ -481,111 +601,157 @@ impl<'a> Mirror<'a> {
             };
             for (rel, gone) in files {
                 let here = projects.join(&rel);
-                let now = super::fsx::read_optional(&here)?.map(|b| fingerprint(&b));
-                if now != seen.get(&rel).copied() {
-                    continue; // changed here meanwhile: it goes next time
+                let now = super::fsx::read_optional(&here)?;
+                let theirs = if gone { None } else { Some(super::fsx::read(root.join(&rel))?) };
+                if now == theirs {
+                    continue;
                 }
-                if gone {
-                    if here.exists() {
-                        crate::sync::fsx::remove_gone(&here)?;
-                        remove_empty_dirs(&projects, &rel);
+                // as it was copied in; a .env that did not go was not
+                let was = match (before, &now) {
+                    (Some(b), Some(_)) if !(env && is_env(&rel)) => self.held_at(&format!("{b}:{root_path}{rel}"))?,
+                    _ => None,
+                };
+                match (now, theirs) {
+                    (Some(now), None) => {
+                        if was.is_some_and(|w| w == now) {
+                            crate::sync::fsx::remove_gone(&here)?;
+                            remove_empty_dirs(&projects, &rel);
+                            n += 1;
+                        } // changed here meanwhile: it stays, and goes next time
+                    }
+                    (Some(now), Some(theirs)) if was.as_ref() != Some(&now) => {
+                        self.join_here(&here, was.as_deref(), &now, &theirs)?;
                         n += 1;
                     }
-                } else {
-                    let bytes = super::fsx::read(root.join(&rel))?;
-                    if now != Some(fingerprint(&bytes)) {
-                        write_atomic(&here, &bytes)?;
+                    (_, Some(theirs)) => {
+                        write_atomic(&here, &theirs)?;
                         n += 1;
                     }
+                    (None, None) => {}
                 }
             }
         }
         Ok(n)
     }
 
-    fn push(&self) -> Result<()> {
-        super::progress::set(self.home, "sending to the repository", 0, 0);
-        let Some(head) = self.head() else { return Ok(()) };
-        let theirs = format!("origin/{}", self.config.branch);
-        let known = self.git(&["rev-parse", "-q", "--verify", &theirs]).map(|s| s.trim().to_string()).ok();
-        if known.as_deref() == Some(head.as_str()) {
-            return Ok(());
+    /// A project's file changed here and there: a note's lines of both
+    /// kept, any other file as it is here with theirs beside it. It goes
+    /// with the next sync.
+    fn join_here(&self, here: &Path, was: Option<&[u8]>, now: &[u8], theirs: &[u8]) -> Result<()> {
+        if lines(here, &[now, theirs, was.unwrap_or_default()]) {
+            return write_atomic(here, &union_from(was.unwrap_or_default(), now, theirs, &self.dir)?);
         }
-        let target = format!("HEAD:refs/heads/{}", self.config.branch);
-        for _ in 0..3 {
-            let out = self.git_output(&["push", "-q", "origin", &target])?;
-            if out.status.success() {
-                let _ = self.git(&["update-ref", &format!("refs/remotes/{theirs}"), "HEAD"]);
+        let dir = here.parent().context("a file's folder")?;
+        let name = here.file_name().context("a file's name")?.to_string_lossy();
+        write_atomic(&dir.join(free_copy(dir, &name, theirs)?), theirs)
+    }
+
+    /// Sends what is committed; what other computers pushed meanwhile is
+    /// taken in first (into `out` too).
+    fn push(&self, out: &mut Outcome) -> Result<()> {
+        super::progress::set(self.home, "sending to the repository", 0, 0);
+        for _ in 0..PUSHES {
+            if self.push_once()? {
                 return Ok(());
             }
-            let err = String::from_utf8_lossy(&out.stderr).to_string();
-            if !(err.contains("rejected") || err.contains("fetch first") || err.contains("non-fast-forward")) {
-                bail!("git push: {}", err.trim());
-            }
-            // another computer pushed meanwhile: take it in and try again
             if self.fetch()? {
-                let seen: HashMap<String, u64> = self
-                    .local_files()?
-                    .into_iter()
-                    .map(|r| super::fsx::read(self.home.projects_dir().join(&r)).map(|b| (r, fingerprint(&b))))
-                    .collect::<Result<_>>()?;
-                let before = self.head();
-                self.merge(&theirs)?;
-                self.copy_out(before.as_deref(), &seen)?;
+                self.take_in(out)?;
+                if out.moved_to.is_some() {
+                    return Ok(());
+                }
             }
         }
         bail!("git push: the repository kept changing; it is tried again on the next sync")
+    }
+
+    /// One push; false when another computer pushed since the last fetch.
+    fn push_once(&self) -> Result<bool> {
+        let Some(head) = self.head() else { return Ok(true) };
+        let theirs = format!("origin/{}", self.config.branch);
+        let known = self.git(&["rev-parse", "-q", "--verify", &theirs]).map(|s| s.trim().to_string()).ok();
+        if known.as_deref() == Some(head.as_str()) {
+            return Ok(true);
+        }
+        let out = self.git_output(&["push", "-q", "origin", &format!("HEAD:refs/heads/{}", self.config.branch)])?;
+        if out.status.success() {
+            let _ = self.git(&["update-ref", &format!("refs/remotes/{theirs}"), "HEAD"]);
+            return Ok(true);
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("rejected") || err.contains("fetch first") || err.contains("non-fast-forward") {
+            return Ok(false);
+        }
+        bail!("git push: {}", err.trim())
     }
 
     /// Connecting to a repository that already holds a memory: what is
     /// here and what is there are joined (a note both have, with both
     /// sides' lines), committed, and the result copied into the projects.
     pub fn restore(&self) -> Result<Outcome> {
+        self.recover()?;
         let mut out = Outcome::default();
         self.settle_env()?;
         let projects = self.home.projects_dir();
         let root = self.root();
         let mut joined = 0;
+        let mut seen: HashMap<String, u64> = HashMap::new();
         for rel in self.local_files()? {
-            let here = super::fsx::read(projects.join(&rel))?;
+            let Some(here) = super::fsx::read_optional(projects.join(&rel))? else { continue };
+            seen.insert(rel.clone(), fingerprint(&here));
             let there_path = root.join(&rel);
             match super::fsx::read_optional(&there_path)? {
-                Some(there) if there == here => {}
-                Some(there) => {
+                Some(there) if there == here => continue,
+                Some(there) if lines(&there_path, &[&here, &there]) => {
                     crate::sync::fsx::write(&there_path, union(&here, &there, &self.dir)?)?;
-                    joined += 1;
+                }
+                // no lines to join: this computer's, theirs beside it
+                Some(there) => {
+                    let path = match self.config.prefix.as_str() {
+                        "" => rel.clone(),
+                        p => format!("{p}/{rel}"),
+                    };
+                    out.conflicts.push(self.beside(&path, &there)?);
+                    crate::sync::fsx::write(&there_path, &here)?;
                 }
                 None => {
                     if let Some(d) = there_path.parent() {
                         crate::sync::fsx::create_dir_all(d)?;
                     }
                     crate::sync::fsx::write(&there_path, &here)?;
-                    joined += 1;
                 }
             }
+            joined += 1;
         }
         // connected to on purpose: a note that the memory left is taken out
-        let noted = self.marker().is_some_and(|m| m.get("moved_to").is_some_and(|v| !v.is_null()));
-        if joined > 0 || noted {
+        if joined > 0 || self.moved_to().is_some() {
             self.mark(None)?;
             out.sent = self.commit(&format!("Paragma: {} joined its memory", host()))?;
         }
         // everything there, into the projects
-        for rel in self.clone_files()?.into_iter().filter(|r| kept(r, false, self.env.get())) {
+        let held = self.held();
+        for rel in self.clone_files()?.into_iter().filter(|r| kept(r, false, self.env.get()) && !held.contains(r)) {
             let bytes = super::fsx::read(root.join(&rel))?;
             let here = projects.join(&rel);
-            if super::fsx::read_optional(&here)?.as_deref() != Some(bytes.as_slice()) {
-                let project = rel.split('/').next().unwrap_or("");
-                let _lock = if project.starts_with('.') {
-                    None
-                } else {
-                    Some(WriteLock::take(&projects.join(project).join(".pg"))?)
-                };
-                write_atomic(&here, &bytes)?;
-                out.got += 1;
+            let project = rel.split('/').next().unwrap_or("");
+            if super::fsx::read_optional(&here)?.as_deref() == Some(bytes.as_slice()) {
+                continue;
             }
+            let _lock = if project.starts_with('.') || !rel.contains('/') {
+                None
+            } else {
+                Some(WriteLock::take(&projects.join(project).join(".pg"))?)
+            };
+            match super::fsx::read_optional(&here)? {
+                // written here since it was joined
+                Some(now) if seen.get(&rel) != Some(&fingerprint(&now)) => {
+                    self.join_here(&here, None, &now, &bytes)?;
+                }
+                _ => write_atomic(&here, &bytes)?,
+            }
+            out.got += 1;
         }
-        self.push()?;
+        self.push(&mut out)?;
+        crate::sync::fsx::remove_gone(self.pending(JOIN))?;
         Ok(out)
     }
 
@@ -593,6 +759,7 @@ impl<'a> Mirror<'a> {
 
     /// The clone made what the repository holds now.
     fn as_there(&self) -> Result<()> {
+        self.recover()?;
         if self.fetch()? {
             let theirs = format!("origin/{}", self.config.branch);
             self.git(&["checkout", "-q", "-B", &self.config.branch, &theirs])?;
@@ -616,11 +783,13 @@ impl<'a> Mirror<'a> {
     /// only taken out; it stays in the history), then synced as one.
     pub fn replace(&self) -> Result<Outcome> {
         self.as_there()?;
-        self.copy_in(true)?;
+        self.copy_in()?;
         self.mark(None)?;
         let sent = self.commit(&format!("Paragma: {} put its memory in place of this one", host()))?;
-        self.push()?;
-        Ok(Outcome { sent, ..Outcome::default() })
+        let mut out = Outcome { sent, ..Outcome::default() };
+        self.push(&mut out)?;
+        crate::sync::fsx::remove_gone(self.pending(JOIN))?;
+        Ok(out)
     }
 
     /// This computer's memory made what the repository holds.
@@ -635,15 +804,20 @@ impl<'a> Mirror<'a> {
     /// The memory's files and its marker taken out of the repository (they
     /// stay in its history).
     pub fn remove_all(&self) -> Result<()> {
-        self.as_there()?;
-        let root = self.root();
-        for rel in self.clone_files()? {
-            crate::sync::fsx::remove_gone(root.join(&rel))?;
-            remove_empty_dirs(&root, &rel);
+        for _ in 0..PUSHES {
+            self.as_there()?;
+            let root = self.root();
+            for rel in self.clone_files()? {
+                crate::sync::fsx::remove_gone(root.join(&rel))?;
+                remove_empty_dirs(&root, &rel);
+            }
+            crate::sync::fsx::remove_gone(root.join(MARKER))?;
+            self.commit("Paragma: the memory taken out")?;
+            if self.push_once()? {
+                return Ok(());
+            }
         }
-        crate::sync::fsx::remove_gone(root.join(MARKER))?;
-        self.commit("Paragma: the memory taken out")?;
-        self.push()
+        bail!("git push: the repository kept changing; try again")
     }
 
     /// The connection works: the repository's branch is what was pushed.
@@ -678,7 +852,7 @@ impl<'a> Mirror<'a> {
         for (i, rel) in local.into_iter().enumerate() {
             super::progress::set(self.home, "checking", i + 1, total);
             // a file taken out here meanwhile is not one that went wrong
-            let here = super::fsx::read(projects.join(&rel))?;
+            let Some(here) = super::fsx::read_optional(projects.join(&rel))? else { continue };
             if !tracked.contains(&rel)
                 || super::fsx::read_optional(root.join(&rel))?.as_deref() != Some(here.as_slice())
             {
@@ -711,13 +885,29 @@ impl<'a> Mirror<'a> {
         }
         self.mark(Some(to.place_json()))?;
         self.commit(&format!("Paragma: the memory moved to {}", to.place()))?;
-        self.push()
+        for _ in 0..PUSHES {
+            if self.push_once()? {
+                return Ok(());
+            }
+            // what another computer sent meanwhile comes along to the new place
+            if self.fetch()? {
+                let before = self.head();
+                self.merge(&format!("origin/{}", self.config.branch))?;
+                self.copy_out(before.as_deref(), false)?;
+            }
+        }
+        bail!("git push: the repository kept changing; try again")
     }
 }
 
 /// Both versions of a note, lines of each kept (git's union merge, from an
 /// empty base).
 pub(crate) fn union(here: &[u8], there: &[u8], scratch: &Path) -> Result<Vec<u8>> {
+    union_from(b"", here, there, scratch)
+}
+
+/// Both sides' changes to `was` joined, lines of each kept where they clash.
+fn union_from(was: &[u8], here: &[u8], there: &[u8], scratch: &Path) -> Result<Vec<u8>> {
     let git = scratch.join(".git");
     crate::sync::fsx::create_dir_all(&git)?;
     // Independent merges must not overwrite or clean up one another's inputs.
@@ -725,7 +915,7 @@ pub(crate) fn union(here: &[u8], there: &[u8], scratch: &Path) -> Result<Vec<u8>
     let dir = work.path();
     let (a, base, b) = (dir.join("here"), dir.join("base"), dir.join("there"));
     crate::sync::fsx::write(&a, here)?;
-    crate::sync::fsx::write(&base, b"")?;
+    crate::sync::fsx::write(&base, was)?;
     crate::sync::fsx::write(&b, there)?;
     let out = Command::new("git")
         .args(["merge-file", "-p", "--union"])
@@ -740,12 +930,36 @@ pub(crate) fn union(here: &[u8], there: &[u8], scratch: &Path) -> Result<Vec<u8>
     Ok(out.stdout)
 }
 
+/// Whether a file's versions are text whose lines can be joined: a note,
+/// a .env, plain text (never bytes that only carry such a name).
+fn lines(path: &Path, versions: &[&[u8]]) -> bool {
+    let name = path.to_string_lossy();
+    (name.ends_with(".md") || name.ends_with(".txt") || is_env(&name.replace('\\', "/")))
+        && versions.iter().all(|v| !v.contains(&0) && std::str::from_utf8(v).is_ok())
+}
+
 /// The name a file's other version is kept under: notes.conflict.md.
 pub(crate) fn conflict_name(path: &str) -> String {
-    match path.rsplit_once('.') {
-        Some((stem, ext)) if !stem.ends_with('/') && !stem.is_empty() => format!("{stem}.conflict.{ext}"),
-        _ => format!("{path}.conflict"),
+    let (dir, name) = path.rsplit_once('/').map_or(("", path), |(d, n)| (d, n));
+    let name = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem}.conflict.{ext}"),
+        _ => format!("{name}.conflict"),
+    };
+    if dir.is_empty() { name } else { format!("{dir}/{name}") }
+}
+
+/// A conflict copy's name in `dir` for `bytes`: one not taken, or the one
+/// that holds them already.
+fn free_copy(dir: &Path, path: &str, bytes: &[u8]) -> Result<String> {
+    let first = conflict_name(path);
+    let (stem, ext) = first.rsplit_once('.').unwrap_or((first.as_str(), ""));
+    let mut name = first.clone();
+    let mut i = 1;
+    while super::fsx::read_optional(dir.join(&name))?.is_some_and(|b| b != bytes) {
+        i += 1;
+        name = format!("{stem}-{i}.{ext}");
     }
+    Ok(name)
 }
 
 pub(crate) fn is_env(rel: &str) -> bool {

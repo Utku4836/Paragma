@@ -29,8 +29,8 @@ pub fn chunks(note: &Note, fallback_id: &str) -> Vec<Chunk> {
     if kind == Kind::Rule {
         // "- r1: text" lines under "## Group" headings
         let mut group = String::new();
-        for line in note.body.lines() {
-            if let Some(h) = line.strip_prefix("## ") {
+        for (line, plain) in super::marked(&note.body) {
+            if let Some(h) = line.strip_prefix("## ").filter(|_| plain) {
                 group = h.trim().to_string();
             } else if let Some((rid, text)) = rule_line(line) {
                 push(rid, Kind::Rule, &group, text);
@@ -44,8 +44,8 @@ pub fn chunks(note: &Note, fallback_id: &str) -> Vec<Chunk> {
     }
     let mut heading = String::new();
     let mut text = String::new();
-    for line in note.body.lines() {
-        if let Some(h) = line.strip_prefix("## ") {
+    for (line, plain) in super::marked(&note.body) {
+        if let Some(h) = line.strip_prefix("## ").filter(|_| plain) {
             push(&id, kind, &heading, &text);
             heading = h.trim().to_string();
             text.clear();

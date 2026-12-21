@@ -479,6 +479,11 @@ impl Page<'_> {
         match a {
             Ask::SignIn | Ask::Restore if Config::load(&self.cx.home).is_none() => self.quit = true,
             Ask::SignIn | Ask::Restore | Ask::Disconnect => self.go(Screen::Home),
+            // asked from the settings row: back to it
+            Ask::Files if self.files_row => {
+                self.files_row = false;
+                self.go(Screen::Home);
+            }
             _ => self.go(Screen::Repos),
         }
     }
@@ -617,7 +622,7 @@ impl Page<'_> {
             Ask::Public => {
                 if yes {
                     let own = self.prefix.is_empty();
-                    if own { self.connect()? } else { self.go(Screen::Ask(Ask::Branch)) }
+                    if own { self.all_asked()? } else { self.go(Screen::Ask(Ask::Branch)) }
                 } else {
                     self.go(Screen::Repos);
                 }
@@ -629,7 +634,7 @@ impl Page<'_> {
                 } else if let Some(r) = &self.chosen {
                     self.branch = r.default_branch.clone();
                 }
-                if public { self.connect()? } else { self.go(Screen::Ask(Ask::Env)) }
+                if public { self.all_asked()? } else { self.go(Screen::Ask(Ask::Env)) }
             }
             Ask::Env => {
                 self.env = Some(yes);
@@ -682,6 +687,16 @@ impl Page<'_> {
             None => a.create(&new)?,
         };
         Ok(super::git::config_of(a, &repo, self.prefix.clone(), self.branch.clone(), self.env, self.files))
+    }
+
+    /// A public repository chosen (no .env files or files kept to ask about):
+    /// connected, or, moving, what happens to the old place asked first.
+    fn all_asked(&mut self) -> Result<()> {
+        if self.moving {
+            self.go(Screen::Ask(Ask::RemoveOld));
+            return Ok(());
+        }
+        self.connect()
     }
 
     /// Connects to what was chosen; a memory already there (restored, or

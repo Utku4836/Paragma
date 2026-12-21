@@ -867,6 +867,14 @@ impl App {
         self.section = s;
     }
 
+    /// A section passed over with the arrows: shown as it is now, the keys
+    /// still on the sections.
+    fn pass_to(&mut self, s: Section) {
+        let focus = self.focus;
+        self.go(s);
+        self.focus = focus;
+    }
+
     pub fn go(&mut self, s: Section) {
         self.select_section(s);
         self.focus = Focus::Main;
@@ -989,7 +997,13 @@ impl App {
 
     // ---------- keys ----------
 
-    pub fn key(&mut self, k: KeyEvent) {
+    pub fn key(&mut self, mut k: KeyEvent) {
+        // Windows says Ctrl+Alt for AltGr: what it types ("@", "[", "€" on
+        // many keyboards) is a character, not a command
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        if k.modifiers.contains(altgr) && matches!(k.code, KeyCode::Char(c) if !c.is_ascii_alphanumeric()) {
+            k.modifiers -= altgr;
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if self.modal.is_some() {
             self.modal_key(k);
@@ -1046,12 +1060,12 @@ impl App {
             // the section tabs have the keys: ← → go along them, ↓ or Enter into one
             KeyCode::Left if self.focus == Focus::Sidebar => {
                 let i = index(self.section);
-                self.select_section(SECTIONS[(i + N - 1) % N].0);
+                self.pass_to(SECTIONS[(i + N - 1) % N].0);
                 self.move_cur(0);
             }
             KeyCode::Right if self.focus == Focus::Sidebar => {
                 let i = index(self.section);
-                self.select_section(SECTIONS[(i + 1) % N].0);
+                self.pass_to(SECTIONS[(i + 1) % N].0);
                 self.move_cur(0);
             }
             KeyCode::Enter | KeyCode::Down if self.focus == Focus::Sidebar => self.go(self.section),
@@ -1805,9 +1819,11 @@ impl App {
         let base = crate::note::Note::parse(&o.base).body;
         let them = crate::note::Note::parse(theirs).body;
         let mine = o.ed.text();
-        let dir = std::env::temp_dir().join(format!("paragma-merge-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let (b, m, t) = (dir.join("base"), dir.join("mine"), dir.join("theirs"));
+        // a folder only this user can read, gone at the end
+        let Ok(dir) = tempfile::tempdir() else {
+            return self.say("could not merge (no temporary folder): reload or keep yours", true);
+        };
+        let (b, m, t) = (dir.path().join("base"), dir.path().join("mine"), dir.path().join("theirs"));
         let ok =
             std::fs::write(&b, base).is_ok() && std::fs::write(&m, &mine).is_ok() && std::fs::write(&t, them).is_ok();
         let out = ok.then(|| {
@@ -1818,9 +1834,9 @@ impl App {
                 .arg(&t)
                 .output()
         });
-        let _ = std::fs::remove_dir_all(&dir);
         match out {
-            Some(Ok(o2)) if o2.status.code().is_some() => {
+            // the number of clashes, at most 127; more is an error, with no text
+            Some(Ok(o2)) if o2.status.code().is_some_and(|c| (0..=127).contains(&c)) => {
                 let merged = String::from_utf8_lossy(&o2.stdout).to_string();
                 let clashes = o2.status.code().unwrap_or(0);
                 o.ed.insert_whole(&merged);
@@ -1832,7 +1848,7 @@ impl App {
                     self.say("merged: both changes kept; Ctrl+S saves", false);
                 }
             }
-            _ => self.say("could not merge (git not found): reload or keep yours", true),
+            _ => self.say("could not merge (git missing, or it refused the text): reload or keep yours", true),
         }
     }
 
@@ -1988,8 +2004,10 @@ impl App {
             Ask::FileFind(project) => self.find_file(&project, &text),
             Ask::Goal => {
                 if let Some(n) = name.clone() {
-                    run(self, vec!["open".into(), n, "--goal".into(), text]);
-                    self.say("goal saved", false);
+                    // (=: a text may begin with a dash; what went wrong stays said)
+                    if run(self, vec!["open".into(), n, format!("--goal={text}")]) {
+                        self.say("goal saved", false);
+                    }
                 }
             }
             Ask::NewNote => {
@@ -2041,8 +2059,9 @@ impl App {
                 }
             }
             Ask::AddStep => {
-                if let Some(n) = name.clone() {
-                    run(self, vec!["open".into(), n, "--step".into(), text]);
+                if let Some(n) = name.clone()
+                    && run(self, vec!["open".into(), n, format!("--step={text}")])
+                {
                     self.say("step added", false);
                 }
             }

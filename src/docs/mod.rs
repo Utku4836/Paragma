@@ -157,6 +157,10 @@ fn cell_ref(r: &str) -> Option<(usize, usize)> {
     if letters.is_empty() {
         return None;
     }
+    // Excel's last column is XFD
+    if letters.len() > 3 {
+        return None;
+    }
     let col = letters.to_ascii_uppercase().bytes().fold(0usize, |n, b| n * 26 + (b - b'A' + 1) as usize);
     Some((digits.parse().ok()?, col))
 }
@@ -292,7 +296,11 @@ fn sheet_range(path: &Path, sheet: &str, range: &str) -> Result<Part> {
     };
     let xml = entry(&mut zip, &file).unwrap_or_default();
     let c = cells(&xml, &strings);
-    Ok(Part { name: format!("{name}!{range}"), text: grid(&c, (r1.min(r2), r1.max(r2)), (c1.min(c2), c1.max(c2))) })
+    // A1:XFD1048576 is what the sheet has, not every cell it could have
+    let used = |end: usize, of: fn(&(usize, usize)) -> usize| end.min(c.keys().map(of).max().unwrap_or(0));
+    let rows = (r1.min(r2), used(r1.max(r2), |k| k.0).max(r1.min(r2)));
+    let cols = (c1.min(c2), used(c1.max(c2), |k| k.1).max(c1.min(c2)));
+    Ok(Part { name: format!("{name}!{range}"), text: grid(&c, rows, cols) })
 }
 
 // ---------- Word ----------

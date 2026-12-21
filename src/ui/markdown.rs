@@ -43,8 +43,13 @@ pub fn inline(text: &str) -> Vec<Span<'static>> {
         }
         if (c == '*' || c == '_')
             && chars.get(i + 1).is_some_and(|n| !n.is_whitespace())
-            && let Some(e) = find(i + 1, &[c])
-            && e > i + 1
+            // an underscore in a name (order_id) is a letter of it
+            && (c == '*' || i == 0 || !chars[i - 1].is_alphanumeric())
+            && let Some(e) = (i + 2..chars.len()).find(|&e| {
+                chars[e] == c
+                    && !chars[e - 1].is_whitespace()
+                    && (c == '*' || chars.get(e + 1).is_none_or(|n| !n.is_alphanumeric()))
+            })
         {
             flush(&mut buf, &mut out);
             out.push(Span::styled(
