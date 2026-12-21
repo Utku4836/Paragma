@@ -148,6 +148,118 @@ fn brief_finds_imported_decision_and_names_its_reason_and_open_step() {
     assert!(!ready.contains("Use a future ferry instead"), "{ready}");
 }
 
+fn imported(c: &Case, n: usize, title: &str, body: &str) {
+    let dir = c.record("orchard", "decisions");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(format!("d{n}.md")),
+        format!("---\nid: d{n}\ntype: decision\ntitle: {title}\ndate: 2025-01-02\n---\n{body}"),
+    )
+    .unwrap();
+}
+
+fn partial_imports(c: &Case, first: usize, end: usize) {
+    for n in first..=end {
+        let body = match n % 3 {
+            0 => "## Why\nNot a statement.",
+            1 => "## Decision\n  \n## Why\nA reason alone is not a decision.",
+            _ => "## Decision\n\n## Decision\nDuplicate heading is not the first statement.",
+        };
+        imported(c, n, "Incomplete import", body);
+    }
+}
+
+fn assert_cargo(c: &Case) {
+    let out = c.pg("orchard", &["open"], true);
+    assert!(out.contains("d2 · Hold cargo for 45 days [decisions/d2.md#Decision]"), "{out}");
+    assert!(out.contains("Why: The ferry is late [decisions/d2.md#Why]"), "{out}");
+    assert!(out.contains("Possible conflict: d2 and d1"), "{out}");
+    assert!(!out.contains("Duplicate heading is not the first statement"), "{out}");
+}
+
+fn cargo_project() -> Case {
+    let c = Case::new();
+    c.pg("orchard", &["open", "orchard"], true);
+    imported(&c, 1, "Cargo", "## Decision\nHold cargo for 30 days");
+    imported(&c, 2, "Cargo", "##  deCiSion  \nHold cargo for 45 days\n\n## Why\nThe ferry is late");
+    c
+}
+
+#[test]
+fn brief_filters_incomplete_sources_before_the_shortlist_and_updates_after_edits() {
+    let c = cargo_project();
+    let mut next = 3;
+    for incomplete in [23, 24, 25, 128] {
+        partial_imports(&c, next, incomplete + 2);
+        next = incomplete + 3;
+        assert_cargo(&c);
+    }
+    imported(&c, 130, "Complete now", "## Decision\nKeep a signed receipt");
+    let out = c.pg("orchard", &["open"], true);
+    assert!(out.contains("d130 · Keep a signed receipt") && out.contains("Why: not recorded"), "{out}");
+    imported(&c, 130, "Complete now", "## Why\nWithdrawn");
+    assert_cargo(&c);
+}
+
+#[test]
+fn early_complete_legacy_winner_does_not_hide_a_conflict_below_incomplete_imports() {
+    let c = Case::new();
+    c.pg("orchard", &["open", "orchard"], true);
+    imported(&c, 1, "Cargo", "## Decision\nHold cargo for 30 days");
+    partial_imports(&c, 2, 24);
+    imported(&c, 25, "Cargo", "## Decision\nHold cargo for 45 days\n## Why\nThe ferry is late");
+
+    let evidence = || {
+        c.pg("orchard", &["open"], true)
+            .lines()
+            .filter(|s| {
+                ["Recent recorded decision:", "Why:", "Possible conflict:"].iter().any(|label| s.starts_with(label))
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let fresh = evidence();
+    assert!(fresh.iter().any(|s| s.starts_with("Possible conflict: d25 and d1")), "{fresh:?}");
+    let db = rusqlite::Connection::open(c.record("orchard", ".pg/index.db")).unwrap();
+    db.execute_batch("ALTER TABLE notes DROP COLUMN has_decision").unwrap();
+    let first = evidence();
+    let second = evidence();
+    assert_eq!((first, second), (fresh.clone(), fresh));
+}
+
+#[test]
+fn legacy_index_refills_once_then_resumes_without_rebuilding_or_claiming_an_empty_history() {
+    let c = cargo_project();
+    partial_imports(&c, 3, 27);
+    assert!(c.pg("orchard", &["read", "d2"], true).contains("Hold cargo for 45 days"));
+    let db_path = c.record("orchard", ".pg/index.db");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    // A pre-upgrade index has vectors, but not the optional derived column.
+    let vector: Vec<u8> =
+        db.query_row("SELECT vec FROM chunks WHERE path='decisions/d2.md' LIMIT 1", [], |r| r.get(0)).unwrap();
+    db.execute_batch("CREATE TABLE chunk_writes(n INTEGER); CREATE TRIGGER witness_chunk_write AFTER INSERT ON chunks BEGIN INSERT INTO chunk_writes VALUES(1); END; ALTER TABLE notes DROP COLUMN has_decision").unwrap();
+    assert_cargo(&c);
+    // A rebuild would drop the trigger or write new chunks, even if the
+    // recomputed vectors happened to contain the same bytes.
+    let retained: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='witness_chunk_write') AND NOT EXISTS(SELECT 1 FROM chunk_writes)", [], |r|r.get(0)).unwrap();
+    assert!(retained);
+    let after: Vec<u8> =
+        db.query_row("SELECT vec FROM chunks WHERE path='decisions/d2.md' LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(vector, after);
+    partial_imports(&c, 28, 88);
+    c.pg("orchard", &["read", "d2"], true);
+    db.execute("UPDATE notes SET has_decision=NULL WHERE kind='decision'", []).unwrap();
+    let limited = c.pg("orchard", &["open"], true);
+    assert!(
+        limited.contains("older records may exist") && !limited.contains("or recent decision recorded."),
+        "{limited}"
+    );
+    assert_cargo(&c);
+    // A misleading positive in the derived cache alone is never evidence.
+    db.execute("UPDATE notes SET has_decision=1 WHERE id='d88'", []).unwrap();
+    assert_cargo(&c);
+}
+
 #[test]
 fn updating_an_older_decision_keeps_its_original_place_in_the_brief() {
     let c = Case::new();

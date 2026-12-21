@@ -73,25 +73,32 @@ pub(super) fn write(b: &mut Budget, f: Input<'_>) {
             ago(run.at, f.facts.now)
         ));
     }
-    if let Some(d) = decision(&f) {
-        let title = one_line(&d.statement, 105);
-        b.add(&format!("Recent recorded decision: {} · {title} [{}#Decision]", d.id, d.path));
-        match d.why {
-            Some(why) => {
-                b.add(&format!("Why: {} [{}#Why]", one_line(&why, 100), d.path));
+    match decision(&f) {
+        Some(Decision::Found(d)) => {
+            let title = one_line(&d.statement, 105);
+            b.add(&format!("Recent recorded decision: {} · {title} [{}#Decision]", d.id, d.path));
+            match d.why {
+                Some(why) => {
+                    b.add(&format!("Why: {} [{}#Why]", one_line(&why, 100), d.path));
+                }
+                None => {
+                    b.add("Why: not recorded; do not infer it from the title.");
+                }
             }
-            None => {
-                b.add("Why: not recorded; do not infer it from the title.");
+            if let Some(other) = d.conflict {
+                b.add(&format!(
+                    "Possible conflict: {} and {other} are both current on the same subject; check both before acting.",
+                    d.id
+                ));
             }
         }
-        if let Some(other) = d.conflict {
-            b.add(&format!(
-                "Possible conflict: {} and {other} are both current on the same subject; check both before acting.",
-                d.id
-            ));
+        Some(Decision::Limited) => {
+            b.add("No current decision verified in the bounded lookup; older records may exist.");
         }
-    } else if !f.first_open && ordered.is_empty() && f.questions.is_empty() {
-        b.add("No open steps, pending question or recent decision recorded.");
+        None if !f.first_open && ordered.is_empty() && f.questions.is_empty() => {
+            b.add("No open steps, pending question or recent decision recorded.");
+        }
+        None => {}
     }
 
     if let Some(path) = skill(&f) {
@@ -107,7 +114,50 @@ struct DecisionSource {
     conflict: Option<String>,
 }
 
-fn decision(f: &Input<'_>) -> Option<DecisionSource> {
+enum Decision {
+    Found(DecisionSource),
+    Limited,
+}
+
+struct LegacyHint {
+    path: String,
+    id: String,
+    stamp: i64,
+    size: i64,
+    present: bool,
+}
+
+fn decision(f: &Input<'_>) -> Option<Decision> {
+    // Only an old index can need a second window. No source note is written.
+    for pass in 0..2 {
+        let mut hints = Vec::new();
+        let mut more = false;
+        let found = decision_window(f, &mut hints, &mut more);
+        let mut excluded = false;
+        if !hints.is_empty()
+            && let Ok(tx) = f.index.db.unchecked_transaction()
+        {
+            let updated = hints.iter().try_fold(false, |removed, h| {
+                tx.execute(
+                    "UPDATE notes SET has_decision=?1 WHERE path=?2 AND id=?3 AND mtime=?4 AND size=?5 AND has_decision IS NULL",
+                    rusqlite::params![h.present,h.path,h.id,h.stamp,h.size],
+                ).map(|n| removed || (n > 0 && !h.present))
+            });
+            if let Ok(removed) = updated
+                && tx.commit().is_ok()
+            {
+                excluded = removed;
+            }
+        }
+        if pass == 0 && more && excluded {
+            continue;
+        }
+        return found.map(Decision::Found).or_else(|| more.then_some(Decision::Limited));
+    }
+    None
+}
+
+fn decision_window(f: &Input<'_>, hints: &mut Vec<LegacyHint>, more: &mut bool) -> Option<DecisionSource> {
     // The explicit record date, not its filesystem mtime (which changes on
     // import). Creation evidence breaks same-day ties; later edits never reorder them.
     // A future-dated imported statement is not yet this project's current decision.
@@ -116,17 +166,25 @@ fn decision(f: &Input<'_>) -> Option<DecisionSource> {
         .index
         .db
         .prepare_cached(
-            "SELECT id,path,COALESCE(title,''),COALESCE(json_extract(props,'$.date'),'') FROM notes
-         WHERE kind='decision' AND id IS NOT NULL
+            "SELECT id,path,COALESCE(title,''),COALESCE(json_extract(props,'$.date'),''),has_decision IS NULL,mtime,size FROM notes
+         WHERE kind='decision' AND id IS NOT NULL AND has_decision IS NOT 0
          AND (status IS NULL OR status NOT IN ('archived','superseded','stale','draft'))
          AND json_type(props,'$.superseded_by') IS NULL
          AND COALESCE(substr(trim(json_extract(props,'$.date')),1,10),'') <= ?1
-         ORDER BY json_extract(props,'$.date') DESC,length(id) DESC,id DESC LIMIT 24",
+         ORDER BY json_extract(props,'$.date') DESC,length(id) DESC,id DESC LIMIT 25",
         )
         .ok()?;
     let rows = st
         .query_map([crate::output::date(today)], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, bool>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
         })
         .ok()?;
     let mut created = BTreeMap::new();
@@ -138,46 +196,71 @@ fn decision(f: &Input<'_>) -> Option<DecisionSource> {
             created.entry(id.as_str()).or_insert((e.at.div_euclid(86_400) * 86_400, e.seq));
         }
     }
-    let mut candidates: Vec<_> =
-        rows.flatten().filter(|(_, _, _, date)| crate::output::parse_date(date).is_none_or(|at| at <= today)).collect();
-    candidates.sort_by_key(|(id, _, _, raw_date)| {
+    let mut candidates: Vec<_> = rows.collect::<rusqlite::Result<_>>().ok()?;
+    *more = candidates.len() > 24;
+    candidates.truncate(24);
+    candidates.retain(|(_, _, _, date, _, _, _)| crate::output::parse_date(date).is_none_or(|at| at <= today));
+    candidates.sort_by_key(|(id, _, _, raw_date, _, _, _)| {
         let creation = created.get(id.as_str()).copied();
         let date = crate::output::parse_date(raw_date).or_else(|| creation.map(|(day, _)| day));
         let sequence = creation.filter(|(day, _)| Some(*day) == date).map(|(_, seq)| seq);
         std::cmp::Reverse((date, sequence, id.strip_prefix('d').and_then(|d| d.parse::<u64>().ok())))
     });
-    let load = |id: &str, path: &str| {
-        let raw = crate::remote::local::stable_project_indexed(f.project, path, f.index).ok()??;
-        let n = Note::parse(&raw);
-        (n.kind() == Kind::Decision
-            && n.id() == Some(id)
-            && decision_is_current(n.props.text("status"), n.props.get("superseded_by").is_some()))
-        .then_some(n)
-    };
-    for (id, path, _, _) in &candidates {
-        let Some(n) = load(id, path) else { continue };
-        let Some(statement) = n.section("Decision").filter(|t| !t.is_empty()) else { continue };
-        let title = n.title();
-        // Read content for the selected decision and only matching subjects;
-        // a 24-element shortlist does not mean 24 file opens on every start.
-        let conflict = candidates
-            .iter()
-            .filter(|(other, _, topic, _)| other != id && !title.is_empty() && title.eq_ignore_ascii_case(topic))
-            .find_map(|(other, other_path, _, _)| {
-                let second = load(other, other_path)?;
-                let text = second.section("Decision")?;
-                (second.title().eq_ignore_ascii_case(&title) && crate::record::contradicts(&statement, &text))
-                    .then(|| other.clone())
-            });
-        return Some(DecisionSource {
-            id: id.clone(),
-            path: path.clone(),
-            statement,
-            why: n.section("Why").filter(|s| !s.is_empty()),
-            conflict,
+    let mut selected: Option<DecisionSource> = None;
+    let mut subject = String::new();
+    for (id, path, topic, _, unknown, stamp, size) in &candidates {
+        let relevant = selected.as_ref().is_none_or(|d| {
+            d.conflict.is_none() && d.id != *id && !subject.is_empty() && subject.eq_ignore_ascii_case(topic)
         });
+        // A legacy window can hide a conflict *below* its first valid source.
+        // Classify that bounded window once, including unrelated subjects.
+        // In a current index, only the winner and matching subjects are read.
+        let learn = *more && *unknown;
+        if !(relevant || learn) {
+            continue;
+        }
+        let Some(raw) = crate::remote::local::stable_project_indexed(f.project, path, f.index).ok().flatten() else {
+            continue;
+        };
+        let n = Note::parse(&raw);
+        if n.kind() != Kind::Decision
+            || n.id() != Some(id.as_str())
+            || !decision_is_current(n.props.text("status"), n.props.get("superseded_by").is_some())
+        {
+            continue;
+        }
+        let statement = n.section("Decision").filter(|s| !s.is_empty());
+        if learn && raw.len() as i64 == *size {
+            hints.push(LegacyHint {
+                path: path.clone(),
+                id: id.clone(),
+                stamp: *stamp,
+                size: *size,
+                present: statement.is_some(),
+            });
+        }
+        if !relevant {
+            continue;
+        }
+        let Some(statement) = statement else {
+            continue;
+        };
+        if let Some(d) = &mut selected {
+            if n.title().eq_ignore_ascii_case(&subject) && crate::record::contradicts(&d.statement, &statement) {
+                d.conflict = Some(id.clone());
+            }
+        } else {
+            subject = n.title();
+            selected = Some(DecisionSource {
+                id: id.clone(),
+                path: path.clone(),
+                statement,
+                why: n.section("Why").filter(|s| !s.is_empty()),
+                conflict: None,
+            });
+        }
     }
-    None
+    selected
 }
 
 fn skill(f: &Input<'_>) -> Option<String> {

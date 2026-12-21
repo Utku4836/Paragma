@@ -128,6 +128,7 @@ struct Prepared {
     rel: String,
     id: Option<String>,
     kind: &'static str,
+    has_decision: Option<bool>,
     title: String,
     status: String,
     mtime: i64,
@@ -231,6 +232,7 @@ fn prepare_contents(
         owned_files,
         id: n.id().map(str::to_string),
         kind: n.kind().as_str(),
+        has_decision: (n.kind() == note::Kind::Decision).then(|| n.section("Decision").is_some_and(|s| !s.is_empty())),
         title,
         status: n.props.text("status").unwrap_or("active").to_string(),
         mtime,
@@ -243,8 +245,8 @@ fn prepare_contents(
 fn store(tx: &Transaction, p: &Prepared) -> Result<()> {
     super::file_scope::store(tx, &p.rel, &p.owned_files)?;
     tx.execute(
-        "INSERT INTO notes(path, id, kind, title, status, mtime, size, props) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![p.rel, p.id, p.kind, p.title, p.status, p.mtime, p.size as i64, p.props],
+        "INSERT INTO notes(path, id, kind, title, status, mtime, size, props, has_decision) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![p.rel, p.id, p.kind, p.title, p.status, p.mtime, p.size as i64, p.props, p.has_decision],
     )?;
     let mut insert = tx.prepare_cached(
         "INSERT INTO chunks(path, ref, kind, title, heading, text, vec) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
