@@ -29,6 +29,7 @@ CREATE TABLE notes(
     status TEXT,
     mtime INTEGER,
     size INTEGER,
+    has_decision INTEGER,
     props TEXT
 );
 CREATE INDEX notes_id ON notes(id);
@@ -97,6 +98,15 @@ impl Index {
         };
         let wanted = format!("{SCHEMA_VERSION}/{}", crate::embed::fingerprint());
         if version(&self.db).as_deref() == Some(wanted.as_str()) {
+            // Old writers insert NULL (unknown). Add only a nullable column:
+            // do not read Markdown or rebuild model vectors on upgrade.
+            if self.db.prepare("SELECT has_decision FROM notes LIMIT 0").is_err() {
+                let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if tx.prepare("SELECT has_decision FROM notes LIMIT 0").is_err() {
+                    tx.execute_batch("ALTER TABLE notes ADD COLUMN has_decision INTEGER")?;
+                }
+                tx.commit()?;
+            }
             // pieces by their id: what a conversation was shown (versions);
             // notes changed from elsewhere (index/sync.rs)
             self.db.execute_batch(

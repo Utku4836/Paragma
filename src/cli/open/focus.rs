@@ -73,25 +73,32 @@ pub(super) fn write(b: &mut Budget, f: Input<'_>) {
             ago(run.at, f.facts.now)
         ));
     }
-    if let Some(d) = decision(&f) {
-        let title = one_line(&d.statement, 105);
-        b.add(&format!("Recent recorded decision: {} · {title} [{}#Decision]", d.id, d.path));
-        match d.why {
-            Some(why) => {
-                b.add(&format!("Why: {} [{}#Why]", one_line(&why, 100), d.path));
+    match decision(&f) {
+        Some(Decision::Found(d)) => {
+            let title = one_line(&d.statement, 105);
+            b.add(&format!("Recent recorded decision: {} · {title} [{}#Decision]", d.id, d.path));
+            match d.why {
+                Some(why) => {
+                    b.add(&format!("Why: {} [{}#Why]", one_line(&why, 100), d.path));
+                }
+                None => {
+                    b.add("Why: not recorded; do not infer it from the title.");
+                }
             }
-            None => {
-                b.add("Why: not recorded; do not infer it from the title.");
+            if let Some(other) = d.conflict {
+                b.add(&format!(
+                    "Possible conflict: {} and {other} are both current on the same subject; check both before acting.",
+                    d.id
+                ));
             }
         }
-        if let Some(other) = d.conflict {
-            b.add(&format!(
-                "Possible conflict: {} and {other} are both current on the same subject; check both before acting.",
-                d.id
-            ));
+        Some(Decision::Limited) => {
+            b.add("No current decision verified in the bounded lookup; older records may exist.");
         }
-    } else if !f.first_open && ordered.is_empty() && f.questions.is_empty() {
-        b.add("No open steps, pending question or recent decision recorded.");
+        None if !f.first_open && ordered.is_empty() && f.questions.is_empty() => {
+            b.add("No open steps, pending question or recent decision recorded.");
+        }
+        None => {}
     }
 
     if let Some(path) = skill(&f) {
@@ -107,7 +114,40 @@ struct DecisionSource {
     conflict: Option<String>,
 }
 
-fn decision(f: &Input<'_>) -> Option<DecisionSource> {
+enum Decision {
+    Found(DecisionSource),
+    Limited,
+}
+
+fn decision(f: &Input<'_>) -> Option<Decision> {
+    // A legacy index has no section hints. Refine only the bounded set of
+    // ordinary files already checked, then refill once; never walk the vault.
+    for pass in 0..2 {
+        let mut missing = Vec::new();
+        let mut more = false;
+        let found = decision_window(f, &mut missing, &mut more);
+        let mut changed = false;
+        if !missing.is_empty()
+            && let Ok(tx) = f.index.db.unchecked_transaction()
+        {
+            let updated = missing.iter().try_fold(0, |sum, (path, id, stamp)| {
+                tx.execute(
+                    "UPDATE notes SET has_decision=0 WHERE path=?1 AND id=?2 AND mtime=?3 AND has_decision IS NULL",
+                    rusqlite::params![path, id, stamp],
+                )
+                .map(|n| sum + n)
+            });
+            changed = updated.is_ok_and(|n| n > 0) && tx.commit().is_ok();
+        }
+        if pass == 0 && more && changed {
+            continue;
+        }
+        return found.map(Decision::Found).or_else(|| more.then_some(Decision::Limited));
+    }
+    None
+}
+
+fn decision_window(f: &Input<'_>, missing: &mut Vec<(String, String, i64)>, more: &mut bool) -> Option<DecisionSource> {
     // The explicit record date, not its filesystem mtime (which changes on
     // import). Creation evidence breaks same-day ties; later edits never reorder them.
     // A future-dated imported statement is not yet this project's current decision.
@@ -116,17 +156,24 @@ fn decision(f: &Input<'_>) -> Option<DecisionSource> {
         .index
         .db
         .prepare_cached(
-            "SELECT id,path,COALESCE(title,''),COALESCE(json_extract(props,'$.date'),'') FROM notes
-         WHERE kind='decision' AND id IS NOT NULL
+            "SELECT id,path,COALESCE(title,''),COALESCE(json_extract(props,'$.date'),''),has_decision IS NULL,mtime FROM notes
+         WHERE kind='decision' AND id IS NOT NULL AND has_decision IS NOT 0
          AND (status IS NULL OR status NOT IN ('archived','superseded','stale','draft'))
          AND json_type(props,'$.superseded_by') IS NULL
          AND COALESCE(substr(trim(json_extract(props,'$.date')),1,10),'') <= ?1
-         ORDER BY json_extract(props,'$.date') DESC,length(id) DESC,id DESC LIMIT 24",
+         ORDER BY json_extract(props,'$.date') DESC,length(id) DESC,id DESC LIMIT 25",
         )
         .ok()?;
     let rows = st
         .query_map([crate::output::date(today)], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, bool>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
         })
         .ok()?;
     let mut created = BTreeMap::new();
@@ -138,9 +185,11 @@ fn decision(f: &Input<'_>) -> Option<DecisionSource> {
             created.entry(id.as_str()).or_insert((e.at.div_euclid(86_400) * 86_400, e.seq));
         }
     }
-    let mut candidates: Vec<_> =
-        rows.flatten().filter(|(_, _, _, date)| crate::output::parse_date(date).is_none_or(|at| at <= today)).collect();
-    candidates.sort_by_key(|(id, _, _, raw_date)| {
+    let mut candidates: Vec<_> = rows.collect::<rusqlite::Result<_>>().ok()?;
+    *more = candidates.len() > 24;
+    candidates.truncate(24);
+    candidates.retain(|(_, _, _, date, _, _)| crate::output::parse_date(date).is_none_or(|at| at <= today));
+    candidates.sort_by_key(|(id, _, _, raw_date, _, _)| {
         let creation = created.get(id.as_str()).copied();
         let date = crate::output::parse_date(raw_date).or_else(|| creation.map(|(day, _)| day));
         let sequence = creation.filter(|(day, _)| Some(*day) == date).map(|(_, seq)| seq);
@@ -154,16 +203,21 @@ fn decision(f: &Input<'_>) -> Option<DecisionSource> {
             && decision_is_current(n.props.text("status"), n.props.get("superseded_by").is_some()))
         .then_some(n)
     };
-    for (id, path, _, _) in &candidates {
+    for (id, path, _, _, unknown, stamp) in &candidates {
         let Some(n) = load(id, path) else { continue };
-        let Some(statement) = n.section("Decision").filter(|t| !t.is_empty()) else { continue };
+        let Some(statement) = n.section("Decision").filter(|t| !t.is_empty()) else {
+            if *unknown {
+                missing.push((path.clone(), id.clone(), *stamp));
+            }
+            continue;
+        };
         let title = n.title();
         // Read content for the selected decision and only matching subjects;
         // a 24-element shortlist does not mean 24 file opens on every start.
         let conflict = candidates
             .iter()
-            .filter(|(other, _, topic, _)| other != id && !title.is_empty() && title.eq_ignore_ascii_case(topic))
-            .find_map(|(other, other_path, _, _)| {
+            .filter(|(other, _, topic, _, _, _)| other != id && !title.is_empty() && title.eq_ignore_ascii_case(topic))
+            .find_map(|(other, other_path, _, _, _, _)| {
                 let second = load(other, other_path)?;
                 let text = second.section("Decision")?;
                 (second.title().eq_ignore_ascii_case(&title) && crate::record::contradicts(&statement, &text))
