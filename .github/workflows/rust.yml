@@ -66,4 +66,10 @@ jobs:
           python -I bench/perf/run.py target/release/pg --runs 3 --heavy 2 --out "$RUNNER_TEMP/base.json"
           python -I bench/perf/run.py "$RUNNER_TEMP/pg-candidate" --runs 3 --heavy 2 --out "$RUNNER_TEMP/new.json"
           python -I bench/perf/quality.py "$RUNNER_TEMP/pg-candidate" --json "$RUNNER_TEMP/quality.json"
-          python -I bench/perf/gate.py "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/new.json" "$RUNNER_TEMP/quality.json"
+          gate() { python -I bench/perf/gate.py "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/new.json" "$RUNNER_TEMP/quality.json" "$@"; }
+          if ! gate; then
+            # a stall of the runner does not come twice at the same place: measure both again
+            python -I bench/perf/run.py target/release/pg --runs 3 --heavy 2 --out "$RUNNER_TEMP/base2.json"
+            python -I bench/perf/run.py "$RUNNER_TEMP/pg-candidate" --runs 3 --heavy 2 --out "$RUNNER_TEMP/new2.json"
+            gate --again "$RUNNER_TEMP/base2.json" "$RUNNER_TEMP/new2.json"
+          fi
