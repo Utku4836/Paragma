@@ -37,6 +37,8 @@ struct Given {
 #[derive(Clone, Copy)]
 pub struct Room {
     message: usize,
+    /// More notes near a message, by name only.
+    named: usize,
     files: usize,
     rules: usize,
     /// Tokens of the brief at a conversation's start.
@@ -48,8 +50,8 @@ impl Room {
     pub fn of(mode: &str) -> Option<Room> {
         match mode {
             "manual" => None,
-            "economical" => Some(Room { message: 1, files: 1, rules: 8, brief: 450 }),
-            _ => Some(Room { message: 2, files: 3, rules: 20, brief: 1200 }),
+            "economical" => Some(Room { message: 1, named: 0, files: 1, rules: 8, brief: 450 }),
+            _ => Some(Room { message: 2, named: 3, files: 3, rules: 20, brief: 1200 }),
         }
     }
 }
@@ -69,6 +71,12 @@ impl Said {
     pub fn shown(&self) -> String {
         format!("Paragma: {}", self.ids.join(", "))
     }
+}
+
+/// A few words that tell which record it is.
+fn name(b: &bearing::Bearing) -> String {
+    let title = if b.kind == Kind::Rule || b.heading.trim().is_empty() { &b.text } else { &b.heading };
+    one_line(title.trim(), 60)
 }
 
 fn line(id: &str, kind: Kind, title: &str, text: &str) -> String {
@@ -137,23 +145,29 @@ pub fn for_message(
         }
         given.len()
     };
-    let mut have = add(bearing::on(&Index::open(project)?, message, told, room.message)?, "", project);
+    let (found, others) = bearing::on(&Index::open(project)?, message, told, room.message, room.named)?;
+    let mut have = add(found, "", project);
     for other in bridges::heard(home, project) {
         if have >= room.message {
             break;
         }
         let from = format!("{}:", other.name);
         let told: HashSet<String> = told.iter().filter_map(|t| t.strip_prefix(&from)).map(str::to_string).collect();
-        have = add(bearing::on(&Index::open(&other)?, message, &told, room.message - have)?, &from, &other);
+        have = add(bearing::on(&Index::open(&other)?, message, &told, room.message - have, 0)?.0, &from, &other);
     }
-    Ok(Said::new(
+    let mut said = Said::new(
         format!(
             "Paragma: from the memory of project {}, close to this message (what the user says now comes first; \
              a whole note: pg read <id>):",
             project.name
         ),
         given,
-    ))
+    );
+    if let Some(said) = said.as_mut().filter(|_| !others.is_empty()) {
+        let names: Vec<String> = others.iter().map(|b| format!("{} {}", b.id, name(b))).collect();
+        said.text.push_str(&format!("\nNear it too, by name only: {}", names.join("; ")));
+    }
+    Ok(said)
 }
 
 /// Rules, decisions and errors that name these files (each as "folder/path")
