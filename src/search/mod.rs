@@ -3,6 +3,7 @@
 //! another; an error line or a code name goes by its exact words. Near
 //! duplicates fold into one result.
 
+pub mod bearing;
 mod dedup;
 pub mod evidence;
 pub mod graph;
@@ -37,6 +38,10 @@ const EXACT_WORDS: f64 = 0.6;
 const CLOSE: f64 = 0.37;
 /// ... for a query of a word or a few: they say less, and match less closely.
 const CLOSE_IN_A_WORD: f64 = 0.3;
+/// What having all of the query's words counts for a piece not read for
+/// meaning yet (written a moment ago): as much as being close in meaning,
+/// so it keeps its place beside the pieces already read.
+const UNREAD_WORDS: f64 = 0.6;
 const BOTH: f64 = 0.2;
 const SAID: f64 = 0.5;
 /// The best pieces looked at.
@@ -177,6 +182,7 @@ pub(crate) fn find_in_snapshot(index: &Index, query: &str, with_evidence: bool) 
     }
     let above = |x: f64, floor: f64| ((x - floor) / (1.0 - floor)).max(0.0);
     let mut score: HashMap<i64, (f64, MatchSignal)> = HashMap::new();
+    let known: std::collections::HashSet<i64> = alike.iter().map(|a| a.0).collect();
     for (piece, s) in alike {
         let s = above(f64::from(s), APART);
         if s > 0.0 {
@@ -184,10 +190,11 @@ pub(crate) fn find_in_snapshot(index: &Index, query: &str, with_evidence: bool) 
         }
     }
     for (piece, s) in words {
-        let s = if read { above(s, FEW_WORDS) } else { s };
+        let unread = !known.contains(&piece);
+        let s = if unread { s } else { above(s, FEW_WORDS) };
         if s > 0.0 {
             let (score, signal) = score.entry(piece).or_default();
-            *score += word_weight * s;
+            *score += s * if unread { UNREAD_WORDS.max(word_weight) } else { word_weight };
             signal.words = true;
         }
     }

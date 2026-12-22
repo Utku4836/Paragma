@@ -152,6 +152,14 @@ pub struct Args {
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with_all = ["rule", "decision", "error", "secret"], help_heading = "Conversations")]
     tell: Option<String>,
 
+    /// Do not give this note or rule unasked again (hooks, the brief); it stays, and pg find finds it
+    #[arg(long, value_name = "ID", conflicts_with_all = ["unmute", "tell"], help_heading = "Conversations")]
+    mute: Option<String>,
+
+    /// Let a muted note or rule be given again
+    #[arg(long, value_name = "ID", conflicts_with = "tell", help_heading = "Conversations")]
+    unmute: Option<String>,
+
     /// A question that waits on the user: the brief and pg steps list it until it is answered
     #[arg(long, value_name = "QUESTION", allow_hyphen_values = true, conflicts_with_all = ["rule", "decision", "error", "secret", "tell"], help_heading = "Conversations")]
     ask: Option<String>,
@@ -226,6 +234,33 @@ impl Args {
     }
 }
 
+fn mute(cx: &Context, id: &str, on: bool) -> Result<()> {
+    let project = cx.need_project()?;
+    let index = crate::index::Index::open(project)?;
+    let known = index.note_by_ref(id)?.is_some() || index.pieces_of(Kind::Rule)?.iter().any(|p| p.id == id);
+    if !known {
+        return Err(fail(NOT_FOUND, format!("no note or rule {id} here (pg ls --given lists what was given)")));
+    }
+    drop(index);
+    let (_, changed) = update_note(project, crate::project::plan::FILE, |n, exists, _| {
+        if !exists {
+            n.props.set_text("type", Kind::Project.as_str());
+            n.props.set_text("title", project.name.clone());
+        }
+        Ok(crate::project::plan::mute(n, id, on))
+    })?;
+    println!(
+        "ok {id}: {}",
+        match (on, changed) {
+            (true, true) => format!("muted, not given unasked again (pg write --unmute {id})"),
+            (true, false) => "muted already".into(),
+            (false, true) => "may be given again".into(),
+            (false, false) => "it was not muted".into(),
+        }
+    );
+    Ok(())
+}
+
 pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     if let Some(reference) = a.path.as_deref().filter(|s| s.starts_with("file:")) {
         if a.description.is_none() && a.title.is_none() {
@@ -247,6 +282,9 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
     if let Some(text) = a.tell.clone() {
         return super::tell::tell(cx, &text);
+    }
+    if let Some(id) = a.mute.as_deref().or(a.unmute.as_deref()) {
+        return mute(cx, id, a.mute.is_some());
     }
     if let Some(q) = a.ask.clone() {
         return super::ask::keep(cx, &q);

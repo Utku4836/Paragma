@@ -72,6 +72,23 @@ impl CodeNotes {
         self.entries.is_empty()
     }
 
+    /// Notes and rules an edit of a file touches: the ones about the file,
+    /// and the ones only about a symbol it names (`text`: what the edit
+    /// takes out and puts in).
+    pub fn touched(&self, path: &str, text: &str) -> Vec<&Linked> {
+        self.entries
+            .iter()
+            .filter(|(_, files, symbols)| {
+                let here = files.iter().any(|f| covers(f, path));
+                let named = symbols
+                    .iter()
+                    .any(|s| s.split_once('#').is_none_or(|(f, _)| covers(f, path)) && stands_in(s, text));
+                here || (named && files.is_empty())
+            })
+            .map(|(l, _, _)| l)
+            .collect()
+    }
+
     /// Notes and rules about a file, or about a symbol in it.
     pub fn about(&self, path: &str, symbol: Option<&str>) -> Vec<&Linked> {
         self.entries
@@ -83,6 +100,12 @@ impl CodeNotes {
             .map(|(l, _, _)| l)
             .collect()
     }
+}
+
+/// Whether a symbol a note names stands in `text`, as a word of its own.
+fn stands_in(entry: &str, text: &str) -> bool {
+    let name = entry.rsplit(['#', '.']).next().unwrap_or(entry);
+    !name.is_empty() && text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == name)
 }
 
 /// "[2 rules: r1, r3; 1 error: e45]" for notes about some code (ids while

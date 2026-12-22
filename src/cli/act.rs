@@ -1,5 +1,6 @@
-//! Local suggestions and evidence after project work. Handoffs and new
-//! recovery notes are written only by the explicit memory commands.
+//! What pg does by itself after project work: the handoff of a conversation
+//! that ended without one, from what it did and committed; and local
+//! suggestions. All of it can be taken back with `pg undo`.
 
 use crate::index::update_note;
 use crate::kernel::Facts;
@@ -17,6 +18,77 @@ pub const DRAFT_DAYS: i64 = 14;
 /// The section of rules.md pg's draft rules went to (before 0.6: kept for
 /// the drafts written then).
 pub const DRAFT_RULES: &str = "Drafts (written by pg)";
+
+/// The end of a handoff's heading when pg wrote it.
+const BY_PG: &str = "(written by pg)";
+/// Commits named in such a handoff.
+const COMMITS: usize = 6;
+/// A commit this long after a conversation's last sign may still be its.
+const AFTER: i64 = 120;
+
+/// Writes the handoff of each conversation that stopped without one: what it
+/// did, and the commits made meanwhile in the project's folders. One written
+/// by the agent is never touched, and its own, when it comes back, replaces
+/// pg's. A line for each, to say in the brief.
+pub fn handoffs_for_stopped(
+    project: &Project,
+    state: &State,
+    facts: &Facts,
+    folders: &[std::path::PathBuf],
+) -> Result<Vec<String>> {
+    use crate::output::{ago, date_time};
+    let mut said = Vec::new();
+    if !crate::kernel::gate::may_write(facts, "handoff") {
+        return Ok(said);
+    }
+    for s in crate::kernel::conversations::stopped(facts) {
+        let key = format!("auto-handoff:{}", s.conversation);
+        if state.get(&key).and_then(|v| v.parse::<i64>().ok()).is_some_and(|seq| seq >= s.last_seq) {
+            continue; // written already for what it did
+        }
+        let mine = format!("handoff:{}", s.conversation);
+        let earlier = state.get(&mine).filter(|h| h.ends_with(BY_PG));
+        let place = if s.folder.is_empty() { String::new() } else { format!(" · {}", s.folder) };
+        let heading = format!("{}{place} {BY_PG}", date_time(s.last_at));
+        let mut commits: Vec<String> =
+            folders.iter().flat_map(|f| crate::code::git::commits_between(f, s.first_at, s.last_at + AFTER)).collect();
+        let more = commits.len().saturating_sub(COMMITS);
+        commits.drain(..more);
+        let commits = match (commits.is_empty(), more) {
+            (true, _) => String::new(),
+            (false, 0) => format!(" Commits in that time: {}.", commits.join("; ")),
+            (false, n) => format!(" Commits in that time: {} and {n} before them.", commits.join("; ")),
+        };
+        let text = format!("Stopped without a handoff; from what it did: {}.{commits}", s.what);
+        let (text, _) = crate::record::secrets::mask(&text);
+        update_note(project, plan::FILE, |n, exists, _| {
+            if !exists {
+                n.props.set_text("type", crate::note::Kind::Project.as_str());
+                n.props.set_text("title", project.name.clone());
+            }
+            // two pg opening at once write it once
+            plan::remove_handoff(n, &heading);
+            plan::add_handoff(n, &heading, &text, earlier.as_deref());
+            Ok(())
+        })?;
+        state.set(&mine, &heading)?;
+        state.set(&key, &s.last_seq.to_string())?;
+        let seq = state.record_numbered(Did::Auto {
+            what: "handoff".into(),
+            target: s.conversation.clone(),
+            detail: heading.clone(),
+        })?;
+        // the brief says it here, not again as a hint
+        state.say(&[format!("cut:{}:{}", s.conversation, s.last_seq)])?;
+        let who = if s.folder.is_empty() { "a conversation" } else { &s.folder };
+        said.push(format!(
+            "{who} stopped without a handoff ({}); pg wrote one from what it did: {}.{commits} (pg undo {seq})",
+            ago(s.last_at, now()),
+            s.what
+        ));
+    }
+    Ok(said)
+}
 
 /// Errors whose known fix was shown in several conversations
 /// (kernel/errors.rs): the same mistake again and again. Said once each, with

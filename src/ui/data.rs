@@ -938,6 +938,8 @@ pub enum SetupRow {
         name: &'static str,
         on: bool,
     },
+    /// What the hooks give unasked: normal, economical or manual.
+    Mode(String),
     Doctor,
 }
 
@@ -949,7 +951,7 @@ impl SetupRow {
 }
 
 /// What is set up for each agent, read from the agents' own files.
-pub fn setup_rows() -> Vec<SetupRow> {
+pub fn setup_rows(mode: String) -> Vec<SetupRow> {
     let mut out = vec![SetupRow::UpdateAll, SetupRow::Head("Agents: instructions in every conversation, hooks")];
     for a in crate::agents::known() {
         let hooks = crate::agents::hooks::AGENTS
@@ -965,6 +967,7 @@ pub fn setup_rows() -> Vec<SetupRow> {
             place: crate::agents::short(&a.global),
         });
     }
+    out.push(SetupRow::Mode(mode));
     let apps: Vec<crate::agents::mcp::Client> =
         crate::agents::mcp::clients().into_iter().filter(|c| c.installed).collect();
     if !apps.is_empty() {

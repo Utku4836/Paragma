@@ -16,13 +16,27 @@ Run `pg setup` in a terminal. Choose an agent, then choose **every conversation*
 For scripts, `pg setup codex --global` and `pg setup claude --dir .` select a scope explicitly. `pg setup all --global` applies to all supported agents. Review the path printed by setup. Start a new chat to load the instructions.
 
 - **Inspect first.** `pg setup --list` shows global connections. `pg setup guide` prints a guide, as does `pg setup` without a terminal. Older releases may require `pg setup --help`.
-- **Explore a topic.** `pg setup hooks`, `pg setup mcp`, `pg setup import` and `pg setup sync` print help without changing settings. Claude Code and Codex can run hooks automatically.
+- **Explore a topic.** `pg setup hooks`, `pg setup mcp`, `pg setup import` and `pg setup sync` print help without changing settings.
 - **Upgrade.** The first CLI command after an update refreshes managed instructions, hooks and MCP entries while preserving user additions. `pg setup --update` runs the refresh explicitly. Check the project with `pg doctor`.
 - **Install without npm.** Download the executable for your platform from [Releases](https://github.com/Utku4836/Paragma/releases), check it against `SHA256SUMS`, put it on your `PATH` and run `pg setup`. The npm installer checks the executable too. If npm skips its install script, the first `pg` invocation can fetch the binary.
 
 ## Hooks
 
-Claude Code and Codex can load a project brief at session start. The brief is local context for that opening, never a new chat message. Subsequent edits and checks can leave project-local observations but cannot send a message, ask a question, block the edit or save a handoff. Use `pg run`, `pg find` or `pg open` when you want the evidence. Retries with native delivery IDs are deduplicated within the latest 1,024 receipts in that project. Clients without IDs do not guarantee replay detection.
+With hooks, Claude Code, Codex, Antigravity and OpenCode get from memory what the moment calls for, without asking for it:
+
+| When | What the agent gets |
+| --- | --- |
+| A conversation starts, or was compacted | The project's brief |
+| You send a message | Up to two notes close to it in meaning, in any language; nothing when none is close |
+| A file is about to change | Rules, decisions and errors recorded about that file or function |
+| A command fails | The recorded fix of that error |
+| A subagent starts | The project's rules |
+
+A note comes once in a conversation, as a short line with the ID to read the rest by. Hooks never block an edit or ask a question, call no model, and stay silent when memory does not answer within 0.75 seconds. Antigravity takes context only before a model call, so notes about a changed file arrive with the next one.
+
+How much comes is one setting, in `pg setup --mode` or on the Settings tab: `normal`, `economical` (a shorter brief, one note at a time) or `manual` (nothing unasked; the agent asks).
+
+`pg ls --given` lists what the hooks gave lately and why. When a note does not belong, `pg write --mute <id>` stops it from coming unasked on every computer; it stays in memory and `pg find` still finds it. `--unmute` lets it speak again. Claude Code and Codex also show you a line with the IDs that came; `show = "off"` under `[memory]` in `~/.paragma/config.toml` hides it.
 
 Choose a folder or global scope in `pg setup`. Use `pg setup hooks` to see the commands for both scopes. In Codex, review the hooks with `/hooks`. If a folder belongs to multiple projects, the hook stays silent rather than guessing; run `pg -p <project> open` for the one you intend. Native hooks also stay silent when the profile has more than 256 linked folder entries; explicit commands still work. `pg doctor --hooks` shows the last observed client event and local timing, not prompt text or file contents. Hooks and the MCP server work independently.
 
@@ -191,11 +205,17 @@ pg run -- go test ./...
 
 To report skill use, open the full current project skill in this conversation, then run `pg run --used-skill <full-skill-path> -- <check>` after applying the relevant steps. Activity distinguishes a suggestion, an observed full open, and caller-reported use linked to a recorded command-reported pass. A changed checkout or skill revision, a generic command exit with no passing output, or an open in another conversation does not qualify. This records the caller's report and the command's output; it is not proof that tests ran, the skill was applied, or it caused the result.
 
-Use `pg finish` only when the owner requests a handoff. Compaction, leaving
-or reopening a project can show its recent activity, but never creates a
-handoff. Project hooks do not read raw conversation files or forward user
-prompts. For a transcript or memory export you intentionally choose, use
-the explicit `pg doctor --facts-from <file>` preview.
+`pg finish` writes a handoff in the agent's own words. When a conversation
+changed the project and went quiet without one, the next `pg open` writes it
+from what is on record: the notes, files and runs of that conversation and
+the commits made meanwhile, marked "(written by pg)". It never replaces one an
+agent wrote, gives way when that conversation writes its own, and `pg undo`
+takes it back. In `manual` mode pg writes none.
+
+Hooks read the message you send only to compare it with your notes, on your
+computer; it is neither kept nor sent anywhere. They do not read raw
+conversation files. For a transcript or memory export you intentionally
+choose, use the explicit `pg doctor --facts-from <file>` preview.
 
 For a stricter handoff, tag a step with `[branch:feature/refund]` and use `pg steps --branch` (or supply a name). Untagged steps stay visible with their original numbers. `pg finish "verified" --done 2 --check` requires passing tests from this conversation since the last handoff, unchanged Git snapshots and matching branch tags. A checked handoff needs a fresh `pg run`; old results and observations collected only after a shell command do not count. The Git-visible files, index, branch and commit are sampled before and after testing and checked again at handoff. Testing and handoff must start in the same linked Git worktree (its subdirectories are fine). This does not make the checkout immutable or cover ignored files. Keep generated reports in a Git-ignored location. `pg run --report results.xml -- pytest --junitxml=results.xml` requires a fresh JUnit XML or SARIF 2.1.0 file below the working directory (16 MiB max). Missing, stale or invalid reports, failed cases or active SARIF errors turn exit 0 into 1. Diagnostics alone do not count as tests. Large slowdowns versus at least three comparable runs are hints, not failures. `pg ls --changed` shows structural edits and moves; historical failures are suggestions, not coverage.
 
@@ -234,7 +254,7 @@ pg batch '[["write","plan/check","Verified"],["read","plan/check"]]'
 
 **Import.** `pg setup --import` lists what instruction files such as `CLAUDE.md` say and the project does not, for you or your agent to sort. Nothing is sent or changed. `pg doctor` reports invalid settings in `~/.paragma/config.toml`.
 
-**Recovery suggestions.** Recent results and repeated failures may suggest checking a flaky test or saving a fix. These hints do not create notes or handoffs. Use `pg write` to save a chosen fix and `pg finish` to record a handoff. `pg doctor --experts` shows local evidence and the actions agents actually reported.
+**Recovery suggestions.** Recent results and repeated failures may suggest checking a flaky test or saving a fix. These hints do not create notes. Use `pg write` to save a chosen fix. `pg doctor --experts` shows local evidence and the actions agents actually reported.
 
 **Local maintenance.** Run `pg doctor --maintenance` to review failed and recovered runs, repeated error signatures, unread notes, code drift, likely duplicates and conflicts. The scores prioritise review; they do not change retrieval. The first interval covers 30 days. After reviewing, add `--checkpoint` to start a new interval and track folder growth. Neither command edits notes.
 

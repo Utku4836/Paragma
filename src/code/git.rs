@@ -68,6 +68,14 @@ pub fn together_ahead(dir: &Path, commits: usize) {
     log_ahead(dir, together_args(commits));
 }
 
+/// The commits made in a span of time, oldest first: "1a2b3c4 subject".
+pub fn commits_between(dir: &Path, from: i64, to: i64) -> Vec<String> {
+    let (from, to) = (format!("--since=@{}", from - 1), format!("--until=@{to}"));
+    git(dir, &["log", "--reverse", "--no-merges", "--format=%h %s", &from, &to])
+        .map(|t| t.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
 /// A file as it was in the last commit; None when it was not there.
 pub fn at_head(dir: &Path, path: &str) -> Option<String> {
     git(dir, &["show", &format!("HEAD:./{path}")])

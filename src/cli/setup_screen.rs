@@ -1,5 +1,5 @@
 //! The screen of `pg setup` in a terminal: choose instructions, hooks or
-//! MCP, then an agent (with hooks: Claude Code or Codex; with MCP: the apps
+//! MCP, then an agent (with MCP: the apps
 //! that start MCP servers), then where Paragma goes (every conversation,
 //! one conversation's folder, this folder; MCP: every conversation), then
 //! confirm. Arrow keys move, Enter goes on, Esc goes back.
@@ -238,13 +238,6 @@ impl Setup<'_> {
                     let apps = fit(&a.apps.join(" · "), 16);
                     let line = format!("{} {}{state}", fit(a.name, 13), st.dim(&apps));
                     self.row(&mut out, i == self.cur, &line);
-                }
-                if self.hooks {
-                    out.push_str(&format!(
-                        "\n  {} {}\n",
-                        st.accent("◆"),
-                        st.dim("Hooks work with Claude Code and Codex only, for now.")
-                    ));
                 }
                 "↑↓ move   enter choose   esc back   q quit"
             }

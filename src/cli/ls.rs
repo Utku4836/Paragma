@@ -41,6 +41,9 @@ pub struct Args {
     /// What changed in the code since the last commit and what it reaches: callers not updated, the tests to run
     #[arg(long, conflicts_with_all = ["code", "todo", "due"])]
     changed: bool,
+    /// The notes the hooks gave lately and why (a wrong one: pg write --mute <id>)
+    #[arg(long, conflicts_with_all = ["code", "todo", "due", "changed", "user", "files", "path"])]
+    given: bool,
 }
 
 impl Args {
@@ -52,6 +55,35 @@ impl Args {
     }
 }
 
+/// What the hooks gave, newest first, each with why.
+fn given(cx: &Context) -> Result<()> {
+    let project = cx.need_project()?;
+    let muted = files::read_text(&project.note_file(crate::project::plan::FILE))
+        .map(|t| crate::project::plan::muted(&Note::parse(&t)))
+        .unwrap_or_default();
+    let log = crate::state::State::open(project)?.given_log();
+    let mut b = Budget::new(cx.budget);
+    if log.is_empty() {
+        b.add("the hooks gave no note here yet (pg setup hooks)");
+    } else {
+        b.add("given by the hooks, newest first (a wrong one: pg write --mute <id>):");
+    }
+    let now = crate::output::now();
+    for (at, id, why) in log.iter().rev() {
+        let mute = if muted.contains(id) { " (muted)" } else { "" };
+        if !b.add(&format!("{id}{mute}: {why}, {}", crate::output::ago(*at, now))) {
+            break;
+        }
+    }
+    let others: Vec<&str> =
+        muted.iter().filter(|m| !log.iter().any(|(_, id, _)| id == *m)).map(String::as_str).collect();
+    if !others.is_empty() {
+        b.add(&format!("also muted: {}", others.join(", ")));
+    }
+    print!("{}", b.out);
+    Ok(())
+}
+
 pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     // as Windows writes a path
     a.path = a.path.map(|p| p.replace('\\', "/"));
@@ -60,6 +92,9 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
     if a.changed {
         return super::ripple::changes(cx);
+    }
+    if a.given {
+        return given(cx);
     }
     if a.todo {
         return todos(cx, a.all);

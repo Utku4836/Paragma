@@ -770,6 +770,11 @@ impl App {
             (SetupRow::Mcp { id, on, .. }, '\n' | 'm') => {
                 self.act(pg(&["setup", id, if on { "--no-mcp" } else { "--mcp" }], Then::Setup))
             }
+            (SetupRow::Mode(now), '\n') => {
+                let all = crate::settings::MODES;
+                let next = all[(all.iter().position(|m| *m == now).unwrap_or(0) + 1) % all.len()];
+                self.act(pg(&["setup", "--mode", next], Then::Setup))
+            }
             (SetupRow::Doctor, '\n') => self.act(Act::Pg {
                 args: vec!["doctor".into()],
                 project: true,

@@ -1,7 +1,11 @@
-//! Paragma's opt-in native hooks. Only a project-open event may return a
-//! brief to its originating client. All other accepted events are local
-//! observations: they cannot emit chat, consume a recommendation as seen,
-//! start a new turn, or create a handoff. No raw payload reaches logs.
+//! Paragma's opt-in hooks: an agent calls `pg hook <agent>` at the moments
+//! of a conversation, with the event as JSON. pg answers with what memory
+//! holds for that moment (hook/say.rs), or with nothing, and notes what was
+//! edited and run. It never blocks, never fails the agent, and stays silent
+//! rather than late. No message or payload is kept or logged.
+mod agents;
+mod say;
+
 use super::Context;
 use crate::output::now;
 use crate::project::{Home, Project};
@@ -14,63 +18,49 @@ use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// The agent calling: claude or codex
+    /// The agent calling: claude, codex, antigravity or opencode
     agent: String,
 }
 
-/// The agents whose hooks pg answers.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Agent {
-    Claude,
-    Codex,
-}
-
-impl Agent {
-    pub fn named(name: &str) -> Option<Agent> {
-        match name {
-            "claude" => Some(Agent::Claude),
-            "codex" => Some(Agent::Codex),
-            _ => None,
-        }
-    }
-
-    pub fn id(self) -> &'static str {
-        match self {
-            Agent::Claude => "claude",
-            Agent::Codex => "codex",
-        }
-    }
-}
+pub use agents::Agent;
+use say::Said;
 
 /// An oversized notification is ignored, not partly accepted.
 const MAX_FRAME: usize = 256 * 1024;
 const LOG_SIZE: u64 = 200_000;
+/// Earlier runs of a command looked at, to see what it fixed.
+const HISTORY: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Event {
     Open,
+    Message,
+    Subagent,
+    BeforeTool,
     Tool,
     ToolFailed,
     Stop,
-    Passive,
 }
 
 impl Event {
     fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "SessionStart" => Self::Open,
+            "UserPromptSubmit" => Self::Message,
+            "SubagentStart" => Self::Subagent,
+            "PreToolUse" => Self::BeforeTool,
             "PostToolUse" => Self::Tool,
             "PostToolUseFailure" => Self::ToolFailed,
             "Stop" => Self::Stop,
-            // Older installations may still send these. Do not inspect their contents.
-            "PreToolUse" | "UserPromptSubmit" | "PreCompact" => Self::Passive,
             _ => return None,
         })
     }
 }
 
 pub fn run(a: Args) -> Result<()> {
-    let Some(agent) = Agent::named(&a.agent) else { bail!("pg hook claude|codex, not {:?}", a.agent) };
+    let Some(agent) = Agent::named(&a.agent) else {
+        bail!("pg hook claude|codex|antigravity|opencode, not {:?}", a.agent)
+    };
     let mut input = Vec::new();
     let read = std::io::stdin().take((MAX_FRAME + 1) as u64).read_to_end(&mut input);
     let text = std::str::from_utf8(&input);
@@ -81,7 +71,7 @@ pub fn run(a: Args) -> Result<()> {
         match answer(agent, input) {
             Ok(Some(out)) => {
                 print!("{out}");
-                "open context"
+                "said"
             }
             Ok(None) => "quiet",
             Err(_) => "ignored",
@@ -133,7 +123,7 @@ pub(super) fn diagnostics(project: &Project) -> Result<()> {
     }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut seen = false;
-    for (agent, label) in [("claude", "Claude Code"), ("codex", "Codex")] {
+    for (agent, label) in Agent::ALL.map(|a| (a.id(), a.name())) {
         let value: Option<String> = db
             .query_row("SELECT value FROM meta WHERE key = ?1", [format!("hooks:{agent}")], |r| r.get(0))
             .optional()?;
@@ -170,16 +160,9 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
     if input.len() > MAX_FRAME {
         return Ok(None);
     }
-    let event: Value = serde_json::from_str(input)?;
+    let event = agent.event(serde_json::from_str(input)?);
     let Some(name) = event["hook_event_name"].as_str() else { return Ok(None) };
-    let Some(kind) = Event::parse(name).filter(|k| *k != Event::Passive) else { return Ok(None) };
-    // Clients also label compaction and clearing as SessionStart. Neither
-    // operation opens a project, so neither may push context into a turn.
-    if kind == Event::Open
-        && !(event["source"].is_null() || matches!(event["source"].as_str(), Some("startup" | "resume")))
-    {
-        return Ok(None);
-    }
+    let Some(kind) = Event::parse(name) else { return Ok(None) };
     let Some(cwd) = event["cwd"]
         .as_str()
         .map(Path::new)
@@ -189,7 +172,7 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
     else {
         return Ok(None);
     };
-    if matches!(kind, Event::Tool | Event::ToolFailed)
+    if matches!(kind, Event::BeforeTool | Event::Tool | Event::ToolFailed)
         && (id(&event["tool_name"]).is_none() || !event["tool_input"].is_object())
     {
         return Ok(None);
@@ -207,37 +190,146 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
     }
     // SAFETY: pg hook is a standalone process; no worker has been started.
     unsafe { std::env::set_var("PARAGMA_SESSION", conversation::of_agent(agent.id(), session)) };
-    let cx = Context { home, project: Some(project.clone()), budget: 1200, cwd };
+    let mut cx = Context { home, project: Some(project.clone()), budget: 1200, cwd };
     let started = std::time::Instant::now();
     let state = if kind == Event::Open { State::open(&project)? } else { State::open_for_hook(&project)? };
-    let tx = rusqlite::Transaction::new_unchecked(state.conn(), rusqlite::TransactionBehavior::Immediate)?;
-    if let Some(key) = receipt(agent, name, &event)
-        && !claim(&tx, &key)?
-    {
-        return Ok(None);
+    // the same delivery twice is answered once
+    if let Some(key) = receipt(agent, name, &event) {
+        let tx = rusqlite::Transaction::new_unchecked(state.conn(), rusqlite::TransactionBehavior::Immediate)?;
+        let first = claim(&tx, &key)?;
+        tx.commit()?;
+        if !first {
+            return Ok(None);
+        }
     }
-    // The ONLY producer of a host response is the typed Open branch.
-    let response = match kind {
-        Event::Open => {
-            tx.commit()?; // The normal project brief opens its own state connection.
-            let brief = session_start(&cx, &project)?;
-            Some(json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":brief}}).to_string())
+    let settings = crate::settings::Settings::load(&cx.home);
+    let room = say::Room::of(&settings.mode);
+    // given already in this conversation, or muted by the user
+    let told = || -> Result<std::collections::HashSet<String>> {
+        let mut told = state.given()?;
+        if let Ok(text) = crate::project::files::read_text(&project.note_file(crate::project::plan::FILE)) {
+            told.extend(crate::project::plan::muted(&crate::note::Note::parse(&text)));
         }
-        Event::Tool | Event::ToolFailed => {
-            observe_tool(&cx, &project, &state, &event, kind)?;
-            tx.commit()?; // A failed or interrupted observation may be retried.
-            None
-        }
-        Event::Stop | Event::Passive => {
-            tx.commit()?;
-            None
-        }
+        Ok(told)
     };
+    let said = match (kind, room) {
+        // observed all the same; nothing is said unasked
+        (Event::Tool | Event::ToolFailed, None) => {
+            observe_tool(&cx, &project, &state, &event, kind, agent == Agent::Claude && kind == Event::Tool)?;
+            None
+        }
+        (_, None) => None,
+        (Event::Open, Some(room)) => {
+            let source = event["source"].as_str().unwrap_or("");
+            if source == "compact" {
+                state.forget_given()?; // what was given is gone from its context
+            }
+            cx.budget = room.brief;
+            let text = session_start(&cx, &project, source == "compact")?;
+            Some(Said { text, ..Said::default() })
+        }
+        (Event::Message, Some(room)) => {
+            let message = event["prompt"].as_str().unwrap_or("").trim().to_string();
+            let again = event["again"] == true;
+            let new = !message.is_empty() && (!again || state.say_once(&message_key(&message))?);
+            let told = told()?;
+            // an agent that takes nothing at an edit hears it now
+            let files = if again { state.my_edits()? } else { Vec::new() };
+            let project = project.clone();
+            in_time(move || {
+                let files: Vec<String> = files.iter().flat_map(|f| as_noted(&project, f)).collect();
+                let edits = if files.is_empty() { None } else { say::for_files(&project, &told, room, &files, "")? };
+                Ok(join(if new { say::for_message(&project, &told, room, &message)? } else { None }, edits))
+            })
+        }
+        (Event::Subagent, Some(room)) => {
+            let project = project.clone();
+            in_time(move || say::for_subagent(&project, room))
+        }
+        (Event::BeforeTool, Some(room)) if agent.hears_tools() => {
+            let tool = event["tool_name"].as_str().unwrap_or("");
+            let files: Vec<String> = edited_files(tool, &event["tool_input"])
+                .into_iter()
+                .take(64)
+                .filter_map(|f| local_label(&cx, &project, &f))
+                .flat_map(|f| as_noted(&project, &f))
+                .collect();
+            let (project, told, text) = (project.clone(), told()?, edit_text(&event["tool_input"]));
+            if files.is_empty() { None } else { in_time(move || say::for_files(&project, &told, room, &files, &text)) }
+        }
+        (Event::Tool | Event::ToolFailed, Some(_)) => {
+            // Claude Code reports a failed command as a failure: this one went well
+            let went_well = agent == Agent::Claude && kind == Event::Tool;
+            let Observed { errors, command, failing } = observe_tool(&cx, &project, &state, &event, kind, went_well)?;
+            let (project, told) = (project.clone(), told()?);
+            if !agent.hears_tools() {
+                None
+            } else if errors.is_empty() {
+                others_there(&state)?
+            } else {
+                let said = in_time(move || say::for_errors(&project, &told, &errors));
+                if let Some(id) = said.as_ref().and_then(|s| s.ids.first()) {
+                    state.fix_shown(id, &command, &failing)?; // whether it helped shows later
+                }
+                said
+            }
+        }
+        (Event::BeforeTool | Event::Stop, _) => None,
+    };
+    if let Some(s) = said.as_ref().filter(|_| kind != Event::Subagent) {
+        state.give(&s.ids)?;
+        state.log_given(&s.ids.iter().cloned().zip(s.why.iter().cloned()).collect::<Vec<_>>())?;
+    }
     hook_seen(&state, agent.id(), name, started.elapsed().as_millis() as u64);
     if matches!(kind, Event::Open | Event::Stop) {
         crate::sync::trigger(&cx.home);
     }
-    Ok(response)
+    Ok(said.map(|s| {
+        let shown = (settings.show_given && !s.ids.is_empty() && kind != Event::Subagent).then(|| s.shown());
+        agent.reply(name, &s.text, shown.as_deref())
+    }))
+}
+
+/// The longest an agent waits for memory: later than this, pg is silent.
+const PATIENCE: std::time::Duration = std::time::Duration::from_millis(750);
+
+fn patience() -> std::time::Duration {
+    // a busy test machine needs longer
+    std::env::var("PARAGMA_PATIENCE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(PATIENCE, std::time::Duration::from_millis)
+}
+
+/// What `look` finds, when it finds it in time. The process ends right
+/// after: a late look ends with it.
+fn in_time(look: impl FnOnce() -> Result<Option<Said>> + Send + 'static) -> Option<Said> {
+    let (send, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || send.send(look()));
+    answer.recv_timeout(patience()).ok()?.ok()?
+}
+
+fn join(a: Option<Said>, b: Option<Said>) -> Option<Said> {
+    match (a, b) {
+        (Some(mut a), Some(b)) => {
+            a.text = format!("{}\n{}", a.text, b.text);
+            a.ids.extend(b.ids);
+            a.why.extend(b.why);
+            Some(a)
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+/// A message is known again by its digest: its words are not kept.
+fn message_key(message: &str) -> String {
+    format!("message:{}", crate::project::files::digest(message.as_bytes()))
+}
+
+/// A file below a code folder as notes name it: with and without the
+/// folder's name before it.
+fn as_noted(project: &Project, label: &str) -> [String; 2] {
+    [label.to_string(), format!("{}/{label}", project.name)]
 }
 
 /// Native hosts may use a different spelling for the same worktree (e.g.
@@ -284,8 +376,8 @@ fn unique_project(home: &Home, cwd: &Path) -> Option<Project> {
     }
 }
 
-fn session_start(cx: &Context, project: &crate::project::Project) -> Result<String> {
-    let brief = super::open::brief_at_start(cx, project, false)?;
+fn session_start(cx: &Context, project: &Project, compacted: bool) -> Result<String> {
+    let brief = super::open::brief_at_start(cx, project, compacted)?;
     Ok(format!(
         "Paragma: this folder belongs to project {}. Its brief, as `pg open` gives it (no need to run it again):\n{brief}",
         project.name
@@ -347,13 +439,29 @@ pub fn is_document(path: &str) -> bool {
     )
 }
 
+/// A failed command as far as memory may help with it.
+#[derive(Default)]
+struct Observed {
+    errors: Vec<String>,
+    command: String,
+    failing: Vec<String>,
+}
+
+/// Notes what a tool did, and gives the error lines of a failed command.
 /// Local observations only. A statusless diagnostic never becomes a skill
 /// suggestion or a passing/failing run on the strength of its text alone.
-fn observe_tool(cx: &Context, project: &Project, state: &State, event: &Value, kind: Event) -> Result<()> {
+fn observe_tool(
+    cx: &Context,
+    project: &Project,
+    state: &State,
+    event: &Value,
+    kind: Event,
+    went_well: bool,
+) -> Result<Observed> {
     let tool = event["tool_name"].as_str().unwrap_or("");
     if matches!(tool, "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "apply_patch") {
         if kind == Event::ToolFailed || event["tool_response"]["is_error"] == true || !event["error"].is_null() {
-            return Ok(());
+            return Ok(Observed::default());
         }
         let mut labels = std::collections::BTreeSet::new();
         for file in edited_files(tool, &event["tool_input"]).into_iter().take(64) {
@@ -366,7 +474,7 @@ fn observe_tool(cx: &Context, project: &Project, state: &State, event: &Value, k
                 state.record(Did::Edit { file })?;
             }
         }
-        return Ok(());
+        return Ok(Observed::default());
     }
     if tool == "Read"
         && kind == Event::Tool
@@ -376,21 +484,31 @@ fn observe_tool(cx: &Context, project: &Project, state: &State, event: &Value, k
         state.record(Did::ReadFile { file })?;
     }
     if tool != "Bash" {
-        return Ok(());
+        return Ok(Observed::default());
     }
     let command = event["tool_input"]["command"].as_str().unwrap_or("").trim();
     if command.is_empty() || command.len() > 4096 || calls_pg(command) {
-        return Ok(());
+        return Ok(Observed::default());
     }
     let (output, exit) = tool_output(event);
-    // A quoted test summary is not a native process exit. Leave text-only
-    // output available to the human/explicit pg run, not the run ledger.
-    let Some(exit) = exit else { return Ok(()) };
     let parsed = parse::parse(&output);
     let failed = !parsed.failed.is_empty() || parse::suite_failed(&output, &parsed);
+    // Without an exit code (Codex may leave it out) a failing suite says it
+    // by itself: worth its known fix, but no run to keep.
+    let Some(exit) = exit.or((went_well && !failed).then_some(0)) else {
+        return Ok(if failed {
+            Observed {
+                errors: parsed.errors.into_iter().take(32).collect(),
+                command: crate::testrun::normalized(command),
+                failing: parsed.failed.into_iter().take(128).collect(),
+            }
+        } else {
+            Observed::default()
+        });
+    };
     let tests = failed || parsed.passed > 0 || parse::suite_passed(&output, &parsed);
     if !tests && (exit == 0 || parsed.errors.is_empty()) {
-        return Ok(());
+        return Ok(Observed::default());
     }
     let secrets = crate::project::env::load(project);
     let clean = |s: &str| crate::record::secrets::mask(&crate::project::env::hide(s, &secrets)).0;
@@ -406,9 +524,48 @@ fn observe_tool(cx: &Context, project: &Project, state: &State, event: &Value, k
         // a command began or that a suggested repair was followed.
         ..Run::default()
     };
+    if exit == 0 && !failed {
+        let fixed = crate::testrun::judge(&run, &state.runs(Some(&run.command), HISTORY)?).fixed;
+        state.tests_fixed(&run.command, &fixed)?;
+    }
     state.record_run(&run)?;
     state.record(Did::Run { command: run.command.clone(), passed: exit == 0, failing: run.failing.len() })?;
-    Ok(())
+    Ok(if exit == 0 && !failed {
+        Observed::default()
+    } else {
+        Observed { errors: run.errors, command: run.command, failing: run.failing }
+    })
+}
+
+/// Another conversation at work on a file this one just changed, said once.
+fn others_there(state: &State) -> Result<Option<Said>> {
+    let now = now();
+    let facts = crate::kernel::Facts {
+        now,
+        me: conversation::key().to_string(),
+        journal: state.journal(now - crate::kernel::conversations::HOLD)?,
+        folders: state.folders(now - crate::kernel::conversations::HOLD)?,
+        said: state.said()?,
+        ..Default::default()
+    };
+    let hints = crate::kernel::conversations::same_files(&facts);
+    let new: Vec<_> = hints.into_iter().filter(|h| !facts.said.contains(&h.key)).collect();
+    state.say(&new.iter().map(|h| h.key.clone()).collect::<Vec<_>>())?;
+    let lines: Vec<String> = new.into_iter().map(|h| h.text).collect();
+    Ok((!lines.is_empty()).then(|| Said { text: format!("Paragma: {}", lines.join("\n")), ..Said::default() }))
+}
+
+/// What an edit takes out and puts in.
+fn edit_text(input: &Value) -> String {
+    let mut out = String::new();
+    for key in ["old_string", "new_string", "content", "new_source", "command"] {
+        out.push_str(input[key].as_str().unwrap_or(""));
+        out.push('\n');
+    }
+    for e in input["edits"].as_array().into_iter().flatten() {
+        out.push_str(&edit_text(e));
+    }
+    out
 }
 
 /// The files an edit tool changed: Claude Code's Edit, Write, MultiEdit and
@@ -531,11 +688,11 @@ fn hook_seen(state: &State, agent: &str, event: &str, ms: u64) {
     }
 }
 
-/// How the hooks fare, a line for each agent (Claude Code, Codex).
+/// How the hooks fare, a line for each agent.
 pub(super) fn seen_lines(state: &State) -> Vec<String> {
     let now = crate::output::now();
     let mut out = Vec::new();
-    for (agent, name) in [("claude", "Claude Code"), ("codex", "Codex")] {
+    for (agent, name) in Agent::ALL.map(|a| (a.id(), a.name())) {
         let Some(last) = state.get(&format!("hooks:{agent}")) else { continue };
         let mut p = last.split_whitespace();
         let at = p.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);

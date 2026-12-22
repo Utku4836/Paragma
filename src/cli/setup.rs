@@ -3,9 +3,9 @@
 //! conversations in one folder (the instructions file there). Re-running
 //! replaces Paragma's section; the rest of the file is kept.
 //!
-//! With hooks (Claude Code and Codex), the agent also runs Paragma by
-//! itself: the brief when a conversation starts and the known fix or
-//! local skill when a relevant test fails. Handoffs remain explicit.
+//! With hooks, the agent also gets from memory what the moment calls for:
+//! the brief when a conversation starts, notes close to a message, what is
+//! recorded about a file being changed, the known fix of an error.
 //!
 //! ```text
 //! pg setup                          a screen to choose on, in a terminal
@@ -53,7 +53,7 @@ struct Options {
     #[arg(long, value_name = "FOLDER")]
     dir: Option<PathBuf>,
 
-    /// Also Paragma's hooks (Claude Code and Codex): the agent runs Paragma by itself, also when it forgets to
+    /// Also Paragma's hooks: the agent runs Paragma by itself, also when it forgets to
     #[arg(long, conflicts_with = "no_hooks")]
     hooks: bool,
 
@@ -78,6 +78,11 @@ struct Options {
     /// itself before its first command. Only Paragma's own lines change, never yours
     #[arg(long, conflicts_with_all = ["list", "hooks", "no_hooks", "mcp", "no_mcp", "global", "dir"])]
     update: bool,
+
+    /// What memory gives unasked, through the hooks: normal, economical (shorter, fewer notes) or manual (nothing:
+    /// the agent asks)
+    #[arg(long, value_parser = ["normal", "economical", "manual"])]
+    mode: Option<String>,
 
     /// Allow explicit local maintenance facts for this project: on, off or status (default: off)
     #[arg(long, value_parser = ["on", "off", "status"])]
@@ -117,6 +122,21 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             return Err(fail(USAGE, "run pg setup --local-facts separately"));
         }
         println!("{}", super::doctor::configure_facts(cx.need_project()?, &mode)?);
+        return Ok(());
+    }
+    if let Some(mode) = a.mode.take() {
+        if agent.is_some() || a != Options::default() {
+            return Err(fail(USAGE, "run pg setup --mode separately"));
+        }
+        crate::settings::Settings::edit(&cx.home, |s| s.mode = mode.clone())?;
+        println!(
+            "ok {mode}: {}",
+            match mode.as_str() {
+                "manual" => "hooks give nothing unasked; the agent asks with pg open and pg find",
+                "economical" => "hooks give a shorter brief and one note at a time",
+                _ => "hooks give the brief, notes close to a message, what is recorded about a file and known fixes",
+            }
+        );
         return Ok(());
     }
     if let Some(from) = &a.import {
@@ -163,13 +183,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             ));
         }
     };
-    if a.hooks || a.no_hooks {
-        let without: Vec<&str> = chosen.iter().filter(|x| !hooks::AGENTS.contains(&x.id)).map(|x| x.name).collect();
-        if id != "all" && !without.is_empty() {
-            return Err(fail(USAGE, format!("hooks are for Claude Code and Codex only, for now (not {})", without[0])));
-        }
-    }
-    for agent in chosen.iter().filter(|x| !(a.hooks || a.no_hooks) || hooks::AGENTS.contains(&x.id)) {
+    for agent in &chosen {
         if a.no_hooks {
             let path = hooks::file(agent.id, folder.as_deref());
             let what = match hooks::remove(&path)? {

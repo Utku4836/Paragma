@@ -295,9 +295,14 @@ fn brief(
 
     // what the kernel decides from: the event log, the runs, what was said
     let facts = super::perceive::facts(project, state, compacted)?;
-    // Readers see local evidence and advice; opening a project does not
-    // create a handoff for a conversation that did not write one.
-    let advice = super::act::repeated_errors(project, state, &facts)?;
+    // before the handoffs are read: one that a conversation did not write
+    let mut advice = if crate::settings::Settings::load(&cx.home).mode == "manual" {
+        Vec::new()
+    } else {
+        super::act::handoffs_for_stopped(project, state, &facts, &cx.code_dirs(project))?
+    };
+    let facts = if advice.is_empty() { facts } else { crate::kernel::Facts { said: state.said()?, ..facts } };
+    advice.extend(super::act::repeated_errors(project, state, &facts)?);
     let claims = crate::kernel::conversations::claims(&facts);
     let note = files::read_text(&project.note_file(plan::FILE)).map(|t| Note::parse(&t)).unwrap_or_default();
     let goal = plan::goal(&note);
