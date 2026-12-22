@@ -224,7 +224,7 @@ fn setup_replaces_old_guidance_without_repeating_or_removing_user_text() {
     )).unwrap();
     f.pg("invoice", "setup", &["setup", "codex", "--dir", "."], true);
     let config = fs::read_to_string(&place).unwrap();
-    assert!(config.contains("On an error, open a matching project skill"), "{config}");
+    assert!(config.contains("On an error: a matching project skill first"), "{config}");
     assert!(config.contains("Keep the original fixtures.") && !config.contains("Always, before your final answer"));
     f.pg("invoice", "setup", &["setup", "codex", "--dir", "."], true);
     assert_eq!(fs::read_to_string(&place).unwrap(), config);
