@@ -13,7 +13,7 @@
 //! becomes the value (on every system), every secret is in its environment,
 //! and a value showing up in the output is shown as $NAME again.
 
-use super::Context;
+use super::{Context, USAGE, fail};
 use crate::code::notes;
 use crate::code::{CodeIndex, git};
 use crate::index::Index;
@@ -47,6 +47,11 @@ pub struct Args {
     /// Fail the check on missing, invalid or failing reports.
     #[arg(long, value_name = "PATH")]
     report: Option<std::path::PathBuf>,
+
+    /// Give the command these keys of the project though its line does not name them (NPM_API,DB_URL): for a
+    /// program that reads them by itself. Remembered for this command
+    #[arg(long, value_name = "NAMES", value_delimiter = ',')]
+    keys: Vec<String>,
 
     /// Report use of an opened project skill alongside the recorded check result
     #[arg(long, value_name = "PROJECT_SKILL")]
@@ -121,11 +126,60 @@ fn stamp() -> String {
     format!("{}-{:02}{:02}{:02}", crate::output::date(t).replace('-', ""), s / 3600, s % 3600 / 60, s % 60)
 }
 
+/// The keys a command gets: those its line names, those asked for with
+/// --keys, now or before for the same command. Every other key stays where
+/// it is.
+fn given_keys(
+    cx: &Context,
+    command: &str,
+    asked: &[String],
+    all: &[crate::project::env::Secret],
+) -> Result<Vec<crate::project::env::Secret>> {
+    let Some(project) = &cx.project else { return Ok(Vec::new()) };
+    let asked: Vec<String> = asked.iter().map(|k| k.trim().trim_start_matches('$').to_string()).collect();
+    if let Some(unknown) = asked.iter().find(|k| !all.iter().any(|s| s.name == **k)) {
+        let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
+        return Err(fail(USAGE, format!("no key {unknown} here (keys: {})", names.join(", "))));
+    }
+    let mut names = crate::project::env::named_in(command, all);
+    if !all.is_empty() {
+        let state = State::open(project)?;
+        let place = format!("keys-for:{}", testrun::normalized(&crate::project::env::hide(command, all)));
+        let before = state.get(&place).unwrap_or_default();
+        names.extend(before.split(',').filter(|n| !n.is_empty()).map(str::to_string));
+        if !asked.is_empty() {
+            names.extend(asked);
+            let mut keep: Vec<&str> = names.iter().map(String::as_str).collect();
+            keep.sort_unstable();
+            keep.dedup();
+            state.set(&place, &keep.join(","))?;
+        }
+    }
+    Ok(all.iter().filter(|s| names.contains(&s.name)).cloned().collect())
+}
+
+/// What to say of the keys a failed command did not get: the ones its
+/// output speaks of, else that there are some.
+fn keys_not_given(
+    output: &str,
+    given: &[crate::project::env::Secret],
+    all: &[crate::project::env::Secret],
+) -> Option<String> {
+    let rest: Vec<&str> =
+        all.iter().filter(|s| !given.iter().any(|g| g.name == s.name)).map(|s| s.name.as_str()).collect();
+    let spoken: Vec<&str> = rest.iter().copied().filter(|n| output.contains(n)).collect();
+    let names = if spoken.is_empty() { None } else { Some(spoken.join(",")) }?;
+    Some(format!(
+        "the command was not given {names}: it reads the key by itself. pg run --keys {names} -- <the same command> gives it, now and every later time"
+    ))
+}
+
 pub fn run(cx: &Context, a: Args) -> Result<()> {
     let skill_check = a.used_skill.as_deref().map(|path| super::skill::ClaimedUse::begin(cx, path)).transpose()?;
     let command = join(&a.command);
     let pending = a.report.as_ref().map(|path| testrun::report::Pending::new(&cx.cwd, path)).transpose()?;
-    let secrets = cx.project.as_ref().map(crate::project::env::load).unwrap_or_default();
+    let all = cx.project.as_ref().map(|p| crate::project::env::everywhere(p, &cx.code_dirs(p))).unwrap_or_default();
+    let secrets = given_keys(cx, &command, &a.keys, &all)?;
     let line = crate::project::env::for_shell(&command, &secrets);
     crate::output::mark("run: secrets");
     let before = checkout_state(cx);
@@ -136,9 +190,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     // it ran. Neither absent nor changed snapshots qualify for a handoff.
     let after = checkout_state(cx);
     let tested = before.filter(|s| after.as_ref() == Some(s));
-    let output = crate::project::env::hide(&output, &secrets);
+    let output = crate::project::env::hide(&output, &all);
     // as shown and kept in the history of runs: without any value typed in it
-    let command = crate::project::env::hide(&command, &secrets);
+    let command = crate::project::env::hide(&command, &all);
     let mut parsed = parse::parse(&output);
     let mut report_note = None;
     if let Some(report) = pending {
@@ -359,6 +413,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 hint.deliver(&state, &mut b)?;
             }
         }
+    }
+    if exit != 0
+        && let Some(line) = keys_not_given(&output, &secrets, &all)
+    {
+        b.add(&line);
     }
     if exit != 0 {
         // a name the build looked for in a library: what the library has

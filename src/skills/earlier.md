@@ -86,3 +86,4 @@ Commands: open · find · read · write · run · finish · steps · ls · mv ·
 More: `pg skill coding`, `pg skill projects`, `pg skill knowledge`, `pg skill maintenance`.
 Paragma keeps this project's decisions, rules, open work, known fixes, skills and notes. Keep project work in the linked project; do not assume notes from another project apply.
 - Save useful decisions, rules and verified fixes with `pg write`. Link the reason or evidence. For a recurring task or failure, update the matching project skill rather than making a copy. Project skills live in `<project>-skills/`.
+- Keep credentials out of notes, chat and command arguments. Use `pg write --secret "<title>" -` from a trusted local input when authorized.

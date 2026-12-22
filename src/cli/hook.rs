@@ -4,6 +4,7 @@
 //! edited and run. It never blocks, never fails the agent, and stays silent
 //! rather than late. No message or payload is kept or logged.
 mod agents;
+pub(super) mod guard;
 mod say;
 
 use super::Context;
@@ -212,12 +213,20 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
         }
         Ok(told)
     };
+    // in every mode: a key does not go into the code
+    let stopped = (kind == Event::BeforeTool)
+        .then(|| {
+            let keys = crate::project::env::everywhere(&project, &cx.code_dirs(&project));
+            guard::stops(event["tool_name"].as_str().unwrap_or(""), &event["tool_input"], &keys, &cx.cwd)
+        })
+        .flatten();
     let said = match (kind, room) {
         // observed all the same; nothing is said unasked
         (Event::Tool | Event::ToolFailed, None) => {
             observe_tool(&cx, &project, &state, &event, kind, agent == Agent::Claude && kind == Event::Tool)?;
             None
         }
+        (Event::BeforeTool, _) if stopped.is_some() => None,
         (_, None) => None,
         (Event::Open, Some(room)) => {
             let source = event["source"].as_str().unwrap_or("startup");
@@ -291,6 +300,9 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
     hook_seen(&state, agent.id(), name, started.elapsed().as_millis() as u64);
     if matches!(kind, Event::Open | Event::Stop) {
         crate::sync::trigger(&cx.home);
+    }
+    if let Some(why) = stopped {
+        return Ok(Some(agent.stop(&why)));
     }
     Ok(said.map(|s| {
         let shown = (settings.show_given && !s.ids.is_empty() && kind != Event::Subagent).then(|| s.shown());

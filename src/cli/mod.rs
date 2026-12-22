@@ -12,6 +12,7 @@ mod git_screen;
 mod help;
 pub mod hook;
 mod import;
+mod key_window;
 mod link;
 pub(crate) mod look;
 mod ls;
@@ -187,6 +188,9 @@ enum Command {
     #[command(hide = true)]
     Latest,
     /// Computes the vectors that wait (embed/store.rs), in the background
+    /// The window a user pastes a key into (pg write --secret "<title>" opens it)
+    #[command(hide = true, name = "key-window")]
+    KeyWindow(key_window::Args),
     #[command(hide = true)]
     Vectors,
 }
@@ -532,6 +536,13 @@ fn dispatch(cli: Cli) -> Result<()> {
         // Hooks and their read-only diagnostics never get blanket upgrade,
         // backup, or autonomous work merely by passing through the dispatcher.
         Command::Hook(a) => return hook::run(a),
+        // nothing before it either: what is pasted early must not be shown
+        Command::KeyWindow(a) => {
+            return key_window::unseen(|| key_window::run(&context(cli.project.as_deref(), cli.budget)?, a));
+        }
+        Command::Write(a) if a.asks_for_a_key() => {
+            return key_window::unseen(|| write::run(&context(cli.project.as_deref(), cli.budget)?, *a));
+        }
         Command::Doctor(a) if a.hooks => return doctor::run(&context(cli.project.as_deref(), cli.budget)?, a),
         // This preview uses local input only. Unlike an ordinary project
         // read, it must not schedule upgrades, backup, look or Decision.
@@ -633,7 +644,8 @@ fn usage_of(c: &Command, project: Option<&Project>) -> Option<String> {
         | Command::Sleep(_)
         | Command::Look(_)
         | Command::Latest
-        | Command::Vectors => return None,
+        | Command::Vectors
+        | Command::KeyWindow(_) => return None,
     };
     Some(name.to_string())
 }
@@ -659,6 +671,7 @@ fn run_command(cx: &Context, command: Command, explicit_project: bool) -> Result
         Command::Sleep(a) => sleep::run(cx, a),
         Command::Look(a) => look::run(cx, a),
         Command::Vectors => crate::embed::store::run(&cx.home, cx.project.as_ref()),
+        Command::KeyWindow(_) => Ok(()), // answered before
         Command::Latest => {
             crate::upgrade::latest::look_up_latest(&cx.home);
             Ok(())

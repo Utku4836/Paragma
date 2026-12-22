@@ -266,7 +266,13 @@ pg batch '[["write","plan/check","Verified"],["read","plan/check"]]'
 
 Optional: in `pg setup` select **Local facts**, or run `pg setup --local-facts on` in a linked project. This permits `pg doctor --maintenance --facts-from FILE` (repeat for more files) to count Codex command exits and Claude Code tool results in selected JSONL exports, or checkboxes in Markdown memory exports, up to 16 MiB each. No automatic collection, model calls or transcript storage. It is off by default per project and computer. Check or revoke with `pg setup --local-facts status` or `pg setup --local-facts off`.
 
-**Credentials.** Use `pg write --secret "Build key" -` with a trusted local source on stdin. The dash reads to end of input. This stores the value in the project's env file. A child started by `pg run` receives the project's secrets in its environment, so run only commands you trust. Refer to this example by `$BUILD_KEY`. Paragma masks known values in captured output. Keep secrets out of chats, notes, logs and shell history.
+**Keys.** An agent that needs an API key runs `pg write --secret "Build Key"`. A terminal window opens with the project's env file and the name the key is kept under, you paste it, and the agent hears only that it was kept. The value is never shown, just its length. Over SSH or without a screen the agent gets a command for you to run yourself. `pg write --secret "Build Key" -` reads a value from stdin.
+
+- *Where they are.* In the project's own `<project>.env`, outside the source tree. A `.env` or `.env.local` in the code folder is recognised too: its names are listed, a key changed there stays there, and nothing is copied.
+- *Who gets them.* `pg run -- <command>` gives a command the keys its line names (`$BUILD_KEY`), and no others. A program that reads a key by itself gets it with `pg run --keys BUILD_KEY -- <command>`, remembered for that command. Values in the output are shown as `$BUILD_KEY`.
+- *Where they may not go.* With hooks, an edit or a commit that would put a key's value into the code is stopped, naming the key and the place. `pg doctor` looks for values already in the code and for env files Git would take in.
+
+Paragma has no general env file: each project keeps its own keys, and none cross a bridge.
 
 Project env files have a separate opt-in setting for sync. Keep local memory and its backups private.
 
