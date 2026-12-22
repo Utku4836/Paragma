@@ -186,6 +186,9 @@ enum Command {
     /// Looks up npm's newest pg, in the background once a day, for the brief
     #[command(hide = true)]
     Latest,
+    /// Computes the vectors that wait (embed/store.rs), in the background
+    #[command(hide = true)]
+    Vectors,
 }
 
 impl Command {
@@ -606,7 +609,12 @@ fn usage_of(c: &Command, project: Option<&Project>) -> Option<String> {
         Command::Setup(_) => "setup",
         Command::Skill(_) => "skill",
         Command::Sync(_) | Command::Git(_) => "sync",
-        Command::Mcp(_) | Command::Hook(_) | Command::Sleep(_) | Command::Look(_) | Command::Latest => return None,
+        Command::Mcp(_)
+        | Command::Hook(_)
+        | Command::Sleep(_)
+        | Command::Look(_)
+        | Command::Latest
+        | Command::Vectors => return None,
     };
     Some(name.to_string())
 }
@@ -631,6 +639,7 @@ fn run_command(cx: &Context, command: Command, explicit_project: bool) -> Result
         Command::Rm(a) => rm::run(cx, a),
         Command::Sleep(a) => sleep::run(cx, a),
         Command::Look(a) => look::run(cx, a),
+        Command::Vectors => crate::embed::store::run(&cx.home, cx.project.as_ref()),
         Command::Latest => {
             crate::upgrade::latest::look_up_latest(&cx.home);
             Ok(())

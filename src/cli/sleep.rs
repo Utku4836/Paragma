@@ -169,24 +169,45 @@ pub(super) fn outdated(project: &Project, index: &Index, mut stale: Staleness<'_
     Ok(out)
 }
 
-/// A note as the tidying expert sees it: each `##` section with its
-/// meaning vector (a short note is one piece in the index, but its
-/// sections may still be about different things).
-fn facts_of(project: &Project, id: &str, rel: &str) -> Option<NoteFacts> {
-    let text = crate::project::files::read_text(&project.dir.join(rel)).ok()?;
-    let note = crate::note::Note::parse(&text);
-    let enc = crate::embed::encoder();
-    let mut pieces: Vec<(String, Vec<f32>)> = Vec::new();
-    let mut heading = String::new();
-    let mut body = String::new();
-    let flush = |heading: &str, body: &str, pieces: &mut Vec<(String, Vec<f32>)>| {
+/// A note as the tidying expert sees it: its pieces with their stored
+/// vectors. A short note is one piece, but its `##` sections may still be
+/// about different things: with enough of them each is read apart.
+fn facts_of(project: &Project, index: &Index, id: &str, rel: &str) -> Option<NoteFacts> {
+    let path = rel.trim_end_matches(".md").to_string();
+    let mut st = index
+        .db
+        .prepare_cached(
+            "SELECT c.heading, v.vec FROM chunks c JOIN vectors v ON v.key = c.key WHERE c.path = ?1 ORDER BY c.rowid",
+        )
+        .ok()?;
+    let mut pieces: Vec<(String, Vec<f32>)> = st
+        .query_map([rel], |r| Ok((r.get(0)?, crate::embed::from_bytes(&r.get::<_, Vec<u8>>(1)?))))
+        .ok()?
+        .collect::<rusqlite::Result<_>>()
+        .ok()?;
+    if pieces.len() < tidy::PARTS {
+        let sections = sections_of(&crate::project::files::read_text(&project.dir.join(rel)).ok()?);
+        if sections.iter().filter(|s| !s.0.is_empty()).count() >= tidy::PARTS {
+            let (headings, texts): (Vec<String>, Vec<String>) = sections.into_iter().unzip();
+            pieces = headings.into_iter().zip(crate::embed::store::vectors(&index.db, &texts).ok()?).collect();
+        }
+    }
+    Some(NoteFacts { id: if id.is_empty() { path.clone() } else { id.to_string() }, path, pieces })
+}
+
+/// A note's `##` sections, each with its text.
+fn sections_of(text: &str) -> Vec<(String, String)> {
+    let note = crate::note::Note::parse(text);
+    let mut out: Vec<(String, String)> = Vec::new();
+    let (mut heading, mut body) = (String::new(), String::new());
+    let mut close = |heading: &str, body: &str| {
         if !body.trim().is_empty() {
-            pieces.push((heading.to_string(), enc.encode(&format!("{heading}. {body}"))));
+            out.push((heading.to_string(), format!("{heading}. {body}")));
         }
     };
     for (line, plain) in crate::note::marked(&note.body) {
         if let Some(h) = line.strip_prefix("## ").filter(|_| plain) {
-            flush(&heading, &body, &mut pieces);
+            close(&heading, &body);
             heading = h.trim().to_string();
             body.clear();
         } else {
@@ -194,24 +215,8 @@ fn facts_of(project: &Project, id: &str, rel: &str) -> Option<NoteFacts> {
             body.push('\n');
         }
     }
-    flush(&heading, &body, &mut pieces);
-    let path = rel.trim_end_matches(".md").to_string();
-    Some(NoteFacts { id: if id.is_empty() { path.clone() } else { id.to_string() }, path, pieces })
-}
-
-/// Whether the note at `rel` holds several unrelated topics: the line that
-/// says so, at once when it is written.
-pub fn topics_of(project: &Project, rel: &str) -> Option<String> {
-    let rel = if rel.ends_with(".md") { rel.to_string() } else { format!("{rel}.md") };
-    let id = crate::note::Note::parse(&crate::project::files::read_text(&project.dir.join(&rel)).ok()?)
-        .id()
-        .unwrap_or("")
-        .to_string();
-    let note = facts_of(project, &id, &rel)?;
-    tidy::tidy(std::slice::from_ref(&note))
-        .into_iter()
-        .find(|t| matches!(t, tidy::Tidy::Topics { .. }))
-        .map(|t| t.text())
+    close(&heading, &body);
+    out
 }
 
 /// What could be tidier in the notes (kernel/tidy.rs), as lines.
@@ -223,7 +228,7 @@ fn tidiness(project: &Project, index: &Index) -> Result<Vec<String>> {
     let rows: Vec<(String, String)> =
         st.query_map([Kind::Note.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     for (path, id) in rows {
-        notes.extend(facts_of(project, &id, &path));
+        notes.extend(facts_of(project, index, &id, &path));
     }
     if std::env::var_os("PG_EXPLAIN").is_some() {
         for n in &notes {

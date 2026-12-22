@@ -15,9 +15,8 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 
-/// Bumped whenever the tables change; an index of another version, or
-/// built with another model, is rebuilt.
-const SCHEMA_VERSION: &str = "2";
+/// Bumped whenever the tables change; an index of another version is rebuilt.
+const SCHEMA_VERSION: &str = "3";
 
 const SCHEMA: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
@@ -41,7 +40,9 @@ CREATE TABLE chunks(
     title TEXT,
     heading TEXT,
     text TEXT,
-    vec BLOB
+    -- its vector (embed/store.rs), and the one of what a record says, bare
+    key INTEGER,
+    said INTEGER
 );
 CREATE INDEX chunks_path ON chunks(path);
 CREATE INDEX chunks_ref ON chunks(ref);
@@ -88,6 +89,7 @@ impl Index {
             index.ensure_schema()?;
             index.ensure_file_scope(project)?;
             index.sync(project)?;
+            crate::embed::store::after_sync(project, &index.db, false)?;
             Ok(index)
         })
     }
@@ -96,7 +98,7 @@ impl Index {
         let version = |db: &Connection| -> Option<String> {
             db.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| r.get(0)).ok()
         };
-        let wanted = format!("{SCHEMA_VERSION}/{}", crate::embed::fingerprint());
+        let wanted = SCHEMA_VERSION.to_string();
         if version(&self.db).as_deref() == Some(wanted.as_str()) {
             // Old writers insert NULL (unknown). Add only a nullable column:
             // do not read Markdown or rebuild model vectors on upgrade.
@@ -127,6 +129,7 @@ impl Index {
                 "DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS notes; DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS chunks_fts;",
             )?;
             tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(crate::embed::store::SCHEMA)?;
             tx.execute("INSERT INTO meta(key, value) VALUES ('schema', ?1)", [&wanted])?;
             for (key, value) in given {
                 tx.execute("INSERT INTO meta(key, value) VALUES (?1, ?2)", [key, value])?;
@@ -211,15 +214,24 @@ impl Index {
         Ok(out)
     }
 
-    /// Every piece of a kind: what a new record is compared with.
     /// The pieces of a kind that hold now (not those replaced).
     pub fn pieces_of(&self, kind: Kind) -> Result<Vec<Piece>> {
+        Ok(self.pieces_said(kind)?.into_iter().map(|p| p.0).collect())
+    }
+
+    /// The same, each with the vector of what it says (empty: not computed
+    /// yet): what a new record is compared with.
+    pub fn pieces_said(&self, kind: Kind) -> Result<Vec<(Piece, Vec<f32>)>> {
         let mut st = self.db.prepare(
-            "SELECT c.ref, c.path, c.text FROM chunks c JOIN notes n ON n.path = c.path
+            "SELECT c.ref, c.path, c.text, v.vec FROM chunks c JOIN notes n ON n.path = c.path
+             LEFT JOIN vectors v ON v.key = c.said
              WHERE c.kind = ?1 AND COALESCE(n.status, '') != 'superseded'",
         )?;
         let rows = st
-            .query_map([kind.as_str()], |r| Ok(Piece { id: r.get(0)?, path: r.get(1)?, text: r.get(2)? }))?
+            .query_map([kind.as_str()], |r| {
+                let said = crate::embed::from_bytes(&r.get::<_, Option<Vec<u8>>>(3)?.unwrap_or_default());
+                Ok((Piece { id: r.get(0)?, path: r.get(1)?, text: r.get(2)? }, said))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }

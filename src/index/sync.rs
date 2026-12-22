@@ -5,11 +5,11 @@
 //! read again. pg's own writes update the index at once (`Index::refresh`),
 //! so what is found changed here came from elsewhere: another computer by
 //! sync, or a person's editor. It is kept (`arrived`) for the brief.
-//! Reading notes and computing their vectors runs on every core; only the
-//! inserts are serial.
+//! Reading many notes runs on every core; only the inserts are serial.
+//! Vectors come later (embed/store.rs).
 
 use super::Index;
-use crate::embed;
+use crate::embed::store;
 use crate::note::{self, Note};
 use crate::project::{Project, files, scan};
 use anyhow::Result;
@@ -103,7 +103,7 @@ pub(super) fn reindex_file(tx: &Transaction, project: &Project, rel: &str) -> Re
     Ok(())
 }
 
-/// A note read and cut into pieces with their vectors, ready to insert.
+/// A note read and cut into pieces, ready to insert.
 struct Prepared {
     rel: String,
     id: Option<String>,
@@ -114,7 +114,7 @@ struct Prepared {
     mtime: i64,
     size: u64,
     props: String,
-    pieces: Vec<(note::Chunk, Vec<f32>)>,
+    pieces: Vec<note::Chunk>,
     owned_files: Vec<String>,
 }
 
@@ -177,7 +177,6 @@ fn prepare_contents(
             (k.clone(), v)
         })
         .collect();
-    let enc = embed::encoder();
     let mut found = note::chunks(&n, rel.trim_end_matches(".md"));
     // what someone said the note, or a file kept with it, is about
     let about = |heading: String, text: &str| note::Chunk {
@@ -218,13 +217,6 @@ fn prepare_contents(
             });
         }
     }
-    let pieces = found
-        .into_iter()
-        .map(|c| {
-            let v = enc.encode(&format!("{title}. {}. {}", c.heading, c.text));
-            (c, v)
-        })
-        .collect();
     Prepared {
         rel: rel.to_string(),
         owned_files,
@@ -236,7 +228,7 @@ fn prepare_contents(
         mtime,
         size: meta.len(),
         props: serde_json::Value::Object(props).to_string(),
-        pieces,
+        pieces: found,
     }
 }
 
@@ -247,12 +239,17 @@ fn store(tx: &Transaction, p: &Prepared) -> Result<()> {
         params![p.rel, p.id, p.kind, p.title, p.status, p.mtime, p.size as i64, p.props, p.has_decision],
     )?;
     let mut insert = tx.prepare_cached(
-        "INSERT INTO chunks(path, ref, kind, title, heading, text, vec) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO chunks(path, ref, kind, title, heading, text, key, said) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
     let mut insert_fts =
         tx.prepare_cached("INSERT INTO chunks_fts(rowid, title, heading, text) VALUES (?1, ?2, ?3, ?4)")?;
-    for (c, v) in &p.pieces {
-        insert.execute(params![p.rel, c.id, c.kind.as_str(), p.title, c.heading, c.text, embed::to_bytes(v)])?;
+    for c in &p.pieces {
+        let key = store::want(tx, &format!("{}. {}. {}", p.title, c.heading, c.text))?;
+        let said = match crate::record::said(c.kind, &c.text) {
+            Some(said) => Some(store::want(tx, &said)?),
+            None => None,
+        };
+        insert.execute(params![p.rel, c.id, c.kind.as_str(), p.title, c.heading, c.text, key, said])?;
         insert_fts.execute(params![tx.last_insert_rowid(), p.title, c.heading, c.text])?;
     }
     Ok(())

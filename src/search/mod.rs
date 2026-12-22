@@ -1,11 +1,10 @@
-//! Hybrid search: word search (BM25 over the full-text index) and meaning
-//! search (vectors) each rank the pieces, the two rankings are merged by
-//! reciprocal rank fusion, binding note types are preferred, and near
+//! Search: how close a piece is in meaning to the query, plus how much of
+//! the query's words it has. A question in one language finds a note in
+//! another; an error line or a code name goes by its exact words. Near
 //! duplicates fold into one result.
 
 mod dedup;
 pub mod evidence;
-mod glossary;
 pub mod graph;
 pub mod query;
 mod rank;
@@ -19,25 +18,42 @@ use crate::note::Kind;
 use anyhow::Result;
 use std::{collections::HashMap, sync::Arc};
 
-/// The RRF constant: how quickly lower ranks stop counting.
-const RRF_K: f64 = 60.0;
+/// Meaning this close or less is no sign of a match: texts on unrelated
+/// things are often this alike.
+const APART: f64 = 0.25;
+/// A share of the words this small or less is chance: a question's "again"
+/// or "file" is in many notes.
+const FEW_WORDS: f64 = 0.3;
+/// What having all of the query's words adds to closeness in meaning (1 at
+/// most). Measured on labelled questions in seven languages: meaning alone
+/// ranks nearly as well, and more than this lets a question's own words
+/// ("how", "file") lift notes about something else.
+const WORDS: f64 = 0.1;
+/// ... for an error line or a code name, whose words are what it is.
+const EXACT_WORDS: f64 = 0.6;
+/// With nothing this close in meaning (a share of the words helps by
+/// `BOTH`) and no piece with `SAID` of the words, memory holds nothing on
+/// the query.
+const CLOSE: f64 = 0.37;
+/// ... for a query of a word or a few: they say less, and match less closely.
+const CLOSE_IN_A_WORD: f64 = 0.3;
+const BOTH: f64 = 0.2;
+const SAID: f64 = 0.5;
+/// The best pieces looked at.
+const LOOKED_AT: usize = 200;
 
 /// Which routes returned this result, not a probability the note is true.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MatchSignal {
     pub words: bool,
     pub meaning: bool,
-    pub concepts: bool,
 }
 
 impl MatchSignal {
     pub const fn label(self) -> &'static str {
-        if self.concepts {
-            return if self.meaning { "concept coverage + meaning" } else { "concept coverage" };
-        }
         match (self.words, self.meaning) {
             (true, true) => "words + meaning",
-            (true, false) => "words or glossary",
+            (true, false) => "words",
             (false, true) => "meaning only",
             (false, false) => "unclassified match",
         }
@@ -115,7 +131,7 @@ pub struct Hit {
     pub props: Option<serde_json::Value>,
     /// Only a complete indexed Decision section, never the matched excerpt.
     pub decision: Option<Arc<str>>,
-    /// The piece's meaning vector.
+    /// The piece's meaning vector; empty while it waits for one.
     pub vec: Vec<f32>,
     /// Near duplicates folded into this result.
     pub similar: usize,
@@ -138,61 +154,52 @@ fn find_impl(index: &Index, query: &str, with_evidence: bool) -> Result<Vec<Hit>
 
 /// Search within a read transaction already held by the caller.
 pub(crate) fn find_in_snapshot(index: &Index, query: &str, with_evidence: bool) -> Result<Vec<Hit>> {
-    let qk = classify(query);
-    let (w_words, w_meaning) = match qk {
-        QueryKind::ErrorLine | QueryKind::Code => (1.5, 0.6),
-        QueryKind::Sentence => (0.8, 1.3),
-        QueryKind::Words => (1.0, 1.0),
-    };
-    let mut score: HashMap<i64, (f64, MatchSignal)> = HashMap::new();
     crate::output::mark("search: start");
-    for (rank, rowid) in rank::by_words(index, query)?.into_iter().enumerate() {
-        let (score, signal) = score.entry(rowid).or_default();
-        *score += w_words / (RRF_K + rank as f64);
-        signal.words = true;
-    }
-    if matches!(qk, QueryKind::Words | QueryKind::Sentence) {
-        for (rank, rowid) in rank::concept_matches(index, query)?.into_iter().enumerate() {
-            let (score, signal) = score.entry(rowid).or_default();
-            *score += 0.85 / (RRF_K + rank as f64);
-            signal.words = true;
-            signal.concepts = true;
-        }
-    }
-    crate::output::mark("search: by words");
-    let meaning = rank::by_meaning(index, query)?;
-    crate::output::mark("search: by meaning");
+    let alike = rank::alike(index, query)?;
+    crate::output::mark("search: meaning");
+    // pieces not read for meaning yet can only be found by their words: any
+    // of them counts then
+    let read = alike.len() as i64 >= index.count("SELECT COUNT(*) FROM chunks");
+    let words = rank::words_in(index, query, !read)?;
+    crate::output::mark("search: words");
+    let most_words = words.values().copied().fold(0.0, f64::max);
+    let closest = alike.iter().map(|s| f64::from(s.1)).fold(0.0, f64::max);
     if std::env::var_os("PG_EXPLAIN").is_some() {
-        eprintln!(
-            "explain: {qk:?}, words {:?}, word hits {}, top similarity {:.3} (z {:.2})",
-            query::words(query),
-            score.len(),
-            meaning.top,
-            meaning.top_z
-        );
-        let mut st = index.db.prepare_cached("SELECT ref FROM chunks WHERE rowid = ?1")?;
-        let top: Vec<String> = meaning
-            .ranked
-            .iter()
-            .take(12)
-            .map(|(id, s)| format!("{}:{s:.2}", st.query_row([id], |r| r.get::<_, String>(0)).unwrap_or_default()))
-            .collect();
-        eprintln!("explain: by meaning {}", top.join(" "));
+        eprintln!("explain: {:?}, closest in meaning {closest:.3}, most words {most_words:.3}", classify(query));
     }
-    if score.is_empty() && !meaning.is_enough() {
+    let (word_weight, close) = match classify(query) {
+        QueryKind::Sentence => (WORDS, CLOSE),
+        QueryKind::Words => (WORDS, CLOSE_IN_A_WORD),
+        QueryKind::ErrorLine | QueryKind::Code => (EXACT_WORDS, CLOSE),
+    };
+    if read && closest + BOTH * most_words < close && most_words < SAID {
         return Ok(Vec::new()); // nothing in memory is about this
     }
-    for (rank, (rowid, _)) in meaning.ranked.into_iter().enumerate() {
-        let (score, signal) = score.entry(rowid).or_default();
-        *score += w_meaning / (RRF_K + rank as f64);
-        signal.meaning = true;
+    let above = |x: f64, floor: f64| ((x - floor) / (1.0 - floor)).max(0.0);
+    let mut score: HashMap<i64, (f64, MatchSignal)> = HashMap::new();
+    for (piece, s) in alike {
+        let s = above(f64::from(s), APART);
+        if s > 0.0 {
+            score.insert(piece, (s, MatchSignal { meaning: true, words: false }));
+        }
     }
+    for (piece, s) in words {
+        let s = if read { above(s, FEW_WORDS) } else { s };
+        if s > 0.0 {
+            let (score, signal) = score.entry(piece).or_default();
+            *score += word_weight * s;
+            signal.words = true;
+        }
+    }
+    let mut score: Vec<_> = score.into_iter().collect();
+    score.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+    score.truncate(LOOKED_AT);
     let mut hits = Vec::with_capacity(score.len());
     let mut st = index.db.prepare_cached(&format!(
         "SELECT c.path, c.ref, c.kind, c.heading, c.text,
                 {INDEX_STATUS},
-                c.vec, CASE WHEN ?2 THEN n.props ELSE NULL END
-         FROM chunks c JOIN notes n ON n.path = c.path WHERE c.rowid = ?1"
+                v.vec, CASE WHEN ?2 THEN n.props ELSE NULL END
+         FROM chunks c JOIN notes n ON n.path = c.path LEFT JOIN vectors v ON v.key = c.key WHERE c.rowid = ?1"
     ))?;
     for (rowid, (s, signal)) in score {
         let h = st.query_row(rusqlite::params![rowid, with_evidence], |r| {
@@ -209,7 +216,7 @@ pub(crate) fn find_in_snapshot(index: &Index, query: &str, with_evidence: bool) 
                 status,
                 props: r.get::<_, Option<String>>(7)?.and_then(|p| serde_json::from_str(&p).ok()),
                 decision: None,
-                vec: embed::from_bytes(&r.get::<_, Vec<u8>>(6)?),
+                vec: embed::from_bytes(&r.get::<_, Option<Vec<u8>>>(6)?.unwrap_or_default()),
                 similar: 0,
             })
         });

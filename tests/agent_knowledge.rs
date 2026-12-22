@@ -39,6 +39,7 @@ impl Case {
         c.env("PARAGMA_NO_USAGE", "1")
             .env("PARAGMA_NO_SYNC", "1")
             .env("PARAGMA_SLEEP", "off")
+            .env("PARAGMA_VECTORS", "now")
             .env("PARAGMA_AUTONOMY", "off")
             .env("PARAGMA_LOOK", "off")
             .current_dir(self.tmp.path().join(cwd));
@@ -235,16 +236,26 @@ fn legacy_index_refills_once_then_resumes_without_rebuilding_or_claiming_an_empt
     let db_path = c.record("orchard", ".pg/index.db");
     let db = rusqlite::Connection::open(&db_path).unwrap();
     // A pre-upgrade index has vectors, but not the optional derived column.
-    let vector: Vec<u8> =
-        db.query_row("SELECT vec FROM chunks WHERE path='decisions/d2.md' LIMIT 1", [], |r| r.get(0)).unwrap();
+    let vector: Vec<u8> = db
+        .query_row(
+            "SELECT v.vec FROM chunks c JOIN vectors v ON v.key = c.key WHERE c.path='decisions/d2.md' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     db.execute_batch("CREATE TABLE chunk_writes(n INTEGER); CREATE TRIGGER witness_chunk_write AFTER INSERT ON chunks BEGIN INSERT INTO chunk_writes VALUES(1); END; ALTER TABLE notes DROP COLUMN has_decision").unwrap();
     assert_cargo(&c);
     // A rebuild would drop the trigger or write new chunks, even if the
     // recomputed vectors happened to contain the same bytes.
     let retained: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='witness_chunk_write') AND NOT EXISTS(SELECT 1 FROM chunk_writes)", [], |r|r.get(0)).unwrap();
     assert!(retained);
-    let after: Vec<u8> =
-        db.query_row("SELECT vec FROM chunks WHERE path='decisions/d2.md' LIMIT 1", [], |r| r.get(0)).unwrap();
+    let after: Vec<u8> = db
+        .query_row(
+            "SELECT v.vec FROM chunks c JOIN vectors v ON v.key = c.key WHERE c.path='decisions/d2.md' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(vector, after);
     partial_imports(&c, 28, 88);
     c.pg("orchard", &["read", "d2"], true);

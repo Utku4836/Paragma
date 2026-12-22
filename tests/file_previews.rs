@@ -29,6 +29,7 @@ fn read_with(dir: &Path, target: &str, success: bool, allow_installed_tools: boo
         .env("TMPDIR", dir.join("tmp"))
         .env("PATH", path)
         .env("PARAGMA_NO_SYNC", "1")
+        .env("PARAGMA_VECTORS", "off")
         .env("PARAGMA_AUTONOMY", "off")
         .args(["read", "--attachment", target])
         .output()

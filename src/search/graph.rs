@@ -14,7 +14,7 @@ use std::collections::HashMap;
 /// Records listed as connected.
 pub const SHOWN: usize = 5;
 /// Records at least this close in meaning are "about the same".
-const SAME_TOPIC: f32 = 0.72;
+const SAME_TOPIC: f32 = 0.62;
 
 /// A connected record: its id, title and how it is connected.
 #[derive(Clone, Debug, PartialEq)]
@@ -169,7 +169,7 @@ pub fn connected_by(
     }
     crate::output::mark("connected: same work");
     // the closest in meaning
-    let mut st = index.db.prepare_cached("SELECT ref, vec FROM chunks")?;
+    let mut st = index.db.prepare_cached("SELECT c.ref, v.vec FROM chunks c JOIN vectors v ON v.key = c.key")?;
     let pieces: Vec<(String, Vec<f32>)> = st
         .query_map([], |r| Ok((r.get::<_, String>(0)?, embed::from_bytes(&r.get::<_, Vec<u8>>(1)?))))?
         .flatten()

@@ -257,6 +257,14 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         count(chunks, "piece"),
         t.elapsed().as_millis()
     );
+    let waiting =
+        crate::embed::store::waiting(&index.db) + code.as_ref().map_or(0, |c| crate::embed::store::waiting(&c.db));
+    if waiting > 0 {
+        println!(
+            "meaning: {} still to read, in the background; found by their words until then",
+            count(waiting, "text")
+        );
+    }
     if cleared > 0 {
         println!(
             "cleared: {} of writes stopped halfway (their process was killed)",

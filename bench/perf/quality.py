@@ -44,7 +44,7 @@ HEAD = re.compile(r"^\[([a-z]+\d+) [a-z]+\]", re.M)
 
 
 def env_for(home, session, project=None):
-    e = child_env(home, PARAGMA_SESSION=session, PARAGMA_LOOK="off", PARAGMA_SLEEP="off")
+    e = child_env(home, PARAGMA_SESSION=session, PARAGMA_LOOK="off", PARAGMA_SLEEP="off", PARAGMA_VECTORS="notes")
     if project:
         e["PARAGMA_PROJECT"] = project
     return e

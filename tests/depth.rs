@@ -92,6 +92,7 @@ impl Checkout {
             .env("PARAGMA_NO_USAGE", "1")
             .env("PARAGMA_NO_SYNC", "1")
             .env("PARAGMA_SLEEP", "off")
+            .env("PARAGMA_VECTORS", "now")
             .env("PARAGMA_LOOK", "off")
             .env("PARAGMA_AUTONOMY", "off")
             .env("PG_DEPTH_FIXTURE", "non-secret-test-marker")
@@ -169,16 +170,14 @@ fn recall_finds_existing_english_and_turkish_notes_in_both_directions() {
 }
 
 #[test]
-fn historical_literal_titles_do_not_hide_translated_coverage() {
+fn a_title_in_the_questions_words_does_not_hide_the_note_in_another_language() {
     let c = Checkout::new();
     let project = c.0.path().join("memory/projects/shop");
     c.pg("seed", &["write", "reference/schedule", "Yedekleme gece yapılır. Bildirim sabah gönderilir."], true);
     let draft = project.join("literal.md");
-    for (session, state, coverage) in [
-        ("draft", "status: draft", true),
-        ("replaced", "superseded_by: d2", true),
-        ("current", "status: active", false),
-    ] {
+    for (session, state) in
+        [("draft", "status: draft"), ("replaced", "superseded_by: d2"), ("current", "status: active")]
+    {
         fs::write(
             &draft,
             format!(
@@ -188,11 +187,6 @@ fn historical_literal_titles_do_not_hide_translated_coverage() {
         )
         .unwrap();
         let out = c.pg(session, &["find", "backup notification", "--why", "--budget", "4000"], true);
-        assert_eq!(
-            out.lines().any(|line| line.contains("n1 evidence:") && line.contains("concept coverage")),
-            coverage,
-            "{out}"
-        );
         assert!(out.contains("reference/schedule"), "{out}");
     }
 }

@@ -137,7 +137,7 @@ symbol names in one project. It does not change the default query policy.
 
 `pg find --why "<topic>"` names the project, record date when present,
 origin, status and observed ranking signals for the results it shows.
-Word or glossary matches and meaning matches are search evidence, not
+Word matches and meaning matches are search evidence, not
 proof a record is true. A replaced decision is history; open its source
 with `pg read <id>`. Possible conflicts are two nearby decisions in the
 same project that appear to differ, not a ruling about which to apply.
@@ -275,7 +275,7 @@ To make a backup, run `pg sync backup`. Find local copies with `pg sync backups`
 ## Internals
 
 1. **Index the project.** Markdown holds the plan, handoffs, decisions and notes. A write updates the note atomically. Repeated structured records can update an existing entry. Local indexes can be rebuilt from the files. `pg doctor` checks their integrity.
-2. **Retrieve by text and meaning.** Paragma merges ranked results from SQLite FTS5 and an embedded [potion-multilingual-128M](https://huggingface.co/minishlab/potion-multilingual-128M) model reduced to Latin scripts and quantized to four bits.
+2. **Retrieve by meaning and text.** Paragma runs an embedded copy of [bekko-embedding-v1-a25m](https://huggingface.co/hotchpotch/bekko-embedding-v1-a25m) (MIT) on the processor, offline and without a separate service. A question in one language finds a note in another. The query's own words support the match, and lead it for error lines and code names. New and changed text is read for meaning by a short background run at low priority; until then it is found by its words, and `pg doctor` says how much is left.
 3. **Connect notes to code.** Parsers map symbols and calls across languages. They also cover shaders, SQL, GraphQL, Protobuf, Dockerfiles, CI and Compose files, Vue, Svelte, embedded queries and Markdown sections. A note can point to a path and symbol and retain the code state it described. Renames and edits can prompt a review.
 4. **Check the impact.** `pg ls --changed` compares the checkout with the latest commit. It distinguishes known callers from name matches and includes affected tests. Changes to schema fields and references outside function bodies can surface too. For dependency questions, `pg find "serde_json Value get"` can consult locally available source at the project's locked version.
 5. **Choose hints.** The kernel uses recorded facts about commands, edits and earlier suggestions. It weighs hints by past responses and fits them into the available context. Heavier checks can run in the background after `pg finish`.
