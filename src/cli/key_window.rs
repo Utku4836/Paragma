@@ -14,7 +14,7 @@ use super::{Context, NOT_FOUND, USAGE, fail};
 use crate::project::{Project, env};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 #[derive(clap::Args)]
@@ -32,6 +32,7 @@ pub struct Args {
 /// command after two minutes.
 const WAIT: Duration = Duration::from_secs(100);
 /// A terminal that cannot open ends at once with an error.
+#[cfg(all(unix, not(target_os = "macos")))]
 const OPENS: Duration = Duration::from_secs(3);
 
 /// Runs `then` with the terminal's echo off from the start: a value pasted
@@ -291,7 +292,12 @@ fn open_window(pg: &Path, args: &[String], answer: &Path) -> bool {
     for (terminal, before) in TERMINALS {
         let Some(path) = crate::agents::which(terminal) else { continue };
         let mut c = Command::new(path);
-        c.args(*before).arg(pg).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        c.args(*before)
+            .arg(pg)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         use std::os::unix::process::CommandExt;
         c.process_group(0);
         let Ok(mut child) = c.spawn() else { continue };
@@ -330,9 +336,9 @@ fn open_window(pg: &Path, args: &[String], answer: &Path) -> bool {
         && Command::new("open")
             .args(["-a", "Terminal"])
             .arg(&script)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
 }
