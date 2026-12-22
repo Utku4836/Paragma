@@ -68,6 +68,14 @@ pub fn together_ahead(dir: &Path, commits: usize) {
     log_ahead(dir, together_args(commits));
 }
 
+/// The ignore list of a working tree that git shares with nobody.
+pub fn exclude_file(dir: &Path) -> Option<std::path::PathBuf> {
+    let path = git(dir, &["rev-parse", "--git-path", "info/exclude"])?;
+    let path = dir.join(path.trim_end_matches(['\n', '\r']));
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    Some(path)
+}
+
 /// The commits made in a span of time, oldest first: "1a2b3c4 subject".
 pub fn commits_between(dir: &Path, from: i64, to: i64) -> Vec<String> {
     let (from, to) = (format!("--since=@{}", from - 1), format!("--until=@{to}"));

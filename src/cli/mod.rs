@@ -283,6 +283,10 @@ fn parse_args(args: &[String]) -> std::result::Result<Cli, clap::Error> {
 
 /// Options that are gone, with what to do instead.
 const REMOVED: &[(&str, &str)] = &[
+    ("--share", "a bridge brings all of a project's notes: pg link --with <project>"),
+    ("--unshare", "pg link --without <project> takes a bridge down"),
+    ("--with-project", "pg link --with <project>"),
+    ("--bridges", "pg find looks over the project's bridges by itself"),
     ("--order", "put commands that depend on each other in one pg batch: each one waits for the ones before it"),
     ("--remote-config", "pg sync connect keeps the memory the same on every computer"),
     ("--autonomy", AUTONOMY),
@@ -456,6 +460,17 @@ fn not_let_in(home: &Home) -> String {
     )
 }
 
+/// Brings the copies of the project's skills in its code folders up to date
+/// (project/publish.rs), or takes them out when the setting is off.
+pub(crate) fn copy_skills(cx: &Context, project: &Project) {
+    use crate::project::publish;
+    let folders: Vec<PathBuf> = cx.code_dirs(project).into_iter().map(PathBuf::from).collect();
+    match crate::settings::Settings::load(&cx.home).skill_copies {
+        true => publish::publish(project, &folders),
+        false => publish::withdraw(project, &folders),
+    };
+}
+
 fn dispatch(cli: Cli) -> Result<()> {
     crate::output::mark("parsed");
     // pg alone: the interface for people, in a terminal; else the commands
@@ -575,6 +590,10 @@ fn dispatch(cli: Cli) -> Result<()> {
     let result = run_command(&cx, cli.command, cli.project.is_some());
     if looks && let Some(p) = &cx.project {
         look::start(&cx, p);
+    }
+    // the skills an agent finds by itself follow the ones in memory
+    if syncs && let Some(p) = &cx.project {
+        copy_skills(&cx, p);
     }
     if syncs {
         crate::sync::trigger(&cx.home);

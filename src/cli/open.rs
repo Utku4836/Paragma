@@ -326,8 +326,9 @@ fn brief(
             compacted,
         },
     );
-    for shared in super::link::brief_lines(&cx.home, project, state) {
-        b.add(&shared);
+    let heard: Vec<String> = crate::project::bridges::heard(&cx.home, project).into_iter().map(|p| p.name).collect();
+    if !heard.is_empty() {
+        b.add(&format!("hears also: {} (their notes come as <project>:<id>)", heard.join(", ")));
     }
     if goal.is_empty() {
         b.add("no goal yet: pg open --goal \"...\" --step \"...\"");

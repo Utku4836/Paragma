@@ -21,6 +21,7 @@ const LOOKED_AT: usize = 40;
 
 pub struct Bearing {
     pub id: String,
+    pub path: String,
     pub kind: Kind,
     pub heading: String,
     pub text: String,
@@ -40,7 +41,7 @@ pub fn on(index: &Index, message: &str, told: &HashSet<String>, max: usize) -> R
     alike.retain(|p| p.1 >= SPEAK);
     alike.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut st = index.db.prepare_cached(&format!(
-        "SELECT c.ref, c.kind, c.heading, c.text, {}
+        "SELECT c.path, c.ref, c.kind, c.heading, c.text, {}
          FROM chunks c JOIN notes n ON n.path = c.path WHERE c.rowid = ?1",
         super::INDEX_STATUS
     ))?;
@@ -53,13 +54,14 @@ pub fn on(index: &Index, message: &str, told: &HashSet<String>, max: usize) -> R
         let (found, status) = st.query_row([piece], |r| {
             Ok((
                 Bearing {
-                    id: r.get(0)?,
-                    kind: Kind::parse(&r.get::<_, String>(1)?),
-                    heading: r.get(2)?,
-                    text: r.get(3)?,
+                    path: r.get(0)?,
+                    id: r.get(1)?,
+                    kind: Kind::parse(&r.get::<_, String>(2)?),
+                    heading: r.get(3)?,
+                    text: r.get(4)?,
                     close,
                 },
-                RecordStatus::from_props(r.get::<_, Option<String>>(4)?.as_deref().unwrap_or("")),
+                RecordStatus::from_props(r.get::<_, Option<String>>(5)?.as_deref().unwrap_or("")),
             ))
         })?;
         // the project note is in the brief already

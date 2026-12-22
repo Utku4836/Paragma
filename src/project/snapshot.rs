@@ -12,39 +12,6 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 const MAX_NOTE_BYTES: u64 = 128 * 1024;
-/// pg's own files and instructions for agents: never shown as a note.
-const CONTROL: &[&str] = &[
-    "project.md",
-    "rules.md",
-    "rules-replaced.md",
-    "core.md",
-    "next.md",
-    "skill.md",
-    "agents.md",
-    "claude.md",
-    "gemini.md",
-    "copilot-instructions.md",
-    "instructions.md",
-    "preferences.md",
-    "user.md",
-];
-
-/// The path of an ordinary note: not an instruction or a control file, not
-/// a skill, not the archive.
-pub(crate) fn ordinary_path(path: &str) -> Result<()> {
-    let key = path_key(path)?;
-    for part in key.split('/') {
-        ensure!(
-            !matches!(part, "skills" | "transcripts" | "instructions" | "hooks" | "user")
-                && !part.ends_with("-skills")
-                && !part.ends_with("-archive"),
-            "this folder does not hold ordinary notes"
-        );
-    }
-    let file = key.rsplit('/').next().unwrap_or_default();
-    ensure!(!CONTROL.contains(&file), "control and instruction files are not ordinary notes");
-    Ok(())
-}
 
 /// The note's text; None when it is not there.
 pub(crate) fn text(project: &Project, path: &str, index: &Index) -> Result<Option<String>> {

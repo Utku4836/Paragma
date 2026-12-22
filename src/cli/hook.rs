@@ -228,6 +228,7 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
                 state.forget_given()?; // what was given is gone from its context
             }
             cx.budget = room.brief;
+            super::copy_skills(&cx, &project);
             let text = session_start(&cx, &project, source == "compact")?;
             Some(Said { text, ..Said::default() })
         }
@@ -238,11 +239,11 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
             let told = told()?;
             // an agent that takes nothing at an edit hears it now
             let files = if again { state.my_edits()? } else { Vec::new() };
-            let project = project.clone();
+            let (home, project) = (Home { root: cx.home.root.clone() }, project.clone());
             in_time(move || {
                 let files: Vec<String> = files.iter().flat_map(|f| as_noted(&project, f)).collect();
                 let edits = if files.is_empty() { None } else { say::for_files(&project, &told, room, &files, "")? };
-                Ok(join(if new { say::for_message(&project, &told, room, &message)? } else { None }, edits))
+                Ok(join(if new { say::for_message(&home, &project, &told, room, &message)? } else { None }, edits))
             })
         }
         (Event::Subagent, Some(room)) => {
@@ -265,12 +266,13 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
             let went_well = agent == Agent::Claude && kind == Event::Tool;
             let Observed { errors, command, failing } = observe_tool(&cx, &project, &state, &event, kind, went_well)?;
             let (project, told) = (project.clone(), told()?);
+            let home = Home { root: cx.home.root.clone() };
             if !agent.hears_tools() {
                 None
             } else if errors.is_empty() {
                 others_there(&state)?
             } else {
-                let said = in_time(move || say::for_errors(&project, &told, &errors));
+                let said = in_time(move || say::for_errors(&home, &project, &told, &errors));
                 if let Some(id) = said.as_ref().and_then(|s| s.ids.first()) {
                     state.fix_shown(id, &command, &failing)?; // whether it helped shows later
                 }
