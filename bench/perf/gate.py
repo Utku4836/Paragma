@@ -1,13 +1,34 @@
 """Compare two run.py results on one Linux runner and enforce quality floors.
 
     python -I bench/perf/gate.py base.json candidate.json quality.json
+    python -I bench/perf/gate.py base.json candidate.json quality.json --again base2.json candidate2.json
 
 The CI sample is deliberately short. Catch large regressions here; do not
 interpret a three-run p95 as a stable quantile or a speedup claim.
+
+A shared runner stalls now and then, in either version. So a time outside its
+limit is measured again (--again, both versions), and fails when the same time
+of the same command is outside a second time. The limits are the same both
+times, and everything but times is judged on every report.
 """
 import argparse
 import json
 from pathlib import Path
+
+
+def slow(base, candidate):
+    """The times outside their limits, by command and quantile."""
+    out = {}
+    for op in ("open-big", "find-all-big", "write-note", "write-error", "finish", "doctor-big",
+               "sleep-big", "read-note", "cold-index-first", "detect-nochange-find"):
+        prev, now = base["results"][op], candidate["results"][op]
+        if now["n"] != prev["n"] or not now["n"]:
+            raise SystemExit("invalid sample count: " + op)
+        for key, factor, slack in (("p50", 1.50, 35), ("p95", 2.50, 100)):
+            limit = prev[key] * factor + slack
+            if not 0 < now[key] <= limit:
+                out[op, key] = f"{op} {key}: {now[key]} ms outside (0, {limit:.1f}]"
+    return out
 
 
 def problems(base, candidate, quality):
@@ -35,15 +56,6 @@ def problems(base, candidate, quality):
     for scope in ("big", "small"):
         if candidate["brief_tokens"][scope] > base["brief_tokens"][scope] * 1.15 + 32:
             yield "brief grew: " + scope
-    for op in ("open-big", "find-all-big", "write-note", "write-error", "finish", "doctor-big",
-               "sleep-big", "read-note", "cold-index-first", "detect-nochange-find"):
-        prev, now = base["results"][op], candidate["results"][op]
-        if now["n"] != prev["n"] or not now["n"]:
-            yield "invalid sample count: " + op
-        for key, factor, slack in (("p50", 1.50, 35), ("p95", 2.50, 100)):
-            limit = prev[key] * factor + slack
-            if not 0 < now[key] <= limit:
-                yield f"{op} {key}: {now[key]} ms outside (0, {limit:.1f}]"
     summary = quality["ids"]["summary"]["all"]
     facts = quality["facts"]
     if summary["n"] != 195 or summary["top1"] < 163 or summary["top5"] < 167 or summary["found"] < 174:
@@ -57,7 +69,16 @@ def problems(base, candidate, quality):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", nargs=3, type=Path)
-    failed = list(problems(*(json.loads(p.read_text(encoding="utf-8")) for p in parser.parse_args().reports)))
-    if failed:
-        raise SystemExit("\n".join(failed))
+    parser.add_argument("--again", nargs=2, type=Path, metavar="REPORT", help="both versions measured a second time")
+    args = parser.parse_args()
+    base, candidate, quality = (json.loads(p.read_text(encoding="utf-8")) for p in args.reports)
+    failed = list(problems(base, candidate, quality))
+    times = slow(base, candidate)
+    if args.again:
+        base, candidate = (json.loads(p.read_text(encoding="utf-8")) for p in args.again)
+        failed += problems(base, candidate, quality)
+        second = slow(base, candidate)
+        times = {k: f"{v}; again: {second[k]}" for k, v in times.items() if k in second}
+    if failed or times:
+        raise SystemExit("\n".join([*failed, *times.values()]))
     print("Performance, recovery, change detection and retrieval checks passed.")
