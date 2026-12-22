@@ -813,6 +813,7 @@ impl App {
                 }
             }
             Act::Place { kind, moving } => self.place_kind(&kind, moving),
+            Act::UserRemove(id) => self.user_remove(id),
             Act::Tell(title, lines) => self.choose(&title, lines, vec![("OK", Act::Nothing)]),
             Act::Picker(p) => self.modal = Some(Modal::Folders(p)),
             Act::PickRepo(r) => self.pick_repo(&r),

@@ -24,6 +24,9 @@ pub struct Args {
     /// List local User notes, optionally by category
     #[arg(long, conflicts_with_all = ["code", "todo", "all", "due", "changed"])]
     pub(super) user: bool,
+    /// With --user: guesses to confirm and notes that say the same
+    #[arg(long, requires = "user")]
+    review: bool,
     /// A project, a folder of notes (project/folder), or a folder or file of the code
     path: Option<String>,
     /// The map of the project's code (all of it, or the folder or file given)
@@ -51,6 +54,9 @@ impl Args {
         self.files
     }
     pub(super) fn run_user(self, home: &crate::project::Home, budget: usize) -> Result<()> {
+        if self.review {
+            return super::personal::review(home);
+        }
         super::personal::scoped_list(home, budget, self.path)
     }
 }

@@ -15,6 +15,7 @@ const MAX_LEGACY_FILE: u64 = 1024 * 1024;
 // so no admissible 1 MiB legacy file can reach this bound.
 const MAX_RECORDS: usize = 32_768;
 pub const DEFAULT_CATEGORY: &str = "General";
+pub mod recall;
 mod store;
 pub(crate) use store::StoreStamp;
 

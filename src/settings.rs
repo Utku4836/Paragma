@@ -30,6 +30,8 @@ pub struct Settings {
     pub show_given: bool,
     /// Whether project skills are copied where the agents look for them.
     pub skill_copies: bool,
+    /// Whether agents get what personal memory has for the moment.
+    pub personal: bool,
     /// Lines of config.toml pg could not read (pg doctor shows them).
     pub problems: Vec<String>,
 }
@@ -43,6 +45,7 @@ impl Default for Settings {
             mode: "normal".into(),
             show_given: true,
             skill_copies: true,
+            personal: true,
             problems: Vec::new(),
         }
     }
@@ -59,6 +62,11 @@ impl Settings {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
             Err(e) => Settings { problems: vec![format!("the file: {e}")], ..Settings::default() },
         }
+    }
+
+    /// Whether the file says anything of a setting ("memory.personal").
+    pub fn says(home: &Home, key: &str) -> bool {
+        std::fs::read_to_string(file(home)).is_ok_and(|t| parse(&t).0.contains_key(key))
     }
 
     /// Changes the settings as they are on disk now. Other pg wait
@@ -90,6 +98,7 @@ impl Settings {
         let mode = one_of("memory.mode", MODES, &default.mode);
         let show_given = one_of("memory.show", &["on", "off"], "on") == "on";
         let skill_copies = one_of("memory.skills", &["on", "off"], "on") == "on";
+        let personal = one_of("memory.personal", &["on", "off"], "on") == "on";
         let split = "screen.notes_split";
         let notes_split = match values.get(split).map(|v| (v, v.parse::<u16>())) {
             None => default.notes_split,
@@ -99,7 +108,7 @@ impl Settings {
                 default.notes_split
             }
         };
-        Settings { theme, icons, notes_split, mode, show_given, skill_copies, problems }
+        Settings { theme, icons, notes_split, mode, show_given, skill_copies, personal, problems }
     }
 
     /// config.toml as pg writes it: every setting with what it does.
@@ -138,6 +147,10 @@ impl Settings {
             (
                 format!("skills = \"{}\"", if self.skill_copies { "on" } else { "off" }),
                 "on | off: project skills copied where agents look (.claude/skills, .agents/skills)",
+            ),
+            (
+                format!("personal = \"{}\"", if self.personal { "on" } else { "off" }),
+                "on | off: agents get your own notes when they matter (Memory tab)",
             ),
         ] {
             t.push_str(&format!("{setting:<30}# {about}\n"));

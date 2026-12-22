@@ -64,7 +64,7 @@ Run `pg` on its own. You and your agents share the same project files. Changes f
 | Home (**1**) | Review the goal, version progress, upcoming notes, active agents, sync state and handoff. Its pages: **Projects** to switch, **Agents** to see who took a step and leave a message, **Activity** for the full entry of a change. In Activity, **w** summarizes agent writes from the past 14 days, **r** drafts release notes from completed steps and **c** copies the text; neither publishes anything. |
 | Notes (**2**) | Follow backlinks, drag a note to another folder or drop a file into the window to attach it. Drag the divider to resize the panes. If a file has changed, keep the draft and merge the edits or choose a version. Its page **Files** lists every attachment: **Enter** opens it, **d** says what it is, **g** goes to its note. |
 | Plan (**3**) | Track open, deferred and completed steps. Prefix a step with a version such as `0.8.0` to group it under that version. |
-| Memory (**4**) | Your own notes, apart from every project. |
+| Memory (**4**) | Your own notes, in every project: read, correct, confirm or forget them. |
 | Settings (**5**) | Agent connections, hooks and servers. Its page **Sync** manages the destination, backups and conflicts. |
 
 Press a tab's number again, or click a page's name, to go through its pages.
@@ -94,53 +94,40 @@ or hear one, open the file itself, whose path the preview shows. Paragma does
 not download tools or upload the attachment. Inputs and tool output are
 bounded. A preview leaves the original unchanged.
 
-### User
+### Personal memory
 
-Press **4** to open its private terminal view. Use **/** to
-find a note, **Enter** to open it, **n** to add, and **r** to set its display
-name. The default is User; the display name never changes the scope or folder.
-For scripted use, `pg personal name "My notes"` changes the same label.
+What is true of you holds in every project: how you like to work, your rules, what you have open. It lives in `~/.paragma/user/`, apart from every project, and your agents get it when it matters:
 
-Use the owner-local User scope when the task calls for a particular fact or
-preference. User is one private folder, separate from your projects, with
-individual Markdown notes and category folders. It is available from any
-working directory. A project may still have its own note named `user`.
+| When | What the agent gets |
+| --- | --- |
+| A conversation starts, in any folder | A card of a few lines: your rules, who you are, what you prefer |
+| You send a message | The one note of yours closest to it, if any is close |
+| Right before a command | Your rule for that command, such as one about commits |
+
+**The agent keeps it.** When you say "from now on, short answers" or correct how it works, it saves one sentence and tells you so. What it only concludes is kept as a guess: never followed as a rule, and shown to you to confirm. The same thing said again is kept once. "Don't keep that" is enough to keep something out. Keys and passwords are refused.
+
+**You decide.** The Memory tab (**4**) lists everything: **e** edits a note, **c** confirms a guess, **d** forgets one, **n** adds one, **/** finds. `pg ls --user --review` lists guesses and doubles to settle. Notes under the category `Private` are never given unasked, and `pg setup --personal off` stops all of it.
 
 ```sh
-pg write --user "Prefer concise headings" --source "Owner feedback" --category "Writing/Reviews"
+pg write --user "Short answers, no filler" --why "said it twice"
+pg write --user "Commits carry no tool names" --before commit
+pg write --user "Ask before publishing" --before publish,push --must
+pg write --user "Prefers dark themes" --guess
+pg write --confirm p4
+pg write --user p1 "Short answers, with the reason"
+pg write --user --file feedback.md --title "Writing notes"
 pg find --user "headings"
 pg read --user p1
 pg ls --user
-pg write --user --file feedback.md --title "Writing notes" --source "Owner-selected note"
-pg write --user p1 "Prefer descriptive headings" --source "Owner correction"
-pg mv --user p1 "Writing/Guides"
+pg mv --user p1 "Preferences/Writing"
 pg rm --user p1
 ```
 
-Look up only the relevant current information and change it only at the
-owner's request. User is not added to project briefs, indexes,
-project sync, project backups or project MCP. An agent that
-reads it explicitly must still honor its existing outbound permissions.
-This is a Paragma scope boundary, not an OS permission boundary for clients
-that already have local filesystem or shell access. For a private backup,
-include the whole `user/` folder and keep its manifest and notes together.
-Remove an entry with `pg rm --user`; this does not remove old copies you
-made or the detached legacy file. Treat note IDs as stable, not the
-underlying storage filenames. Optional titles make notes easier to scan.
-Keep credentials out of User. Use `pg personal category` and
-`pg personal tag` for the existing label-management commands. User file
-imports read a chosen Markdown or plain-text file below the working folder,
-without attaching, copying or uploading the original file.
+A rule with `--before` comes once in a conversation, right before a command that holds that word. With `--must` the command stops the first time, so the agent reads the rule and runs it again.
 
-The first explicit User edit imports the existing `preferences.md` once.
-Opening or searching User before that is read-only. The original file is
-left byte-for-byte unchanged. It is a detached rollback copy, not a second
-source of current records. `pg personal` remains a compatibility alias to
-the same current store, including its label and legacy-note commands.
-Older binaries cannot read updates in `user/` and may still show the old
-short cue from their legacy file. For a mixed-version setup, use separate
-data homes rather than editing both stores. New briefs never show the
-legacy note; use `pg personal cue` to read it explicitly.
+Your agent sends what it gets to its own provider, like anything it reads. Personal notes are not in project sync, backups, search, bridges or the MCP server. For a private backup, copy the whole `user/` folder. If you kept personal notes before 1.6, agents do not get them unasked until you run `pg setup --personal on`.
+
+`pg personal` has the same commands under one name, with categories and tags to rename or merge. An older `preferences.md` is read into this store at the first change and left as it was.
 
 Checkout-based code and document search excludes the active Paragma data
 tree, even when a custom data home sits inside a checkout. Project notes

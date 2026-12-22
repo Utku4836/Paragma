@@ -272,6 +272,9 @@ fn brief(
     }
     let mut b = Budget::new(cx.budget);
     b.add(first);
+    for line in super::personal::card(&cx.home, state) {
+        b.add(&line);
+    }
     // a newer pg on npm
     if let Some(line) = crate::upgrade::latest::newer_line(&cx.home) {
         b.add(&line);

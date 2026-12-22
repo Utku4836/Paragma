@@ -7,6 +7,7 @@ use crate::code::notes::CodeNotes;
 use crate::index::Index;
 use crate::note::Kind;
 use crate::output::one_line;
+use crate::project::personal::recall;
 use crate::project::{Home, Project, bridges, skills};
 use crate::search::bearing;
 use anyhow::Result;
@@ -83,6 +84,33 @@ fn skill_line(project: &Project, id: &str, path: &str) -> String {
     let text = crate::project::files::read_text(&project.note_file(path)).unwrap_or_default();
     let name = path.trim_end_matches(".md").rsplit('/').next().unwrap_or(path).to_string();
     format!("- {id} (skill {name}): {} Open it before you start: pg read {id}", skills::about(&text, &name))
+}
+
+/// A note of the owner's own close to the message.
+pub fn personal(home: &Home, told: &HashSet<String>, message: &str) -> Result<Option<Said>> {
+    let Some((id, line, close)) = recall::for_message(home, told, message)? else { return Ok(None) };
+    let why = format!("your own note, close to a message in meaning ({close:.2})");
+    Ok(Said::new(
+        "Paragma: about the user, close to this message (what they say now comes first; pg read --user <id>):".into(),
+        vec![Given { id, line, why }],
+    ))
+}
+
+/// The owner's notes to read before a command, and whether one of them
+/// must be read first.
+pub fn before(home: &Home, told: &HashSet<String>, command: &str) -> Result<Option<(Said, bool)>> {
+    let found = recall::before(home, told, command)?;
+    let must = found.iter().any(|(_, _, must)| *must);
+    let notes = found
+        .into_iter()
+        .map(|(id, line, _)| Given { id, line, why: "your own rule for a command like this".into() })
+        .collect();
+    let head = if must {
+        "Paragma: the user called this very important. Check it, then run the command again:"
+    } else {
+        "Paragma: the user's own rule for this command:"
+    };
+    Ok(Said::new(head.into(), notes).map(|s| (s, must)))
 }
 
 /// Notes that bear on what the user just wrote: the project's own, and in
