@@ -192,6 +192,29 @@ fn a_title_in_the_questions_words_does_not_hide_the_note_in_another_language() {
 }
 
 #[test]
+fn a_note_written_a_moment_ago_is_found_beside_the_ones_read_already() {
+    let c = Checkout::new();
+    c.pg("a", &["open", "--goal", "Smoke test"], true);
+    c.pg("a", &["find", "smoke"], true); // the goal is read for meaning
+    let later = |args: &[&str]| {
+        // as while the background run has not come to it
+        let out = c
+            .child(env!("CARGO_BIN_EXE_pg"))
+            .args(args)
+            .env("PARAGMA_HOME", c.0.path().join("memory"))
+            .env("PARAGMA_SESSION", "a")
+            .env("PARAGMA_NO_SYNC", "1")
+            .env("PARAGMA_VECTORS", "off")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    later(&["write", "--rule", "Smoke tests run in CI on every platform."]);
+    let found = later(&["find", "smoke test platform"]);
+    assert!(found.contains("Smoke tests run in CI"), "{found}");
+}
+
+#[test]
 fn split_decision_conflicts_use_the_statement_not_the_matched_rationale() {
     let c = Checkout::new();
     let project = c.0.path().join("memory/projects/shop");
