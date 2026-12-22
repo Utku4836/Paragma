@@ -653,8 +653,6 @@ fn file_matches(text: &str, terms: &[FileSearchTerm]) -> bool {
 pub(crate) fn show(project: &Project, query: Option<&str>, budget: usize) -> Result<()> {
     let mut terms = query.unwrap_or("").split_whitespace().map(FileSearchTerm::new).collect::<Vec<_>>();
     terms.sort_by_key(|t| !t.plain);
-    let mut output = crate::output::Budget::new(budget);
-    let mut matches = 0;
     // One pass through approved evidence, with one lowercasing per excerpt.
     // Preserve the card order and the order of acceptance within each card.
     let mut by_source = std::collections::HashMap::<(String, String), Vec<excerpts::Excerpt>>::new();
@@ -665,6 +663,8 @@ pub(crate) fn show(project: &Project, query: Option<&str>, budget: usize) -> Res
             }
         }
     }
+    // each match as its reference and the rest of its row
+    let mut matches = Vec::new();
     for asset in list(project)? {
         let hay = format!(
             "{} {} {} {} {}",
@@ -674,39 +674,61 @@ pub(crate) fn show(project: &Project, query: Option<&str>, budget: usize) -> Res
             asset.description,
             asset.tags.join(" ")
         );
-        if !file_matches(&hay, &terms) {
-            if let Some(group) = by_source.remove(&(asset.reference.clone(), asset.revision.clone())) {
-                for e in group {
-                    matches += 1;
-                    if !output.add(&format!(
-                        "{}@{}#{}  {} · {}: {}",
-                        asset.reference,
-                        asset.revision,
-                        e.selector,
-                        asset.name,
-                        e.origin,
-                        crate::output::one_line(&e.text, 180)
-                    )) {
-                        break;
-                    }
-                }
+        if file_matches(&hay, &terms) {
+            let title = if asset.title.is_empty() { String::new() } else { format!(" · {}", asset.title) };
+            let can = crate::docs::local::capabilities(Path::new(&asset.name));
+            matches.push((asset.reference, format!("{}  {can}{title}", asset.display_rel)));
+        } else if let Some(group) = by_source.remove(&(asset.reference.clone(), asset.revision.clone())) {
+            for e in group {
+                matches.push((
+                    format!("{}@{}#{}", asset.reference, asset.revision, e.selector),
+                    format!("{} · {}: {}", asset.name, e.origin, crate::output::one_line(&e.text, 180)),
+                ));
             }
-            continue;
         }
-        matches += 1;
-        if !output.add(&format!(
-            "{}  {}  {}{}",
-            asset.reference,
-            asset.display_rel,
-            crate::docs::local::capabilities(Path::new(&asset.name)),
-            if asset.title.is_empty() { String::new() } else { format!(" · {}", asset.title) }
-        )) {
+    }
+    print!("{}", listing(&matches, query, budget));
+    Ok(())
+}
+
+/// The rows that fit the budget, then how many were left out. A reference is
+/// never shortened: when no row fits, the first one is given alone.
+fn listing(matches: &[(String, String)], query: Option<&str>, budget: usize) -> String {
+    let mut output = crate::output::Budget::new(budget);
+    let Some((first, _)) = matches.first() else {
+        output.add("No matching managed files in this project.");
+        return output.out;
+    };
+    let rows: Vec<String> = matches.iter().map(|(reference, rest)| format!("{reference}  {rest}")).collect();
+    let more = |left: usize| {
+        let command = query.map_or("pg ls --files".to_string(), |q| format!("pg find --files \"{q}\""));
+        format!("+{left} more: {command} --budget {}", budget.saturating_mul(2))
+    };
+    let cost = |text: &str| crate::output::tokens(text);
+    let mut spent = 0;
+    let mut shown = 0;
+    let mut fits_with_more = 0;
+    for row in &rows {
+        spent += cost(row);
+        if spent > budget {
             break;
         }
+        shown += 1;
+        if spent + cost(&more(rows.len() - shown)) <= budget {
+            fits_with_more = shown;
+        }
     }
-    if matches == 0 {
-        output.add("No matching managed files in this project.");
+    if shown < rows.len() && fits_with_more > 0 {
+        shown = fits_with_more;
     }
-    print!("{}", output.out);
-    Ok(())
+    for row in &rows[..shown] {
+        output.add(row);
+    }
+    if shown == 0 {
+        let _ = output.add(first)
+            || output.add(&format!("{}; raise --budget.", crate::output::count(rows.len() as i64, "matching file")));
+    } else if shown < rows.len() {
+        output.add(&more(rows.len() - shown));
+    }
+    output.out
 }
