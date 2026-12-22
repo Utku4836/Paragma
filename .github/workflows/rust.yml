@@ -59,7 +59,7 @@ jobs:
           if diff -rq tools/build-model "$src/tools/build-model" && diff -rq crates/embed "$src/crates/embed"; then
             cp -R model "$src/model"
           else
-            bash "$src/tools/build-model/fetch.sh"
+            (cd "$src" && bash tools/build-model/fetch.sh) # its own build-model, from its own workspace
           fi
           cargo build --release --locked --bin pg --manifest-path "$src/Cargo.toml" --target-dir target
           python -I bench/perf/protocol.py target/release/pg "$RUNNER_TEMP/pg-candidate"
