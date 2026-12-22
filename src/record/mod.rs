@@ -42,6 +42,12 @@ const SAME_SUBJECT: f32 = 0.60;
 /// A rule or decision this close, not the same, is nearly the same: said,
 /// so the agent updates that one instead of keeping two.
 const NEARLY_SAME: f32 = 0.78;
+/// Rules this close are about the same work: of 29 real ones, those on the
+/// test suite and those on releases come together, others do not.
+const SAME_WORK: f32 = 0.50;
+/// So many of them are worth one skill.
+const RULES_FOR_A_SKILL: usize = 3;
+const RULES_COMPARED: usize = 6;
 /// An error this close (or with the same signature) is the same error.
 const SAME_ERROR: f32 = 0.90;
 /// An error line this close to a record's, with a word of its own shared, is
@@ -191,7 +197,8 @@ fn write_rule(project: &Project, text: &str, group: Option<&str>, update: bool) 
     let (_, _, written, _) = update_note_selected(
         project,
         |index| {
-            let near = nearest(index, Kind::Rule, &text)?;
+            let close = self::near(index, Kind::Rule, &text, RULES_COMPARED)?;
+            let near = close.first().cloned();
             // An explicit writer that started before an automatic writer
             // may still lose the lock race. Use only this fresh match.
             let same = near.as_ref().is_some_and(|p| p.1 >= SAME_RULE && !contradicts(&p.0.text, &text));
@@ -199,12 +206,12 @@ fn write_rule(project: &Project, text: &str, group: Option<&str>, update: bool) 
                 if !update {
                     bail!("already a rule: {}", piece.id);
                 }
-                Ok((piece.path.clone(), NoteGuard::Any, (near, same)))
+                Ok((piece.path.clone(), NoteGuard::Any, (near, same, close)))
             } else {
-                Ok((RULES_FILE.to_string(), NoteGuard::Any, (near, same)))
+                Ok((RULES_FILE.to_string(), NoteGuard::Any, (near, same, close)))
             }
         },
-        |n, exists, index, (near, same)| {
+        |n, exists, index, (near, same, close)| {
             let mut notes = Vec::new();
             if let Some((piece, _)) = near.as_ref().filter(|p| p.1 >= SAME_SUBJECT && contradicts(&p.0.text, &text)) {
                 notes.push(format!(
@@ -233,6 +240,14 @@ fn write_rule(project: &Project, text: &str, group: Option<&str>, update: bool) 
                 n.props.set_text("title", "Rules");
             }
             let id = index.next_id(Kind::Rule)?;
+            let together: Vec<&str> = close.iter().filter(|p| p.1 >= SAME_WORK).map(|p| p.0.id.as_str()).collect();
+            if together.len() + 1 >= RULES_FOR_A_SKILL {
+                notes.push(format!(
+                    "{} are about the same work as this rule: if together they say how it is done, write that as one skill in {}-skills/ (or into the one there is), without asking, and tell the user in one line; what must always hold stays a rule",
+                    together.join(", "),
+                    project.name
+                ));
+            }
             let group = group.unwrap_or(DEFAULT_GROUP);
             let section = n.section(group).unwrap_or_default();
             let line = format!("- {id}: {text}");
@@ -697,7 +712,7 @@ fn promotion(index: &Index, n: &Note, project: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     Ok(Some(format!(
-        "{id} and related errors were seen {seen} times: verify the fix, then review existing {project}-skills/ before proposing another procedure."
+        "{id} and related errors were seen {seen} times: once the fix is checked, write it into the skill in {project}-skills/ it belongs to, or a new one, and tell the user in one line."
     )))
 }
 

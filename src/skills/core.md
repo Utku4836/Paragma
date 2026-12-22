@@ -7,7 +7,7 @@ Paragma (`pg`) keeps what one conversation should tell the next: this project's 
 **Working**
 - Builds and tests: `pg run -- <command>`. On an error: a matching project skill first, then `pg find "<error line>"`. A known fix is a lead: check it against the code, then rerun what failed.
 - Keep what the code does not say with `pg write`, when it happens: `--decision "<one sentence>" --why "..."`, `--rule "..."`, `--error "<line>" --cause "..." --fix "..."`, or a note: `<folder>/<name> "..."`.
-- Work done again, or an error that came back, belongs in a skill in `<project>-skills/`: "When: ...", "Not when: ...", then the steps. Update the one there is; ask the owner before a new one.
+- Work done for the third time, an error that came back, several rules about one piece of work: write it as a skill yourself, without asking, and say so in one line. `pg write <project>-skills/<topic>/<name> "..."`: "When: ...", "Not when: ...", the steps, the traps, the check. Update the one there is before you open another. What must always hold stays a rule.
 - A key: `pg write --secret "<title>"` opens a window for the owner to paste it. Use it as `$NAME` in `pg run -- <command>`. Keys never go into notes, code, chat or a command.
 - Others at work here: `pg steps --take <n>`, `pg write --tell "..."`.
 - What no longer holds is replaced, not left: `--supersedes <id>`. What `pg open` lists as possibly out of date, ask the owner about; then change it, or keep it with `pg write --confirm <id>`.

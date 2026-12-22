@@ -99,3 +99,4 @@ Paragma keeps this project's decisions, rules, open work, known fixes, skills an
 - Coordinate with `pg steps --take` and `pg write --tell`. Record a handoff with `pg finish` only when the owner requests it. Project activity is not a handoff. Do not mark work done without evidence.
 - Correct outdated records by superseding them (`--supersedes d4,d9` replaces several); preserve useful history. What `pg open` lists as possibly out of date, ask the owner about, then change it or keep it with `pg write --confirm <id>`. A decision is one sentence in your own words, the reason in `--why`. Use `pg undo` to inspect or reverse supported automatic changes.
 How to use a command well: `pg <command> --help`. How things are done in this project: `pg skill`.
+- Work done again, or an error that came back, belongs in a skill in `<project>-skills/`: "When: ...", "Not when: ...", then the steps. Update the one there is; ask the owner before a new one.
