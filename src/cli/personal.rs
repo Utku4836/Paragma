@@ -6,7 +6,7 @@ use crate::{
     output::{Budget, date_time, now},
     project::{
         Home,
-        personal::{DEFAULT_CATEGORY, Label, Origin, Personal, Preference, fold},
+        personal::{DEFAULT_CATEGORY, Label, Origin, Personal, Preference, fold, recall},
     },
 };
 use anyhow::{Context as _, Result, ensure};
@@ -331,13 +331,17 @@ pub(super) struct UserWrite {
     pub source: Option<String>,
     pub category: Option<String>,
     pub origin: Option<Origin>,
+    /// Commands it comes right before.
+    pub before: Option<String>,
+    pub must: bool,
+    pub why: Option<String>,
     pub title: Option<String>,
     pub file: Option<PathBuf>,
 }
 
 pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
     ensure_local()?;
-    let UserWrite { target, words, source, category, origin, mut title, file } = spec;
+    let UserWrite { target, words, source, category, origin, before, must, why, mut title, file } = spec;
     let id_target = target.as_ref().is_some_and(|s| parse_id(s).is_ok());
     let editing = id_target && (file.is_some() || !words.is_empty() || title.is_some() || source.is_some());
     if editing {
@@ -365,7 +369,7 @@ pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
             },
         );
     }
-    let source = source.context("saving to User requires --source (a brief owner request, not a transcript)")?;
+    let source = source.unwrap_or_else(|| "said in a conversation".into());
     let text = if let Some(file) = file {
         ensure!(target.is_none() && words.is_empty(), "give a User note ID to edit a file, or omit the ID to create");
         if title.is_none() {
@@ -380,20 +384,117 @@ pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
         }
         input(text)?
     };
-    command(
-        home,
-        0,
-        Command::Add {
+    ensure!(
+        crate::record::secrets::mask(&text).1.is_empty(),
+        "this holds a key or a password: personal memory does not keep one (pg write --secret)"
+    );
+    let origin = origin.unwrap_or(Origin::Stated);
+    // the same said again is kept once; the user's own word settles a guess
+    let there = Personal::load(home)?;
+    let near = recall::near(home, &there, &text).unwrap_or_default();
+    if let Some((_, old)) = near.first().filter(|(close, _)| *close >= recall::SAME) {
+        if old.origin == Origin::Inferred && origin == Origin::Stated {
+            return confirm(home, &format!("p{}", old.id));
+        }
+        println!("kept already: {}", recall::line(old).trim_start_matches("- "));
+        return Ok(());
+    }
+    let category = category.unwrap_or_else(|| {
+        let of = if origin == Origin::Inferred { "Observations" } else { "Preferences" };
+        if must || before.is_some() { "Rules".into() } else { of.to_string() }
+    });
+    let id = Personal::change(home, |p| {
+        let category = self::category(p, &category)?;
+        let tags = recall::tags(p, before.as_deref(), must)?;
+        let t = now();
+        p.add(Preference {
+            id: 0,
             text,
-            origin: origin.unwrap_or(Origin::Stated),
-            source,
             title,
-            reason: None,
-            example: None,
             category,
-            tags: Vec::new(),
-        },
-    )
+            tags,
+            origin,
+            source,
+            reason: why,
+            example: None,
+            created: t,
+            updated: t,
+        })
+    })?;
+    println!("Saved p{id} in User (owner, local). Tell the user in one line what you kept.");
+    for (_, r) in near.iter().filter(|(close, _)| *close >= recall::SUBJECT).take(2) {
+        println!(
+            "on the same subject: {} (if this one replaces it: pg rm --user p{})",
+            recall::line(r).trim_start_matches("- "),
+            r.id
+        );
+    }
+    Ok(())
+}
+
+/// Tokens about the owner at the start of a conversation: some forty short
+/// notes, or ten.
+pub(crate) const CARD: usize = 900;
+const SHORT_CARD: usize = 250;
+
+/// The owner's card, and once a week what in it waits for their word.
+/// Nothing for apps that reach pg over MCP: personal memory stays with the
+/// local command line.
+pub(crate) fn card(home: &Home, state: &crate::state::State) -> Vec<String> {
+    let settings = crate::settings::Settings::load(home);
+    if ensure_local().is_err() || !settings.personal {
+        return Vec::new();
+    }
+    let short = settings.mode != "normal";
+    let mut out = card_of(home, if short { SHORT_CARD } else { CARD });
+    if !out.is_empty() && state.claim("personal-upkeep", &(now() / (7 * 86_400)).to_string()).unwrap_or(false) {
+        let waits = recall::upkeep(home, now()).unwrap_or_default().len();
+        if waits > 0 {
+            out.push(format!(
+                "{} in personal memory for the user to settle: pg ls --user --review",
+                crate::output::count(waits as i64, "thing")
+            ));
+        }
+    }
+    out
+}
+
+pub(crate) fn card_of(home: &Home, tokens: usize) -> Vec<String> {
+    let mut out = recall::card(home, tokens).unwrap_or_default();
+    if !out.is_empty() {
+        out.insert(0, "about the user, in every project (what they say now comes first):".into());
+    }
+    out
+}
+
+/// Guesses and doubles, for the owner to settle.
+pub(super) fn review(home: &Home) -> Result<()> {
+    ensure_local()?;
+    let all = recall::upkeep(home, now())?;
+    if all.is_empty() {
+        println!("nothing to settle in personal memory");
+    }
+    for l in all {
+        println!("{l}");
+    }
+    Ok(())
+}
+
+/// A guess the user agreed with is their own word from now on.
+pub(super) fn confirm(home: &Home, id: &str) -> Result<()> {
+    ensure_local()?;
+    let n = parse_id(id)?;
+    let was = Personal::change(home, |p| {
+        let r = p.get_mut(n)?;
+        let was = std::mem::replace(&mut r.origin, Origin::Stated);
+        r.updated = now().max(r.updated);
+        Ok(was)
+    })?;
+    println!(
+        "ok p{n}: {}",
+        if was == Origin::Inferred { "the user's word now, no longer a guess" } else { "confirmed" }
+    );
+    Ok(())
 }
 
 fn note_file(home: &Home, requested: &Path) -> Result<String> {

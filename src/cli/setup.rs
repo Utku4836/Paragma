@@ -84,6 +84,10 @@ struct Options {
     #[arg(long, value_parser = ["normal", "economical", "manual"])]
     mode: Option<String>,
 
+    /// Whether agents get your own notes when they matter, without asking: on or off
+    #[arg(long, value_parser = ["on", "off"])]
+    personal: Option<String>,
+
     /// Allow explicit local maintenance facts for this project: on, off or status (default: off)
     #[arg(long, value_parser = ["on", "off", "status"])]
     local_facts: Option<String>,
@@ -122,6 +126,21 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             return Err(fail(USAGE, "run pg setup --local-facts separately"));
         }
         println!("{}", super::doctor::configure_facts(cx.need_project()?, &mode)?);
+        return Ok(());
+    }
+    if let Some(on) = a.personal.take() {
+        if agent.is_some() || a != Options::default() {
+            return Err(fail(USAGE, "run pg setup --personal separately"));
+        }
+        crate::settings::Settings::edit(&cx.home, |s| s.personal = on == "on")?;
+        println!(
+            "ok {on}: {}",
+            if on == "on" {
+                "agents get your own notes when they matter, in every project (those under Private never)"
+            } else {
+                "agents get your own notes only when they ask (pg find --user)"
+            }
+        );
         return Ok(());
     }
     if let Some(mode) = a.mode.take() {

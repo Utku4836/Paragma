@@ -1,6 +1,6 @@
 //! Explicit private User view. No project state, sync, provider, usage log
 //! or general search receives its material.
-use super::app::{App, Ask, Focus, Modal, Section};
+use super::app::{Act, App, Ask, Focus, Modal, Section};
 use crate::output::{now, one_line};
 use crate::project::personal::{DEFAULT_CATEGORY, Label, Origin, Personal, Preference, fold};
 
@@ -17,7 +17,7 @@ pub struct View {
 #[derive(Clone)]
 pub enum Row {
     Category(String, usize),
-    Note { id: u64, title: String, category: String, updated: i64 },
+    Note { id: u64, title: String, category: String, updated: i64, guess: bool },
 }
 
 impl App {
@@ -65,6 +65,7 @@ impl App {
                 title: one_line(title, 96),
                 category: one_line(&r.category, 54),
                 updated: r.updated,
+                guess: r.origin == Origin::Inferred,
             })
         }));
         self.move_cur(0);
@@ -76,6 +77,38 @@ impl App {
         }
         match c {
             '/' => self.ask(Ask::UserQuery, "Find in User only", &self.user.query.clone()),
+            'e' => {
+                if let Some(Row::Note { id, .. }) = self.user.rows.get(row)
+                    && let Ok(note) = Personal::read_note(&self.home, *id)
+                {
+                    self.ask(Ask::UserEdit(note.id), &format!("p{}: text (Enter saves)", note.id), &note.text);
+                }
+            }
+            'c' => {
+                if let Some(Row::Note { id, guess: true, .. }) = self.user.rows.get(row) {
+                    let id = *id;
+                    let done = Personal::change(&self.home, |p| {
+                        let r = p.get_mut(id)?;
+                        r.origin = Origin::Stated;
+                        r.updated = now().max(r.updated);
+                        Ok(())
+                    });
+                    self.say(
+                        if done.is_ok() { "Yours now, no longer a guess" } else { "Could not save it" },
+                        done.is_err(),
+                    );
+                    self.refresh_user();
+                }
+            }
+            'd' => {
+                if let Some(Row::Note { id, title, .. }) = self.user.rows.get(row).cloned() {
+                    self.choose(
+                        "Forget this note?",
+                        vec![format!("p{id} · {title}"), "Agents no longer get it.".into()],
+                        vec![("Keep it", Act::Nothing), ("Forget it", Act::UserRemove(id))],
+                    );
+                }
+            }
             'n' => self.ask(Ask::UserNewTitle, "New User note: title", ""),
             'r' => self.ask(Ask::UserDisplayName, "User display name", &self.user.name.clone()),
             'a' => {
@@ -109,6 +142,12 @@ impl App {
         }
     }
 
+    pub fn user_remove(&mut self, id: u64) {
+        let done = Personal::change(&self.home, |p| p.remove(id));
+        self.say(if done.is_ok() { "Forgotten" } else { "Could not take it out" }, done.is_err());
+        self.refresh_user();
+    }
+
     pub fn user_answer(&mut self, ask: Ask, text: String) {
         if self.section != Section::User {
             return;
@@ -125,6 +164,17 @@ impl App {
                     if changed.is_ok() { "User display name saved" } else { "Use a short name with letters or spaces" },
                     changed.is_err(),
                 );
+                self.refresh_user();
+            }
+            Ask::UserEdit(id) => {
+                let saved = Personal::change(&self.home, |p| {
+                    let r = p.get_mut(id)?;
+                    // rewritten by the owner: their own word
+                    (r.text, r.origin) = (text, Origin::Stated);
+                    r.updated = now().max(r.updated);
+                    Ok(())
+                });
+                self.say(if saved.is_ok() { "Saved" } else { "Could not save the User note" }, saved.is_err());
                 self.refresh_user();
             }
             Ask::UserNewTitle => self.ask(Ask::UserNewBody(text), "User note: text (Enter saves)", ""),

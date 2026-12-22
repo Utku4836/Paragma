@@ -904,8 +904,9 @@ fn draw_user(f: &mut Frame, app: &mut App, area: Rect) {
                 Span::raw(crate::output::one_line(name, 85)),
                 Span::styled(format!("  {count}"), theme::dim()),
             ]),
-            Row::Note { id, title, category, updated } => Line::from(vec![
+            Row::Note { id, title, category, updated, guess } => Line::from(vec![
                 Span::styled(format!("p{id:<4} "), theme::dim()),
+                Span::styled(if *guess { "guess  " } else { "" }, theme::accent()),
                 Span::raw(title.clone()),
                 Span::styled(format!("  {category}  ·  {}", crate::output::date(*updated)), theme::dim()),
             ]),
@@ -1784,7 +1785,15 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
                 vec![("type", "narrow"), ("Enter", "choose"), ("Esc", "back")]
             }
             Section::User => {
-                vec![("Enter", "open / filter"), ("/", "find"), ("n", "add"), ("r", "display name"), ("a", "all")]
+                vec![
+                    ("Enter", "open / filter"),
+                    ("/", "find"),
+                    ("n", "add"),
+                    ("e", "edit"),
+                    ("c", "confirm a guess"),
+                    ("d", "forget"),
+                    ("a", "all"),
+                ]
             }
             Section::Sync => vec![("Enter", "do it")],
             Section::Setup => vec![("Enter", "set up / update"), ("h", "hooks on/off"), ("m", "MCP on/off")],

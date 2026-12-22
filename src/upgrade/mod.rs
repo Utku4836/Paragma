@@ -61,6 +61,7 @@ pub fn run(home: &Home) {
     // 0.7.0's timer (the system's scheduler) is gone
     remove_timer();
     remove_left_over(home);
+    ask_before_sharing(home, found_version);
     for done in update(home) {
         match &done.outcome {
             Outcome::Failed(e) => eprintln!("pg: could not update Paragma's {} in {}: {e}", done.what, done.place),
@@ -73,6 +74,23 @@ pub fn run(home: &Home) {
         }
     }
     let _ = files::write_atomic(&path, format!("{stamp}\n").as_bytes());
+}
+
+/// Before 1.6 an agent got personal notes only when it asked. Notes kept
+/// under that promise stay so until their owner says otherwise.
+fn ask_before_sharing(home: &Home, from: &str) {
+    use crate::settings::Settings;
+    let before = !from.is_empty() && numbers(from) < numbers("1.6.0");
+    let kept = || crate::project::personal::Personal::load(home).is_ok_and(|p| !p.records.is_empty());
+    if before
+        && !Settings::says(home, "memory.personal")
+        && kept()
+        && Settings::edit(home, |s| s.personal = false).is_ok()
+    {
+        eprintln!(
+            "pg: agents can now get your personal notes when they matter. Yours were kept before that, so it is off: pg setup --personal on turns it on"
+        );
+    }
 }
 
 /// 0.7.0 put `pg tend --all` in the system's scheduler (every 15 minutes)

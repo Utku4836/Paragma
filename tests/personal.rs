@@ -95,7 +95,7 @@ fn personal_scope_works_across_projects_without_indexing_project_facts_or_prefer
     for code in ["harbor", "orchard"] {
         let found = f.pg(code, &["personal", "find", "emerald"], true);
         assert!(found.contains(ORIGINAL) && found.contains("stated by the user"), "{found}");
-        assert!(!f.pg(code, &["open"], true).contains(ORIGINAL));
+        assert!(f.pg(code, &["open"], true).contains(ORIGINAL), "the card holds in every project");
         assert!(!f.pg(code, &["find", "emerald calendar"], false).contains(ORIGINAL));
         assert!(!f.pg(code, &["personal", "find", "lattice"], false).contains(PROJECT_FACT));
     }
@@ -258,7 +258,6 @@ fn scoped_verbs_use_one_multifile_store_without_stealing_project_names() {
     assert!(f.pg("orchard", &["read", "--user", "p1"], true).contains("Use clear transcript labels"));
     assert!(f.pg("orchard", &["find", "--user", "audio reviews"], true).contains("Audio reviews"));
     assert!(f.pg("orchard", &["ls", "--user", "Media/Audio"], true).contains("p1"));
-    assert!(!f.pg("harbor", &["open"], true).contains("Audio reviews"));
     let project_only = f.pg("harbor", &["find", "Audio reviews"], false);
     assert!(!project_only.contains("clear transcript labels") && !project_only.contains("Selected fixture"));
     f.pg("harbor", &["mv", "--user", "p1", "Writing/Scripts"], true);
@@ -295,8 +294,8 @@ fn core_uses_scoped_explicit_personal_commands() {
     let f = Fixture::new();
     let core = f.pg("harbor", &["skill", "--core"], true);
     assert!(core.contains("pg find --user") && core.contains("pg read --user"));
-    assert!(core.contains("not project records") && core.contains("only at the owner's request"));
-    assert!(core.contains("do not collect or preload") && core.contains("Honor existing outbound sharing permissions"));
+    // it keeps what the owner says, at once and openly, and never a key
+    assert!(core.contains("say so in one line") && core.contains("--guess") && core.contains("Never keep credentials"));
 }
 
 #[test]
@@ -368,4 +367,99 @@ fn reading_one_user_note_does_not_open_an_unrelated_missing_note() {
     assert!(f.pg("harbor", &["read", "--user", "p1"], true).contains(ORIGINAL));
     f.pg("harbor", &["read", "--user", "p2"], false);
     f.pg("harbor", &["ls", "--user"], false);
+}
+
+impl Fixture {
+    /// What a hook says, as Claude Code calls it.
+    fn hook(&self, code: &str, event: Value) -> Value {
+        let mut e = json!({"session_id": "s1", "cwd": self.0.path().join(code)});
+        for (k, v) in event.as_object().unwrap() {
+            e[k] = v.clone();
+        }
+        let mut child = self
+            .cli(code)
+            .args(["hook", "claude"])
+            .env("PARAGMA_PATIENCE_MS", "20000")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(e.to_string().as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or(Value::Null)
+    }
+}
+
+#[test]
+fn an_agent_keeps_what_the_user_says_once_and_apart_from_its_guesses() {
+    let f = Fixture::new();
+    let keep = |args: &[&str]| f.pg("harbor", &[&["write", "--user"], args].concat(), true);
+    assert!(keep(&["The user wants short answers.", "--why", "said it twice"]).contains("Saved p1"));
+    assert!(f.pg("harbor", &["read", "--user", "p1"], true).contains("reason: said it twice"));
+    assert!(keep(&["The user wants short answers"]).contains("kept already: p1"));
+    assert!(keep(&["The user likes dark themes in every program.", "--guess"]).contains("Saved p2"));
+    let card = f.pg("orchard", &["open"], true);
+    assert!(card.contains("p1 (Preferences): The user wants short answers."), "{card}");
+    assert!(!card.contains("dark themes"), "a guess is not followed: {card}");
+    // the user says it: no longer a guess, and not a second note
+    assert!(keep(&["The user likes dark themes in every program."]).contains("the user's word now"));
+    assert!(f.pg("orchard", &["open"], true).contains("dark themes"));
+    // a key is refused; what is private is never given unasked
+    f.pg("harbor", &["write", "--user", "My key is ghp_0123456789abcdefghijABCDEFGHIJ012345"], false);
+    keep(&["The user moves house in May.", "--category", "Private"]);
+    assert!(!f.pg("orchard", &["open"], true).contains("moves house"));
+    assert!(f.pg("orchard", &["find", "--user", "house"], true).contains("moves house"));
+    // turned off: nothing unasked
+    f.pg("harbor", &["setup", "--personal", "off"], true);
+    assert!(!f.pg("orchard", &["open"], true).contains("short answers"));
+}
+
+#[test]
+fn personal_notes_come_with_a_message_and_right_before_a_command() {
+    let f = Fixture::new();
+    let keep = |args: &[&str]| f.pg("harbor", &[&["write", "--user"], args].concat(), true);
+    keep(&["Commit messages carry no name of a tool or a model.", "--before", "commit"]);
+    keep(&["Ask the user before anything is published to npm.", "--before", "publish", "--must"]);
+    keep(&["The user trains for a marathon and runs four times a week.", "--category", "About me"]);
+    let context = |v: &Value| v["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("").to_string();
+    let message = |code: &str, id: &str, text: &str| {
+        context(&f.hook(code, json!({"hook_event_name":"UserPromptSubmit","session_id":id,"prompt":text})))
+    };
+    // in any project, in another language, once in a conversation
+    assert!(message("orchard", "m1", "maraton antrenmanım için program yapalım").contains("p3 (About me)"));
+    assert!(!message("orchard", "m1", "maraton antrenmanım için program yapalım").contains("p3"));
+    assert!(!message("orchard", "m2", "run the tests again").contains("p3"));
+    let run = |id: &str, command: &str| {
+        f.hook(
+            "orchard",
+            json!({"hook_event_name":"PreToolUse","session_id":id,"tool_name":"Bash","tool_input":{"command":command}}),
+        )
+    };
+    let said = run("c1", "git commit -m 'Fix totals'");
+    assert!(context(&said).contains("no name of a tool") && said["hookSpecificOutput"]["permissionDecision"].is_null());
+    assert_eq!(run("c1", "git commit -m 'More'"), Value::Null, "once in a conversation");
+    assert_eq!(run("c1", "git status"), Value::Null);
+    // very important: stopped once, with the rule, then let through
+    let stopped = run("c1", "npm publish");
+    assert_eq!(stopped["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(stopped.to_string().contains("Ask the user before anything is published"));
+    assert_eq!(run("c1", "npm publish"), Value::Null);
+    // a folder without a project: the card, and nothing of a project
+    std::fs::create_dir_all(f.0.path().join("elsewhere")).unwrap();
+    let start = f.hook("elsewhere", json!({"hook_event_name":"SessionStart","source":"startup"}));
+    assert!(context(&start).contains("marathon") && !context(&start).contains("belongs to project"), "{start}");
+}
+
+#[test]
+fn notes_kept_before_agents_got_them_wait_for_their_owners_word() {
+    let f = Fixture::new();
+    f.add(ORIGINAL);
+    let home = f.0.path().join("memory");
+    let _ = fs::remove_file(home.join("config.toml"));
+    fs::write(home.join("version"), "1.5.0 0000000000000000\n").unwrap();
+    let first = f.pg("harbor", &["open"], true);
+    assert!(first.contains("pg setup --personal on") && !first.contains(ORIGINAL), "{first}");
+    assert!(!f.pg("harbor", &["open"], true).contains(ORIGINAL));
+    f.pg("harbor", &["setup", "--personal", "on"], true);
+    assert!(f.pg("harbor", &["open"], true).contains(ORIGINAL));
 }

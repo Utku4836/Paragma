@@ -184,7 +184,16 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
     if crate::project::personal::ProjectBoundary::new(&home.root).excludes(&cwd) {
         return Ok(None);
     }
-    let Some(project) = unique_project(&home, &cwd) else { return Ok(None) };
+    let Some(project) = unique_project(&home, &cwd) else {
+        // no project here: the owner is still the owner
+        let settings = crate::settings::Settings::load(&home);
+        let fresh = kind == Event::Open && event["source"] != "resume";
+        let lines = match say::Room::of(&settings.mode) {
+            Some(_) if fresh && settings.personal => super::personal::card_of(&home, super::personal::CARD),
+            _ => Vec::new(),
+        };
+        return Ok((!lines.is_empty()).then(|| agent.reply(name, &format!("Paragma: {}", lines.join("\n")), None)));
+    };
     let Some(session) = id(&event["session_id"]) else { return Ok(None) };
     if std::env::set_current_dir(&cwd).is_err() {
         return Ok(None);
@@ -213,13 +222,28 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
         }
         Ok(told)
     };
+    let personal = settings.personal;
     // in every mode: a key does not go into the code
-    let stopped = (kind == Event::BeforeTool)
+    let mut stopped = (kind == Event::BeforeTool)
         .then(|| {
             let keys = crate::project::env::everywhere(&project, &cx.code_dirs(&project));
             guard::stops(event["tool_name"].as_str().unwrap_or(""), &event["tool_input"], &keys, &cx.cwd)
         })
         .flatten();
+    // the owner's rule for a command, right before it runs
+    let mut rule = None;
+    if kind == Event::BeforeTool && stopped.is_none() && personal && room.is_some() && event["tool_name"] == "Bash" {
+        let command = event["tool_input"]["command"].as_str().unwrap_or("");
+        if let Ok(Some((s, must))) = say::before(&cx.home, &told()?, command) {
+            if must {
+                state.give(&s.ids)?;
+                state.log_given(&s.ids.iter().cloned().zip(s.why.iter().cloned()).collect::<Vec<_>>())?;
+                stopped = Some(s.text);
+            } else if agent.hears_tools() {
+                rule = Some(s);
+            }
+        }
+    }
     let said = match (kind, room) {
         // observed all the same; nothing is said unasked
         (Event::Tool | Event::ToolFailed, None) => {
@@ -252,7 +276,11 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
             in_time(move || {
                 let files: Vec<String> = files.iter().flat_map(|f| as_noted(&project, f)).collect();
                 let edits = if files.is_empty() { None } else { say::for_files(&project, &told, room, &files, "")? };
-                Ok(join(if new { say::for_message(&home, &project, &told, room, &message)? } else { None }, edits))
+                if !new {
+                    return Ok(edits);
+                }
+                let own = if personal { say::personal(&home, &told, &message).unwrap_or(None) } else { None };
+                Ok(join(join(own, say::for_message(&home, &project, &told, room, &message)?), edits))
             })
         }
         (Event::Subagent, Some(room)) => {
@@ -268,7 +296,7 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
                 .flat_map(|f| as_noted(&project, &f))
                 .collect();
             let (project, told, text) = (project.clone(), told()?, edit_text(&event["tool_input"]));
-            if files.is_empty() { None } else { in_time(move || say::for_files(&project, &told, room, &files, &text)) }
+            if files.is_empty() { rule } else { in_time(move || say::for_files(&project, &told, room, &files, &text)) }
         }
         (Event::Tool | Event::ToolFailed, Some(_)) => {
             // Claude Code reports a failed command as a failure: this one went well

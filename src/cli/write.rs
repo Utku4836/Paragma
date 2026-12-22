@@ -45,9 +45,18 @@ use std::io::Read;
   pg write --answer 2 \"The registered office\"")]
 pub struct Args {
     /// Write or edit a local User note instead of a project note
-    #[arg(long, conflicts_with_all = ["append","attach","secret","rule","group","decision","why","alternatives","supersedes","from","error","cause","fix","files","confirm","due","check","tell","ask","answer"])]
+    #[arg(long, conflicts_with_all = ["append","attach","secret","rule","group","decision","alternatives","supersedes","from","error","cause","fix","files","confirm","due","check","tell","ask","answer"])]
     pub(super) user: bool,
-    /// Brief source for a User note, not a transcript
+    /// With --user: what you concluded yourself, not the user's own word; asked about later, not followed as a rule
+    #[arg(long, requires = "user", conflicts_with = "origin")]
+    guess: bool,
+    /// With --user: bring it right before a command that holds this word (commit, push, publish; several: a,b)
+    #[arg(long, requires = "user", value_name = "WORD")]
+    before: Option<String>,
+    /// With --before: the user called it very important; the command stops once until the note is read
+    #[arg(long, requires = "before")]
+    must: bool,
+    /// Where a User note comes from, in a few words (default: said in a conversation)
     #[arg(long, requires = "user")]
     source: Option<String>,
     /// Allow an explicit User category, for example Writing/Reviews
@@ -99,7 +108,7 @@ pub struct Args {
     decision: Option<String>,
 
     /// Why it was decided
-    #[arg(long, requires = "decision", allow_hyphen_values = true, help_heading = "Rules and decisions")]
+    #[arg(long, allow_hyphen_values = true, help_heading = "Rules and decisions")]
     why: Option<String>,
 
     /// What else was considered
@@ -189,7 +198,10 @@ impl Args {
                 words: self.text,
                 source: self.source,
                 category: self.category,
-                origin: self.origin,
+                origin: if self.guess { Some(crate::project::personal::Origin::Inferred) } else { self.origin },
+                before: self.before,
+                must: self.must,
+                why: self.why,
                 title: self.title,
                 file: self.file.into_iter().next(),
             },
@@ -291,6 +303,9 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
     if let Some(text) = a.tell.clone() {
         return super::tell::tell(cx, &text);
+    }
+    if a.why.is_some() && a.decision.is_none() && a.rule.is_none() {
+        return Err(fail(USAGE, "--why goes with --decision or --user"));
     }
     if let Some(id) = a.mute.as_deref().or(a.unmute.as_deref()) {
         return mute(cx, id, a.mute.is_some());
@@ -786,6 +801,9 @@ pub fn write_note(project: &Project, rel: &str, text: &str, append: bool) -> Res
 /// code as it is now (the hashes and the commit), so it is not marked again
 /// until that code changes again.
 fn confirm(cx: &Context, id: &str) -> Result<()> {
+    if id.starts_with('p') && id[1..].parse::<u64>().is_ok() {
+        return super::personal::confirm(&cx.home, id);
+    }
     let (project, row) = super::read::locate(cx, id)?;
     // a draft rule pg wrote: confirmed, it is a rule (out of the drafts)
     if row.path == crate::record::RULES_FILE {

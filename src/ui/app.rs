@@ -72,6 +72,8 @@ pub enum Ask {
     UserQuery,
     UserNewTitle,
     UserNewBody(String),
+    /// A User note rewritten.
+    UserEdit(u64),
     UserDisplayName,
     NewFolder,
     Move(String),
@@ -126,6 +128,8 @@ pub enum Confirm {
 /// What a choice in a window does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
+    /// A User note taken out, after it was asked.
+    UserRemove(u64),
     Nothing,
     SelectFile(String, String),
     /// A pg command in the background; for the project shown or not; what
@@ -2019,7 +2023,7 @@ impl App {
             return;
         }
         match ask {
-            Ask::UserQuery | Ask::UserDisplayName | Ask::UserNewTitle | Ask::UserNewBody(_) => {
+            Ask::UserEdit(_) | Ask::UserQuery | Ask::UserDisplayName | Ask::UserNewTitle | Ask::UserNewBody(_) => {
                 self.user_answer(ask, text);
             }
             Ask::FileValue(edit) => self.file_input(edit, text),
