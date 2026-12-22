@@ -432,9 +432,10 @@ pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
     Ok(())
 }
 
-/// Lines about the owner at the start of a conversation.
-const CARD: usize = 6;
-const SHORT_CARD: usize = 3;
+/// Tokens about the owner at the start of a conversation: some forty short
+/// notes, or ten.
+pub(crate) const CARD: usize = 900;
+const SHORT_CARD: usize = 250;
 
 /// The owner's card, and once a week what in it waits for their word.
 /// Nothing for apps that reach pg over MCP: personal memory stays with the
@@ -458,8 +459,8 @@ pub(crate) fn card(home: &Home, state: &crate::state::State) -> Vec<String> {
     out
 }
 
-pub(crate) fn card_of(home: &Home, lines: usize) -> Vec<String> {
-    let mut out = recall::card(home, lines).unwrap_or_default();
+pub(crate) fn card_of(home: &Home, tokens: usize) -> Vec<String> {
+    let mut out = recall::card(home, tokens).unwrap_or_default();
     if !out.is_empty() {
         out.insert(0, "about the user, in every project (what they say now comes first):".into());
     }

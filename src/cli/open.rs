@@ -270,10 +270,13 @@ fn brief(
             crate::code::git::since_ahead(Path::new(f), at + 1);
         }
     }
-    let mut b = Budget::new(cx.budget);
+    // the owner's card comes on top of the project's own room
+    let card = super::personal::card(&cx.home, state);
+    let room: usize = card.iter().map(|l| crate::output::tokens(l)).sum();
+    let mut b = Budget::new(cx.budget + room);
     b.add(first);
-    for line in super::personal::card(&cx.home, state) {
-        b.add(&line);
+    for line in &card {
+        b.add(line);
     }
     // a newer pg on npm
     if let Some(line) = crate::upgrade::latest::newer_line(&cx.home) {

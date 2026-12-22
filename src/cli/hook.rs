@@ -189,7 +189,7 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
         let settings = crate::settings::Settings::load(&home);
         let fresh = kind == Event::Open && event["source"] != "resume";
         let lines = match say::Room::of(&settings.mode) {
-            Some(_) if fresh && settings.personal => super::personal::card_of(&home, 6),
+            Some(_) if fresh && settings.personal => super::personal::card_of(&home, super::personal::CARD),
             _ => Vec::new(),
         };
         return Ok((!lines.is_empty()).then(|| agent.reply(name, &format!("Paragma: {}", lines.join("\n")), None)));

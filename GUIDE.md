@@ -100,7 +100,7 @@ What is true of you holds in every project: how you like to work, your rules, wh
 
 | When | What the agent gets |
 | --- | --- |
-| A conversation starts, in any folder | A card of a few lines: your rules, who you are, what you prefer |
+| A conversation starts, in any folder | A card with your rules, what you prefer, who you are and what is open: about forty short notes, the rest named by category |
 | You send a message | The one note of yours closest to it, if any is close |
 | Right before a command | Your rule for that command, such as one about commits |
 

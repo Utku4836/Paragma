@@ -25,7 +25,7 @@ const SPEAK: f32 = 0.42;
 pub const SAME: f32 = 0.88;
 /// ... or are on the same subject: worth a look before a second one is kept.
 pub const SUBJECT: f32 = 0.60;
-const LINE: usize = 180;
+const LINE: usize = 160;
 /// A guess older than this is asked about.
 const GUESS_DAYS: i64 = 14;
 
@@ -106,33 +106,56 @@ pub fn before(home: &Home, told: &HashSet<String>, command: &str) -> Result<Vec<
         .collect())
 }
 
-/// The owner in a few lines, for the start of a conversation: rules and
-/// what must be, then who they are and what they prefer, then open topics;
-/// the newest first in each. Guesses are not in it.
-pub fn card(home: &Home, lines: usize) -> Result<Vec<String>> {
+/// The owner in a few lines, for the start of a conversation: rules, what
+/// they prefer, who they are, then open topics, the newest first in each;
+/// a rule that comes right before its command anyway goes last. Measured on
+/// ten facts: a message seldom resembles the preference it calls for
+/// ("install a recorder", "official packages first"), so what fits is
+/// given here, and the rest is named by its subject. Guesses are not in it.
+pub fn card(home: &Home, tokens: usize) -> Result<Vec<String>> {
     let p = Personal::load(home)?;
     let place = |r: &Preference| {
         let top = r.category.split('/').next().unwrap_or("");
+        if r.tags.iter().any(|t| t.starts_with(BEFORE)) {
+            return 5;
+        }
         match CATEGORIES.iter().position(|c| c.eq_ignore_ascii_case(top)) {
             _ if has(r, MUST) => 0,
             Some(2) => 1,
-            Some(0) => 2,
+            Some(0) => 3,
             Some(3) => 4,
-            _ => 3,
+            _ => 2,
         }
     };
     let mut known: Vec<&Preference> = open_ones(&p).filter(|r| r.origin == Origin::Stated).collect();
     known.sort_by_key(|r| (place(r), std::cmp::Reverse((r.updated, r.id))));
+    let mut left = tokens;
+    let mut take: Vec<&Preference> = Vec::new();
     // one open topic keeps a place: it is what the owner may ask about
-    let open = known.iter().position(|r| place(r) == 4);
-    let mut take: Vec<&Preference> = known.iter().take(lines).copied().collect();
-    if let Some(i) = open.filter(|i| *i >= lines && lines > 2) {
-        take.pop();
-        take.push(known[i]);
+    let topic = known.iter().find(|r| place(r) == 4);
+    if let Some(t) = topic {
+        left = left.saturating_sub(crate::output::tokens(&line(t)));
+    }
+    for r in &known {
+        let first = topic.is_some_and(|t| t.id == r.id);
+        let cost = if first { 0 } else { crate::output::tokens(&line(r)) };
+        if cost <= left {
+            left -= cost;
+            take.push(r);
+        }
     }
     let mut out: Vec<String> = take.iter().map(|r| line(r)).collect();
-    if known.len() > take.len() {
-        out.push(format!("({} more: pg find --user \"<topic>\")", known.len() - take.len()));
+    let rest = known.iter().filter(|r| !take.iter().any(|t| t.id == r.id));
+    let mut subjects: Vec<(&str, usize)> = Vec::new();
+    for r in rest {
+        match subjects.iter_mut().find(|s| s.0 == r.category) {
+            Some(s) => s.1 += 1,
+            None => subjects.push((&r.category, 1)),
+        }
+    }
+    if !subjects.is_empty() {
+        let named: Vec<String> = subjects.iter().map(|(c, n)| format!("{c} ({n})")).collect();
+        out.push(format!("more, before work it may concern: pg ls --user \"<category>\": {}", named.join(", ")));
     }
     Ok(out)
 }
