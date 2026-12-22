@@ -85,15 +85,40 @@ fn small_file_budgets_distinguish_matches_without_truncating_references() {
         let budget = (reference.chars().count() * 2).div_ceil(7).to_string();
         let find = |size: &str| s.pg(&["find", "--files", term, "--budget", size], None, true);
         assert_eq!(find(&budget).trim(), reference);
-        assert_eq!(find("8").trim(), "Match; raise --budget.");
-        assert_eq!(find("2").trim(), "Match");
-        assert!(find("1").is_empty());
+        assert_eq!(find("10").trim(), "1 matching file; raise --budget.");
         assert!(find("0").is_empty());
         assert!(find("200").contains(name));
     }
-    assert_eq!(s.pg(&["find", "--files", "absent", "--budget", "8"], None, true).trim(), "No matches.");
-    assert_eq!(s.pg(&["find", "--files", "absent", "--budget", "2"], None, true).trim(), "None");
-    assert!(s.pg(&["find", "--files", "absent", "--budget", "0"], None, true).is_empty());
+    assert_eq!(
+        s.pg(&["find", "--files", "absent", "--budget", "20"], None, true).trim(),
+        "No matching managed files in this project."
+    );
+}
+#[test]
+fn a_listing_says_how_many_files_it_left_out() {
+    let s = Sandbox::new();
+    let names: Vec<String> = (0..20).map(|i| format!("report-{i:02}.txt")).collect();
+    for name in &names {
+        fs::write(s.work.join(name), format!("{name}\n")).unwrap();
+    }
+    let mut args = vec!["write", "sources", "--apply-files"];
+    for name in &names {
+        args.extend(["--import-files", name]);
+    }
+    s.pg(&args, None, true);
+
+    for (command, again) in [
+        (vec!["find", "--files", "report"], "pg find --files \"report\" --budget 400"),
+        (vec!["ls", "--files"], "pg ls --files --budget 400"),
+    ] {
+        let run = |size: &str| s.pg(&[command.as_slice(), &["--budget", size]].concat(), None, true);
+        let short = run("200");
+        let shown = short.lines().filter(|l| l.contains("report-") && !l.starts_with('+')).count();
+        assert!(shown > 0 && shown < names.len(), "{short}");
+        assert_eq!(short.lines().last().unwrap(), format!("+{} more: {again}", names.len() - shown));
+        let full = run("4000");
+        assert_eq!(full.lines().count(), names.len(), "{full}");
+    }
 }
 #[test]
 fn file_citations_survive_annotation_relocation_and_versioned_edit() {

@@ -18,7 +18,7 @@ pg find --files "meeting"
 pg read --attachment '<file-reference>#page=2'
 ```
 
-If a small `--budget` cannot fit a single result row, the listing shows the first matching reference that was omitted, without shortening it. If even that reference cannot fit, a short match status is shown instead; use a larger budget for the details. At least two tokens are needed for a status.
+When the matches do not all fit in `--budget`, the last line says how many were left out and how to see them. A reference is never shortened: if not even one row fits, the first reference is shown alone, or only the number of matches.
 
 The source line includes the revision. Keep the whole `file:…@…#…` citation for later. The same reference remains valid after an authorized rename; an old revision is opened only when its original bytes are available. See [file previews](file-previews.md) for line, image region, audio interval and optional local adapter capabilities.
 
