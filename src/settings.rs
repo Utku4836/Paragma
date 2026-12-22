@@ -11,6 +11,8 @@ use std::path::PathBuf;
 /// How the pg screen picks its colours.
 const THEMES: &[&str] = &["auto", "dark", "light"];
 const ICONS: &[&str] = &["auto", "nerd", "plain"];
+/// How much memory gives unasked, through the hooks.
+pub const MODES: &[&str] = &["normal", "economical", "manual"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -21,13 +23,25 @@ pub struct Settings {
     /// Notes: the tree's share of the width, in percent, set by dragging the
     /// edge between it and the note.
     pub notes_split: u16,
+    /// What the hooks give: normal, economical (less of it) or manual
+    /// (nothing: the agent asks).
+    pub mode: String,
+    /// Whether you see a line naming the notes the hooks gave.
+    pub show_given: bool,
     /// Lines of config.toml pg could not read (pg doctor shows them).
     pub problems: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: "auto".into(), icons: "auto".into(), notes_split: 34, problems: Vec::new() }
+        Settings {
+            theme: "auto".into(),
+            icons: "auto".into(),
+            notes_split: 34,
+            mode: "normal".into(),
+            show_given: true,
+            problems: Vec::new(),
+        }
     }
 }
 
@@ -70,6 +84,8 @@ impl Settings {
         };
         let theme = one_of("screen.theme", THEMES, &default.theme);
         let icons = one_of("screen.icons", ICONS, &default.icons);
+        let mode = one_of("memory.mode", MODES, &default.mode);
+        let show_given = one_of("memory.show", &["on", "off"], "on") == "on";
         let split = "screen.notes_split";
         let notes_split = match values.get(split).map(|v| (v, v.parse::<u16>())) {
             None => default.notes_split,
@@ -79,7 +95,7 @@ impl Settings {
                 default.notes_split
             }
         };
-        Settings { theme, icons, notes_split, problems }
+        Settings { theme, icons, notes_split, mode, show_given, problems }
     }
 
     /// config.toml as pg writes it: every setting with what it does.
@@ -103,6 +119,19 @@ impl Settings {
             ),
         ] {
             let setting = format!("{key} = {value}");
+            t.push_str(&format!("{setting:<30}# {about}\n"));
+        }
+        t.push_str("\n[memory]\n");
+        for (setting, about) in [
+            (
+                format!("mode = \"{}\"", self.mode),
+                "normal | economical (shorter, fewer notes) | manual (only when asked): what hooks give",
+            ),
+            (
+                format!("show = \"{}\"", if self.show_given { "on" } else { "off" }),
+                "on | off: a line for you naming the notes the hooks gave (Claude Code, Codex)",
+            ),
+        ] {
             t.push_str(&format!("{setting:<30}# {about}\n"));
         }
         t

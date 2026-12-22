@@ -25,6 +25,9 @@ pub struct Event {
     pub detail: String,
 }
 
+/// What the hooks gave, remembered for `pg ls --given`.
+const GIVEN_KEPT: usize = 50;
+
 impl State {
     /// Best-effort observation by a native client, not an application
     /// command. Never create, migrate, set aside or wait on a busy profile.
@@ -182,6 +185,54 @@ impl State {
             "INSERT INTO shown(conversation, ref, at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
             params![conversation::key(), format!("hint:{key}"), now()],
         )? == 1)
+    }
+
+    /// The notes given to this conversation unasked (cli/hook.rs).
+    pub fn given(&self) -> Result<std::collections::HashSet<String>> {
+        let mut st = self.db.prepare_cached("SELECT ref FROM shown WHERE conversation = ?1 AND ref LIKE 'given:%'")?;
+        let rows = st.query_map([conversation::key()], |r| r.get::<_, String>(0))?;
+        Ok(rows.flatten().map(|r| r.trim_start_matches("given:").to_string()).collect())
+    }
+
+    /// The conversation was compacted: what it was given may come again.
+    pub fn forget_given(&self) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM shown WHERE conversation = ?1 AND (ref LIKE 'given:%' OR ref LIKE 'hint:message:%')",
+            [conversation::key()],
+        )?;
+        Ok(())
+    }
+
+    /// The files this conversation changed, as the hooks saw it.
+    pub fn my_edits(&self) -> Result<Vec<String>> {
+        let mine = conversation::key();
+        let mut files: Vec<String> = Vec::new();
+        for e in self.journal(now() - 86_400)? {
+            if let journal::Did::Edit { file } = e.did
+                && e.conversation == mine
+                && !files.contains(&file)
+            {
+                files.push(file);
+            }
+        }
+        Ok(files)
+    }
+
+    /// Remembers what was given and why; never the message itself.
+    pub fn log_given(&self, notes: &[(String, String)]) -> Result<()> {
+        let mut all = self.given_log();
+        all.extend(notes.iter().map(|(id, why)| (now(), id.clone(), why.clone())));
+        let from = all.len().saturating_sub(GIVEN_KEPT);
+        self.set("given", &serde_json::to_string(&all[from..])?)
+    }
+
+    /// (when, note, why), oldest first.
+    pub fn given_log(&self) -> Vec<(i64, String, String)> {
+        self.get("given").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    pub fn give(&self, ids: &[String]) -> Result<()> {
+        self.shown(&ids.iter().map(|id| format!("given:{id}")).collect::<Vec<_>>())
     }
 
     /// Remembers that results were shown to this conversation as one line.

@@ -1455,6 +1455,18 @@ fn draw_setup(f: &mut Frame, app: &mut App, area: Rect) {
                 spans.push(Span::styled(format!("   {place}"), theme::faint()));
                 Line::from(spans)
             }
+            SetupRow::Mode(mode) => Line::from(vec![
+                Span::styled(format!("  {:<28}", "What hooks give"), bold),
+                Span::styled(format!("{mode:<12}"), theme::accent()),
+                Span::styled(
+                    match mode.as_str() {
+                        "manual" => "nothing unasked: the agent asks",
+                        "economical" => "a shorter brief, one note at a time",
+                        _ => "the brief, notes a message or file calls for, known fixes",
+                    },
+                    theme::faint(),
+                ),
+            ]),
             SetupRow::Mcp { name, on, .. } => Line::from(vec![
                 Span::styled(format!("  {:<28}", name), bold),
                 Span::styled("MCP server ", theme::faint()),

@@ -1,28 +1,52 @@
-//! Paragma's hooks in Claude Code's and Codex's settings: put in place,
-//! brought up to date, taken out. Every other hook and setting in the file
-//! stays as it is, in its order.
+//! Paragma's hooks in the agents' own settings: put in place, brought up to
+//! date, taken out. Every other hook and setting stays as it is, in its
+//! order.
 //!
 //! Claude Code: `~/.claude/settings.json` (every conversation) or
 //! `<folder>/.claude/settings.local.json` (that folder, not shared through
 //! git). Codex: `~/.codex/hooks.json` or `<folder>/.codex/hooks.json`.
+//! Antigravity: `~/.gemini/config/hooks.json` or
+//! `<folder>/.agents/hooks.json`, as one entry named "paragma". OpenCode: a
+//! plugin file of pg's own, `plugins/paragma.js`.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
 /// The agents with hooks Paragma can use.
-pub const AGENTS: &[&str] = &["claude", "codex"];
+pub const AGENTS: &[&str] = &["claude", "codex", "antigravity", "opencode"];
+
+/// OpenCode's plugin; {{pg}} is the program it runs.
+const PLUGIN: &str = include_str!("opencode.js");
+/// Pg's entry in Antigravity's file.
+const ENTRY: &str = "paragma";
 
 /// The events Paragma answers, with the matcher each needs.
 fn events(agent: &str) -> &'static [(&'static str, Option<&'static str>)] {
     match agent {
         "claude" => &[
-            ("SessionStart", Some("startup|resume")),
+            ("SessionStart", Some("startup|resume|clear|compact")),
+            ("UserPromptSubmit", None),
+            ("SubagentStart", None),
+            ("PreToolUse", Some("Edit|Write|MultiEdit|NotebookEdit")),
             ("PostToolUse", Some("Bash|Edit|Write|MultiEdit|NotebookEdit")),
             ("PostToolUseFailure", Some("Bash")),
             ("Stop", None),
         ],
-        _ => &[("SessionStart", Some("startup|resume")), ("PostToolUse", Some("Bash|apply_patch")), ("Stop", None)],
+        "antigravity" => &[
+            ("SessionStart", None),
+            ("PreInvocation", None),
+            ("PostToolUse", Some("run_command|write_file|edit_file")),
+            ("Stop", None),
+        ],
+        _ => &[
+            ("SessionStart", Some("startup|resume|clear|compact")),
+            ("UserPromptSubmit", None),
+            ("SubagentStart", None),
+            ("PreToolUse", Some("apply_patch")),
+            ("PostToolUse", Some("Bash|apply_patch")),
+            ("Stop", None),
+        ],
     }
 }
 
@@ -35,6 +59,10 @@ pub fn file(agent: &str, folder: Option<&Path>) -> PathBuf {
     match (agent, folder) {
         ("claude", None) => super::claude_home().join("settings.json"),
         ("claude", Some(f)) => f.join(".claude").join("settings.local.json"),
+        ("antigravity", None) => super::home().join(".gemini").join("config").join("hooks.json"),
+        ("antigravity", Some(f)) => f.join(".agents").join("hooks.json"),
+        ("opencode", None) => super::home().join(".config").join("opencode").join("plugins").join("paragma.js"),
+        ("opencode", Some(f)) => f.join(".opencode").join("plugins").join("paragma.js"),
         (_, None) => super::codex_home().join("hooks.json"),
         (_, Some(f)) => f.join(".codex").join("hooks.json"),
     }
@@ -50,8 +78,15 @@ pub enum Change {
 /// Puts Paragma's hooks into the file (made when missing), replacing the
 /// ones an earlier pg put there. `exe`: the pg the hooks run.
 pub fn install(agent: &str, path: &Path, exe: &Path) -> Result<Change> {
+    if is_plugin(path) {
+        return install_plugin(path, exe);
+    }
     let before = read(path)?;
     let mut doc = before.clone();
+    if agent == "antigravity" {
+        doc[ENTRY] = entry(exe);
+        return write_if_changed(path, &before, &doc);
+    }
     let hooks = hooks_object(&mut doc, path)?;
     take_out(hooks);
     for (event, matcher) in events(agent) {
@@ -74,8 +109,19 @@ pub fn remove(path: &Path) -> Result<Change> {
     if !path.is_file() {
         return Ok(Change::Unchanged);
     }
+    if is_plugin(path) {
+        if !installed(path) {
+            return Ok(Change::Unchanged); // a file of that name, but not pg's
+        }
+        std::fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
+        return Ok(Change::Written);
+    }
     let before = read(path)?;
     let mut doc = before.clone();
+    if is_entry(&doc[ENTRY]) {
+        doc.as_object_mut().map(|o| o.remove(ENTRY));
+        return write_if_changed(path, &before, &doc);
+    }
     let hooks = hooks_object(&mut doc, path)?;
     take_out(hooks);
     if hooks.is_empty() {
@@ -86,7 +132,13 @@ pub fn remove(path: &Path) -> Result<Change> {
 
 /// Whether the file holds Paragma's hooks.
 pub fn installed(path: &Path) -> bool {
+    if is_plugin(path) {
+        return std::fs::read_to_string(path).is_ok_and(|t| t.starts_with(PLUGIN.lines().next().unwrap_or("")));
+    }
     let Ok(doc) = read(path) else { return false };
+    if is_entry(&doc[ENTRY]) {
+        return true;
+    }
     doc["hooks"].as_object().is_some_and(|h| {
         h.values()
             .filter_map(Value::as_array)
@@ -95,8 +147,50 @@ pub fn installed(path: &Path) -> bool {
     })
 }
 
+fn is_plugin(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "js")
+}
+
+fn install_plugin(path: &Path, exe: &Path) -> Result<Change> {
+    if path.is_file() && !installed(path) {
+        bail!("{} is not Paragma's; it was left as it is", path.display());
+    }
+    // as a JavaScript string: backslashes and quotes escaped
+    let exe = serde_json::to_string(&exe.to_string_lossy())?;
+    let text = PLUGIN.replace("\"{{pg}}\"", &exe);
+    if std::fs::read_to_string(path).is_ok_and(|old| old == text) {
+        return Ok(Change::Unchanged);
+    }
+    crate::project::files::write_settings(path, text.as_bytes())?;
+    Ok(Change::Written)
+}
+
+/// Pg's entry in Antigravity's file: its events, each running pg.
+fn entry(exe: &Path) -> Value {
+    let run = handler("antigravity", exe);
+    let mut out = Map::new();
+    for (event, matcher) in events("antigravity") {
+        let what = match matcher {
+            Some(m) => json!([{ "matcher": m, "hooks": [run] }]),
+            None => json!([run]),
+        };
+        out.insert(event.to_string(), what);
+    }
+    Value::Object(out)
+}
+
+/// Whether an entry of that name runs pg, so is pg's own.
+fn is_entry(entry: &Value) -> bool {
+    entry.as_object().is_some_and(|o| {
+        o.values()
+            .filter_map(Value::as_array)
+            .flatten()
+            .any(|g| ours(g) || g["hooks"].as_array().is_some_and(|l| l.iter().any(ours)))
+    })
+}
+
 /// How the agent runs pg. Claude Code runs a program with its arguments as
-/// given (no shell on the way); Codex runs a command line, in whichever
+/// given (no shell on the way); the others run a command line, in whichever
 /// shell, so the path goes without quotes and with forward slashes, which
 /// cmd, PowerShell and sh all read the same.
 fn handler(agent: &str, exe: &Path) -> Value {
@@ -106,7 +200,7 @@ fn handler(agent: &str, exe: &Path) -> Value {
     }
     // a path with spaces would need quotes, which shells read differently
     let program = if exe_s.contains(' ') { "pg".to_string() } else { exe_s };
-    json!({ "type": "command", "command": format!("{program} hook codex"), "timeout": TIMEOUT })
+    json!({ "type": "command", "command": format!("{program} hook {agent}"), "timeout": TIMEOUT })
 }
 
 /// A hook pg put in place: it runs `pg hook <agent>`.

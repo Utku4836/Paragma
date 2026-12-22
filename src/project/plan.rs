@@ -414,6 +414,33 @@ pub fn remove_handoff(note: &mut Note, heading: &str) {
 /// Adds a handoff on top (the newest is read first), in place of the one
 /// headed `replaces` (the same conversation finishing again). Headings in
 /// its text go below its own.
+/// Notes and rules not to be given unasked (`pg write --mute`): kept in the
+/// project note, so every computer knows.
+const MUTED: &str = "muted";
+
+pub fn muted(note: &Note) -> Vec<String> {
+    note.props.list(MUTED)
+}
+
+/// Mutes a note, or lets it speak again; whether that changed anything.
+pub fn mute(note: &mut Note, id: &str, on: bool) -> bool {
+    let mut all = muted(note);
+    let had = all.iter().any(|m| m == id);
+    if had == on {
+        return false;
+    }
+    all.retain(|m| m != id);
+    if on {
+        all.push(id.to_string());
+    }
+    if all.is_empty() {
+        note.props.remove(MUTED);
+    } else {
+        note.props.set(MUTED, crate::note::Value::List(all));
+    }
+    true
+}
+
 pub fn add_handoff(note: &mut Note, heading: &str, text: &str, replaces: Option<&str>) {
     let (above, mut all) = read_handoffs(note);
     all.retain(|h| Some(h.heading.as_str()) != replaces);

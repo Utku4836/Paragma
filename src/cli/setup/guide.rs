@@ -39,7 +39,7 @@ pub(super) const OVERVIEW: &str = "Paragma setup · pg setup guide
 
 Apps and instruction files on this computer";
 
-const HOOKS: &str = "Hooks · Claude Code (claude) and Codex (codex)
+const HOOKS: &str = "Hooks · Claude Code (claude), Codex (codex), Antigravity (antigravity), OpenCode (opencode)
 Ask which agent and whether hooks should run here or in every conversation.
 --hooks installs the instructions too. --no-hooks leaves the instructions in place.
 
@@ -48,11 +48,16 @@ Ask which agent and whether hooks should run here or in every conversation.
   pg setup claude --global --hooks
   pg setup claude --global --no-hooks
 
-Either agent supports both scopes. In Codex, ask the user to review and trust
+Every agent supports both scopes. In Codex, ask the user to review and trust
 the new hooks in /hooks. A hook file does not prove that the client ran it.
 Start a new conversation in the linked folder and check the project brief.
-Later hook events stay silent. For local timing use pg doctor --hooks.
-Handoffs are only saved on explicit request.";
+Later the hooks give notes close to a message, what is recorded about a file
+being changed and known fixes, each once. Nothing close: nothing said.
+
+  pg setup --mode economical    less of it; manual: nothing unasked; normal
+  pg ls --given                 what was given and why
+  pg write --mute <id>          a note that should not come again
+  pg doctor --hooks             when they last ran, and how long it took";
 
 const MCP: &str = "MCP · pg tools and the project brief
 Ask which app should start pg in every conversation. MCP is global.

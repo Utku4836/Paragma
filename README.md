@@ -58,11 +58,11 @@ Run [`pg`](GUIDE.md#terminal) to browse and edit everything yourself:
 | --- | :---: | :---: | :---: |
 | Claude Code | ✓ | ✓ | ✓ |
 | Codex | ✓ | ✓ | ✓ |
-| Antigravity | ✓ | – | ✓ |
-| OpenCode | ✓ | – | – |
+| Antigravity | ✓ | ✓ | ✓ |
+| OpenCode | ✓ | ✓ | – |
 | Claude Desktop, Cursor | – | – | ✓ |
 
-Instructions tell the agent how to use `pg`. Hooks load the brief when a conversation starts. MCP offers `pg` as tools.
+Instructions tell the agent how to use `pg`. Hooks bring the brief when a conversation starts, then the notes a message, a file or an error calls for. MCP offers `pg` as tools.
 
 ## Your data
 

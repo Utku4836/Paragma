@@ -3,6 +3,7 @@
 //! another; an error line or a code name goes by its exact words. Near
 //! duplicates fold into one result.
 
+pub mod bearing;
 mod dedup;
 pub mod evidence;
 pub mod graph;

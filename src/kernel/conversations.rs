@@ -20,6 +20,51 @@ pub const QUIET: i64 = 20 * 60;
 /// that hands off.
 pub const INTERFACE: &str = "interface";
 
+/// A conversation that changed the project and ended without a handoff.
+pub struct Stopped {
+    pub conversation: String,
+    /// Its folder's name ("" when not known).
+    pub folder: String,
+    pub first_at: i64,
+    pub last_at: i64,
+    pub last_seq: i64,
+    /// "wrote r3; ran cargo test 4x (last: 1 failing)"
+    pub what: String,
+}
+
+/// The other conversations quiet for `QUIET` after changing the project,
+/// without `pg finish`: pg writes their handoff (cli/act.rs).
+pub fn stopped(f: &Facts) -> Vec<Stopped> {
+    let mut by: HashMap<&str, Vec<&Entry>> = HashMap::new();
+    for e in f.journal.iter().filter(|e| e.conversation != f.me && e.conversation != INTERFACE) {
+        by.entry(e.conversation.as_str()).or_default().push(e);
+    }
+    let mut out: Vec<Stopped> = by
+        .into_iter()
+        .filter_map(|(conversation, all)| {
+            let after = match all.iter().rposition(|e| matches!(e.did, Did::Finish { .. })) {
+                Some(i) => &all[i + 1..],
+                None => &all[..],
+            };
+            let (first, last) = (after.first()?, after.last()?);
+            if f.now - last.at < QUIET || !after.iter().any(|e| e.did.changes()) {
+                return None;
+            }
+            let what = summary(after);
+            (!what.is_empty()).then(|| Stopped {
+                conversation: conversation.to_string(),
+                folder: f.folders.get(conversation).cloned().unwrap_or_default(),
+                first_at: first.at,
+                last_at: last.at,
+                last_seq: last.seq,
+                what,
+            })
+        })
+        .collect();
+    out.sort_by_key(|s| s.last_seq);
+    out
+}
+
 /// Conversations that changed the project and stopped without `pg finish`,
 /// told from the event log; and this conversation's own work when it was
 /// compacted. This is an activity cue, not a written handoff.

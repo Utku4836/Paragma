@@ -718,8 +718,9 @@ impl App {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let mode = crate::settings::Settings::load(&self.home).mode;
         std::thread::spawn(move || {
-            let _ = tx.send(data::setup_rows());
+            let _ = tx.send(data::setup_rows(mode));
         });
         self.setup_rx = Some(rx);
     }

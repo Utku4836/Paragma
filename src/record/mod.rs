@@ -186,6 +186,7 @@ pub fn rule(project: &Project, text: &str, group: Option<&str>) -> Result<Writte
 
 fn write_rule(project: &Project, text: &str, group: Option<&str>, update: bool) -> Result<Written> {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" "); // a rule is one line
+    read_before(project, Kind::Rule, &text);
     let (_, _, written, _) = update_note_selected(
         project,
         |index| {
@@ -276,6 +277,7 @@ fn write_decision(
         (score >= SAME_DECISION && !contradicts(&piece.text, d.text))
             || (score >= SAME_TITLED_DECISION && current_title.is_some_and(|t| t.eq_ignore_ascii_case(&title)))
     };
+    read_before(project, Kind::Decision, d.text);
     let (rel, saved_id, (updated, old, mut notes), rendered) = update_note_selected(
         project,
         |index| {
@@ -733,6 +735,13 @@ pub fn said(kind: Kind, text: &str) -> Option<String> {
     matches!(kind, Kind::Rule | Kind::Decision | Kind::Error)
         .then(|| what_it_says(kind, text))
         .filter(|t| !t.trim().is_empty())
+}
+
+/// Reads a new record and the ones not read yet for meaning, before the
+/// project is locked for the write: others wait for that lock, and the
+/// comparison under it then takes no model.
+fn read_before(project: &Project, kind: Kind, text: &str) {
+    let _ = Index::open(project).and_then(|index| near(&index, kind, text, 1));
 }
 
 /// The piece of a kind closest to `text`, with its similarity.
