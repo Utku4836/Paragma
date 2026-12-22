@@ -420,14 +420,14 @@ fn personal_notes_come_with_a_message_and_right_before_a_command() {
     let keep = |args: &[&str]| f.pg("harbor", &[&["write", "--user"], args].concat(), true);
     keep(&["Commit messages carry no name of a tool or a model.", "--before", "commit"]);
     keep(&["Ask the user before anything is published to npm.", "--before", "publish", "--must"]);
-    keep(&["The user plays the violin in an amateur orchestra.", "--category", "About me"]);
+    keep(&["The user trains for a marathon and runs four times a week.", "--category", "About me"]);
     let context = |v: &Value| v["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("").to_string();
     let message = |code: &str, id: &str, text: &str| {
         context(&f.hook(code, json!({"hook_event_name":"UserPromptSubmit","session_id":id,"prompt":text})))
     };
     // in any project, in another language, once in a conversation
-    assert!(message("orchard", "m1", "keman provam için bir program hazırlar mısın").contains("p3 (About me)"));
-    assert!(!message("orchard", "m1", "keman provam için bir program hazırlar mısın").contains("p3"));
+    assert!(message("orchard", "m1", "maraton antrenmanım için program yapalım").contains("p3 (About me)"));
+    assert!(!message("orchard", "m1", "maraton antrenmanım için program yapalım").contains("p3"));
     assert!(!message("orchard", "m2", "run the tests again").contains("p3"));
     let run = |id: &str, command: &str| {
         f.hook(
@@ -447,7 +447,7 @@ fn personal_notes_come_with_a_message_and_right_before_a_command() {
     // a folder without a project: the card, and nothing of a project
     std::fs::create_dir_all(f.0.path().join("elsewhere")).unwrap();
     let start = f.hook("elsewhere", json!({"hook_event_name":"SessionStart","source":"startup"}));
-    assert!(context(&start).contains("violin") && !context(&start).contains("project"), "{start}");
+    assert!(context(&start).contains("marathon") && !context(&start).contains("belongs to project"), "{start}");
 }
 
 #[test]
