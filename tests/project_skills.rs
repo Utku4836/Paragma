@@ -83,6 +83,7 @@ impl Fixture {
             .env("PARAGMA_LOOK", "off")
             .env("PARAGMA_SLEEP", "off")
             .env("PARAGMA_VECTORS", "now")
+            .env("PARAGMA_PATIENCE_MS", "20000")
             .env("PARAGMA_AUTONOMY", "off")
             .current_dir(self.0.path().join(project));
         c
@@ -540,4 +541,90 @@ fn hooks_answer_valid_events_only_and_never_record_payloads() {
         let kept = fs::read(f.home().join("projects/invoice/.pg").join(name)).unwrap_or_default();
         assert!(!kept.windows(PRIVATE.len()).any(|w| w == PRIVATE.as_bytes()), "a message is not kept: {name}");
     }
+}
+
+#[test]
+fn skills_are_copied_where_the_agents_look_and_follow_the_ones_in_memory() {
+    let f = Fixture::new();
+    let code = f.0.path().join("invoice");
+    // the agents of this computer
+    for dir in [".claude", ".codex"] {
+        fs::create_dir_all(f.0.path().join("profile").join(dir)).unwrap();
+    }
+    let git = |args: &[&str]| {
+        String::from_utf8(Command::new("git").args(args).current_dir(&code).output().unwrap().stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    let theirs = code.join(".claude/skills/mine/SKILL.md");
+    fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    fs::write(&theirs, "---\nname: mine\ndescription: my own\n---\nKeep.\n").unwrap();
+    git(&["add", ".claude"]);
+
+    let skill = "When: an invoice is sent again.\nNot when: it is a new one.\n\nSteps:\n1. Void the old one.";
+    f.pg("invoice", "a", &["write", "invoice-skills/billing/yeniden gönder", skill], true);
+    let copies =
+        [".claude/skills", ".agents/skills"].map(|p| code.join(p).join("invoice-billing-yeniden-gonder/SKILL.md"));
+    for copy in &copies {
+        let text = fs::read_to_string(copy).unwrap();
+        assert!(text.starts_with("---\nname: invoice-billing-yeniden-gonder\ndescription: \"Use when an invoice is sent again. Not when it is a new one.\"\n---\n"), "{text}");
+        assert!(text.contains("1. Void the old one."));
+    }
+    assert!(!git(&["status", "--short"]).contains("invoice-billing"), "{}", git(&["status", "--short"]));
+    // changed in memory: changed there; a skill of the user's stays as it is
+    f.pg(
+        "invoice",
+        "a",
+        &["write", "invoice-skills/billing/yeniden gönder", "--append", "2. Tell the customer."],
+        true,
+    );
+    assert!(copies.iter().all(|c| fs::read_to_string(c).unwrap().contains("2. Tell the customer.")));
+    // taken out: gone there too
+    f.pg("invoice", "a", &["rm", "invoice-skills/billing/yeniden gönder"], true);
+    assert!(copies.iter().all(|c| !c.exists()));
+    assert!(fs::read_to_string(&theirs).unwrap().ends_with("Keep.\n"));
+    // a key in a skill does not reach the code folder; the setting turns copies off
+    f.pg("invoice", "a", &["write", "invoice-skills/ok", "When: always.\nDo it."], true);
+    assert!(code.join(".claude/skills/invoice-ok/SKILL.md").is_file());
+    fs::write(f.home().join("config.toml"), "[memory]\nskills = \"off\"\n").unwrap();
+    f.pg("invoice", "a", &["open"], true);
+    assert!(!code.join(".claude/skills/invoice-ok").exists());
+}
+
+#[test]
+fn a_message_names_the_skill_for_it_and_a_skill_that_is_out_of_date_says_so() {
+    let f = Fixture::new();
+    let code = f.0.path().join("invoice");
+    fs::create_dir_all(code.join("tools")).unwrap();
+    fs::write(code.join("tools/send.sh"), "").unwrap();
+    f.pg("invoice", "a", &["write", "invoice-skills/release/publish", "When: a new version is released to customers.\n\n1. Run `sh tools/send.sh vX.Y.Z`.\n2. Read `docs/none.md`."], true);
+    let ask = |session: &str, text: &str| {
+        let event = json!({"hook_event_name":"UserPromptSubmit","session_id":session,"cwd":code,"prompt":text});
+        f.raw_hook("invoice", "claude", &event.to_string())
+    };
+    let said = ask("s1", "let's release the new version to our customers");
+    assert!(said.contains("(skill publish)") && said.contains("Open it before you start"), "{said}");
+    assert!(ask("s2", "what a lovely morning").is_empty());
+    assert!(!f.pg("invoice", "a", &["skill"], true).contains("out of date"));
+    fs::remove_file(code.join("tools/send.sh")).unwrap();
+    let list = f.pg("invoice", "a", &["skill"], true);
+    assert!(list.contains("out of date: it names tools/send.sh") && !list.contains("docs/none.md"), "{list}");
+}
+
+#[test]
+fn work_done_for_the_third_time_is_worth_a_skill() {
+    let f = Fixture::new();
+    let done = |session: &str, text: &str| f.pg("invoice", session, &["finish", text], true);
+    assert!(!done("a", "Released version 1.1 to npm; next: docs").contains("no skill"));
+    assert!(!done("b", "Fixed the rounding of totals; next: tests").contains("no skill"));
+    assert!(!done("c", "Released version 1.2 to npm; next: a pause").contains("no skill"));
+    let third = done("d", "Released version 1.3 to npm; next: the site");
+    assert!(third.contains("done 2 times before and has no skill"), "{third}");
+    f.pg(
+        "invoice",
+        "d",
+        &["write", "invoice-skills/release/npm", "When: a version is released to npm.\n1. Tag it."],
+        true,
+    );
+    let fourth = done("e", "Released version 1.4 to npm; next: rest");
+    assert!(fourth.contains("its skill is invoice-skills/release/npm"), "{fourth}");
 }

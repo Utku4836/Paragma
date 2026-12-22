@@ -109,7 +109,8 @@ pub fn repeated_errors(project: &Project, state: &State, facts: &Facts) -> Resul
     let mut out = Vec::new();
     for r in candidates {
         let track = state.track(&r.error)?;
-        if track.helped_count == 0 || track.failed_last > 0 || covered_by_rule.contains(&r.error) {
+        // a fix that did not help the last time is no lesson yet
+        if track.failed_last > 0 || covered_by_rule.contains(&r.error) {
             continue;
         }
         let Some(row) = index.note_by_ref(&r.error)? else { continue };
@@ -119,14 +120,14 @@ pub fn repeated_errors(project: &Project, state: &State, facts: &Facts) -> Resul
         let Some(exact) = super::skill::local_skill(project, &row.path) else { continue };
         let note = crate::note::Note::parse(&exact);
         if note.props.text("superseded_by").is_some()
-            || matches!(note.props.text("status"), Some("superseded" | "archived" | "draft"))
+            || matches!(note.props.text("status"), Some("superseded" | "archived"))
         {
             continue;
         }
         let symptom = note.section("Symptom").unwrap_or_default();
         let text = if let Some(existing) = super::skill::existing_for_record(project, &index, &r.error, &symptom) {
             format!(
-                "{} recurred in {} conversations and previously had passing tests after the fix was shown. Review the existing skill {existing:?} first; revise it only if the procedure changed.",
+                "{} recurred in {} conversations. Its skill is {existing:?}: read it first, and correct it when it did not prevent the error.",
                 r.error, r.conversations
             )
         } else {

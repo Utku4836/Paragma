@@ -7,12 +7,11 @@
 //! pg link ../shop-theme           link a folder (default: this one)
 //! pg link ../shop-theme --replace link it, and take the project's other folders out
 //! pg link --remove ../old         take a link out (default: this folder); --gone: every folder that is gone
+//! pg link --with api              a bridge: this project hears api's notes, fixes and skills (--both: api hears it too)
+//! pg link --without api           take the bridge down
 //! ```
 
-mod bridges;
 mod graph;
-
-pub(super) use bridges::{brief_lines, find_bridges};
 
 use super::{Context, NOT_FOUND, USAGE, fail};
 use crate::state::links::{Links, folder_key};
@@ -21,20 +20,17 @@ use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Share exactly one current record revision from this project with another local project
-    #[arg(long, requires = "with_project", conflicts_with_all = ["folder","replace","remove","gone","unshare","graph"])]
-    share: Option<String>,
-    /// Revoke an outgoing local bridge, including brief, graph and search access
-    #[arg(long, requires = "with_project", conflicts_with_all = ["folder","replace","remove","gone","graph"])]
-    unshare: Option<String>,
-    /// Specific receiving project; never the User store
-    #[arg(long, value_name = "PROJECT")]
-    with_project: Option<String>,
-    /// Allowed views (graph, brief, find); default: graph only
-    #[arg(long, requires = "share", value_delimiter = ',')]
-    views: Vec<bridges::View>,
-    /// Inspect this project's graph for a note ID, or show permitted incoming bridges with "bridges"
-    #[arg(long, value_name = "ID", conflicts_with_all = ["folder","replace","remove","gone","with_project"])]
+    /// A bridge: this project also hears another project's notes, fixes and skills, always as they are now
+    #[arg(long, value_name = "PROJECT", conflicts_with_all = ["folder","replace","remove","gone","graph","without"])]
+    with: Option<String>,
+    /// Take the bridge to a project down
+    #[arg(long, value_name = "PROJECT", conflicts_with_all = ["folder","replace","remove","gone","graph"])]
+    without: Option<String>,
+    /// With --with or --without: the other way too
+    #[arg(long)]
+    both: bool,
+    /// Inspect this project's graph for a note ID
+    #[arg(long, value_name = "ID", conflicts_with_all = ["folder","replace","remove","gone"])]
     graph: Option<String>,
     /// Explicitly record a directed graph relationship to this project record ID
     #[arg(long, requires_all = ["graph","relation"])]
@@ -66,7 +62,7 @@ pub struct Args {
 
 impl Args {
     pub(super) fn needs_owner(&self) -> bool {
-        self.share.is_some() || self.unshare.is_some() || (self.graph.is_some() && !self.records_only)
+        self.graph.is_some() && !self.records_only
     }
 }
 
@@ -74,14 +70,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let Some(project) = cx.project.as_ref() else {
         return Err(fail(USAGE, "which project? pg link <folder> -p <project> (projects: pg ls)"));
     };
-    if let Some(other) = &a.with_project {
-        if let Some(id) = &a.unshare {
-            return bridges::change(cx, project, other, id, None);
-        }
-        if let Some(id) = &a.share {
-            return bridges::change(cx, project, other, id, Some(&a.views));
-        }
-        return Err(fail(USAGE, "--with-project needs --share ID or --unshare ID"));
+    if let Some(other) = a.with.as_deref().or(a.without.as_deref()) {
+        return bridge(cx, project, other, a.with.is_some(), a.both);
+    }
+    if a.both {
+        return Err(fail(USAGE, "--both goes with --with <project> or --without <project>"));
     }
     if let Some(id) = &a.graph {
         return graph::run(cx, project, id, &a);
@@ -140,8 +133,48 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     list(cx, name)
 }
 
-/// The project's folders, each said to be there or gone.
+/// Builds or takes down a bridge, one way or both.
+fn bridge(cx: &Context, project: &crate::project::Project, other: &str, on: bool, both: bool) -> Result<()> {
+    use crate::project::bridges;
+    let there = cx.home.project(other);
+    if on && there.is_none() {
+        return Err(fail(NOT_FOUND, format!("no project {other:?} (pg ls lists them)")));
+    }
+    if other == project.name {
+        return Err(fail(USAGE, "a project hears itself already: name another one"));
+    }
+    let mut ways = vec![(project.clone(), other.to_string())];
+    if let (true, Some(there)) = (both, there) {
+        ways.push((there, project.name.clone()));
+    }
+    for (hears, heard) in ways {
+        let changed = bridges::set(&hears, &heard, on)?;
+        println!(
+            "ok {}",
+            match (on, changed) {
+                (true, true) => format!("{} hears {heard} now: its notes come as {heard}:<id>", hears.name),
+                (true, false) => format!("{} hears {heard} already", hears.name),
+                (false, true) => format!("{} no longer hears {heard}", hears.name),
+                (false, false) => format!("{} did not hear {heard}", hears.name),
+            }
+        );
+    }
+    Ok(())
+}
+
+/// The project's folders, each said to be there or gone, and its bridges.
 fn list(cx: &Context, name: &str) -> Result<()> {
+    if let Some(project) = cx.home.project(name) {
+        use crate::project::bridges;
+        let heard: Vec<String> = bridges::heard(&cx.home, &project).into_iter().map(|p| p.name).collect();
+        if !heard.is_empty() {
+            println!("{name} hears: {}", heard.join(", "));
+        }
+        let hearing = bridges::hearing(&cx.home, &project);
+        if !hearing.is_empty() {
+            println!("heard by: {}", hearing.join(", "));
+        }
+    }
     let folders = Links::load(&cx.home).folders_of(name);
     if folders.is_empty() {
         println!("{name} has no folder linked: pg link <folder> (or pg open {name} in it)");

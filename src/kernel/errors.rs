@@ -158,7 +158,7 @@ pub fn cited(text: &str) -> Vec<String> {
 /// said again).
 pub fn repeat_line(r: &Repeat, project: &str) -> String {
     format!(
-        "{} keeps coming back ({} conversations): a lesson worth a skill? pg write {project}-skills/<topic>/<name> \"when it happens, the fix, the trap (from {})\"",
+        "{} keeps coming back ({} conversations): ask the user whether to keep the lesson as a skill: pg write {project}-skills/<topic>/<name> \"When: it happens. Steps: the fix, the trap (from {})\"",
         r.error, r.conversations, r.error
     )
 }

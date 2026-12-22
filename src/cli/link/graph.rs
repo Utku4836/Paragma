@@ -1,6 +1,5 @@
 //! Bounded one-hop graph. An explicit edge lives only on its origin note;
 //! inbound links are a derived view. Suggestions are never persisted.
-use super::bridges::{self, View};
 use crate::{
     cli::Context,
     index::{Index, update_note_checked},
@@ -50,21 +49,6 @@ fn visible_record(ix: &Index, id: &str) -> Result<bool> {
 pub(super) fn run(cx: &Context, p: &Project, id: &str, a: &super::Args) -> Result<()> {
     let (target, relation, remove, suggestions, records_only) =
         (a.to.as_deref(), a.relation, a.unlink, a.suggestions, a.records_only);
-    if id == "bridges" {
-        ensure!(target.is_none() && !suggestions, "bridge inspection has no edge or suggestion options");
-        let rows = bridges::incoming(&cx.home, p, View::Graph, None, 12)?;
-        let mut b = Budget::new(cx.budget);
-        if rows.is_empty() {
-            b.add("No current records are shared into this project for the graph.");
-        }
-        for line in rows {
-            if !b.add(&line) {
-                break;
-            }
-        }
-        print!("{}", b.out);
-        return Ok(());
-    }
     if id.starts_with("file:") {
         ensure!(!records_only, "file views require separate file access");
         ensure!(target.is_none() && !suggestions, "inspect a managed file; create other edges on its owner note");

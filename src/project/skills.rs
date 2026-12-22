@@ -100,8 +100,36 @@ pub fn about(text: &str, name: &str) -> String {
     let first = note.body.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string);
     let plain = |s: &str| s.to_lowercase().replace(['-', '_'], " ");
     let title = said("title").filter(|t| plain(t) != plain(name));
-    let line = said("description").or(heading).or(title).or(first).or_else(|| said("title")).unwrap_or_default();
+    let when = note.body.lines().map(str::trim).find(|l| l.starts_with("When:")).map(str::to_string);
+    let line =
+        said("description").or(when).or(heading).or(title).or(first).or_else(|| said("title")).unwrap_or_default();
     crate::output::one_line(&line, 100)
+}
+
+/// Files of the code a skill names that are no longer there: a path in
+/// backticks whose first folder is in one of the project's code folders,
+/// but not the file. Patterns and placeholders are not files.
+pub fn gone(text: &str, folders: &[PathBuf]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split('`').skip(1).step_by(2).flat_map(str::split_whitespace) {
+        let word =
+            word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')')).trim_start_matches("./");
+        let Some((first, rest)) = word.split_once('/') else { continue };
+        let plain = word.chars().all(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'));
+        let is_file = rest
+            .rsplit('/')
+            .next()
+            .is_some_and(|n| n.rsplit_once('.').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty()));
+        let placeholder = word.contains("X.Y") || word.contains("..");
+        if first.is_empty() || !plain || !is_file || placeholder || out.iter().any(|o| o == word) {
+            continue;
+        }
+        let known = folders.iter().any(|f| f.join(first).is_dir());
+        if known && !folders.iter().any(|f| f.join(word).exists()) {
+            out.push(word.to_string());
+        }
+    }
+    out
 }
 
 /// The skill a name gives: its path, a file's name anywhere in the folder,

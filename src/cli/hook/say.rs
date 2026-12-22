@@ -7,7 +7,7 @@ use crate::code::notes::CodeNotes;
 use crate::index::Index;
 use crate::note::Kind;
 use crate::output::one_line;
-use crate::project::Project;
+use crate::project::{Home, Project, bridges, skills};
 use crate::search::bearing;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -78,24 +78,53 @@ fn line(id: &str, kind: Kind, title: &str, text: &str) -> String {
     format!("- {id} ({}): {title}{text}", kind.as_str())
 }
 
-/// Notes that bear on what the user just wrote.
-pub fn for_message(project: &Project, told: &HashSet<String>, room: Room, message: &str) -> Result<Option<Said>> {
-    let index = Index::open(project)?;
-    let found = bearing::on(&index, message, told, room.message)?;
+/// A skill is steps to follow: what it is for, and to open it first.
+fn skill_line(project: &Project, id: &str, path: &str) -> String {
+    let text = crate::project::files::read_text(&project.note_file(path)).unwrap_or_default();
+    let name = path.trim_end_matches(".md").rsplit('/').next().unwrap_or(path).to_string();
+    format!("- {id} (skill {name}): {} Open it before you start: pg read {id}", skills::about(&text, &name))
+}
+
+/// Notes that bear on what the user just wrote: the project's own, and in
+/// the room left those of the projects it hears over a bridge.
+pub fn for_message(
+    home: &Home,
+    project: &Project,
+    told: &HashSet<String>,
+    room: Room,
+    message: &str,
+) -> Result<Option<Said>> {
+    let mut given: Vec<Given> = Vec::new();
+    let mut add = |found: Vec<bearing::Bearing>, from: &str, project: &Project| {
+        for b in found {
+            let id = format!("{from}{}", b.id);
+            given.push(Given {
+                line: match skills::is_skill(project, &b.path) {
+                    true => skill_line(project, &id, &b.path),
+                    false => line(&id, b.kind, &b.heading, &b.text),
+                },
+                why: format!("close to a message in meaning ({:.2})", b.close),
+                id,
+            });
+        }
+        given.len()
+    };
+    let mut have = add(bearing::on(&Index::open(project)?, message, told, room.message)?, "", project);
+    for other in bridges::heard(home, project) {
+        if have >= room.message {
+            break;
+        }
+        let from = format!("{}:", other.name);
+        let told: HashSet<String> = told.iter().filter_map(|t| t.strip_prefix(&from)).map(str::to_string).collect();
+        have = add(bearing::on(&Index::open(&other)?, message, &told, room.message - have)?, &from, &other);
+    }
     Ok(Said::new(
         format!(
             "Paragma: from the memory of project {}, close to this message (what the user says now comes first; \
              a whole note: pg read <id>):",
             project.name
         ),
-        found
-            .into_iter()
-            .map(|b| Given {
-                line: line(&b.id, b.kind, &b.heading, &b.text),
-                why: format!("close to a message in meaning ({:.2})", b.close),
-                id: b.id,
-            })
-            .collect(),
+        given,
     ))
 }
 
@@ -129,19 +158,45 @@ pub fn for_files(
     Ok(Said::new("Paragma: recorded about the file being changed (a whole note: pg read <id>):".into(), found))
 }
 
-/// The recorded fix of the first of these error lines that has one.
-pub fn for_errors(project: &Project, told: &HashSet<String>, lines: &[String]) -> Result<Option<Said>> {
-    let index = Index::open(project)?;
-    for error in lines {
-        let Some(known) = super::super::run::known(&index, project, error)? else { continue };
-        let Some(id) = super::super::run::known_id(&known).map(str::to_string) else { continue };
-        if !told.contains(&id) {
+/// The recorded fix of the first of these error lines that has one, here or
+/// in a project heard over a bridge.
+pub fn for_errors(home: &Home, project: &Project, told: &HashSet<String>, lines: &[String]) -> Result<Option<Said>> {
+    let mut places = vec![(project.clone(), String::new())];
+    places.extend(bridges::heard(home, project).into_iter().map(|p| (p.clone(), format!("{}:", p.name))));
+    for (place, from) in places {
+        let index = Index::open(&place)?;
+        for error in lines {
+            let Some(known) = super::super::run::known(&index, &place, error)? else { continue };
+            let Some(short) = super::super::run::known_id(&known) else { continue };
+            let id = format!("{from}{short}");
+            if told.contains(&id) {
+                continue;
+            }
+            let known = known.replacen(short, &id, 1).replace(&format!("pg read {short}"), &format!("pg read {id}"));
             let head = "Paragma: this error is recorded (check that it is the same cause):".to_string();
             let why = format!("the recorded fix of \"{}\"", one_line(error, 80));
             return Ok(Said::new(head, vec![Given { id, line: format!("- {known}"), why }]));
         }
     }
     Ok(None)
+}
+
+/// Tests pass again after an error memory does not know: worth keeping now,
+/// while the cause is known.
+pub fn for_a_fix(project: &Project, tests: &[String], error: &str) -> Result<Option<Said>> {
+    let index = Index::open(project)?;
+    if super::super::run::known(&index, project, error)?.is_some() {
+        return Ok(None);
+    }
+    let error = one_line(error, 160);
+    let tests = one_line(&tests.join(", "), 120);
+    Ok(Some(Said {
+        text: format!(
+            "Paragma: {tests} pass again; they failed with {error:?}, which memory does not know. If it can come back, keep it: \
+             pg write --error {error:?} --cause \"...\" --fix \"...\""
+        ),
+        ..Said::default()
+    }))
 }
 
 /// What a subagent must know: it sees neither the brief nor the message.

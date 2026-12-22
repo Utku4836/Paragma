@@ -57,31 +57,52 @@ impl Case {
 }
 
 #[test]
-fn bridges_are_directional_revision_and_view_scoped_and_revocable() {
+fn a_project_hears_another_over_a_bridge_as_it_is_now() {
     let c = Case::new();
     for p in ["orchard", "harbor", "studio"] {
-        c.pg(p, &["open", p], true);
+        c.pg(p, &["open", p, "--goal", &format!("Work on the indigo {p}")], true);
     }
-    c.pg("orchard", &["write", "policy", "Keep the indigo ferry offline."], true);
-    c.pg("orchard", &["link", "--share", "n1", "--with-project", "harbor"], true);
-    assert!(c.pg("harbor", &["link", "--graph", "bridges"], true).contains("orchard:n1"));
-    assert!(!c.pg("harbor", &["find", "--bridges", "indigo"], true).contains("indigo ferry"));
-    assert!(!c.pg("harbor", &["open"], true).contains("orchard:n1"));
-    assert!(!c.pg("studio", &["link", "--graph", "bridges"], true).contains("orchard:n1"));
-    c.pg("orchard", &["link", "--share", "n1", "--with-project", "harbor", "--views", "brief,find,graph"], true);
-    assert!(c.pg("harbor", &["find", "--bridges", "indigo"], true).contains("orchard:n1"));
-    assert!(c.pg("harbor", &["open"], true).contains("orchard:n1"));
-    c.pg("orchard", &["link", "--share", "n1", "--with-project", "User"], false);
-    c.pg("orchard", &["write", "policy", "new kiosk hours"], true);
-    for a in [&["link", "--graph", "bridges"][..], &["open"][..], &["find", "--bridges", "kiosk"][..]] {
-        assert!(!c.pg("harbor", a, true).contains("orchard:n1"));
-    }
-    c.pg("orchard", &["link", "--share", "n1", "--with-project", "harbor", "--views", "graph,brief,find"], true);
-    assert!(c.pg("harbor", &["find", "--bridges", "kiosk"], true).contains("orchard:n1"));
-    c.pg("orchard", &["link", "--unshare", "n1", "--with-project", "harbor"], true);
-    assert!(!c.pg("harbor", &["open"], true).contains("orchard:n1"));
-    assert!(!c.pg("harbor", &["link", "--graph", "bridges"], true).contains("orchard:n1"));
-    assert!(!c.pg("harbor", &["find", "--bridges", "kiosk"], true).contains("orchard:n1"));
+    c.pg("orchard", &["write", "policy", "Keep the indigo ferry offline in winter."], true);
+    c.pg("orchard", &["write", "--error", "ferry engine stalled at dock", "--fix", "Drain the fuel line"], true);
+    let search = |p: &str| c.pg(p, &["find", "is the indigo ferry offline in winter"], p == "orchard");
+    assert!(
+        !c.command("harbor")
+            .args(["find", "indigo ferry offline"])
+            .output()
+            .unwrap()
+            .stdout
+            .windows(9)
+            .any(|w| w == b"orchard:n")
+    );
+
+    let built = c.pg("harbor", &["link", "--with", "orchard"], true);
+    assert!(built.contains("harbor hears orchard now"), "{built}");
+    let found = c.pg("harbor", &["find", "is the indigo ferry offline in winter"], true);
+    assert!(found.contains("orchard:n1") && found.contains("offline in winter"), "{found}");
+    assert!(!found.contains("Work on the indigo orchard"), "the other's goal stays there: {found}");
+    assert!(c.pg("harbor", &["read", "orchard:n1"], true).contains("offline in winter"));
+    assert!(c.pg("harbor", &["open"], true).contains("hears also: orchard"));
+    assert!(c.pg("harbor", &["link"], true).contains("harbor hears: orchard"));
+    // as it is now, not as it was when the bridge was built
+    c.pg("orchard", &["write", "policy", "The indigo ferry runs in winter too since May."], true);
+    assert!(c.pg("harbor", &["find", "is the indigo ferry offline in winter"], true).contains("runs in winter too"));
+    // its own first, one way only, and no further
+    c.pg("harbor", &["write", "ferry", "The indigo ferry of the harbor sails in winter."], true);
+    let found = c.pg("harbor", &["find", "does the indigo ferry sail in winter"], true);
+    assert!(found.find("[n1 note]").unwrap() < found.find("orchard:n1").unwrap(), "{found}");
+    assert!(!search("orchard").contains("harbor:"));
+    c.pg("studio", &["link", "--with", "harbor"], true);
+    let far = c.pg("studio", &["find", "does the indigo ferry sail in winter"], true);
+    assert!(far.contains("harbor:n1") && !far.contains("orchard:"), "{far}");
+
+    c.pg("harbor", &["link", "--without", "orchard"], true);
+    assert!(!c.pg("harbor", &["find", "does the indigo ferry sail in winter"], true).contains("orchard:"));
+    let both = c.pg("harbor", &["link", "--with", "orchard", "--both"], true);
+    assert!(both.contains("harbor hears orchard now") && both.contains("orchard hears harbor now"), "{both}");
+    // personal memory is no project, a name must be one, and what is gone says what took its place
+    c.pg("harbor", &["link", "--with", "User"], false);
+    c.pg("harbor", &["link", "--with", "harbor"], false);
+    assert!(c.pg("orchard", &["link", "--share", "n1", "--with-project", "harbor"], false).contains("pg link --with"));
 }
 
 #[test]
@@ -288,12 +309,12 @@ fn updating_an_older_decision_keeps_its_original_place_in_the_brief() {
 }
 
 #[test]
-fn a_normal_backup_keeps_records_not_device_grants() {
+fn a_backup_keeps_records_and_their_bridges() {
     let c = Case::new();
     c.pg("orchard", &["open", "orchard"], true);
     c.pg("harbor", &["open", "harbor"], true);
     c.pg("orchard", &["write", "policy", "Check ferry hours."], true);
-    c.pg("orchard", &["link", "--share", "n1", "--with-project", "harbor", "--views", "graph,find,brief"], true);
+    c.pg("harbor", &["link", "--with", "orchard"], true);
     let dir = c.tmp.path().join("backups");
     c.pg("orchard", &["sync", "backup", dir.to_str().unwrap()], true);
     let archive = fs::read_dir(&dir)
@@ -308,11 +329,11 @@ fn a_normal_backup_keeps_records_not_device_grants() {
     let restored = Case::new();
     restored.pg("studio", &["sync", "restore", archive.to_str().unwrap()], true);
     assert!(restored.pg("studio", &["-p", "orchard", "read", "n1"], true).contains("Check ferry hours"));
-    assert!(!restored.pg("studio", &["-p", "harbor", "link", "--graph", "bridges"], true).contains("orchard:n1"));
+    assert!(restored.pg("studio", &["-p", "harbor", "find", "ferry hours"], true).contains("orchard:n1"));
 }
 
 #[test]
-fn local_mcp_can_inspect_a_record_graph_without_granting_bridge_or_file_access() {
+fn local_mcp_can_inspect_a_record_graph_without_granting_file_access() {
     let c = Case::new();
     c.pg("orchard", &["open", "orchard"], true);
     c.pg("harbor", &["open", "harbor"], true);
@@ -336,11 +357,7 @@ fn local_mcp_can_inspect_a_record_graph_without_granting_bridge_or_file_access()
             (1, "initialize", json!({"protocolVersion":"2025-11-25"})),
             (2, "tools/list", json!({})),
             (3, "tools/call", json!({"name":"pg_read","arguments":{"target":"n1","graph":true}})),
-            (
-                4,
-                "tools/call",
-                json!({"name":"pg","arguments":{"args":["link","--share","n1","--with-project","harbor"]}}),
-            ),
+            (4, "tools/call", json!({"name":"pg","arguments":{"args":["link","--share","n1"]}})),
             (5, "tools/call", json!({"name":"pg_read","arguments":{"target":"n1"}})),
             (6, "tools/call", json!({"name":"pg_read","arguments":{"target":"n3","graph":true}})),
         ] {
@@ -365,5 +382,4 @@ fn local_mcp_can_inspect_a_record_graph_without_granting_bridge_or_file_access()
         card_graph.contains("orchard:n3") && !card_graph.contains("—includes→") && !card_graph.contains("ferry.txt"),
         "{card_graph}"
     );
-    assert!(!c.pg("harbor", &["link", "--graph", "bridges"], true).contains("orchard:n1"));
 }

@@ -10,12 +10,14 @@
 
 pub(crate) mod assets;
 pub mod attach;
+pub mod bridges;
 pub mod env;
 pub mod files;
 pub mod items;
 pub mod names;
 pub mod personal;
 pub mod plan;
+pub mod publish;
 pub mod scan;
 pub mod skills;
 pub(crate) mod snapshot;

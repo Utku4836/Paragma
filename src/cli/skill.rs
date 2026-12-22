@@ -43,8 +43,15 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 "  none yet: a lesson worth keeping (an error that comes back, the way this project must be done): pg write {folder}/<topic>/<name> \"...\"",
             );
         }
+        let folders = cx.code_dirs(project);
         for s in own {
             println!("  {}  {}", s.path, crate::output::one_line(&s.about, 80));
+            let text =
+                crate::project::files::read_text(&project.dir.join(format!("{}.md", s.path))).unwrap_or_default();
+            let gone = crate::project::skills::gone(&text, &folders);
+            if !gone.is_empty() {
+                println!("    out of date: it names {}, no longer in the code; correct it", gone.join(", "));
+            }
         }
         return Ok(());
     };
@@ -62,6 +69,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             print!("{}", text.trim_start());
             if !text.ends_with('\n') {
                 println!();
+            }
+            let gone = crate::project::skills::gone(&text, &cx.code_dirs(project));
+            if !gone.is_empty() {
+                println!("(out of date: {} is no longer in the code; correct the skill)", gone.join(", "));
             }
             Ok(())
         }

@@ -228,6 +228,7 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
                 state.forget_given()?; // what was given is gone from its context
             }
             cx.budget = room.brief;
+            super::copy_skills(&cx, &project);
             let text = session_start(&cx, &project, source == "compact")?;
             Some(Said { text, ..Said::default() })
         }
@@ -238,11 +239,11 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
             let told = told()?;
             // an agent that takes nothing at an edit hears it now
             let files = if again { state.my_edits()? } else { Vec::new() };
-            let project = project.clone();
+            let (home, project) = (Home { root: cx.home.root.clone() }, project.clone());
             in_time(move || {
                 let files: Vec<String> = files.iter().flat_map(|f| as_noted(&project, f)).collect();
                 let edits = if files.is_empty() { None } else { say::for_files(&project, &told, room, &files, "")? };
-                Ok(join(if new { say::for_message(&project, &told, room, &message)? } else { None }, edits))
+                Ok(join(if new { say::for_message(&home, &project, &told, room, &message)? } else { None }, edits))
             })
         }
         (Event::Subagent, Some(room)) => {
@@ -263,14 +264,18 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
         (Event::Tool | Event::ToolFailed, Some(_)) => {
             // Claude Code reports a failed command as a failure: this one went well
             let went_well = agent == Agent::Claude && kind == Event::Tool;
-            let Observed { errors, command, failing } = observe_tool(&cx, &project, &state, &event, kind, went_well)?;
+            let Observed { errors, command, failing, fixed } =
+                observe_tool(&cx, &project, &state, &event, kind, went_well)?;
             let (project, told) = (project.clone(), told()?);
+            let home = Home { root: cx.home.root.clone() };
             if !agent.hears_tools() {
                 None
+            } else if let Some((tests, error)) = fixed {
+                in_time(move || say::for_a_fix(&project, &tests, &error))
             } else if errors.is_empty() {
                 others_there(&state)?
             } else {
-                let said = in_time(move || say::for_errors(&project, &told, &errors));
+                let said = in_time(move || say::for_errors(&home, &project, &told, &errors));
                 if let Some(id) = said.as_ref().and_then(|s| s.ids.first()) {
                     state.fix_shown(id, &command, &failing)?; // whether it helped shows later
                 }
@@ -448,6 +453,8 @@ struct Observed {
     errors: Vec<String>,
     command: String,
     failing: Vec<String>,
+    /// Tests that pass again, and the error they failed with.
+    fixed: Option<(Vec<String>, String)>,
 }
 
 /// Notes what a tool did, and gives the error lines of a failed command.
@@ -504,6 +511,7 @@ fn observe_tool(
                 errors: parsed.errors.into_iter().take(32).collect(),
                 command: crate::testrun::normalized(command),
                 failing: parsed.failed.into_iter().take(128).collect(),
+                fixed: None,
             }
         } else {
             Observed::default()
@@ -527,16 +535,20 @@ fn observe_tool(
         // a command began or that a suggested repair was followed.
         ..Run::default()
     };
+    let mut fixed = None;
     if exit == 0 && !failed {
-        let fixed = crate::testrun::judge(&run, &state.runs(Some(&run.command), HISTORY)?).fixed;
-        state.tests_fixed(&run.command, &fixed)?;
+        let history = state.runs(Some(&run.command), HISTORY)?;
+        let tests = crate::testrun::judge(&run, &history).fixed;
+        state.tests_fixed(&run.command, &tests)?;
+        let error = history.first().and_then(|r| r.errors.iter().find(|l| crate::record::says_something(l)).cloned());
+        fixed = error.filter(|_| !tests.is_empty()).map(|e| (tests, e));
     }
     state.record_run(&run)?;
     state.record(Did::Run { command: run.command.clone(), passed: exit == 0, failing: run.failing.len() })?;
     Ok(if exit == 0 && !failed {
-        Observed::default()
+        Observed { fixed, ..Observed::default() }
     } else {
-        Observed { errors: run.errors, command: run.command, failing: run.failing }
+        Observed { errors: run.errors, command: run.command, failing: run.failing, fixed: None }
     })
 }
 

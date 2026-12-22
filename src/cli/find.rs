@@ -16,14 +16,11 @@ use anyhow::Result;
 #[derive(clap::Args)]
 pub struct Args {
     /// Search managed file metadata in the active project
-    #[arg(long, conflicts_with_all = ["user","all","contains","in_project","why","mcp_result","bridges"])]
+    #[arg(long, conflicts_with_all = ["user","all","contains","in_project","why","mcp_result"])]
     files: bool,
     /// Search owner-local User notes, not any project
     #[arg(long, conflicts_with_all = ["in_project", "all", "contains", "mcp_result", "why"])]
     pub(super) user: bool,
-    /// Search only the current revisions explicitly shared into this project for search
-    #[arg(long, conflicts_with_all = ["user", "in_project", "all", "why", "contains", "mcp_result"])]
-    bridges: bool,
     /// What to look for: a topic, a question, an error line, a file or a code name
     #[arg(required = true, value_parser = super::text_value)]
     query: Vec<String>,
@@ -71,10 +68,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     if a.files {
         return crate::project::assets::show(cx.need_project()?, Some(&query), cx.budget);
     }
-    if a.bridges {
-        return super::link::find_bridges(cx, &query);
-    }
-    let projects: Vec<Project> = match (&a.in_project, a.all, &cx.project) {
+    let mut projects: Vec<Project> = match (&a.in_project, a.all, &cx.project) {
         (Some(name), _, _) => {
             vec![cx.home.project(name).ok_or_else(|| fail(super::NOT_FOUND, format!("no project {name:?}")))?]
         }
@@ -85,6 +79,17 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         return Err(fail(NOTHING_FOUND, format!("no results for {query:?}")));
     }
     let several = projects.len() > 1;
+    // the project's own notes, and beside them those it hears over a bridge
+    let home = (!several).then(|| projects[0].name.clone());
+    if a.in_project.is_none()
+        && let (Some(_), Some(p)) = (&home, &cx.project)
+    {
+        projects.extend(crate::project::bridges::heard(&cx.home, p));
+    }
+    let named = |project: &str, id: &str| match &home {
+        Some(own) if own == project => id.to_string(),
+        _ => format!("{project}:{id}"),
+    };
     let mut hits: Vec<(String, Hit)> = Vec::new();
     // each project's state, opened once: outcomes now, what was shown below
     let states: Vec<Option<State>> = projects.iter().map(|p| State::open(p).ok()).collect();
@@ -95,6 +100,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         if let Some(state) = state {
             search::weigh_outcomes(&mut found, state);
             search::weigh_picks(&mut found, state, &query);
+        }
+        if home.as_ref().is_some_and(|own| *own != p.name) {
+            // another project's goal and steps are not this one's
+            found.retain(|h| h.kind != crate::note::Kind::Project);
+            found.iter_mut().for_each(|h| h.score *= crate::project::bridges::WEIGHT);
         }
         hits.extend(found.into_iter().map(|h| (p.name.clone(), h)));
     }
@@ -150,7 +160,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let best_current = hits.first().map(|h| h.1.score).unwrap_or(0.0);
     hits.retain(|h| h.1.score >= best_current * KEEP_RATIO);
     // IDs are local: another project's d2 cannot supersede this project's d1.
-    let replaced = replacement_lines(replaced, &hits, several);
+    let replaced = replacement_lines(replaced, &hits, &named);
 
     let scope = if several { "all projects".to_string() } else { format!("project {}", projects[0].name) };
     let mut b = Budget::new(cx.budget);
@@ -183,7 +193,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let mut stale: Vec<(String, crate::code::stale::Staleness)> =
         projects.iter().map(|p| (p.name.clone(), crate::code::stale::Staleness::new(&cx.home, p))).collect();
     for (project, h) in &hits {
-        let id = if several { format!("{project}:{}", h.id) } else { h.id.clone() };
+        let id = named(project, &h.id);
         let evidence = search::evidence::Evidence::from_hit(project, h);
         let from = evidence.origin.filter(|f| crate::record::outside(f)).map(|f| format!(" (from {f})"));
         let short = seen.contains(&(project.clone(), h.id.clone()));
@@ -229,7 +239,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let rest = &hits[shown..];
     let mut snippets = Vec::new();
     for (project, h) in rest.iter().take(ONE_LINERS) {
-        let id = if several { format!("{project}:{}", h.id) } else { h.id.clone() };
+        let id = named(project, &h.id);
         if b.add(&format!("{id} {} {}{}: {}", h.kind.as_str(), where_(h), similar(h), one_line(&h.text, 90))) {
             snippets.push((project, h));
             let evidence = search::evidence::Evidence::from_hit(project, h);
@@ -248,8 +258,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     if !several && let Some(state) = &states[0] {
         let ids: Vec<&str> = hits[..shown]
             .iter()
+            .map(|(p, h)| (p, h))
+            .chain(snippets.iter().copied())
+            .filter(|(p, _)| **p == projects[0].name)
             .map(|(_, h)| h.id.as_str())
-            .chain(snippets.iter().map(|(_, h)| h.id.as_str()))
             .collect();
         let _ = state.record(crate::state::journal::Did::Find {
             query: query.clone(),
@@ -257,7 +269,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         });
     }
     // what the best result is connected to, beyond these results
-    if !several && let Some((_, best)) = hits.first() {
+    if !several && let Some((_, best)) = hits.first().filter(|(p, _)| *p == projects[0].name) {
         let listed: Vec<String> = hits.iter().map(|(_, h)| h.id.clone()).collect();
         let links = crate::search::graph::connected_by(&projects[0], &indexes[0].1, &best.id, 2, &listed, false)?;
         if let Some(l) = crate::search::graph::line(&links) {
@@ -271,10 +283,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     if a.why || a.mcp_result {
         let displayed = hits[..shown].iter().map(|(p, h)| (p, h)).chain(snippets.iter().copied());
         for (project, left, right) in search::evidence::possible_conflicts(displayed) {
-            let prefix = if several { format!("{project}:") } else { String::new() };
-            let _ = b.add(&format!(
-                "possible conflict: {prefix}{left} and {prefix}{right}: compare the sources before applying either"
-            ));
+            let (left, right) = (named(project, left), named(project, right));
+            let _ =
+                b.add(&format!("possible conflict: {left} and {right}: compare the sources before applying either"));
         }
     }
     // a note another conversation here left, once
@@ -313,16 +324,16 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
 fn replacement_lines(
     replaced: Vec<(String, String, Option<String>)>,
     hits: &[(String, Hit)],
-    several: bool,
+    named: &impl Fn(&str, &str) -> String,
 ) -> Vec<String> {
     replaced
         .into_iter()
         .filter(|(p, _, by)| by.as_ref().is_none_or(|b| !hits.iter().any(|(project, h)| p == project && h.id == *b)))
         .map(|(p, id, by)| {
-            let prefix = if several { format!("{p}:") } else { String::new() };
+            let id = named(&p, &id);
             match by {
-                Some(b) => format!("{prefix}{id} (replaced by {prefix}{b})"),
-                None => format!("{prefix}{id}"),
+                Some(b) => format!("{id} (replaced by {})", named(&p, &b)),
+                None => id,
             }
         })
         .collect()
@@ -502,9 +513,11 @@ mod replacement_tests {
             similar: 0,
         };
         let mut hits = [("web".into(), replacement)];
-        assert_eq!(replacement_lines(old(), &hits, true), ["api:d1 (replaced by api:d2)"]);
-        assert_eq!(replacement_lines(old(), &[], false), ["d1 (replaced by d2)"]);
+        let everywhere = |p: &str, id: &str| format!("{p}:{id}");
+        let here = |_: &str, id: &str| id.to_string();
+        assert_eq!(replacement_lines(old(), &hits, &everywhere), ["api:d1 (replaced by api:d2)"]);
+        assert_eq!(replacement_lines(old(), &[], &here), ["d1 (replaced by d2)"]);
         hits[0].0 = "api".into();
-        assert!(replacement_lines(old(), &hits, true).is_empty());
+        assert!(replacement_lines(old(), &hits, &everywhere).is_empty());
     }
 }
