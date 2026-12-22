@@ -4,8 +4,9 @@
 // package when it was published). Runs after `npm install`; when install
 // scripts are turned off, bin/pg runs it on the first call instead.
 //
-// On Windows it then points npm's pg, pg.cmd and pg.ps1 straight at the
-// binary: through Node every call took about half a second more.
+// It then points npm's pg command straight at the binary (on Windows pg,
+// pg.cmd and pg.ps1): through Node every call took about 0.1 s more, on
+// Windows about 0.5 s.
 "use strict";
 const fs = require("fs");
 const path = require("path");
@@ -182,9 +183,37 @@ function shims(exe) {
   return found;
 }
 
-/** Points npm's shims at the binary (Windows); how many were changed. */
+/**
+ * On Linux and macOS npm's pg is a link to the launcher, in <prefix>/bin of
+ * a global install (the package in <prefix>/lib/node_modules/paragma) or in
+ * node_modules/.bin of a local one. Each such link is made one to the
+ * binary. It still leads into the package, so npm still treats it as its
+ * own: an update writes it anew, an uninstall removes it.
+ */
+function relink(exe) {
+  const launcher = fs.realpathSync(path.join(__dirname, "bin", "pg"));
+  const dirs = [path.resolve(__dirname, "..", "..", "..", "bin"), path.resolve(__dirname, "..", ".bin")];
+  let changed = 0;
+  for (const dir of dirs) {
+    const link = path.join(dir, "pg");
+    const tmp = `${link}.${process.pid}.tmp`;
+    try {
+      if (!fs.lstatSync(link).isSymbolicLink() || fs.realpathSync(link) !== launcher) continue;
+      fs.symlinkSync(path.relative(fs.realpathSync(dir), fs.realpathSync(exe)), tmp);
+      fs.renameSync(tmp, link);
+      changed++;
+    } catch {
+      // not there, or not ours to write: pg still works, through Node
+      fs.rmSync(tmp, { force: true });
+    }
+  }
+  return changed;
+}
+
+/** Points npm's pg command at the binary; how many files were changed. */
 function direct(exe) {
-  if (process.platform !== "win32" || !exe || !fs.existsSync(exe)) return 0;
+  if (!exe || !fs.existsSync(exe)) return 0;
+  if (process.platform !== "win32") return relink(exe);
   let changed = 0;
   for (const { file, text } of shims(exe)) {
     const tmp = `${file}.${process.pid}.tmp`;

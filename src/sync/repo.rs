@@ -2,11 +2,11 @@
 //! the projects copied in and committed, what other computers sent merged
 //! and copied back out, then pushed.
 
-use super::{Config, MARKER, checkout};
+use super::{Config, MARKER, checkout, format};
 use crate::project::Home;
 use crate::project::files::{WriteLock, write_atomic};
 use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,6 +21,8 @@ pub struct Outcome {
     pub conflicts: Vec<String>,
     /// The memory moved: the marker's `moved_to` (JSON).
     pub moved_to: Option<String>,
+    /// The newest pg that keeps this memory, on any computer.
+    pub pg: String,
 }
 
 impl Outcome {
@@ -350,14 +352,27 @@ impl<'a> Mirror<'a> {
 
     /// Writes the marker: the memory is here, and how.
     fn mark(&self, moved_to: Option<Value>) -> Result<()> {
-        let mut v = json!({ "paragma": 1, "id": self.config.id, "env": self.env.get(), "env_at": self.config.env_at });
-        if let Some(m) = moved_to {
-            v["moved_to"] = m;
-        }
+        let was = self.marker();
+        // (never older than what the marker says: `settle_env` may have
+        // taken that over after this config was read)
+        let at = was.as_ref().and_then(|m| m["env_at"].as_i64()).unwrap_or(0).max(self.config.env_at);
+        let text = format::marker_text(was.as_ref(), &self.config.id, self.env.get(), at, moved_to)?;
         let root = self.root();
         crate::sync::fsx::create_dir_all(&root)?;
-        crate::sync::fsx::write(root.join(MARKER), serde_json::to_string_pretty(&v)? + "\n")?;
-        Ok(())
+        crate::sync::fsx::write(root.join(MARKER), text)
+    }
+
+    /// The memory fetched last is kept in a way this pg knows.
+    fn check_fetched(&self) -> Result<()> {
+        let path = match self.config.prefix.as_str() {
+            "" => MARKER.to_string(),
+            prefix => format!("{prefix}/{MARKER}"),
+        };
+        let bytes = self.held_at(&format!("origin/{}:{path}", self.config.branch))?;
+        match bytes.and_then(|b| serde_json::from_slice(&b).ok()) {
+            Some(marker) => format::check_marker(&marker),
+            None => Ok(()),
+        }
     }
 
     pub fn marker(&self) -> Option<Value> {
@@ -368,6 +383,7 @@ impl<'a> Mirror<'a> {
     /// computer's (kept here too), else this computer's (into the marker).
     fn settle_env(&self) -> Result<()> {
         let Some(m) = self.marker() else { return Ok(()) };
+        format::check_marker(&m)?;
         let (theirs, at) = (m["env"].as_bool().unwrap_or(false), m["env_at"].as_i64().unwrap_or(0));
         if at > self.config.env_at {
             let env = theirs && !self.config.public;
@@ -400,6 +416,9 @@ impl<'a> Mirror<'a> {
             self.mark(None)?;
         }
         self.settle_env()?;
+        if let Some(m) = self.marker().filter(format::behind) {
+            self.mark(m.get("moved_to").cloned().filter(|v| !v.is_null()))?;
+        }
         self.rejoin()?;
         self.copy_in()?;
         out.sent = self.commit(&format!("Paragma: {host}"))?;
@@ -410,6 +429,7 @@ impl<'a> Mirror<'a> {
             self.push(&mut out)?;
             crate::sync::fsx::remove_gone(self.pending(JOIN))?;
         }
+        out.pg = format::newest(self.marker().as_ref());
         Ok(out)
     }
 
@@ -420,6 +440,7 @@ impl<'a> Mirror<'a> {
 
     /// What was fetched, merged and brought into the projects.
     fn take_in(&self, out: &mut Outcome) -> Result<()> {
+        self.check_fetched()?;
         let theirs = format!("origin/{}", self.config.branch);
         let before = self.head();
         match &before {
@@ -505,6 +526,10 @@ impl<'a> Mirror<'a> {
         for path in unmerged.split('\0').filter(|l| !l.is_empty()) {
             let (ours, theirs) = (self.held_at(&format!(":2:{path}"))?, self.held_at(&format!(":3:{path}"))?);
             match (ours, theirs) {
+                (Some(ours), Some(theirs)) if Path::new(path) == Path::new(&self.config.prefix).join(MARKER) => {
+                    crate::sync::fsx::write(self.dir.join(path), format::join_markers(&ours, &theirs)?)?;
+                    self.git(&["add", "-f", "--", path])?;
+                }
                 (Some(_), theirs) => {
                     self.git(&["checkout", "-q", "--ours", "--", path])?;
                     self.git(&["add", "-f", "--", path])?;
@@ -752,6 +777,7 @@ impl<'a> Mirror<'a> {
         }
         self.push(&mut out)?;
         crate::sync::fsx::remove_gone(self.pending(JOIN))?;
+        out.pg = format::newest(self.marker().as_ref());
         Ok(out)
     }
 
@@ -761,6 +787,7 @@ impl<'a> Mirror<'a> {
     fn as_there(&self) -> Result<()> {
         self.recover()?;
         if self.fetch()? {
+            self.check_fetched()?;
             let theirs = format!("origin/{}", self.config.branch);
             self.git(&["checkout", "-q", "-B", &self.config.branch, &theirs])?;
             self.git(&["reset", "-q", "--hard", &theirs])?;
@@ -872,6 +899,7 @@ impl<'a> Mirror<'a> {
     pub fn moved(&self, to: &Config, remove: bool) -> Result<()> {
         let _ = self.fetch().and_then(|found| {
             if found && self.head().is_some() {
+                self.check_fetched()?;
                 self.merge(&format!("origin/{}", self.config.branch)).map(|_| ())
             } else {
                 Ok(())

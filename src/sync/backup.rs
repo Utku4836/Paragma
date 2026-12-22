@@ -140,7 +140,12 @@ fn zip_files(
     std::fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
     let tmp = dir.join(format!(".~pg-{}.zip", std::process::id()));
     let result = (|| -> Result<Manifest> {
-        let f = std::fs::File::create(&tmp).with_context(|| format!("write {}", tmp.display()))?;
+        // it may hold .env files: for this user only
+        let mut new = std::fs::OpenOptions::new();
+        new.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+        let f = new.open(&tmp).with_context(|| format!("write {}", tmp.display()))?;
         let mut z = zip::ZipWriter::new(std::io::BufWriter::new(f));
         let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for entry in files {

@@ -25,6 +25,7 @@
 pub mod backup;
 pub mod browse;
 pub mod cloud;
+pub mod format;
 pub mod fsx;
 pub mod github;
 pub mod history;
@@ -120,6 +121,11 @@ pub struct Status {
     pub did: String,
     /// Files both sides changed, kept as they are here (theirs next to them).
     pub conflicts: Vec<String>,
+    /// The newest pg that keeps this memory, on any computer, as of the
+    /// last sync.
+    pub pg: String,
+    /// The format of a memory this pg does not know, and so does not sync.
+    pub format: i64,
 }
 
 pub fn dir(home: &crate::project::Home) -> PathBuf {
@@ -355,13 +361,15 @@ impl Status {
                 .as_array()
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                 .unwrap_or_default(),
+            pg: v["pg"].as_str().unwrap_or("").to_string(),
+            format: v["format"].as_i64().unwrap_or(0),
         }
     }
 
     pub fn save(&self, home: &crate::project::Home) -> Result<()> {
         let v = json!({
             "synced": self.synced, "tried": self.tried, "error": self.error, "did": self.did,
-            "conflicts": self.conflicts,
+            "conflicts": self.conflicts, "pg": self.pg, "format": self.format,
         });
         crate::project::files::write_atomic(
             &dir(home).join("status.json"),
@@ -527,6 +535,10 @@ fn sync_locked(home: &crate::project::Home) -> Result<Status> {
             status.error.clear();
             status.did = outcome.said();
             status.conflicts = outcome.conflicts.clone();
+            status.format = 0;
+            if !outcome.pg.is_empty() {
+                status.pg = outcome.pg.clone();
+            }
             if let Some(to) = &outcome.moved_to {
                 let place = serde_json::from_str::<Value>(to)
                     .ok()
@@ -546,7 +558,13 @@ fn sync_locked(home: &crate::project::Home) -> Result<Status> {
                 }
             }
         }
-        Err(e) => status.error = crate::output::error_text(e),
+        Err(e) => {
+            status.error = crate::output::error_text(e);
+            if let Some(newer) = e.downcast_ref::<format::Newer>() {
+                status.pg = newer.pg.clone();
+                status.format = newer.format;
+            }
+        }
     }
     status.save(home)?;
     if !status.error.is_empty() {

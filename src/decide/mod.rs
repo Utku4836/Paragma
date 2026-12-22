@@ -973,9 +973,12 @@ const LATEST: &str = "latest";
 
 /// A line for the brief when npm has a newer pg than this one.
 pub fn newer_line(home: &Home) -> Option<String> {
+    if let Some(line) = crate::sync::format::newer_line(&crate::sync::Status::load(home)) {
+        return Some(line);
+    }
     let text = std::fs::read_to_string(home.root.join(LATEST)).ok()?;
     let latest = text.split_whitespace().next()?;
-    let num = |v: &str| v.split('.').map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    let num = crate::sync::format::numbers;
     (num(latest) > num(env!("CARGO_PKG_VERSION"))).then(|| {
         format!(
             "pg {latest} is out (this is {}): npm install -g paragma@latest (what changed: github.com/Utku4836/Paragma/releases)",

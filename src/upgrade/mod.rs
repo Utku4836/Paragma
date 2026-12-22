@@ -15,6 +15,7 @@
 use crate::agents::{self, hooks, mcp};
 use crate::project::{Home, files};
 use crate::skills;
+use crate::sync::format::numbers;
 use std::path::{Path, PathBuf};
 
 const STAMP: &str = "version";
@@ -219,12 +220,6 @@ fn mcp_list(home: &Home) -> Vec<String> {
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect()
-}
-
-/// "0.2.10" -> [0, 2, 10], to compare versions; a suffix such as "-rc.1" is
-/// left out.
-fn numbers(version: &str) -> Vec<u64> {
-    version.split('-').next().unwrap_or("").split('.').map(|n| n.parse().unwrap_or(0)).collect()
 }
 
 /// Changes when the section or a skill changes, also within one version.

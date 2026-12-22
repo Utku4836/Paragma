@@ -287,6 +287,8 @@ impl App {
                 }
                 if !s.error.is_empty() {
                     out.push(SyncRow::Info(s.error.clone(), true));
+                } else if let Some(line) = crate::sync::format::newer_line(&s) {
+                    out.push(SyncRow::Info(line, true));
                 }
                 if c.paused {
                     out.push(SyncRow::Info("Paused: nothing goes or comes on this computer.".into(), true));
