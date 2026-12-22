@@ -76,18 +76,14 @@ fn small_file_budgets_distinguish_matches_without_truncating_references() {
     let s = Sandbox::new();
     let name = "a-long-enough-source-filename-to-exceed-the-short-budget.txt";
     fs::write(s.work.join(name), "an approved line that is not in the title or filename\n").unwrap();
-    let id = handle(&s.pg(&["write", "sources", "--import-files", name, "--apply-files"], None, true));
-    s.pg(&["write", &id, "--excerpt", "line=1-1"], None, true);
-    let pin = pinned(&s.pg(&["read", "--attachment", &id], None, true));
-    let cite = format!("{pin}#line=1-1");
-
-    for (term, reference) in [("filename", id.as_str()), ("approved line", cite.as_str())] {
-        let budget = (reference.chars().count() * 2).div_ceil(7).to_string();
+    let id = handle(&s.pg(&["write", "sources", "--file", name, "--attach"], None, true));
+    s.pg(&["write", &id, "--description", "the approved plan"], None, true);
+    for term in ["filename", "approved plan"] {
+        let budget = (id.chars().count() * 2).div_ceil(7).to_string();
         let find = |size: &str| s.pg(&["find", "--files", term, "--budget", size], None, true);
-        assert_eq!(find(&budget).trim(), reference);
-        assert_eq!(find("10").trim(), "1 matching file; raise --budget.");
-        assert!(find("0").is_empty());
-        assert!(find("200").contains(name));
+        assert_eq!(find(&budget).trim(), id);
+        assert_eq!(find("8").trim(), "");
+        assert!(find("200").contains(name) && find("200").contains("the approved plan"));
     }
     assert_eq!(
         s.pg(&["find", "--files", "absent", "--budget", "20"], None, true).trim(),
@@ -101,9 +97,9 @@ fn a_listing_says_how_many_files_it_left_out() {
     for name in &names {
         fs::write(s.work.join(name), format!("{name}\n")).unwrap();
     }
-    let mut args = vec!["write", "sources", "--apply-files"];
+    let mut args = vec!["write", "sources", "--attach"];
     for name in &names {
-        args.extend(["--import-files", name]);
+        args.extend(["--file", name]);
     }
     s.pg(&args, None, true);
 
@@ -121,75 +117,79 @@ fn a_listing_says_how_many_files_it_left_out() {
     }
 }
 #[test]
-fn file_citations_survive_annotation_relocation_and_versioned_edit() {
+fn a_file_keeps_its_reference_through_descriptions_moves_and_new_versions() {
     let s = Sandbox::new();
     fs::write(s.work.join("model.py"), "one\nunique_evidence_line\n").unwrap();
-    let preview = s.pg(&["write", "brief", "--import-files", "model.py"], None, true);
-    assert!(preview.contains("Preview only"));
-    assert!(!s.project().join("brief.md").exists());
-    let first = s.pg(&["write", "brief", "--import-files", "model.py", "--apply-files"], None, true);
-    let id = handle(&first);
-    let second = s.pg(&["write", "brief", "--import-files", "model.py", "--apply-files"], None, true);
-    assert_eq!(handle(&second), id);
+    let keep = || s.pg(&["write", "brief", "--file", "model.py", "--attach"], None, true);
+    let id = handle(&keep());
+    assert_eq!(handle(&keep()), id, "the same file again is the same one");
     s.pg(&["write", "brief", "Replacement prose"], None, true);
     s.pg(&["write", "brief", "--append", "Another sentence"], None, true);
     let body = fs::read_to_string(s.project().join("brief.md")).unwrap();
     assert!(body.contains("Replacement prose") && body.contains("Another sentence") && body.contains("## Attachments"));
-    let anchor = format!("{id}#line=2-2");
-    let read = s.pg(&["read", "--attachment", &anchor], None, true);
+    let read = s.pg(&["read", "--attachment", &format!("{id}#line=2-2")], None, true);
     let old = pinned(&read);
-    assert!(old.contains('@'));
-    assert!(read.contains("unique_evidence_line"));
-    s.pg(&["write", &id, "--title", "revenue model", "--file-tags", "finance,example"], None, true);
-    assert!(s.pg(&["find", "--files", "finance"], None, true).contains(&id));
+    assert!(old.contains('@') && read.contains("unique_evidence_line"));
+    // what it is: found by it, in files and in the notes
+    s.pg(&["write", &id, "--title", "revenue model", "--description", "forecast of the cinnamon harbour"], None, true);
+    assert!(s.pg(&["find", "--files", "cinnamon"], None, true).contains(&id));
+    let found = s.pg(&["find", "cinnamon harbour forecast"], None, true);
+    assert!(found.contains("model.py") && found.contains(&id), "{found}");
+    s.pg(&["write", &id], None, false);
     assert!(!s.pg(&["find", "--files", "unique_evidence_line"], None, true).contains(&id));
-    s.pg(&["write", &id, "--excerpt", "line=99-100", "--caption", "not a real source"], None, false);
-    s.pg(&["write", &id, "--excerpt", "line=2-2"], None, true);
-    assert!(s.pg(&["find", "--files", "unique_evidence_line"], None, true).contains(&format!("{old}#line=2-2")));
+    // changed and kept again: a new version, the old one still read
+    fs::write(s.work.join("model.py"), "changed now\n").unwrap();
+    let again = keep();
+    assert!(again.contains("new version") && handle(&again) == id, "{again}");
+    assert!(s.pg(&["read", "--attachment", &id], None, true).contains("changed now"));
+    assert!(s.pg(&["read", "--attachment", &old], None, true).contains("unique_evidence_line"));
+    assert!(s.pg(&["find", "--files", "cinnamon"], None, true).contains(&id), "its description stays");
     s.pg(&["mv", &id, "docs/revenue.py"], None, true);
-    assert!(!s.project().join("docs/revenue.py").exists());
     assert!(s.pg(&["ls", "--files"], None, true).contains("docs/revenue.py"));
     fs::create_dir_all(s.project().join("docs")).unwrap();
     fs::write(s.project().join("docs/already.py"), "other\n").unwrap();
     s.pg(&["mv", &id, "docs/already.py"], None, false);
     assert_eq!(fs::read_to_string(s.project().join("docs/already.py")).unwrap(), "other\n");
-    assert!(s.pg(&["read", "--attachment", &format!("{old}#line=2-2")], None, true).contains("unique_evidence_line"));
-    s.pg(&["write", &old, "--replace-text", "-"], Some("changed now\n"), true);
-    assert!(s.pg(&["read", "--attachment", &id], None, true).contains("changed now"));
     assert!(s.pg(&["read", "--attachment", &old], None, true).contains("unique_evidence_line"));
-    assert!(!s.pg(&["find", "--files", "unique_evidence_line"], None, true).contains(&id));
-    s.pg(&["write", &old, "--replace-text", "-"], Some("stale overwrite\n"), false);
-    s.pg(&["write", &id, "--forget-excerpts"], None, true);
-    assert_eq!(fs::read_to_string(s.work.join("model.py")).unwrap(), "one\nunique_evidence_line\n");
+}
+#[test]
+fn a_notes_description_is_kept_searched_and_listed() {
+    let s = Sandbox::new();
+    s.pg(
+        &["write", "money/plan", "Rows and rows of numbers.", "--description", "yearly budget of the lighthouse"],
+        None,
+        true,
+    );
+    assert!(s.pg(&["find", "lighthouse budget"], None, true).contains("n1"));
+    assert!(s.pg(&["ls", "money"], None, true).contains("yearly budget of the lighthouse"));
+    s.pg(&["write", "money/plan", "Other numbers."], None, true);
+    assert!(s.pg(&["ls", "money"], None, true).contains("lighthouse"), "a new body keeps it");
+    s.pg(&["write", "money/plan", "--description", "budget of the bridge"], None, true);
+    assert!(s.pg(&["ls", "money"], None, true).contains("budget of the bridge"));
+    assert!(s.pg(&["read", "money/plan"], None, true).contains("Other numbers."));
+    s.pg(&["write", "money/plan", "--description", ""], None, true);
+    assert!(!s.pg(&["ls", "money"], None, true).contains("bridge"));
+    s.pg(&["write", "money/none", "--description", "of nothing"], None, false);
 }
 #[test]
 fn file_search_matches_equivalent_spellings_without_changing_source_evidence() {
     let s = Sandbox::new();
     fs::write(s.work.join("sample.txt"), "İzmir re\u{301}sume\u{301} kıyısı\nUnselected line\n").unwrap();
-    let imported = s.pg(&["write", "sources", "--import-files", "sample.txt", "--apply-files"], None, true);
+    let imported = s.pg(&["write", "sources", "--file", "sample.txt", "--attach"], None, true);
     let id = handle(&imported);
-    s.pg(&["write", &id, "--title", "İstanbul Café", "--file-tags", "plan"], None, true);
+    s.pg(&["write", &id, "--title", "İstanbul Café", "--description", "plan"], None, true);
     for query in ["istanbul", "İstanbul", "cafe\u{301}", "café", "plan istanbul"] {
         assert!(s.pg(&["find", "--files", query], None, true).contains(&id), "{query}");
     }
     assert!(!s.pg(&["find", "--files", "izmir"], None, true).contains(&id));
-    s.pg(&["write", &id, "--excerpt", "line=1-1"], None, true);
-    let pin = pinned(&s.pg(&["read", "--attachment", &id], None, true));
-    for query in ["izmir résumé", "re\u{301}sume\u{301}", "kıyısı", "re\u{301}sum"] {
-        let result = s.pg(&["find", "--files", query], None, true);
-        assert!(result.contains(&format!("{pin}#line=1-1")), "{query}: {result}");
-        assert!(result.contains("local adapter"));
-    }
-    let source = s.pg(&["read", "--attachment", &format!("{pin}#line=1-1")], None, true);
-    assert!(source.contains("İzmir re\u{301}sume\u{301} kıyısı"));
     // Do not remove accents, conflate dotted and dotless i, combine distinct
     // evidence fields, or search arbitrary original bytes.
-    for query in ["cafe", "kiyisi", "plan résumé", "unselected", "absent"] {
+    for query in ["cafe", "plan résumé", "unselected", "absent"] {
         assert!(!s.pg(&["find", "--files", query], None, true).contains(&id), "{query}");
     }
     // A query's alternate spelling also works against an entirely ASCII card.
     fs::write(s.work.join("izmit.txt"), "plain source").unwrap();
-    let ascii = handle(&s.pg(&["write", "ascii", "--import-files", "izmit.txt", "--apply-files"], None, true));
+    let ascii = handle(&s.pg(&["write", "ascii", "--file", "izmit.txt", "--attach"], None, true));
     assert!(s.pg(&["find", "--files", "İZMİT"], None, true).contains(&ascii));
 }
 
@@ -199,9 +199,9 @@ fn import_is_scoped_and_unknown_payloads_stay_inert() {
     fs::write(s.work.join("opaque.bin"), [0, 4, 7, 255]).unwrap();
     fs::write(s.work.join("paper.md"), "# fixture\nmarker_within_original\n").unwrap();
     let before = s.pg(&["ls", "--files"], None, true);
-    s.pg(&["write", "bundle", "--import-files", "opaque.bin", "missing.bin", "--apply-files"], None, false);
+    s.pg(&["write", "bundle", "--file", "missing.bin"], None, false);
     assert_eq!(before, s.pg(&["ls", "--files"], None, true));
-    s.pg(&["write", "bundle", "--import-files", "opaque.bin", "paper.md", "--apply-files"], None, true);
+    s.pg(&["write", "bundle", "--file", "opaque.bin", "--file", "paper.md"], None, true);
     let opaque = handle(&s.pg(&["find", "--files", "opaque"], None, true));
     let info = s.pg(&["read", "--attachment", &opaque], None, true);
     assert!(info.contains("4 bytes") && info.contains("no content preview"));
@@ -214,40 +214,8 @@ fn import_is_scoped_and_unknown_payloads_stay_inert() {
     fs::create_dir_all(s.temp.path().join("memory/user")).unwrap();
     let personal = s.temp.path().join("memory/user/private.txt");
     fs::write(&personal, "do not copy me").unwrap();
-    s.pg(&["write", "bundle", "--import-files", personal.to_str().unwrap(), "--apply-files"], None, false);
+    s.pg(&["write", "bundle", "--file", personal.to_str().unwrap(), "--attach"], None, false);
     assert!(Path::new(&s.project()).join("bundle.md").is_file());
-}
-
-#[test]
-fn intake_receipt_binds_source_bytes_and_owner_revision() {
-    let s = Sandbox::new();
-    let src = s.work.join("example.txt");
-    fs::write(&src, "reviewed content").unwrap();
-    let ask = || {
-        s.pg(&["write", "inputs", "--import-files", "example.txt"], None, true)
-            .split_whitespace()
-            .find(|w| w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit()))
-            .unwrap()
-            .to_owned()
-    };
-    let old = ask();
-    fs::write(&src, "different source").unwrap();
-    s.pg(&["write", "inputs", "--import-files", "example.txt", "--apply-files", "--expect-files", &old], None, false);
-    assert!(!s.project().join("inputs.md").exists());
-    let observed = ask();
-    s.pg(&["write", "inputs", "new work elsewhere"], None, true);
-    s.pg(
-        &["write", "inputs", "--import-files", "example.txt", "--apply-files", "--expect-files", &observed],
-        None,
-        false,
-    );
-    let ticket = ask();
-    let id = handle(&s.pg(
-        &["write", "inputs", "--import-files", "example.txt", "--apply-files", "--expect-files", &ticket],
-        None,
-        true,
-    ));
-    assert!(s.pg(&["read", "--attachment", &id], None, true).contains("different source"));
 }
 
 #[test]
@@ -277,7 +245,7 @@ fn citations_follow_owner_and_folder_without_inheriting_project_access() {
 fn duplicate_owner_from_a_preserved_conflict_is_not_an_edit_target() {
     let s = Sandbox::new();
     fs::write(s.work.join("source.txt"), "same original, different note metadata").unwrap();
-    let id = handle(&s.pg(&["write", "scope", "--import-files", "source.txt", "--apply-files"], None, true));
+    let id = handle(&s.pg(&["write", "scope", "--file", "source.txt", "--attach"], None, true));
     let a = s.project().join("scope.md");
     let b = s.project().join("scope.conflict.md");
     let original = fs::read_to_string(&a).unwrap();

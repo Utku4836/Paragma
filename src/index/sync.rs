@@ -12,7 +12,7 @@ use super::Index;
 use crate::embed;
 use crate::note::{self, Note};
 use crate::project::{Project, files, scan};
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use rusqlite::{Transaction, params};
 use std::collections::HashMap;
 
@@ -103,26 +103,6 @@ pub(super) fn reindex_file(tx: &Transaction, project: &Project, rel: &str) -> Re
     Ok(())
 }
 
-pub(super) fn reindex_received(
-    tx: &Transaction,
-    project: &Project,
-    rel: &str,
-    expected: &str,
-    load: impl FnOnce() -> Result<Option<(String, std::fs::Metadata)>>,
-) -> Result<()> {
-    let path = project.dir.join(rel);
-    let private = crate::project::personal::ProjectBoundary::for_project(&project.dir);
-    ensure!(!private.as_ref().is_some_and(|scope| scope.excludes(&path)), "received note is outside the project index");
-    let (text, meta) = load()?.context("received note could not be indexed")?;
-    ensure!(text == expected, "received note changed before indexing");
-    // Metadata belongs to the same verified open file as these bytes. A
-    // later external edit must not give earlier text a newer index stamp.
-    ensure!(meta.is_file() && meta.len() == text.len() as u64, "received note has an incomplete index snapshot");
-    let wanted = prepare_contents(project, rel, &meta, &text, private.as_ref());
-    remove_file(tx, rel)?;
-    store(tx, &wanted)
-}
-
 /// A note read and cut into pieces with their vectors, ready to insert.
 struct Prepared {
     rel: String,
@@ -199,11 +179,29 @@ fn prepare_contents(
         .collect();
     let enc = embed::encoder();
     let mut found = note::chunks(&n, rel.trim_end_matches(".md"));
+    // what someone said the note, or a file kept with it, is about
+    let about = |heading: String, text: &str| note::Chunk {
+        id: n.id().unwrap_or(rel.trim_end_matches(".md")).to_string(),
+        kind: n.kind(),
+        heading,
+        text: text.to_string(),
+    };
+    if let Some(d) = n.props.text("description").filter(|d| !d.trim().is_empty()) {
+        found.push(about("about".into(), d));
+    }
     // the documents kept with it, by their parts: pg find finds what is in them
     let file_cards = crate::project::attach::cards(&n);
     let owned_files = super::file_scope::owned(rel, &file_cards);
     for card in file_cards {
         let Some(asset) = crate::project::assets::from_card(n.id().unwrap_or("n1"), rel, &card) else { continue };
+        let said = [asset.title.as_str(), asset.description.as_str(), &asset.tags.join(", ")]
+            .into_iter()
+            .filter(|t| !t.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(". ");
+        if !said.is_empty() {
+            found.push(about(format!("file {}", asset.name), &format!("{said} ({})", asset.reference)));
+        }
         if crate::docs::Kind::of(std::path::Path::new(&asset.name)).is_none() {
             continue;
         }

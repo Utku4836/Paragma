@@ -35,7 +35,7 @@ mod guide;
 #[derive(clap::Args)]
 pub struct Args {
     /// Agent: claude, codex, antigravity, opencode, or all (the ones found).
-    /// For help only: guide, hooks, mcp, autonomy, sync or import
+    /// For help only: guide, hooks, mcp, sync or import
     #[arg(value_name = "AGENT_OR_TOPIC")]
     agent: Option<String>,
 
@@ -83,58 +83,10 @@ struct Options {
     #[arg(long, value_parser = ["on", "off", "status"])]
     local_facts: Option<String>,
 
-    /// The autonomous mode: on, off, dry (decides and logs, changes nothing) or status
-    #[arg(long, value_name = "MODE")]
-    autonomy: Option<String>,
-
-    /// The decision model's key ("-" reads it from stdin; "" takes it out): kept on this computer only
-    #[arg(long, value_name = "KEY", allow_hyphen_values = true)]
-    autonomy_key: Option<String>,
-
-    /// The decision model's provider: gemini or openrouter
-    #[arg(long, value_name = "NAME")]
-    provider: Option<String>,
-
-    /// Decision model: auto to rediscover the latest accessible model, or pin an ID
-    #[arg(long, value_name = "ID|auto")]
-    model: Option<String>,
-
-    /// Model data: writes, code, all or none. The legacy conversations value is accepted but inactive.
-    #[arg(long, value_name = "SOURCES")]
-    allow: Vec<String>,
-
-    /// Turn a kind of work of the autonomous mode off (sort, scan, listen, context, code, tidy)
-    #[arg(long, value_name = "KIND")]
-    job_off: Vec<String>,
-
-    /// Turn a kind of work of the autonomous mode back on
-    #[arg(long, value_name = "KIND")]
-    job_on: Vec<String>,
-
-    /// With --autonomy on|off: for this project only
-    #[arg(long, requires = "autonomy")]
-    this_project: bool,
-
-    /// Layered orchestration: on (a separate review pass on the chosen provider before application), or off
-    #[arg(long, value_name = "ON|OFF")]
-    orchestration: Option<String>,
-
-    /// The commits of the linked code also as lines in the project's changes.log: on or off
-    #[arg(long, value_name = "ON|OFF")]
-    commits_file: Option<String>,
-
-    /// Most tokens the autonomous mode sends to the model a day, in a project (off: no cap)
-    #[arg(long, value_name = "N|OFF")]
-    token_cap: Option<String>,
-
-    /// Bring in what an agent's instructions or memory file already says (CLAUDE.md, AGENTS.md, a memory
-    /// folder, or "-" for text pasted on stdin): the model sorts each line, you confirm
+    /// List what an agent's instructions or memory file already says and the project does not (CLAUDE.md,
+    /// AGENTS.md, a memory folder, or "-" for text pasted on stdin), for the agent to sort and keep
     #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "")]
     import: Option<String>,
-
-    /// With --import: take what the model is sure of without asking
-    #[arg(long, requires = "import")]
-    yes: bool,
 }
 
 pub(super) fn show_guide(a: &Args) -> Result<bool> {
@@ -167,38 +119,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         println!("{}", super::doctor::configure_facts(cx.need_project()?, &mode)?);
         return Ok(());
     }
-    if a.autonomy.is_some()
-        || a.autonomy_key.is_some()
-        || a.provider.is_some()
-        || a.model.is_some()
-        || !a.allow.is_empty()
-        || !a.job_off.is_empty()
-        || !a.job_on.is_empty()
-        || a.orchestration.is_some()
-        || a.commits_file.is_some()
-        || a.token_cap.is_some()
-    {
-        return super::autonomy::run(
-            cx,
-            super::autonomy::Change {
-                mode: a.autonomy.as_deref(),
-                key: a.autonomy_key.as_deref(),
-                provider: a.provider.as_deref(),
-                model: a.model.as_deref(),
-                allow: &a.allow,
-                job_off: &a.job_off,
-                job_on: &a.job_on,
-                this_project: a.this_project,
-                orchestration: a.orchestration.as_deref(),
-                commits_file: a.commits_file.as_deref(),
-                token_cap: a.token_cap.as_deref(),
-            },
-        );
-    }
     if let Some(from) = &a.import {
-        return super::import::run(cx, from, a.yes);
+        return super::import::run(cx, from);
     }
-    skills::write_copies(&cx.home)?;
     let style = Style::new();
     if a.list {
         list(&style);

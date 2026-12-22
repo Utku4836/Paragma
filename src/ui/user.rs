@@ -152,9 +152,6 @@ impl App {
                     if saved.is_ok() { "Saved locally in User" } else { "Could not save the User note" },
                     saved.is_err(),
                 );
-                if saved.is_ok() {
-                    crate::remote::local::kick(&self.home, true);
-                }
                 self.user.query.clear();
                 self.refresh_user();
             }

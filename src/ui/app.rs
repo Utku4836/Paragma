@@ -30,6 +30,21 @@ pub enum Section {
 /// How many sections there are.
 pub const N: usize = 10;
 
+/// The five tabs across the top, each with the sections it holds. A tab
+/// opens at its first section; its number again goes to the next one.
+pub const TABS: [(&str, &[Section]); 5] = [
+    ("Home", &[Section::Home, Section::Projects, Section::Agents, Section::Activity]),
+    ("Notes", &[Section::Notes, Section::Files]),
+    ("Plan", &[Section::Plan]),
+    ("Memory", &[Section::User]),
+    ("Settings", &[Section::Setup, Section::Sync]),
+];
+
+/// The tab a section is in.
+pub fn tab_of(s: Section) -> usize {
+    TABS.iter().position(|(_, sections)| sections.contains(&s)).unwrap_or(0)
+}
+
 pub const SECTIONS: [(Section, &str, &str); N] = [
     (Section::Home, mark::HOME, "Home"),
     (Section::Projects, mark::PROJECTS, "Projects"),
@@ -39,8 +54,8 @@ pub const SECTIONS: [(Section, &str, &str); N] = [
     (Section::Agents, mark::AGENTS, "Agents"),
     (Section::Activity, mark::ACTIVITY, "Activity"),
     (Section::Sync, mark::SYNC, "Sync"),
-    (Section::Setup, mark::SETUP, "Setup"),
-    (Section::User, "○", "User"),
+    (Section::Setup, mark::SETUP, "Agents and apps"),
+    (Section::User, "○", "Memory"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,8 +99,6 @@ pub enum Ask {
     /// WebDAV: the user name, then the password (shown as dots).
     DavUser,
     DavPassword,
-    /// The autonomous mode's key (shown as dots).
-    AutoKey,
     /// A new folder in the folder picker.
     PickerFolder,
     /// Where a backup goes; where the daily ones go; a backup's zip.
@@ -310,6 +323,8 @@ pub struct Open {
 /// A place on the screen a click means something, as the last frame drew it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
+    /// One of the five tabs, and a section in the one shown.
+    Group(usize),
     Section(usize),
     Row(usize),
     Button(String),
@@ -329,8 +344,6 @@ pub enum Hit {
 pub enum Split {
     /// The notes' tree and the note shown beside it.
     Notes,
-    /// Home's two columns of cards.
-    Home,
 }
 
 /// A row of the Home section.
@@ -569,7 +582,6 @@ pub struct App {
     pub titles: std::collections::HashMap<(String, String), String>,
     /// The left pane's share of the width, in percent: Notes, Home.
     pub notes_split: u16,
-    pub home_split: u16,
     /// A split being dragged, and the area it divides.
     pub resizing: Option<(Split, Rect)>,
     /// Where each split's panes were drawn last (for a drag), and the edge
@@ -647,15 +659,13 @@ impl App {
             plan_done: false,
             titles: std::collections::HashMap::new(),
             notes_split: 34,
-            home_split: 55,
             resizing: None,
             split_areas: Vec::new(),
             split_edges: Vec::new(),
         };
         {
-            let s = crate::decide::settings::Settings::load(&app.home);
+            let s = crate::settings::Settings::load(&app.home);
             app.notes_split = s.notes_split;
-            app.home_split = s.home_split;
         }
         app.load_recent();
         app.reload_project(true);
@@ -708,10 +718,8 @@ impl App {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let home = Home { root: self.home.root.clone() };
-        let project = self.project.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(data::setup_rows(&home, project.as_ref()));
+            let _ = tx.send(data::setup_rows());
         });
         self.setup_rx = Some(rx);
     }
@@ -865,6 +873,23 @@ impl App {
             self.user = super::user::View::default();
         }
         self.section = s;
+    }
+
+    /// A tab chosen: its first section, or the next one when it is shown.
+    pub fn go_tab(&mut self, tab: usize) {
+        let sections = TABS[tab].1;
+        let next = match sections.iter().position(|s| *s == self.section) {
+            Some(i) => sections[(i + 1) % sections.len()],
+            None => sections[0],
+        };
+        self.go(next);
+    }
+
+    /// The section `by` places along the tabs, all their sections in a row.
+    fn beside(&self, by: isize) -> Section {
+        let all: Vec<Section> = TABS.iter().flat_map(|(_, sections)| sections.iter().copied()).collect();
+        let at = all.iter().position(|s| *s == self.section).unwrap_or(0) as isize;
+        all[(at + by).rem_euclid(all.len() as isize) as usize]
     }
 
     /// A section passed over with the arrows: shown as it is now, the keys
@@ -1048,8 +1073,7 @@ impl App {
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = if self.focus == Focus::Sidebar { Focus::Main } else { Focus::Sidebar }
             }
-            KeyCode::Char(c @ '1'..='9') => self.go(SECTIONS[(c as u8 - b'1') as usize].0),
-            KeyCode::Char('0') => self.go(Section::User),
+            KeyCode::Char(c @ '1'..='5') => self.go_tab((c as u8 - b'1') as usize),
             KeyCode::Char('/') if self.section == Section::User => self.user_key('/', self.cur()),
             KeyCode::Char('/') => self.search(""),
             KeyCode::F(5) if self.section == Section::User => self.refresh_user(),
@@ -1059,13 +1083,11 @@ impl App {
             }
             // the section tabs have the keys: ← → go along them, ↓ or Enter into one
             KeyCode::Left if self.focus == Focus::Sidebar => {
-                let i = index(self.section);
-                self.pass_to(SECTIONS[(i + N - 1) % N].0);
+                self.pass_to(self.beside(-1));
                 self.move_cur(0);
             }
             KeyCode::Right if self.focus == Focus::Sidebar => {
-                let i = index(self.section);
-                self.pass_to(SECTIONS[(i + 1) % N].0);
+                self.pass_to(self.beside(1));
                 self.move_cur(0);
             }
             KeyCode::Enter | KeyCode::Down if self.focus == Focus::Sidebar => self.go(self.section),
@@ -1781,7 +1803,6 @@ impl App {
                     });
                 }
                 crate::sync::trigger(&self.home);
-                crate::remote::local::kick(&self.home, true);
                 self.say(format!("saved {}", rel.trim_end_matches(".md")), false);
                 // the other computer's copy is merged in now: taken out
                 if let Some(copy) = resolving {
@@ -2099,39 +2120,6 @@ impl App {
                 self.pending.user = text;
                 self.ask(Ask::DavPassword, "Its password (an app password from its settings is best)", "");
             }
-            Ask::AutoKey => {
-                match crate::decide::settings::Settings::edit(&self.home, Some(text.trim()), |_| Ok(false)) {
-                    Ok(s) if text.trim().is_empty() => {
-                        let message = if crate::decide::settings::key(&self.home, s.key_var()).is_some() {
-                            "Saved key removed. The environment key is still active."
-                        } else {
-                            "Saved key removed."
-                        };
-                        self.say(message, false);
-                    }
-                    Ok(s) => {
-                        // Save first. Probe only the selected provider, without
-                        // blocking redraws, logging the key or passing it as argv.
-                        let home = Home { root: self.home.root.clone() };
-                        let saved = text.trim().to_owned();
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        std::thread::spawn(move || {
-                            let (ok, out) = crate::decide::discovery::test_key(&home, &s, &saved);
-                            if crate::decide::settings::key(&home, s.key_var()).as_deref() != Some(&saved) {
-                                // A newer entry or an environment override wins.
-                                let out =
-                                    format!("The active {} differs from the saved key. Check Status.", s.key_var());
-                                let _ = tx.send(JobDone::Ran(data::Ran { ok: false, out }, Then::Setup));
-                            } else {
-                                let _ = tx.send(JobDone::Ran(data::Ran { ok, out }, Then::Setup));
-                            }
-                        });
-                        self.jobs.push(Job { what: "Checking Decision model…".into(), rx, started: Instant::now() });
-                    }
-                    Err(e) => self.say(format!("The key could not be kept: {e}"), true),
-                }
-                self.refresh_setup();
-            }
             Ask::DavPassword => {
                 self.pending.password = text;
                 let url = self.pending.target.get(1).cloned().unwrap_or_default();
@@ -2344,6 +2332,14 @@ impl App {
                 self.last_click = Some((Instant::now(), x, y));
                 let Some((rect, h)) = hit else { return };
                 match h {
+                    Hit::Group(i) if self.modal.is_none() => {
+                        self.park();
+                        if tab_of(self.section) == i {
+                            self.go(self.section);
+                        } else {
+                            self.go_tab(i);
+                        }
+                    }
                     Hit::Section(i) if self.modal.is_none() => {
                         // the note shown goes behind its tab
                         self.park();
@@ -2448,7 +2444,6 @@ impl App {
                     let pct = ((x.saturating_sub(area.x) as u32 * 100) / area.width.max(1) as u32).clamp(20, 80) as u16;
                     match which {
                         Split::Notes => self.notes_split = pct,
-                        Split::Home => self.home_split = pct,
                     }
                 }
             }
@@ -2473,12 +2468,8 @@ impl App {
                 self.dragging = false;
                 // the widths kept for the next time (config.toml's [screen])
                 if let Some((which, _)) = self.resizing.take() {
-                    let _ = crate::decide::settings::Settings::edit(&self.home, None, |s| {
-                        match which {
-                            Split::Notes => s.notes_split = self.notes_split,
-                            Split::Home => s.home_split = self.home_split,
-                        }
-                        Ok(true)
+                    let _ = crate::settings::Settings::edit(&self.home, |s| match which {
+                        Split::Notes => s.notes_split = self.notes_split,
                     });
                 }
                 if let (Some(from), Some(over)) = (self.drag_from.take(), self.drag_over.take()) {

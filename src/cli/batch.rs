@@ -224,17 +224,6 @@ fn only(rest: &[String], allowed: &[&str]) -> bool {
 /// Runs the commands: those that only look side by side, the others one at
 /// a time in their place. Each one's exit code and output, in order.
 pub fn run_all(cwd: &Path, commands: &[Vec<String>]) -> Vec<(i32, String)> {
-    if commands.iter().flatten().any(|s| s == "--order" || s.starts_with("--order=")) {
-        match super::order::batch_ordered(cwd, commands) {
-            Ok(Some(out)) => return out,
-            Err(e) => return vec![(2, format!("invalid ordered batch: {e}")); commands.len()],
-            Ok(None) => {}
-        }
-    }
-    run_regular(cwd, commands)
-}
-
-pub(super) fn run_regular(cwd: &Path, commands: &[Vec<String>]) -> Vec<(i32, String)> {
     let mut out: Vec<Option<(i32, String)>> = vec![None; commands.len()];
     let mut i = 0;
     while i < commands.len() {

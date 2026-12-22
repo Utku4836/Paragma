@@ -1,22 +1,11 @@
 //! What agents are told. The core goes into each agent's instructions file
 //! through `pg setup` and is read in every conversation: it is short and
-//! says when to use pg. The skills are read when needed with `pg skill
-//! <name>`; a copy of each is kept in `<home>/skills/paragma-<name>/SKILL.md`
-//! so it can be linked into an agent's own skills folder.
+//! says when to use pg. How to use a command well is in its own help.
 
 use crate::project::{Home, files};
 use anyhow::Result;
 
 pub const CORE: &str = include_str!("core.md");
-
-/// (name, text)
-pub const SKILLS: &[(&str, &str)] = &[
-    ("coding", include_str!("coding.md")),
-    ("projects", include_str!("projects.md")),
-    ("knowledge", include_str!("knowledge.md")),
-    ("maintenance", include_str!("maintenance.md")),
-    ("repair", include_str!("repair.md")),
-];
 
 const START: &str = "<!-- paragma:start -->";
 const END: &str = "<!-- paragma:end -->";
@@ -119,15 +108,19 @@ pub fn installed(path: &std::path::Path) -> bool {
     std::fs::read_to_string(path).is_ok_and(|t| place(&t).is_some())
 }
 
-/// Keeps `<home>/skills/paragma-<name>/SKILL.md` equal to this version.
-pub fn write_copies(home: &Home) -> Result<()> {
-    for (name, text) in SKILLS {
-        let path = home.root.join("skills").join(format!("paragma-{name}")).join("SKILL.md");
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(*text) {
-            files::write_atomic(&path, text.as_bytes())?;
+/// pg before 1.1 kept copies of its general skills in
+/// `<home>/skills/paragma-<name>/`: taken out, with nothing else there.
+pub fn remove_general(home: &Home) {
+    let dir = home.root.join("skills");
+    for name in ["coding", "projects", "knowledge", "maintenance", "repair"] {
+        let old = dir.join(format!("paragma-{name}"));
+        let file = old.join("SKILL.md");
+        if std::fs::read_to_string(&file).is_ok_and(|t| t.starts_with(&format!("---\nname: paragma-{name}\n"))) {
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_dir(&old);
         }
     }
-    Ok(())
+    let _ = std::fs::remove_dir(&dir);
 }
 
 #[cfg(all(test, paragma_local))]

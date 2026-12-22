@@ -65,8 +65,6 @@ def build(binary, target, out, *, desktop_only=False):
     if desktop_only:
         return
 
-    for skill in ("coding", "projects", "knowledge"):
-        common[f"skills/paragma-{skill}/SKILL.md"] = (ROOT / f"src/skills/{skill}.md").read_bytes()
     common["bin/" + exe] = program
 
     claude = {"paragma": {"command": "${CLAUDE_PLUGIN_ROOT}/bin/" + exe, "args": ["mcp", "--client", "claude"]}}

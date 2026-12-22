@@ -18,6 +18,7 @@ pub mod personal;
 pub mod plan;
 pub mod scan;
 pub mod skills;
+pub(crate) mod snapshot;
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};

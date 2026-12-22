@@ -227,7 +227,7 @@ fn decision_window(f: &Input<'_>, hints: &mut Vec<LegacyHint>, more: &mut bool) 
         if !(relevant || learn) {
             continue;
         }
-        let Some(raw) = crate::remote::local::stable_project_indexed(f.project, path, f.index).ok().flatten() else {
+        let Some(raw) = crate::project::snapshot::text(f.project, path, f.index).ok().flatten() else {
             continue;
         };
         let n = Note::parse(&raw);

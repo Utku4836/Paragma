@@ -82,11 +82,4 @@ impl Index {
             .db
             .query_row("SELECT EXISTS(SELECT 1 FROM file_owners WHERE payload=?1)", [fold(path)], |r| r.get(0))?)
     }
-    pub(crate) fn markdown_attachments(&self) -> Result<BTreeSet<String>> {
-        Ok(self
-            .db
-            .prepare("SELECT DISTINCT payload FROM file_owners")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
-    }
 }

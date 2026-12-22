@@ -605,7 +605,7 @@ impl Setup<'_> {
             st.ok("Ready."),
             st.bold("pg open")
         );
-        println!("  {}", st.dim("Skills: pg skill coding | projects | knowledge"));
+        println!("  {}", st.dim("How to use a command well: pg <command> --help"));
         if self.trust_codex {
             println!(
                 "  {} Codex runs the new hooks once you trust them: in Codex, type /hooks and trust Paragma's.",

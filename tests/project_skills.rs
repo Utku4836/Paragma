@@ -226,7 +226,7 @@ fn setup_replaces_old_guidance_without_repeating_or_removing_user_text() {
     assert!(config.contains("Keep the original fixtures.") && !config.contains("Always, before your final answer"));
     f.pg("invoice", "setup", &["setup", "codex", "--dir", "."], true);
     assert_eq!(fs::read_to_string(&place).unwrap(), config);
-    assert!(f.pg("invoice", "setup", &["skill", "repair"], true).contains("Rerun the original check"));
+    f.pg("invoice", "setup", &["skill", "repair"], false);
 }
 
 #[test]
@@ -342,7 +342,7 @@ fn retired_skills_are_not_recommended_as_current() {
 #[test]
 fn new_and_linked_project_instructions_match_the_real_open_paths() {
     let f = Fixture::unlinked();
-    let guide = f.pg("invoice", "guide", &["skill"], true);
+    let guide = f.pg("invoice", "guide", &["skill", "--core"], true);
     assert!(guide.contains("pg open <name> --goal") && guide.contains("already linked"), "{guide}");
     f.pg("invoice", "first", &["open"], false);
     let start = f.pg(

@@ -1,12 +1,9 @@
 //! Optional local owner grants. These are separate from every read or remote
 //! publication grant. This module never spawns pg, syncs, or opens host paths.
-use crate::{
-    project::{
-        Project,
-        assets::{self, Asset},
-        files,
-    },
-    remote::file_exchange::Area,
+use crate::project::{
+    Project,
+    assets::{self, Asset},
+    files,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -42,7 +39,7 @@ impl Grants {
                 "revise" => Permission::Revise,
                 _ => anyhow::bail!("unknown local file mutation operation"),
             };
-            crate::remote::file_exchange::key(reference)?;
+            super::file_view::key(reference)?;
             ensure!(
                 grants.0.entry(reference.into()).or_default().insert(operation),
                 "duplicate local file mutation grant"
@@ -65,7 +62,7 @@ impl Grants {
 #[serde(deny_unknown_fields)]
 struct Selection {
     #[serde(rename = "scope")]
-    _scope: Area,
+    _scope: super::file_view::Area,
     project: String,
     reference: String,
 }
@@ -74,7 +71,7 @@ struct Selection {
 #[serde(deny_unknown_fields)]
 struct Request {
     #[serde(rename = "scope")]
-    _scope: Area,
+    _scope: super::file_view::Area,
     project: String,
     reference: String,
     expected: String,

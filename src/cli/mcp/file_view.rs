@@ -26,13 +26,6 @@ impl View {
             Self::Original => "original",
         }
     }
-    pub(crate) fn root(self) -> &'static str {
-        match self {
-            Self::Metadata => "paragma/files-v1/metadata",
-            Self::Extraction => "paragma/files-v1/extraction",
-            Self::Original => "paragma/files-v1/original",
-        }
-    }
 }
 
 #[derive(Default, Debug, Clone, Deserialize)]
@@ -169,12 +162,6 @@ impl Selection {
             "invalid original edition or chunk index"
         );
         Ok(Some((n, version)))
-    }
-    pub(super) fn for_chunk(&self, index: usize, edition: &str) -> Self {
-        Self { part: Some(format!("chunk:{index}:{edition}")), ..self.clone() }
-    }
-    pub(super) fn full(&self) -> Self {
-        Self { part: None, ..self.clone() }
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,47 +327,6 @@ fn original_header(bytes: &[u8]) -> Projection {
     }
 }
 
-/// Plan one explicit publication from one checked edition. No scope or path is guessed.
-pub(super) type Publication = (Projection, Vec<(Selection, Projection)>);
-pub(super) fn plan(project: &crate::project::Project, selection: &Selection) -> Result<Publication> {
-    if selection.representation != View::Original {
-        return Ok((from_local(project, selection)?, vec![]));
-    }
-    ensure!(
-        selection.part.is_none(),
-        "share the complete original; interrupted transfers resume automatically on retry"
-    );
-    let bytes = original_bytes(project, &crate::project::assets::resolve_registered(project, &selection.reference)?)?;
-    let header = original_header(&bytes);
-    header.validate(selection)?;
-    let chunks = if let Projection::OriginalManifest { sha256, .. } = &header {
-        bytes.chunks(CHUNK_SIZE).enumerate().map(|(i, b)| (selection.for_chunk(i, sha256), raw_projection(b))).collect()
-    } else {
-        vec![]
-    };
-    Ok((header, chunks))
-}
-
-/// Only a complete manifest unlocks chunk reads. Staged pieces are never
-/// exposed through the note cursor, a different file, or an earlier edition.
-pub(super) fn matched_chunk(manifest: &Projection, selection: &Selection, chunk: &Projection) -> Result<Vec<u8>> {
-    let Projection::OriginalManifest { size, sha256, chunk_hashes, .. } = manifest else {
-        anyhow::bail!("not a chunked edition")
-    };
-    let (index, edition) = selection.chunk()?.context("expected chunk selector")?;
-    let Projection::Original { size: length, sha256: hash, base64 } = chunk else {
-        anyhow::bail!("invalid chunk record")
-    };
-    ensure!(
-        edition == sha256
-            && chunk_hashes.get(index) == Some(hash)
-            && *length == (size.saturating_sub(index * CHUNK_SIZE)).min(CHUNK_SIZE),
-        "chunk does not belong to this complete original"
-    );
-    chunk.validate(selection)?;
-    Ok(STANDARD.decode(base64)?)
-}
-
 pub(crate) fn selection_schema(views: &[View]) -> Value {
     json!({"type":"object","additionalProperties":false,"required":["scope","reference","representation"],
         "properties":{"scope":{"type":"string","enum":["project"]},
@@ -389,9 +335,9 @@ pub(crate) fn selection_schema(views: &[View]) -> Value {
         "part":{"type":"string","description":"Bounded extraction selector, or chunk:<zero-based-index>:<published-sha256> for a chunked original; never a command."}}})
 }
 
-pub(crate) fn capabilities(views: &[View], remote: bool) -> Value {
-    json!({"version":1,"transport":if remote{"remote"}else{"stdio"},"scopes":["project"],"read":views,
+pub(crate) fn capabilities(views: &[View]) -> Value {
+    json!({"version":1,"transport":"stdio","scopes":["project"],"read":views,
         "max_original_bytes":ORIGINAL_LIMIT,"inline_and_chunk_bytes":CHUNK_SIZE,"max_extraction_bytes":TEXT_LIMIT,"arbitrary_paths":false,
-        "automatic_file_transfer":false,"read_source":if remote{"explicit_device_publication"}else{"selected_local_project"},
+        "automatic_file_transfer":false,"read_source":"selected_local_project",
         "user_files":false})
 }

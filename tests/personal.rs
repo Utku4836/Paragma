@@ -274,8 +274,6 @@ fn scoped_verbs_use_one_multifile_store_without_stealing_project_names() {
     assert!(f.pg("harbor", &["read", "--user", "p2"], true).contains(ORIGINAL));
     f.pg("harbor", &["personal", "name", "A\nB"], false);
     f.pg("harbor", &["-p", "harbor", "find", "--user", "emerald"], false);
-    let ordered = f.pg("harbor", &["--order", "local-scope:1", "read", "--user", "p2"], false);
-    assert!(ordered.contains("User scope cannot be combined") && !ordered.contains(ORIGINAL));
     assert!(root.join(".manifest.json").is_file());
 }
 
@@ -294,7 +292,7 @@ fn workspace_documents_keep_their_normal_name_and_local_personal_commands_stay_e
 #[test]
 fn core_uses_scoped_explicit_personal_commands() {
     let f = Fixture::new();
-    let core = f.pg("harbor", &["skill"], true);
+    let core = f.pg("harbor", &["skill", "--core"], true);
     assert!(core.contains("pg find --user") && core.contains("pg read --user"));
     assert!(core.contains("not project records") && core.contains("only at the owner's request"));
     assert!(core.contains("do not collect or preload") && core.contains("Honor existing outbound sharing permissions"));

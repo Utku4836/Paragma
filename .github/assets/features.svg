@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 176" width="960" height="352" role="img" aria-labelledby="title">
-<title id="title">What Paragma keeps: notes, rules and decisions, errors and fixes, skills, hooks and MCP, files, sync and backups, and an optional autonomous mode</title>
+<title id="title">What Paragma keeps: notes, rules and decisions, errors and fixes, skills, hooks and MCP, files, sync and backups, and test and build runs</title>
 <style>path,rect{fill:none}.bg{fill:#14111f}.rim{fill:#2a2342}.faint{fill:#221c38}.line{fill:#3e3569}.mute{fill:#746596}.lilac{fill:#a88beb}.soft{fill:#c7b6f7}.ink{fill:#ede9ff}.warm{fill:#ffd7a1}.deep{fill:#0e0c17}.violet{fill:#7c5cd6}.s-bg{stroke:#14111f}.s-rim{stroke:#2a2342}.s-faint{stroke:#221c38}.s-line{stroke:#3e3569}.s-mute{stroke:#746596}.s-lilac{stroke:#a88beb}.s-soft{stroke:#c7b6f7}.s-ink{stroke:#ede9ff}.s-warm{stroke:#ffd7a1}.s-deep{stroke:#0e0c17}.s-violet{stroke:#7c5cd6}.t{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace}.l7{font-size:7px}.l9{font-size:8.5px;font-weight:600}@media (prefers-reduced-motion:no-preference){}</style>
 <rect class="bg s-rim" x=".5" y=".5" width="479" height="175" rx="8"/>
 <rect class="deep s-rim" x="12.0" y="12.0" width="108.0" height="72.0" rx="4"/>
@@ -39,7 +39,7 @@
 <text class="t l7 mute" x="256.0" y="157.0">folders or WebDAV</text>
 <rect class="deep s-rim" x="360.0" y="92.0" width="108.0" height="72.0" rx="4"/>
 <g shape-rendering="crispEdges"><path class="lilac" d="M374 106h2v2h-2ZM376 106h2v2h-2ZM378 106h2v2h-2ZM380 106h2v2h-2ZM382 106h2v2h-2ZM384 106h2v2h-2ZM372 108h2v2h-2ZM386 108h2v2h-2ZM372 110h2v2h-2ZM376 110h2v2h-2ZM382 110h2v2h-2ZM386 110h2v2h-2ZM372 112h2v2h-2ZM386 112h2v2h-2ZM372 114h2v2h-2ZM376 114h2v2h-2ZM378 114h2v2h-2ZM380 114h2v2h-2ZM382 114h2v2h-2ZM386 114h2v2h-2ZM374 116h2v2h-2ZM376 116h2v2h-2ZM378 116h2v2h-2ZM380 116h2v2h-2ZM382 116h2v2h-2ZM384 116h2v2h-2ZM376 118h2v2h-2ZM382 118h2v2h-2Z"/><path class="warm" d="M378 104h2v2h-2ZM380 104h2v2h-2Z"/></g>
-<text class="t l9 ink" x="372.0" y="136.0">Autonomous mode</text>
-<text class="t l7 mute" x="372.0" y="148.0">optional; you pick</text>
-<text class="t l7 mute" x="372.0" y="157.0">what the model sees</text>
+<text class="t l9 ink" x="372.0" y="136.0">Tests &amp; builds</text>
+<text class="t l7 mute" x="372.0" y="148.0">what is new, what</text>
+<text class="t l7 mute" x="372.0" y="157.0">is flaky, what helps</text>
 </svg>

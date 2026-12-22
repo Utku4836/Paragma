@@ -48,8 +48,9 @@ enum What {
     Connect(Target),
     /// Where the memory goes and how the last sync went
     Status,
-    /// Connect an opt-in device to the hosted, explicitly scoped MCP memory.
-    Remote(crate::remote::local::Args),
+    /// Gone in 1.1: pg sync connect keeps the memory the same on every computer
+    #[command(hide = true)]
+    Remote(super::Gone),
     /// Sync now: send what changed here, bring in what other computers sent
     #[command(alias = "now")]
     Sync {
@@ -179,18 +180,6 @@ pub struct Target {
     shared: bool,
 }
 
-impl Args {
-    pub fn remote(&self) -> bool {
-        matches!(self.what, Some(What::Remote(_)))
-    }
-    pub fn run_remote(self) -> Result<()> {
-        if let Some(What::Remote(a)) = self.what {
-            return crate::remote::local::run(&crate::project::Home::locate(), &std::env::current_dir()?, a);
-        }
-        unreachable!("remote command was checked before dispatch")
-    }
-}
-
 /// `screen`: pg git alone opens the GitHub screen in a terminal.
 pub fn run(cx: &Context, a: Args, screen: bool) -> Result<()> {
     match a.what {
@@ -203,7 +192,10 @@ pub fn run(cx: &Context, a: Args, screen: bool) -> Result<()> {
             }
         }
         Some(What::Status) => status(cx),
-        Some(What::Remote(a)) => crate::remote::local::run(&cx.home, &cx.cwd, a),
+        Some(What::Remote(_)) => Err(fail(
+            USAGE,
+            "pg sync remote is gone: pg sync connect keeps the memory the same on every computer (GitHub, git, a cloud folder, WebDAV)",
+        )),
         Some(What::Connect(t)) => connect(cx, &t),
         Some(What::Sync { background: true }) => sync::background(&cx.home),
         Some(What::Sync { background: false }) => {

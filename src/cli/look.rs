@@ -39,7 +39,6 @@ fn look(cx: &Context, project: &Project) -> Result<()> {
         return Ok(());
     }
     crate::code::git::changed_ahead(cx.code_dirs(project), &cx.home);
-    changed_code(cx, project, conv);
     let Some(code) = crate::code::notes::open(&cx.home, project)? else { return Ok(()) };
     let lines = super::ripple::warnings(project, &code, None, false);
     if lines.is_empty() {
@@ -54,43 +53,6 @@ fn look(cx: &Context, project: &Project) -> Result<()> {
         }
     }
     state.set(&key, &serde_json::to_string(&waiting)?)
-}
-
-/// The autonomous mode is given the code's uncommitted change when it is
-/// new since the last look (rules it may break, notes it may make wrong).
-fn changed_code(cx: &Context, project: &Project, conv: &str) {
-    let settings = crate::decide::settings::Settings::load(&cx.home);
-    if !settings.works(&project.name, "code", "code") {
-        return;
-    }
-    let mut diff = String::new();
-    let private = crate::project::personal::ProjectBoundary::new(&cx.home.root);
-    for dir in cx.code_dirs(project) {
-        diff.push_str(&crate::code::git::outbound_diff(&dir, &private));
-        if diff.len() > 20_000 {
-            break;
-        }
-    }
-    if diff.trim().is_empty() {
-        return;
-    }
-    let Ok(state) = State::open(project) else { return };
-    let hash = format!("{:x}", crate::code::parse::hash(&diff));
-    if state.get("decide:diff").as_deref() == Some(hash.as_str()) {
-        return;
-    }
-    let _ = state.set("decide:diff", &hash);
-    let cut: String = diff.chars().take(12_000).collect();
-    crate::decide::queue(
-        &cx.home,
-        project,
-        "change",
-        serde_json::json!({
-            "diff": cut,
-            "conversation": conv,
-            "source_scope": private.source_scope_key(),
-        }),
-    );
 }
 
 /// After a command: a look in the background, when the project has code
@@ -125,19 +87,6 @@ pub fn start(cx: &Context, project: &Project) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let _ = crate::sync::detach(&mut c);
-}
-
-/// A line for a conversation's next pg command (or hook), once.
-pub fn say_later(state: &State, conv: &str, line: &str) -> Result<()> {
-    if conv.is_empty() {
-        return Ok(());
-    }
-    let key = pending_key(conv);
-    let mut waiting: Vec<String> = state.get(&key).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
-    if !waiting.iter().any(|l| l == line) {
-        waiting.push(line.to_string());
-    }
-    state.set(&key, &serde_json::to_string(&waiting)?)
 }
 
 /// What the looks found for this conversation and it was not told yet;

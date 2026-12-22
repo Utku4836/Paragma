@@ -3,11 +3,7 @@
 
 use crate::index::update_note;
 use crate::kernel::Facts;
-#[cfg(test)]
-use crate::kernel::conversations::QUIET;
 use crate::note::Note;
-#[cfg(test)]
-use crate::output::ago;
 use crate::output::now;
 use crate::project::{Project, plan};
 use crate::state::State;
@@ -195,44 +191,6 @@ pub fn taken_open(project: &Project, state: &State, since: i64) -> Result<Vec<(u
         .into_iter()
         .filter_map(|k| steps.get(k.checked_sub(1)?).filter(|s| s.open()).map(|s| (k, s.text.clone())))
         .collect())
-}
-
-/// Another conversation, still at work, changed one of these files (paths
-/// as the hooks keep them): a key for each (said once) and who and when, to
-/// say after an edit there.
-#[cfg(test)] // 0.9 reference reader; v1 never renders an after-edit message.
-pub fn others_editing(state: &State, files: &[String]) -> Result<Vec<(String, String)>> {
-    let me = crate::state::conversation::key();
-    let since = now() - QUIET;
-    let journal = state.journal(since)?;
-    let folders = state.folders(since)?;
-    let mut out = Vec::new();
-    for f in files {
-        let norm = |p: &str| p.replace('\\', "/").to_lowercase();
-        let hit = journal.iter().rev().find(|e| {
-            e.conversation != me
-                && matches!(&e.did, Did::Edit { file } if norm(file) == norm(f) || norm(file).ends_with(&format!("/{}", norm(f))) || norm(f).ends_with(&format!("/{}", norm(file))))
-        });
-        let Some(e) = hit else { continue };
-        // gone since: it handed off
-        if journal
-            .iter()
-            .any(|x| x.conversation == e.conversation && x.seq > e.seq && matches!(x.did, Did::Finish { .. }))
-        {
-            continue;
-        }
-        let who = folders
-            .get(&e.conversation)
-            .filter(|x| !x.is_empty())
-            .cloned()
-            .unwrap_or_else(|| "another conversation".into());
-        let name = f.rsplit(['/', '\\']).next().unwrap_or(f);
-        out.push((
-            format!("conflict:{}:{name}", e.conversation),
-            format!("{who} changed {name} {} and is still at work", ago(e.at, now())),
-        ));
-    }
-    Ok(out)
 }
 
 #[cfg(all(test, paragma_local))]

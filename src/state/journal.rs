@@ -303,10 +303,6 @@ impl Did {
     }
 }
 
-/// In an after-edit event, a trailing star ranks a symbol match over a file match.
-#[cfg(test)]
-pub const BY_SYMBOL: &str = "*";
-
 impl State {
     /// Appends what this conversation did to the log.
     pub fn record(&self, did: Did) -> Result<()> {

@@ -16,7 +16,11 @@ use super::lang::Lang;
 use super::{CodeIndex, Sym, git, parse};
 use anyhow::Result;
 use regex::Regex;
-use std::collections::HashMap;
+use std::cell::OnceCell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 /// How a symbol changed.
@@ -208,6 +212,116 @@ const COMMON: &[&str] = &[
     "dispatch",
 ];
 
+/// Changes from which every symbol's calls are read once, instead of asked
+/// for name by name.
+const MANY: usize = 12;
+
+/// A code file: its folder's key and its path.
+type File = (String, String);
+
+/// What one code file is asked for again and again.
+struct Source {
+    text: String,
+    /// Every word in it, as a number.
+    words: HashSet<u64>,
+    /// Its lines that import something, one under another.
+    imports: String,
+    /// Where each of its symbols stands: name, first and last line. Read
+    /// when first asked for.
+    symbols: OnceCell<Vec<(String, usize, usize)>>,
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn word_id(word: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    word.hash(&mut h);
+    h.finish()
+}
+
+impl Source {
+    fn new(text: String) -> Source {
+        let words = text.split(|c| !is_word(c)).filter(|w| !w.is_empty()).map(word_id).collect();
+        let imports: Vec<&str> = text
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| {
+                l.starts_with("use ") || l.starts_with("import ") || l.starts_with("from ") || l.contains("require(")
+            })
+            .collect();
+        let imports = imports.join("\n");
+        Source { words, imports, symbols: OnceCell::new(), text }
+    }
+
+    /// Whether `name` stands in it as a word.
+    fn names(&self, name: &str) -> bool {
+        if name.chars().all(is_word) { self.words.contains(&word_id(name)) } else { word_in(&self.text, name) }
+    }
+
+    fn symbols(&self, path: &str) -> &[(String, usize, usize)] {
+        self.symbols.get_or_init(|| {
+            let all = Lang::of(path).map(|l| parse::symbols(l, &self.text)).unwrap_or_default();
+            all.into_iter().map(|s| (s.qualified, s.start, s.end)).collect()
+        })
+    }
+}
+
+/// The code files and the calls in them, for one look at all the changes:
+/// with many names changed, each file is read and parsed once.
+struct Sources<'a> {
+    code: &'a CodeIndex,
+    files: Rc<[File]>,
+    read: HashMap<File, Option<Rc<Source>>>,
+    /// None: few names, each asked for.
+    calls: Option<Calls>,
+}
+
+/// Every symbol, and by a called name (in small letters, as the index
+/// compares them) the ones that call it.
+struct Calls {
+    all: Vec<Sym>,
+    by: HashMap<String, Vec<usize>>,
+}
+
+impl<'a> Sources<'a> {
+    /// `names`: how many changed symbols are looked at.
+    fn new(code: &'a CodeIndex, names: usize) -> Sources<'a> {
+        let files = code.files().unwrap_or_default().into_iter().map(|(folder, path, _)| (folder, path)).collect();
+        let calls = (names >= MANY).then(|| code.all_symbols().ok()).flatten().map(|all| {
+            let mut by: HashMap<String, Vec<usize>> = HashMap::new();
+            for (i, s) in all.iter().enumerate() {
+                for called in &s.calls {
+                    let at = by.entry(called.to_ascii_lowercase()).or_default();
+                    if at.last() != Some(&i) {
+                        at.push(i);
+                    }
+                }
+            }
+            Calls { all, by }
+        });
+        Sources { code, files, read: HashMap::new(), calls }
+    }
+
+    fn get(&mut self, file: &File) -> Option<Rc<Source>> {
+        if let Some(s) = self.read.get(file) {
+            return s.clone();
+        }
+        let folder = self.code.folders.iter().find(|f| f.key == file.0);
+        let text = folder.and_then(|f| self.code.read_source(&f.dir.join(&file.1)).ok());
+        let source = text.map(|t| Rc::new(Source::new(t)));
+        self.read.insert(file.clone(), source.clone());
+        source
+    }
+
+    fn callers(&self, name: &str) -> Result<Vec<Sym>> {
+        let Some(Calls { all, by }) = &self.calls else { return self.code.callers(name) };
+        let found = by.get(&name.to_ascii_lowercase());
+        Ok(found.into_iter().flatten().map(|i| all[*i].clone()).collect())
+    }
+}
+
 /// Whether `name` stands as a word in `text` (not "pushNotification" for push).
 fn word_in(text: &str, name: &str) -> bool {
     let ok = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
@@ -343,13 +457,14 @@ pub fn of_changes(code: &CodeIndex, only: Option<&[(String, String)]>) -> Result
     if let Some(only) = only {
         out.retain(|r| only.iter().any(|(folder, path)| *folder == r.folder && *path == r.path));
     }
+    let mut sources = Sources::new(code, out.len());
     for r in &mut out {
-        fill(code, r, &changed_lines)?;
+        fill(&mut sources, r, &changed_lines)?;
         if let How::Fields { removed, .. } = &r.how {
-            r.users = users(code, r, removed, &changed_lines);
+            r.users = users(&mut sources, r, removed, &changed_lines);
         }
         if matches!(r.how, How::Signature { .. } | How::Renamed { .. } | How::Removed) {
-            r.named = named_at(code, r, &changed_lines);
+            r.named = named_at(&mut sources, r, &changed_lines);
         }
     }
     // what breaks first, then what only needs its tests run
@@ -391,8 +506,9 @@ pub fn of_symbol(code: &CodeIndex, s: &Sym) -> Result<Ripple> {
             lines.insert((f.key.clone(), path), ranges.unwrap_or_else(|| vec![(1, usize::MAX)]));
         }
     }
-    fill(code, &mut r, &lines)?;
-    r.named = named_at(code, &r, &lines);
+    let mut sources = Sources::new(code, 1);
+    fill(&mut sources, &mut r, &lines)?;
+    r.named = named_at(&mut sources, &r, &lines);
     Ok(r)
 }
 
@@ -477,7 +593,7 @@ fn fields(lang: Lang, src: &str, s: &parse::Symbol) -> Vec<String> {
 /// fills a shader's buffer, a query's resolver, a table's queries. By name
 /// only: possible.
 fn users(
-    code: &CodeIndex,
+    sources: &mut Sources,
     r: &Ripple,
     removed: &[String],
     changed: &HashMap<(String, String), Vec<(usize, usize)>>,
@@ -504,14 +620,13 @@ fn users(
     let pattern = format!(r"\b(?:{})\b", words.iter().map(|w| regex::escape(w)).collect::<Vec<_>>().join("|"));
     let Ok(re) = Regex::new(&pattern) else { return Vec::new() };
     let mut out = Vec::new();
-    let Ok(files) = code.files() else { return out };
-    for (folder, path, _) in files {
-        if folder == r.folder && path == r.path {
+    for file in sources.files.clone().iter() {
+        if file.0 == r.folder && file.1 == r.path {
             continue;
         }
-        let Some(f) = code.folders.iter().find(|f| f.key == folder) else { continue };
-        let Ok(text) = code.read_source(&f.dir.join(&path)) else { continue };
-        if let Some((n, _)) = text.lines().enumerate().find(|(_, l)| re.is_match(l)) {
+        let Some(source) = sources.get(file) else { continue };
+        let (folder, path) = file.clone();
+        if let Some((n, _)) = source.text.lines().enumerate().find(|(_, l)| re.is_match(l)) {
             let line = n + 1;
             let touched = changed
                 .get(&(folder.clone(), path.clone()))
@@ -531,7 +646,7 @@ fn users(
 /// Go and Java the same folder (one package, no import); a call through its
 /// package or module (pricing.WithTax, tax::with_tax); an import naming it
 /// or its module, as a word.
-fn file_reaches(r: &Ripple, folder: &str, path: &str, text: &str) -> bool {
+fn file_reaches(r: &Ripple, folder: &str, path: &str, source: Option<&Source>) -> bool {
     let definer_stem = r.path.rsplit('/').next().unwrap_or(&r.path).split('.').next().unwrap_or("");
     let definer_dir = r.path.rsplit_once('/').map(|p| p.0).unwrap_or("");
     let package_dir = [".go", ".java", ".kt"].iter().any(|e| r.path.ends_with(e));
@@ -540,17 +655,15 @@ fn file_reaches(r: &Ripple, folder: &str, path: &str, text: &str) -> bool {
     if same_place {
         return true;
     }
+    let Some(source) = source else { return false };
     let package = definer_dir.rsplit('/').next().unwrap_or("");
-    let qualified_call = [package, definer_stem]
-        .iter()
-        .filter(|q| !q.is_empty())
-        .any(|q| text.contains(&format!("{q}.{}", r.name)) || text.contains(&format!("{q}::{}", r.name)));
+    let qualified_call = source.names(&r.name)
+        && [package, definer_stem].iter().filter(|q| !q.is_empty()).any(|q| {
+            source.text.contains(&format!("{q}.{}", r.name)) || source.text.contains(&format!("{q}::{}", r.name))
+        });
     qualified_call
-        || text.lines().any(|l| {
-            let l = l.trim_start();
-            (l.starts_with("use ") || l.starts_with("import ") || l.starts_with("from ") || l.contains("require("))
-                && (word_in(l, &r.name) || (!definer_stem.is_empty() && word_in(l, definer_stem)))
-        })
+        || word_in(&source.imports, &r.name)
+        || (!definer_stem.is_empty() && word_in(&source.imports, definer_stem))
 }
 
 /// Lines that name the symbol outside the functions found calling it: a
@@ -559,26 +672,25 @@ fn file_reaches(r: &Ripple, folder: &str, path: &str, text: &str) -> bool {
 /// gone also in an import. Comments and its own definition are not; a
 /// common method name only in files that reach it.
 fn named_at(
-    code: &CodeIndex,
+    sources: &mut Sources,
     r: &Ripple,
     changed: &HashMap<(String, String), Vec<(usize, usize)>>,
 ) -> Vec<(String, String, usize, bool)> {
     let gone = matches!(r.how, How::Renamed { .. } | How::Removed);
     let mut out = Vec::new();
-    let Ok(files) = code.files() else { return out };
     let lang_of_def = Lang::of(&r.path);
-    for (folder, path, _) in files {
-        let Some(f) = code.folders.iter().find(|f| f.key == folder) else { continue };
+    for file in sources.files.clone().iter() {
+        let (folder, path) = (&file.0, &file.1);
         // only code that can call it: the same language family
-        if Lang::of(&path).map(family) != lang_of_def.map(family) {
+        if Lang::of(path).map(family) != lang_of_def.map(family) {
             continue;
         }
-        let Ok(text) = code.read_source(&f.dir.join(&path)) else { continue };
-        if !word_in(&text, &r.name) {
+        let Some(source) = sources.get(file) else { continue };
+        if !source.names(&r.name) {
             continue;
         }
-        let reaches = file_reaches(r, &folder, &path, &text);
-        if r.private && !(folder == r.folder && reaches) {
+        let reaches = file_reaches(r, folder, path, Some(&source));
+        if r.private && !(*folder == r.folder && reaches) {
             continue;
         }
         if !reaches && COMMON.contains(&r.name.as_str()) {
@@ -588,15 +700,14 @@ fn named_at(
         let inside: Vec<(usize, usize)> = r
             .callers
             .iter()
-            .filter(|c| c.sym.folder == folder && c.sym.path == path)
+            .filter(|c| c.sym.folder == *folder && c.sym.path == *path)
             .map(|c| (c.sym.start, c.sym.end))
             .collect();
-        let syms = Lang::of(&path).map(|l| parse::symbols(l, &text)).unwrap_or_default();
-        let own = syms.iter().find(|s| folder == r.folder && path == r.path && s.qualified == r.qualified);
-        let touched = |n: usize| {
-            changed.get(&(folder.clone(), path.clone())).is_some_and(|rs| rs.iter().any(|(a, b)| *a <= n && n <= *b))
-        };
-        for (i, l) in text.lines().enumerate() {
+        let own = (*folder == r.folder && *path == r.path)
+            .then(|| source.symbols(path))
+            .and_then(|all| all.iter().find(|s| s.0 == r.qualified).map(|s| (s.1, s.2)));
+        let touched = |n: usize| changed.get(file).is_some_and(|rs| rs.iter().any(|(a, b)| *a <= n && n <= *b));
+        for (i, l) in source.text.lines().enumerate() {
             let n = i + 1;
             let t = l.trim_start();
             if t.starts_with("//")
@@ -607,7 +718,7 @@ fn named_at(
             {
                 continue;
             }
-            if inside.iter().any(|(a, b)| *a <= n && n <= *b) || own.is_some_and(|s| s.start <= n && n <= s.end) {
+            if inside.iter().any(|(a, b)| *a <= n && n <= *b) || own.is_some_and(|(a, b)| a <= n && n <= b) {
                 continue;
             }
             // as a call or a value: name( name) name, name; new Name; not
@@ -670,13 +781,12 @@ fn named_as_code(line: &str, name: &str, gone: bool) -> bool {
 }
 
 /// The callers and tests of a changed symbol.
-fn fill(code: &CodeIndex, r: &mut Ripple, changed: &HashMap<(String, String), Vec<(usize, usize)>>) -> Result<()> {
+fn fill(sources: &mut Sources, r: &mut Ripple, changed: &HashMap<(String, String), Vec<(usize, usize)>>) -> Result<()> {
     let itself = |s: &Sym| {
         s.folder == r.folder
             && s.qualified == r.qualified
             && (s.path == r.path || matches!(&r.how, How::Moved { path, .. } if *path == s.path))
     };
-    let mut texts: HashMap<(String, String), String> = HashMap::new();
     let definer_stem = r.path.rsplit('/').next().unwrap_or(&r.path).split('.').next().unwrap_or("").to_string();
     let definer_dir = r.path.rsplit_once('/').map(|p| p.0.to_string()).unwrap_or_default();
     // a Rust item that is not pub: its module and the ones under it (the
@@ -692,19 +802,12 @@ fn fill(code: &CodeIndex, r: &mut Ripple, changed: &HashMap<(String, String), Ve
                 && (s.path == r.path || under.is_empty() || s.path.starts_with(&format!("{under}/"))))
     };
     // a method is called by its own name: Refund, but also cart.Refund()
-    for s in code.callers(&r.name)?.into_iter().filter(|s| !itself(s) && reaches(s)) {
+    for s in sources.callers(&r.name)?.into_iter().filter(|s| !itself(s) && reaches(s)) {
         let updated = changed
             .get(&(s.folder.clone(), s.path.clone()))
             .is_some_and(|ranges| ranges.iter().any(|(a, b)| *a <= s.end && *b >= s.start));
-        let key = (s.folder.clone(), s.path.clone());
-        let text = texts.entry(key).or_insert_with(|| {
-            code.folders
-                .iter()
-                .find(|f| f.key == s.folder)
-                .and_then(|f| code.read_source(&f.dir.join(&s.path)).ok())
-                .unwrap_or_default()
-        });
-        let sure = file_reaches(r, &s.folder, &s.path, text);
+        let source = sources.get(&(s.folder.clone(), s.path.clone()));
+        let sure = file_reaches(r, &s.folder, &s.path, source.as_deref());
         // x.push() in a file that does not reach this push: another type's
         if !sure && COMMON.contains(&r.name.as_str()) {
             r.common += 1;
@@ -716,7 +819,7 @@ fn fill(code: &CodeIndex, r: &mut Ripple, changed: &HashMap<(String, String), Ve
     // tests that call it, or call what calls it
     let mut tests: Vec<Sym> = r.callers.iter().map(|c| c.sym.clone()).filter(is_test).collect();
     for c in r.callers.iter().filter(|c| !is_test(&c.sym)).take(20) {
-        for t in code.callers(&c.sym.name)?.into_iter().filter(is_test) {
+        for t in sources.callers(&c.sym.name)?.into_iter().filter(is_test) {
             tests.push(t);
         }
     }

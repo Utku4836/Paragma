@@ -148,26 +148,6 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         }
         b.out.push_str(&format!("... more below line {n}: pg read {} --budget {}\n", a.target, cx.budget * 2));
     }
-    // the commits of the linked code tied to it (the autonomous mode)
-    if !row.id.is_empty()
-        && let Ok(state) = crate::state::State::open(&project)
-    {
-        let commits = crate::decide::store::commits_of(&state, &row.id, 3);
-        if !commits.is_empty() {
-            let shown: Vec<String> = commits
-                .iter()
-                .map(|(at, hash, subject)| {
-                    format!(
-                        "{} {} {}",
-                        crate::output::date(*at),
-                        &hash[..hash.len().min(8)],
-                        crate::output::one_line(subject, 70)
-                    )
-                })
-                .collect();
-            b.add(&format!("commits on it: {}", shown.join("; ")));
-        }
-    }
     // a note without an id: by its path, as search names it
     {
         let me = if row.id.is_empty() { row.path.trim_end_matches(".md").to_string() } else { row.id.clone() };
@@ -262,6 +242,7 @@ fn preview_attachment(cx: &Context, file: &std::path::Path, selector: &str, refe
     if let Some(handle) = reference {
         b.add(&format!("Source: {}", preview_text(handle, false)));
     }
+    b.add(&format!("File: {} (to look at, not to change)", preview_text(&file.display().to_string(), false)));
     for row in result.text.lines() {
         if !b.add(&preview_text(row, true)) {
             b.add("(cut to the budget; choose a smaller part or raise --budget)");

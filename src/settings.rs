@@ -1,0 +1,156 @@
+//! Paragma's settings: `~/.paragma/config.toml`, every setting in one file
+//! with what it does. pg reads it on every run; the pg screen writes it, and
+//! people may. A value pg cannot read is left out and named by pg doctor.
+
+use crate::project::Home;
+use crate::project::files::write_private_atomic;
+use anyhow::Result;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+/// How the pg screen picks its colours.
+const THEMES: &[&str] = &["auto", "dark", "light"];
+const ICONS: &[&str] = &["auto", "nerd", "plain"];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    /// The pg screen's colours: auto, dark or light.
+    pub theme: String,
+    /// The pg screen's icons: auto, nerd (a Nerd Font's) or plain.
+    pub icons: String,
+    /// Notes: the tree's share of the width, in percent, set by dragging the
+    /// edge between it and the note.
+    pub notes_split: u16,
+    /// Lines of config.toml pg could not read (pg doctor shows them).
+    pub problems: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { theme: "auto".into(), icons: "auto".into(), notes_split: 34, problems: Vec::new() }
+    }
+}
+
+fn file(home: &Home) -> PathBuf {
+    home.root.join("config.toml")
+}
+
+impl Settings {
+    pub fn load(home: &Home) -> Settings {
+        match std::fs::read_to_string(file(home)) {
+            Ok(text) => Settings::from_text(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(e) => Settings { problems: vec![format!("the file: {e}")], ..Settings::default() },
+        }
+    }
+
+    /// Changes the settings as they are on disk now. Other pg wait
+    /// meanwhile, so two changes at once are both kept.
+    pub fn edit(home: &Home, change: impl FnOnce(&mut Settings)) -> Result<Settings> {
+        std::fs::create_dir_all(&home.root)?;
+        let lock =
+            std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(home.root.join("config.lock"))?;
+        lock.lock()?;
+        let mut settings = Settings::load(home);
+        change(&mut settings);
+        write_private_atomic(&file(home), settings.text().as_bytes())?;
+        Ok(settings)
+    }
+
+    fn from_text(text: &str) -> Settings {
+        let (values, mut problems) = parse(text);
+        let default = Settings::default();
+        let mut one_of = |key: &str, allowed: &[&str], default: &str| match values.get(key) {
+            None => default.to_string(),
+            Some(v) if allowed.contains(&v.as_str()) => v.clone(),
+            Some(v) => {
+                problems.push(format!("{key} = {v}: {}; the default is used", allowed.join(", ")));
+                default.to_string()
+            }
+        };
+        let theme = one_of("screen.theme", THEMES, &default.theme);
+        let icons = one_of("screen.icons", ICONS, &default.icons);
+        let split = "screen.notes_split";
+        let notes_split = match values.get(split).map(|v| (v, v.parse::<u16>())) {
+            None => default.notes_split,
+            Some((_, Ok(n))) if (20..=80).contains(&n) => n,
+            Some((v, _)) => {
+                problems.push(format!("{split} = {v}: a share of the width from 20 to 80; the default is used"));
+                default.notes_split
+            }
+        };
+        Settings { theme, icons, notes_split, problems }
+    }
+
+    /// config.toml as pg writes it: every setting with what it does.
+    fn text(&self) -> String {
+        let mut t = String::from(
+            "# Paragma's settings. pg reads this file on every run; the pg screen writes\n\
+             # it. Change a value and save: it holds from the next pg command. A value pg\n\
+             # cannot read is left out (pg doctor names it).\n\n[screen]\n",
+        );
+        for (key, value, about) in [
+            ("theme", format!("\"{}\"", self.theme), "auto (the terminal's background) | dark | light: the colours"),
+            (
+                "icons",
+                format!("\"{}\"", self.icons),
+                "auto (nerd where the terminal is known to show them) | nerd | plain",
+            ),
+            (
+                "notes_split",
+                self.notes_split.to_string(),
+                "Notes: the tree's share of the width in percent (drag the edge)",
+            ),
+        ] {
+            let setting = format!("{key} = {value}");
+            t.push_str(&format!("{setting:<30}# {about}\n"));
+        }
+        t
+    }
+}
+
+/// `section.name` → the value as written (quotes taken off), with the lines
+/// pg could not read. What an older pg kept here and this one does not know
+/// is passed over.
+fn parse(text: &str) -> (HashMap<String, String>, Vec<String>) {
+    let mut out = HashMap::new();
+    let mut bad = Vec::new();
+    let mut section = String::new();
+    for (i, raw) in text.lines().enumerate() {
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim().to_string();
+            continue;
+        }
+        match line.split_once('=') {
+            Some((k, v)) if !k.trim().is_empty() => {
+                out.insert(format!("{section}.{}", k.trim()), v.trim().trim_matches('"').to_string());
+            }
+            // (a line of [keys], where an older pg kept a key, is not repeated)
+            _ if section == "keys" => bad.push(format!("line {}", i + 1)),
+            _ => bad.push(format!("line {}: {}", i + 1, raw.trim())),
+        }
+    }
+    (out, bad)
+}
+
+/// A line without its `# comment` (a # inside quotes is kept).
+fn strip_comment(line: &str) -> &str {
+    let mut quoted = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '#' if !quoted => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+#[cfg(all(test, paragma_local))]
+#[rustfmt::skip]
+#[path = "../unit/src/settings.rs"]
+mod tests;

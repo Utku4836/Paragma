@@ -5,7 +5,6 @@ pub(super) fn topic(name: &str) -> Option<&'static str> {
         "guide" => OVERVIEW,
         "hooks" | "hook" => HOOKS,
         "mcp" => MCP,
-        "autonomy" => AUTONOMY,
         "sync" => SYNC,
         "import" => IMPORT,
         _ => return None,
@@ -24,12 +23,11 @@ pub(super) const OVERVIEW: &str = "Paragma setup · pg setup guide
    Help only           Example after approval
    pg setup hooks      pg setup codex --dir . --hooks
    pg setup mcp        pg setup claude-desktop --mcp
-   pg setup autonomy   pg setup --autonomy status
    pg setup sync       pg sync
-   pg setup import     pg setup --import notes.md  (sends text to the model)
+   pg setup import     pg setup --import notes.md
    Ask whether local maintenance may count facts in explicitly chosen
    Claude/Codex exports for this project. Off by default, no model:
-   pg setup --local-facts on    (or off; pg skill maintenance)
+   pg setup --local-facts on    (or off; pg doctor --help)
    Basic setup needs no API key or sync. Keep keys out of chat.
 
 3. Check the result and start a new conversation to load the instructions.
@@ -68,30 +66,6 @@ Use claude, claude-desktop, codex, antigravity, cursor or all (apps found).
 
 Run hook setup separately. Restart the app and check for pg_open in its tools.";
 
-const AUTONOMY: &str = "Autonomous mode · optional
-Check the current settings first. Ask which provider (gemini or openrouter)
-and which sources (writes or code) the model may receive. Raw conversations
-and User notes are not model sources for Decision. Have the user enter
-the key in the local setup screen or on stdin. The key check uses neutral
-input and does not turn autonomy on. Never ask for a key in chat.
-
-  pg setup --autonomy status
-  pg setup --provider gemini
-  pg setup --model auto                      refresh; a specific ID pins it
-  pg setup --autonomy-key -                  user supplies stdin in a terminal
-  pg setup --allow none --allow writes       only writes (--allow adds sources)
-  pg setup --autonomy dry                    sends data and logs decisions
-  pg setup --autonomy on                     applies decisions
-  pg setup --autonomy off
-  pg setup --autonomy off --allow none       reset sharing after an interrupted key update
-  pg setup --autonomy off --this-project     exclude this project
-  pg setup --autonomy on --this-project      remove the exclusion
-  pg setup --job-off tidy                    sort, scan, listen, context, code, tidy
-  pg setup --job-on tidy
-  pg setup --orchestration on                review on the chosen provider
-  pg setup --token-cap 10000                 per project per day (off removes cap)
-  pg setup --commits-file on                 log commits (on or off)";
-
 const SYNC: &str = "Sync · optional
 Run pg sync first. Ask whether memory should stay local or go to a private
 destination the user chooses. Check which projects and files may leave this
@@ -110,13 +84,13 @@ already exists there, show the choices to the user before merging or replacing
 anything. After connecting, check pg sync and pg sync projects.";
 
 const IMPORT: &str = "Import · in a linked project
-Ask which files may be sent to the decision model. The import needs autonomous
-mode with a key, writes allowed and the sort job enabled (pg setup autonomy).
+Lists the lines of existing instruction or memory files that the project does
+not hold yet. Nothing is changed and nothing leaves this computer.
 
   pg setup --import              project instructions and Claude Code memory
   pg setup --import notes.md     one file or a folder of Markdown files
-  pg setup --import prompt       print a prompt for a web chat
-  pg setup --import -            read the answer from stdin
+  pg setup --import -            read the text from stdin
 
-Show the proposed entries to the user. Only with approval, repeat the same
-import with --yes to take the confident matches, e.g. pg setup --import notes.md --yes.";
+Sort the lines yourself: drop what is not about the project, show the rest to
+the user, and with approval keep each one with pg write --rule, --decision or
+as a note.";

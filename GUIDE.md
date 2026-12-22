@@ -16,7 +16,7 @@ Run `pg setup` in a terminal. Choose an agent, then choose **every conversation*
 For scripts, `pg setup codex --global` and `pg setup claude --dir .` select a scope explicitly. `pg setup all --global` applies to all supported agents. Review the path printed by setup. Start a new chat to load the instructions.
 
 - **Inspect first.** `pg setup --list` shows global connections. `pg setup guide` prints a guide, as does `pg setup` without a terminal. Older releases may require `pg setup --help`.
-- **Explore a topic.** `pg setup hooks`, `pg setup mcp`, `pg setup autonomy`, `pg setup import` and `pg setup sync` print help without changing settings. Claude Code and Codex can run hooks automatically.
+- **Explore a topic.** `pg setup hooks`, `pg setup mcp`, `pg setup import` and `pg setup sync` print help without changing settings. Claude Code and Codex can run hooks automatically.
 - **Upgrade.** The first CLI command after an update refreshes managed instructions, hooks and MCP entries while preserving user additions. `pg setup --update` runs the refresh explicitly. Check the project with `pg doctor`.
 - **Install without npm.** Download the executable for your platform from [Releases](https://github.com/Utku4836/Paragma/releases), check it against `SHA256SUMS`, put it on your `PATH` and run `pg setup`. The npm installer checks the executable too. If npm skips its install script, the first `pg` invocation can fetch the binary.
 
@@ -39,26 +39,23 @@ Start the server in a linked folder or use `pg --project shop mcp`. Restart the 
 | Reopen a result by ID | `pg_read` | `{"target":"e1"}` |
 | Get setup help | `pg` | `{"args":["setup","guide"]}` |
 
-The development branch also exposes project skills through `prompts/list` and `prompts/get`. `pg_find` returns text and, for compatible clients, `structuredContent.matches` for records visible within the text budget. Independent requests can run in parallel. See [ordered calls](#ordered-calls) for dependencies.
-
-Without hooks, a connected server checks the selected project for background work every 20 seconds. It respects permissions, pause and the per-project lock. Turning autonomy off stops model work. Lookups still maintain local indexes and usage history. The server advertises read-only hints for find, read and ls only with autonomy off.
+The server also offers project skills through `prompts/list` and `prompts/get`. `pg_find` returns text and, for compatible clients, `structuredContent.matches` for records visible within the text budget. Independent requests can run in parallel. Put calls that depend on each other in one `pg_batch`, in order.
 
 ## Terminal
 
 Run `pg` on its own. You and your agents share the same project files. Changes from active agents appear while you work.
 
-| View | What to do |
+| Tab | What to do |
 | --- | --- |
-| Home | Review the goal, version progress, upcoming notes, active agents, sync state and handoff. Drag a divider to resize a pane. |
-| Notes | Follow backlinks, drag a note to another folder or drop a file into the window to attach it. If the file has changed, keep the draft and merge the edits or choose a version. A successful save uses the exact text written as the next comparison point. |
-| Plan | Track open, deferred and completed steps. Prefix a step with a version such as `0.8.0` to group it under that version. |
-| Files | Select a PDF, image or other attachment to inspect its card. **Enter** opens the copy; **g** takes you to its note. |
-| Agents and Activity | Check who took a step, leave a message and inspect the full entry for a change. In Activity, **w** summarizes agent writes from the past 14 days. **r** drafts release notes from completed steps for the latest version worked on. **c** copies the full text; neither view publishes anything. |
-| Sync and Setup | Manage backups, resolve conflicts and adjust agent connections, hooks and servers. |
+| Home (**1**) | Review the goal, version progress, upcoming notes, active agents, sync state and handoff. Its pages: **Projects** to switch, **Agents** to see who took a step and leave a message, **Activity** for the full entry of a change. In Activity, **w** summarizes agent writes from the past 14 days, **r** drafts release notes from completed steps and **c** copies the text; neither publishes anything. |
+| Notes (**2**) | Follow backlinks, drag a note to another folder or drop a file into the window to attach it. Drag the divider to resize the panes. If a file has changed, keep the draft and merge the edits or choose a version. Its page **Files** lists every attachment: **Enter** opens it, **d** says what it is, **g** goes to its note. |
+| Plan (**3**) | Track open, deferred and completed steps. Prefix a step with a version such as `0.8.0` to group it under that version. |
+| Memory (**4**) | Your own notes, apart from every project. |
+| Settings (**5**) | Agent connections, hooks and servers. Its page **Sync** manages the destination, backups and conflicts. |
 
-The same text tabs and Home layout stay in place as the terminal grows.
-Narrow terminals shorten the tab names. The page header shows actions for
-the current view, all available without an icon font.
+Press a tab's number again, or click a page's name, to go through its pages.
+**←** and **→** go along all of them. The page header shows actions for the
+current view, all available without an icon font.
 
 **Ctrl+K** opens the command and note picker. **/** searches memory. In the editor use **Ctrl+D** for today's date, **Ctrl+T** for a table, **Tab** to move between cells, **Ctrl+Enter** for a to-do and `[[` for note links. The editor supports tabs, clipboard operations, selection, undo and find.
 
@@ -68,7 +65,7 @@ Set `theme` in `~/.paragma/config.toml` for a light or dark terminal. Use `icons
 
 Each project has its own notes, plan, attachments and skills. Switch projects in **Projects** or use `pg --project <name> find "<topic>"`. To look across projects, use `pg find "<topic>" --all`.
 
-In **Notes** (**3**), press **n** to write a new note or **N** to create a folder. **Enter** edits a note and **→** reads it. **Ctrl+P** switches between writing and reading. Use **Ctrl+G** to browse without losing the current draft, **Ctrl+PgUp/PgDn** to change tabs, and **Ctrl+S** to save. The library stays beside the editor on wide terminals; **Ctrl+B** hides or shows it. On smaller screens, opening a note uses the whole width.
+In **Notes** (**2**), press **n** to write a new note or **N** to create a folder. **Enter** edits a note and **→** reads it. **Ctrl+P** switches between writing and reading. Use **Ctrl+G** to browse without losing the current draft, **Ctrl+PgUp/PgDn** to change tabs, and **Ctrl+S** to save. The library stays beside the editor on wide terminals; **Ctrl+B** hides or shows it. On smaller screens, opening a note uses the whole width.
 
 Press **l** on a note to follow outgoing links or backlinks. Markdown remains on disk: Obsidian-style `[[path#heading|label]]` displays the label and opens the linked note. The picker recognizes YAML `aliases` too. Attach PDFs, images and Office files to keep the originals alongside the note. Paragma can read a Word section, an Excel range or a PowerPoint slide individually. [File and task commands](#write-and-maintain-memory)
 
@@ -78,17 +75,14 @@ Use `pg read --attachment <file>` for an explicitly selected file in the
 current working directory or the current project's notes. `#8-20` selects
 lines of UTF-8 source text; Paragma displays it without executing it. PDF text
 uses an installed local `pdftotext` executable (`#2-4` selects pages).
-PNG/JPEG open as dimensions; `#ocr` or `#ocr:tur+eng` explicitly requests
-OCR using installed Tesseract and its language packs. These are optional
-local tools: Paragma does not download them, upload the attachment to a
-model, or OCR scanned PDF pages automatically. PCM WAV previews give
-channels, duration and sample rate, not transcription. Inputs and tool
-output are bounded. A preview leaves the original unchanged and does not
-start background analysis or model work.
+PNG and JPEG previews give the dimensions, audio previews the length; to see
+or hear one, open the file itself, whose path the preview shows. Paragma does
+not download tools or upload the attachment. Inputs and tool output are
+bounded. A preview leaves the original unchanged.
 
 ### User
 
-Press **0** or select **User** to open its private terminal view. Use **/** to
+Press **4** to open its private terminal view. Use **/** to
 find a note, **Enter** to open it, **n** to add, and **r** to set its display
 name. The default is User; the display name never changes the scope or folder.
 For scripted use, `pg personal name "My notes"` changes the same label.
@@ -110,8 +104,8 @@ pg rm --user p1
 ```
 
 Look up only the relevant current information and change it only at the
-owner's request. User is not added to project briefs, indexes, model
-requests, project sync, project backups or project MCP. An agent that
+owner's request. User is not added to project briefs, indexes,
+project sync, project backups or project MCP. An agent that
 reads it explicitly must still honor its existing outbound permissions.
 This is a Paragma scope boundary, not an OS permission boundary for clients
 that already have local filesystem or shell access. For a private backup,
@@ -164,11 +158,11 @@ its trigger fits, then rerun the original check after any change. A
 suggestion is not a repair or a passing test. The same skill revision is not
 repeated in the same conversation, and skills in other projects are not
 suggested by this path. When no skill matches, use `pg find` to look for a
-known fix. `pg skill repair` explains the workflow.
+known fix.
 
 ## Commands
 
-Run `pg <command> --help` for every option. The built-in guides `pg skill coding`, `pg skill projects`, `pg skill knowledge` and `pg skill maintenance` are also available under `~/.paragma/skills/`.
+Run `pg <command> --help` for every option and how to use the command well.
 
 ### Start and hand off work
 
@@ -222,54 +216,33 @@ pg ls --todo
 
 - **Decisions and rules.** `--alternatives` captures options considered for a decision. `--supersedes d1` keeps a previous decision's history. `pg write --confirm e1` marks an older record as checked against current code. Substitute your IDs throughout.
 - **Files and dates.** `pg write money/budget --file budget.xlsx --attach` keeps the file. Read a range with `pg read 'budget.xlsx#Sheet1!A1:D9'`. Set a reminder with `pg write money/budget --due +7d` or clear it with `--due none`.
-- **Tables and tasks.** `--table` supports `add`, `sort` and `sum`. Pick a heading with `--under`. Check a task with `pg write --check n4.2` or reopen it with `--uncheck`.
-- **Questions.** `pg write --ask "Which address goes on invoices?"` keeps the question in the brief until `pg write --answer 1 "The registered office"`. Use `--answers` with a JSON file for several replies.
+- **Descriptions.** `pg write money/budget --description "Yearly plan, approved in May"` says what a note is about. The same works for a stored file by its reference from `pg ls --files`. Search and lists show it.
+- **Tasks and questions.** Check a task with `pg write --check n4.2`. `pg write --ask "Which address goes on invoices?"` keeps the question in the brief until `pg write --answer 1 "The registered office"`.
 - **Housekeeping.** `pg ls` lists projects or notes. `pg mv` moves and renames. `pg rm` archives by default in `.archive/`. `pg undo` lists actions Paragma took on its own. Use the listed action number to reverse one.
 
-### Ordered calls
+### Several commands at once
 
-Add `--order` to each dependent command in a batch. Steps start at 1 with no gaps. All members of a step run together. The next step starts only after every member succeeds. Results stay in input order. A failed step stops its chain. A search with no matches counts as a completed lookup. Unnumbered commands retain their usual batch behavior.
+`pg batch` runs commands in one call. Those that only look run side by side; one that changes memory or runs something waits for the ones before it, so a later command sees what an earlier one wrote.
 
 ```sh
-pg batch '[["write","plan/check","Verified","--order","1"],["read","plan/check","--order","2"]]'
+pg batch '[["write","plan/check","Verified"],["read","plan/check"]]'
 ```
-
-For calls sent separately use a **fresh group name** per chain, in the same conversation, project and directory. For example, send `pg write plan/check Verified --order build42:1` and `pg read plan/check --order build42:2` together. For two parallel members of step 1, give **both** the value `build42:1/2`. The last number tells pg how many members must finish. MCP tools take the same value in `order`, including calls inside `pg_batch`. Use a different name for a retry. Standalone calls wait up to 10 seconds for missing stages, or 10 minutes for a running stage. Start the next stage within a minute. Only local coordination metadata is stored, for up to a day before the next cleanup.
 
 ## Data controls
 
 **Local memory.** By default projects live in `~/.paragma/projects/` outside your source tree. Each contains Markdown and local state. The agent can share retrieved text with its own provider according to that client's settings. Local search needs no model account.
 
-**Autonomy and import.** Review `pg setup autonomy` and `pg setup import`. Check the configured provider, allowed data and whether decisions are logged or applied. Import can send source text to the chosen model. Inspect proposed entries before accepting them. `pg setup --autonomy status` shows the current mode. `pg doctor` reports invalid settings in `~/.paragma/config.toml`.
+**Import.** `pg setup --import` lists what instruction files such as `CLAUDE.md` say and the project does not, for you or your agent to sort. Nothing is sent or changed. `pg doctor` reports invalid settings in `~/.paragma/config.toml`.
 
 **Recovery suggestions.** Recent results and repeated failures may suggest checking a flaky test or saving a fix. These hints do not create notes or handoffs. Use `pg write` to save a chosen fix and `pg finish` to record a handoff. `pg doctor --experts` shows local evidence and the actions agents actually reported.
 
-**Local maintenance.** Run `pg doctor --maintenance` to review failed and recovered runs, repeated error signatures, unread notes, code drift, likely duplicates and conflicts. The scores prioritise review; they do not change retrieval. The first interval covers 30 days. After reviewing, add `--checkpoint` to start a new interval and track folder growth. Neither command edits notes. `pg skill maintenance` explains the checks.
+**Local maintenance.** Run `pg doctor --maintenance` to review failed and recovered runs, repeated error signatures, unread notes, code drift, likely duplicates and conflicts. The scores prioritise review; they do not change retrieval. The first interval covers 30 days. After reviewing, add `--checkpoint` to start a new interval and track folder growth. Neither command edits notes.
 
 Optional: in `pg setup` select **Local facts**, or run `pg setup --local-facts on` in a linked project. This permits `pg doctor --maintenance --facts-from FILE` (repeat for more files) to count Codex command exits and Claude Code tool results in selected JSONL exports, or checkboxes in Markdown memory exports, up to 16 MiB each. No automatic collection, model calls or transcript storage. It is off by default per project and computer. Check or revoke with `pg setup --local-facts status` or `pg setup --local-facts off`.
 
-### Picking a Decision model
-
-Run `pg setup --provider gemini --autonomy-key -` (or choose `openrouter`) with the key on stdin, not in the command line. This saves the key locally and makes a small test request with the word `ok`, not your project. It does not turn autonomy on. A key in the environment takes priority over the saved key. The settings screen also checks a key in the background on save and shows the verified model. If you edit the local configuration directly, discovery happens on the next permitted model request; reading status alone sends nothing.
-
-- **Auto** ranks stable numeric versions in the selected family, newest first. For [Gemini Decisions](https://aistudio.google.com/docs/decisions-api) that is the Gemini Decision family; for [OpenRouter Decisions](https://openrouter.ai/docs/guides/features/decisions) it stays with TypeSafe Jev rather than changing vendors. New candidates are checked with neutral input before they receive project material. This verifies availability and a valid answer, not a universal quality ranking. A newer denied model can fall back to an older accessible one. Rate limits and outages do not trigger a fan-out of calls.
-- **Inspect or refresh:** `pg setup --autonomy status` shows the last verified selection for this key and endpoint. Auto refreshes on use after 24 hours. `pg setup --model auto` explicitly refreshes a saved key. A numeric ID with the old generated default comment migrates to auto; a manual ID without that marker is kept.
-- **Pin:** `pg setup --model MODEL_ID` skips discovery. Use it if your provider does not expose a compatible model list or if you prefer a specific version. A pinned ID never falls back to another model.
-- **Check before acting:** `pg setup --autonomy dry --allow writes --orchestration on` logs decisions without applying them. Switch to `--autonomy on` only after checking what the configured provider may see.
-
-### Reviewing and recovering autonomous work
-
-With `--orchestration on`, a second pass checks up to 12 proposed actions together, asking both whether each is right and whether it is a mistake. Review stays on the chosen provider. Set `review_model` in `[autonomy]` to pin a separate model on that provider, or leave it empty for a separate pass by the selected worker model. An unrelated saved key never reroutes project material. The project token cap includes the provider's reported input usage for model verification, worker and reviewer. It stops subsequent calls once reached, not a call already underway.
-
-Allow both `writes` and `code` before Paragma can compare project memory with commit history, diffs, or command diagnostics through Decision. Code-only permission keeps the scoped commit log local; local matching skills and other CLI hints do not require sending either source.
-
-Ordinary choices wait for the end of the batch in the brief. Pending work, questions and recent results remain visible in `pg setup --autonomy status`. Uncertain actions still require a decision; uncertainty is not consent. After a temporary interruption the next eligible run can recheck a staged proposal for up to 24 hours. The local ledger holds a clipped, masked review excerpt. Changes in permissions, keys, the resolved worker or reviewer model, reviewer policy or affected notes invalidate stale work. Learned confidence thresholds are scoped to the worker model, kind of work and question. A new or unresolved model does not inherit a more permissive threshold. `pg setup --autonomy status` reports successful uncached replies by model and role, with the provider's reported input tokens and observed mean response time. These figures are local measurements, not a price or a quality ranking. Changed decision settings require a fresh run before applying work. Prior undo and safety limits still apply. A stopped operation that was already being applied is flagged for inspection, not blindly run again.
-
-If writing the action journal fails, pg tries to reverse its own change. The status distinguishes an application, a successful rollback, a failure and an incomplete operation. A rollback isn't counted as user feedback. `pg undo` still lists completed actions for manual review. If a later edit makes a safe reversal impossible, inspect the note instead of assuming it was restored. For automatic archives or moves, pg checks the record ID and exact saved bytes under its project write lock. Older journal entries that lack the required identity or edit evidence may require manual reversal. The lock coordinates pg writers; another editor is not required to respect it.
-
 **Credentials.** Use `pg write --secret "Build key" -` with a trusted local source on stdin. The dash reads to end of input. This stores the value in the project's env file. A child started by `pg run` receives the project's secrets in its environment, so run only commands you trust. Refer to this example by `$BUILD_KEY`. Paragma masks known values in captured output. Keep secrets out of chats, notes, logs and shell history.
 
-Older provider keys in `[keys]` are imported once to the machine's `paragma.env`. Use the local setup key control or `pg setup --autonomy-key -` to replace a saved key. Use `pg setup --autonomy-key ""` to remove a saved key; an environment key must be removed from the shell separately. If a key update is interrupted, Decision pauses instead of using a partly saved configuration. Run `pg setup --autonomy off --allow none`, verify which key or environment override should be used, and explicitly allow only the sources you want before turning Decision on again. Other local memory work is unaffected. Project env files have a separate opt-in setting for sync. Keep local memory and its backups private.
+Project env files have a separate opt-in setting for sync. Keep local memory and its backups private.
 
 Paragma coordinates its own configuration writes. If you use a separate
 editor, reload `config.toml` before saving changes made alongside setup or
@@ -277,7 +250,7 @@ the terminal interface.
 
 ## Sync and backups
 
-`pg sync` shows the destination and last sync status. Use the **Sync** view in `pg` to browse folders, review the files and size, and check the cloud client. You can also connect from the CLI. Pick one destination.
+`pg sync` shows the destination and last sync status. Use **Sync** under Settings in `pg` to browse folders, review the files and size, and check the cloud client. You can also connect from the CLI. Pick one destination.
 
 ```sh
 pg sync connect
@@ -292,7 +265,7 @@ The first command connects to GitHub. Use `--new` for a new private memory repos
 | Situation | What to check |
 | --- | --- |
 | Keep work local | `pg sync projects --skip <names>` excludes projects. `pg sync files on --limit <MB>` controls attachments. Project env files require `pg sync env on` and are excluded from public repositories. Local `.pg/` indexes stay on the machine. |
-| Two machines edit the same lines | Folder and WebDAV sync preserve conflicting text in `name.conflict.md`. Resolve it in the Sync view. Git sync keeps both sets of lines in the note. |
+| Two machines edit the same lines | Folder and WebDAV sync preserve conflicting text in `name.conflict.md`. Resolve it under Settings, Sync. Git sync keeps both sets of lines in the note. |
 | A cloud file has only partly arrived | Sync waits for the next pass. A suddenly empty folder does not trigger mass deletion. |
 | Change destination | `pg sync move onedrive` or `pg sync move git <address>` copies memory, tests the connection and verifies file contents before leaving a pointer for the other computers. |
 | Memory already exists there | Check which copy is current. `--there join` combines them, `--there update` refreshes an older copy, `--there replace` overwrites the destination and `--there take` adopts the remote copy locally. Review the backup first. |

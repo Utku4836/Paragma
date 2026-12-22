@@ -243,7 +243,11 @@ fn list_folder(cx: &Context, project: &Project, folder: &str) -> Result<()> {
             continue;
         }
         let first = files::read_text(&project.dir.join(&row.path))
-            .map(|t| one_line(&Note::parse(&t).body, 70))
+            .map(|t| {
+                let note = Note::parse(&t);
+                let about = note.props.text("description").filter(|d| !d.trim().is_empty());
+                one_line(about.unwrap_or(&note.body), 70)
+            })
             .unwrap_or_default();
         let id = if row.id.is_empty() { "-".to_string() } else { row.id.clone() };
         b.add(&format!("{}  {id} {}  {first}", name.trim_end_matches(".md"), row.kind.as_str()));

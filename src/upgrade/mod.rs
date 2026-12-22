@@ -2,7 +2,7 @@
 //! `pg setup` wrote up to this version: Paragma's section in agents'
 //! instruction files (only pg's own lines; the user's stay), its hooks in
 //! their settings, its MCP server in the apps (the pg they start, which an
-//! update may have moved), and the skill copies. A stamp in `<home>/version`
+//! update may have moved). A stamp in `<home>/version`
 //! says which version did it last, so a command costs one small read when
 //! nothing changed. `pg setup --update` does the same at any time and says
 //! what it did.
@@ -11,6 +11,8 @@
 //! the memory in its usual place (no PARAGMA_HOME), also each agent's and
 //! app's global file that holds Paragma's part, noted or not (written by an
 //! older pg that kept no list, or by hand).
+
+pub mod latest;
 
 use crate::agents::{self, hooks, mcp};
 use crate::project::{Home, files};
@@ -57,7 +59,8 @@ pub fn run(home: &Home) {
         return; // nothing set up yet: the first command that needs a home makes it
     }
     // 0.7.0's timer (the system's scheduler) is gone
-    crate::decide::remove_timer();
+    remove_timer();
+    remove_left_over(home);
     for done in update(home) {
         match &done.outcome {
             Outcome::Failed(e) => eprintln!("pg: could not update Paragma's {} in {}: {e}", done.what, done.place),
@@ -70,6 +73,68 @@ pub fn run(home: &Home) {
         }
     }
     let _ = files::write_atomic(&path, format!("{stamp}\n").as_bytes());
+}
+
+/// 0.7.0 put `pg tend --all` in the system's scheduler (every 15 minutes)
+/// when the mode was turned on; the user did not want a timer: taken out
+/// once, when a newer pg first runs (upgrade/). Nothing when it is not there.
+fn remove_timer() {
+    // a memory somewhere else (tests, a second memory): the system is left alone
+    if std::env::var_os("PARAGMA_HOME").is_some_and(|h| !h.is_empty()) {
+        return;
+    }
+    if cfg!(windows) {
+        let _ = std::process::Command::new("schtasks")
+            .args(["/Delete", "/F", "/TN", "Paragma tend"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        return;
+    }
+    let mark = "# paragma-tend";
+    let Ok(o) = std::process::Command::new("crontab").arg("-l").stderr(std::process::Stdio::null()).output() else {
+        return;
+    };
+    let old = String::from_utf8_lossy(&o.stdout).to_string();
+    if !old.contains(mark) {
+        return;
+    }
+    let kept: Vec<&str> = old.lines().filter(|l| !l.contains(mark)).collect();
+    if let Ok(mut child) = std::process::Command::new("crontab").arg("-").stdin(std::process::Stdio::piped()).spawn() {
+        if let Some(mut input) = child.stdin.take() {
+            use std::io::Write;
+            let _ = input.write_all(
+                format!(
+                    "{}
+",
+                    kept.join(
+                        "
+"
+                    )
+                )
+                .as_bytes(),
+            );
+        }
+        let _ = child.wait();
+    }
+}
+
+/// What pg kept for the features 1.1.0 took out: its own working files go.
+/// The file with the user's model key stays, said once.
+fn remove_left_over(home: &Home) {
+    for name in ["orders.db", "orders.db-wal", "orders.db-shm", ".decision-gemini.json", ".decision-openrouter.json"] {
+        let _ = std::fs::remove_file(home.root.join(name));
+    }
+    let lock = home.root.join(".provider-keys");
+    let _ = std::fs::remove_file(lock.join("lock"));
+    let _ = std::fs::remove_dir(&lock); // only when nothing else is in it
+    let keys = home.root.join("paragma.env");
+    if keys.is_file() {
+        eprintln!(
+            "pg: {} held the autonomous mode's API key. That mode is gone and pg no longer reads the file; delete it if you do not need the key",
+            keys.display()
+        );
+    }
 }
 
 /// What one update did.
@@ -93,7 +158,7 @@ pub enum Outcome {
 
 /// Brings everything pg set up to this version; what it did, one by one.
 pub fn update(home: &Home) -> Vec<Done> {
-    let _ = skills::write_copies(home);
+    skills::remove_general(home);
     let everywhere = usual_place(home);
     let mut out = Vec::new();
 
@@ -222,7 +287,7 @@ fn mcp_list(home: &Home) -> Vec<String> {
         .collect()
 }
 
-/// Changes when the section or a skill changes, also within one version.
+/// Changes when the section changes, also within one version.
 fn instructions_hash() -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     let mut add = |s: &str| {
@@ -232,10 +297,6 @@ fn instructions_hash() -> u64 {
         }
     };
     add(&skills::section());
-    for (name, text) in skills::SKILLS {
-        add(name);
-        add(text);
-    }
     h
 }
 

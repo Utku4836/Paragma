@@ -26,12 +26,12 @@ npm install -g paragma
 
 <br>
 
-<img src=".github/assets/continuity.svg" width="100%" alt="Sessions of Claude Code, Codex, a cloud agent and OpenCode pick up one project memory and add rules, decisions, fixes, notes, skills and a handoff">
+<img src=".github/assets/continuity.svg" width="100%" alt="Sessions of Claude Code, Codex, Antigravity and OpenCode pick up one project memory and add rules, decisions, fixes, notes, skills and a handoff">
 
 <p align="center">
   <strong>Every session starts where the last one stopped</strong><br>
   Rules, decisions, fixes and handoffs stay in one memory per project, whichever agent comes next.<br>
-  <a href="GUIDE.md#hooks">Hooks</a> and <a href="GUIDE.md#mcp"><code>pg mcp</code></a> bring it to local agents. Cloud agents can join through the opt-in <a href="docs/remote-mcp.md">remote MCP</a>.
+  <a href="GUIDE.md#hooks">Hooks</a> and <a href="GUIDE.md#mcp"><code>pg mcp</code></a> bring it to your agents.
 </p>
 
 <img src=".github/assets/commands.svg" width="100%" alt="Everyday commands: pg setup connects your agent, pg open links the folder, pg write saves a note, pg find searches and pg finish hands off">
@@ -41,14 +41,14 @@ npm install -g paragma
   Run them in your project folder. <a href="GUIDE.md#commands"><code>pg --help</code></a> lists the rest.
 </p>
 
-<img src=".github/assets/features.svg" width="100%" alt="Notes, rules and decisions, errors and fixes, skills, hooks and MCP, files, sync and backups, and an optional autonomous mode">
+<img src=".github/assets/features.svg" width="100%" alt="Notes, rules and decisions, errors and fixes, skills, hooks and MCP, files, sync and backups, tests and builds">
 
 <p align="center">
   <a href="GUIDE.md#project-skills">Skills</a> &nbsp;·&nbsp;
   <a href="GUIDE.md#connect-your-agent">Agents</a> &nbsp;·&nbsp;
   <a href="GUIDE.md#notes-and-files-across-projects">Files</a> &nbsp;·&nbsp;
   <a href="GUIDE.md#sync-and-backups">Sync</a> &nbsp;·&nbsp;
-  <a href="GUIDE.md#data-controls">Autonomous mode</a>
+  <a href="GUIDE.md#data-controls">Data controls</a>
 </p>
 
 <img src=".github/assets/recall.svg" width="100%" alt="A search finds three records among many project notes: one by keyword, one by meaning and a recorded fix">

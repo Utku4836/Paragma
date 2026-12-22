@@ -1,166 +1,73 @@
 //! pg setup --import: what an agent's instructions or memory file already
-//! says, brought into the project: the decision model sorts each line (a
-//! rule, a decision, a note, or nothing for the project), the user
-//! confirms. Paragma's own section is left out; nothing in the file is
-//! changed.
+//! says and the project does not, one line each, for the agent to sort (a
+//! rule, a decision, a note, or nothing for the project) and keep with pg
+//! write. Paragma's own section is left out; nothing is changed.
 //!
 //! ```text
 //! pg setup --import              CLAUDE.md, AGENTS.md and Claude Code's memory of this folder
 //! pg setup --import notes.md     one file (or a folder of .md files)
-//! pg setup --import prompt       a prompt for ChatGPT or Claude on the web: what they know
-//! pg setup --import -            their answer, pasted on stdin
-//! pg setup --import --yes        take what the model is sure of without asking
+//! pg setup --import -            a text pasted on stdin
 //! ```
 
 use super::{Context, USAGE, fail};
-use crate::decide::{Tend, act, questions as q};
 use crate::index::Index;
 use crate::note::Kind;
-use crate::output::one_line;
+use crate::output::{Budget, count, one_line};
 use anyhow::Result;
-use serde_json::json;
 use std::collections::HashSet;
-use std::io::{IsTerminal, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Lines sorted in one request.
-const BATCH: usize = 40;
+/// As near as this to a record, a line is in memory already.
+const KNOWN: f32 = 0.8;
 
-const PROMPT: &str = "List everything you know or remember about my software projects and how I like to work on \
-them: decisions I made, rules I follow, tools and setups I use, things I asked you to always or never do. One \
-short line each, as a plain list, no headings, nothing else. Leave out anything personal that is not about my work.";
-
-pub fn run(cx: &Context, from: &str, yes: bool) -> Result<()> {
-    if from == "prompt" {
-        println!("Paste this into ChatGPT or Claude on the web, then give its answer to: pg setup --import -\n");
-        println!("{PROMPT}");
-        return Ok(());
-    }
+pub fn run(cx: &Context, from: &str) -> Result<()> {
     let project = cx.need_project()?;
-    let Some(t) = Tend::new(&cx.home, project)? else {
-        return Err(fail(
-            USAGE,
-            "the import is sorted by the autonomous mode: turn it on first (pg setup --autonomy on --allow writes, and its key: pg setup --autonomy-key -)",
-        ));
-    };
-    if !t.may("sort", "writes") {
-        return Err(fail(USAGE, "the import needs writes allowed: pg setup --allow writes"));
-    }
     let sources = sources(cx, from)?;
-    let (lines, duplicates) = candidates(&sources);
-    if duplicates > 0 {
-        println!("{duplicates} repeated line(s) left out");
-    }
-    if lines.is_empty() {
-        println!("nothing to bring in from {}", sources.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", "));
-        return Ok(());
-    }
-    println!(
-        "{} line(s) from {}; sorting them...",
-        lines.len(),
-        sources.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", ")
-    );
+    let (lines, _) = candidates(&sources);
     let index = Index::open(project)?;
-    let mut plan: Vec<(String, f64, String)> = Vec::new(); // (kind, sure, line)
-    let (mut remembered, mut ignored, mut unanswered) = (0usize, 0usize, 0usize);
-    for chunk in lines.chunks(BATCH) {
-        let input =
-            chunk.iter().enumerate().map(|(i, (_, l))| format!("[line {}] {l}", i + 1)).collect::<Vec<_>>().join("\n");
-        let qs: Vec<_> = (1..=chunk.len())
-            .map(|i| {
-                let mut x = q::import_line(&format!("l{i}"));
-                x.instructions = format!("About [line {i}] only: {}", x.instructions);
-                x
-            })
-            .collect();
-        let answers = t
-            .ask(&input, &qs)
-            .map_err(|_| fail(USAGE, "the model did not answer: try again later (pg setup --autonomy status)"))?;
-        for (i, (source, l)) in chunk.iter().enumerate() {
-            let Some((kind, sure)) =
-                answers.get(&format!("l{}", i + 1)).and_then(|a| a.choice().map(|(b, s)| (b.to_string(), s)))
-            else {
-                eprintln!("import: no answer for a line from {source}; left out, try this source again");
-                unanswered += 1;
-                continue;
-            };
-            if kind == "none" {
-                ignored += 1;
-                continue;
-            }
-            // already in memory
-            let k = match kind.as_str() {
-                "rule" => Kind::Rule,
-                "decision" => Kind::Decision,
-                _ => Kind::Note,
-            };
-            let known = crate::record::near(&index, k, l, 1)?.into_iter().next().is_some_and(|(_, s)| s >= 0.8);
-            if !known {
-                plan.push((kind, sure, l.clone()));
-            } else {
-                remembered += 1;
-            }
+    let mut new = Vec::new();
+    for (source, line) in &lines {
+        let mut known = false;
+        for kind in [Kind::Rule, Kind::Decision, Kind::Note] {
+            known |= crate::record::near(&index, kind, line, 1)?.first().is_some_and(|(_, near)| *near >= KNOWN);
         }
+        if !known {
+            new.push((source, line));
+        }
+    }
+    let names = sources.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", ");
+    if new.is_empty() {
+        println!("nothing new in {names}: {} looked at", count(lines.len() as i64, "line"));
+        return Ok(());
     }
     println!(
-        "coverage: {} candidate(s), {remembered} already in memory, {ignored} not selected, {unanswered} unanswered",
-        plan.len()
+        "{} of {} in {names} not in memory yet. Sort them: leave out what is not about the project, show the user, \
+         then keep each with pg write --rule \"...\", --decision \"...\" --why \"...\" or <folder>/<note> \"...\"",
+        new.len(),
+        count(lines.len() as i64, "line")
     );
-    if plan.is_empty() && unanswered > 0 {
-        return Err(fail(USAGE, "no import: some lines were not classified; retry the source"));
-    }
-    if plan.is_empty() {
-        println!("nothing new for the project: what these files say is in memory already, or is not about the project");
-        return Ok(());
-    }
-    let sure: Vec<&(String, f64, String)> = plan.iter().filter(|p| p.1 >= t.settings.act).collect();
-    println!("the model sorted {} line(s) ({} sure):", plan.len(), sure.len());
-    for (n, (kind, s, l)) in plan.iter().enumerate() {
-        println!("  {}. {kind:<8} {:>3.0}%  {}", n + 1, s * 100.0, one_line(l, 100));
-    }
-    let take: Vec<&(String, f64, String)> = if yes {
-        sure
-    } else if std::io::stdin().is_terminal() {
-        print!("take them all? [y = all / s = only the sure ones / n = none] ");
-        use std::io::Write;
-        std::io::stdout().flush()?;
-        let mut a = String::new();
-        std::io::stdin().read_line(&mut a)?;
-        match a.trim().to_lowercase().as_str() {
-            "y" | "yes" | "e" | "evet" => plan.iter().collect(),
-            "s" => sure,
-            _ => Vec::new(),
+    let mut b = Budget::new(cx.budget);
+    let mut shown = 0;
+    let mut from = "";
+    for (source, line) in &new {
+        if *source != &from {
+            from = source;
+            b.add(&format!("{from}:"));
         }
-    } else {
-        let again = if from.is_empty() {
-            "pg setup --import --yes".to_string()
-        } else {
-            format!("pg setup --import {from} --yes")
-        };
-        println!("nothing taken yet: show this list to the user; with their yes: {again} (takes the sure ones)");
-        return Ok(());
-    };
-    let selected = take.len();
-    let mut done = 0;
-    for (kind, _, l) in take {
-        let action = match kind.as_str() {
-            "rule" => json!({"op": "record_rule", "text": l}),
-            "decision" => json!({"op": "record_decision", "text": l}),
-            _ => json!({"op": "record_note", "rel": crate::decide::jobs::free_in(project, "imported", l), "text": l}),
-        };
-        match act::apply(project, &action) {
-            Ok(_) => done += 1,
-            Err(e) => println!("  skipped \"{}\": {e}", one_line(l, 60)),
+        if !b.add(&format!("- {}", one_line(line, 300))) {
+            break;
         }
+        shown += 1;
     }
-    if selected < plan.len() || done < selected {
-        println!("{} not selected for import; {} could not be saved", plan.len() - selected, selected - done);
+    print!("{}", b.out);
+    if shown < new.len() {
+        println!("+{} more: --budget {}", new.len() - shown, cx.budget * 2);
     }
-    println!("ok {done} brought in (pg undo lists them, one by one)");
     Ok(())
 }
 
-/// Preserve source order for the confirmation screen. Avoid comparing each
+/// Keeps the order of the sources, each line once. Avoids comparing each
 /// candidate against the entire batch when importing a large notebook.
 fn candidates(sources: &[(String, String)]) -> (Vec<(&str, String)>, usize) {
     let mut lines = Vec::new();
@@ -267,8 +174,7 @@ pub fn items(text: &str) -> Vec<String> {
             continue;
         }
         if comment || l.contains("<!--") {
-            // Do not send hidden instructions, including multi-line comments,
-            // to the model. Ignore mixed text/comment lines conservatively.
+            // Hidden instructions, multi-line comments too, are not listed. Ignore mixed text/comment lines conservatively.
             let mut rest = l;
             while let Some((_, tail)) = rest.split_once(if comment { "-->" } else { "<!--" }) {
                 comment = !comment;

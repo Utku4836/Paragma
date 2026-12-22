@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 /// Bumped whenever the tables change; an index of another version, or
 /// built with another model, is rebuilt.
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 
 const SCHEMA: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
@@ -321,30 +321,6 @@ impl Index {
     pub fn refresh(&mut self, project: &Project, rel: &str) -> Result<()> {
         let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         sync::reindex_file(&tx, project, rel)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Keep the same arrival evidence as a normal sync without walking
-    /// the entire project again for each received note.
-    pub(crate) fn refresh_received(
-        &mut self,
-        project: &Project,
-        rel: &str,
-        expected: &str,
-        arrival: bool,
-        load: impl FnOnce() -> Result<Option<(String, std::fs::Metadata)>>,
-    ) -> Result<()> {
-        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let existing = arrival && tx.query_row("SELECT EXISTS (SELECT 1 FROM notes)", [], |r| r.get::<_, bool>(0))?;
-        sync::reindex_received(&tx, project, rel, expected, load)?;
-        if existing {
-            tx.execute(
-                "INSERT INTO arrived(path, at, gone) VALUES (?1, ?2, 0)
-                 ON CONFLICT(path) DO UPDATE SET at = ?2, gone = 0",
-                params![rel, crate::output::now()],
-            )?;
-        }
         tx.commit()?;
         Ok(())
     }
