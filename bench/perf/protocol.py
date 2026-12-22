@@ -10,6 +10,13 @@ import subprocess
 import tempfile
 
 
+# Fields taken out on purpose; any other removal is a mistake.
+REMOVED = {
+    "order",  # 1.1.0: dependent commands go in one pg batch
+    "answers",  # 1.1.0: one answer each, also together in a pg batch
+}
+
+
 def schema(binary, protocol):
     payload = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -40,6 +47,8 @@ def check(base, candidate):
         if spec.get("required") != current.get("required"):
             raise ValueError(f"{name}: changed required fields")
         for key, old in spec["properties"].items():
+            if key in REMOVED and key not in current["properties"]:
+                continue
             if current["properties"].get(key) != old:
                 raise ValueError(f"{name}.{key}: removed or changed")
         additions.extend(name + "." + p for p in current["properties"].keys() - spec["properties"].keys())
