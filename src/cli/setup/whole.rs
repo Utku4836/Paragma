@@ -314,7 +314,7 @@ pub fn remove(cx: &Context, style: &Style, only: Option<&str>, preview: bool) ->
     println!("Your memory stays in {}.", agents::short(&cx.home.root));
     if everything && !preview && failed == 0 {
         crate::upgrade::forget(&cx.home);
-        println!("The program itself: npm uninstall -g paragma");
+        println!("The program itself: {}", crate::upgrade::latest::commands().1);
     }
     if failed > 0 {
         return Err(fail(1, format!("{failed} could not be taken out")));

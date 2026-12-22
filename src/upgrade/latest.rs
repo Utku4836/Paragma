@@ -7,6 +7,22 @@ use serde_json::Value;
 /// (`pg latest`), kept in `<home>/latest`: "0.7.3 <when looked>".
 const LATEST: &str = "latest";
 
+/// How this pg is updated and taken out, by the way it was installed.
+pub fn commands() -> (String, String) {
+    let exe = std::env::current_exe().and_then(|e| e.canonicalize()).unwrap_or_default();
+    // npm keeps it inside its package's folder
+    if exe.components().any(|c| c.as_os_str() == "node_modules") {
+        return ("npm install -g paragma@latest".into(), "npm uninstall -g paragma".into());
+    }
+    let scripts = "https://raw.githubusercontent.com/Utku4836/Paragma/main";
+    let update = if cfg!(windows) {
+        format!("irm {scripts}/install.ps1 | iex")
+    } else {
+        format!("curl -fsSL {scripts}/install.sh | sh")
+    };
+    (update, format!("delete {}", exe.display()))
+}
+
 /// A line for the brief when npm has a newer pg than this one.
 pub fn newer_line(home: &Home) -> Option<String> {
     if let Some(line) = crate::sync::format::newer_line(&crate::sync::Status::load(home)) {
@@ -17,8 +33,9 @@ pub fn newer_line(home: &Home) -> Option<String> {
     let num = crate::sync::format::numbers;
     (num(latest) > num(env!("CARGO_PKG_VERSION"))).then(|| {
         format!(
-            "pg {latest} is out (this is {}): npm install -g paragma@latest (what changed: github.com/Utku4836/Paragma/releases)",
-            env!("CARGO_PKG_VERSION")
+            "pg {latest} is out (this is {}): {} (what changed: github.com/Utku4836/Paragma/releases)",
+            env!("CARGO_PKG_VERSION"),
+            commands().0
         )
     })
 }

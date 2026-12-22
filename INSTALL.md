@@ -6,9 +6,15 @@ show what will change before you change it, and prove at the end that it works.
 
 ## 1. Find or install pg
 
-`pg --version`. If it is missing: `npm install -g paragma` (Node.js 18 or
-later). Without Node.js, take the [standalone build](https://github.com/Utku4836/Paragma/releases)
-for this computer, check it against `SHA256SUMS` and put `pg` on the PATH.
+`pg --version`. If it is missing, `npm install -g paragma` (Node.js 18 or
+later), or without Node.js:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Utku4836/Paragma/main/install.sh | sh    # Linux, macOS
+irm https://raw.githubusercontent.com/Utku4836/Paragma/main/install.ps1 | iex         # Windows PowerShell
+```
+
+Either way the program is checked against the release's checksums.
 
 `pg setup --list --json` says which agents are here, what is set up already
 and every setting.
@@ -76,7 +82,7 @@ pg setup --remove            # or one agent: pg setup claude --remove
 ```
 
 Only what Paragma added goes. The notes stay in `~/.paragma` until the user
-deletes that folder. The program itself: `npm uninstall -g paragma`.
+deletes that folder. The last line says how to take out the program itself.
 
 ## Install a bundled server
 
