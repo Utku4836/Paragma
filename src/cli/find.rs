@@ -110,7 +110,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     }
     hits.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
     crate::output::mark("find: notes searched");
-    let mut code = if several { Vec::new() } else { secret_lines(&projects[0], &query) };
+    let mut code = if several { Vec::new() } else { secret_lines(cx, &projects[0], &query) };
     if !several {
         code.extend(code_lines(cx, &projects[0], &query, a.contains)?);
         crate::output::mark("find: code lines");
@@ -408,8 +408,8 @@ pub(super) fn docs_about(code: &crate::code::CodeIndex, query: &str, n: usize) -
 }
 
 /// The project's secrets a query asks for, by title; never their values.
-fn secret_lines(project: &Project, query: &str) -> Vec<String> {
-    let secrets = crate::project::env::load(project);
+fn secret_lines(cx: &Context, project: &Project, query: &str) -> Vec<String> {
+    let secrets = crate::project::env::everywhere(project, &cx.code_dirs(project));
     crate::project::env::matching(&secrets, query)
         .iter()
         .take(10)

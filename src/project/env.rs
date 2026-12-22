@@ -94,6 +94,93 @@ fn parse(text: &str) -> Vec<Secret> {
     out
 }
 
+/// The env files a project's own code reads, in its folders.
+const IN_CODE: &[&str] = &[".env", ".env.local"];
+
+/// Each env file in the code folders that sets something.
+pub fn in_code(folders: &[PathBuf]) -> Vec<(PathBuf, Vec<Secret>)> {
+    folders
+        .iter()
+        .flat_map(|f| IN_CODE.iter().map(move |name| f.join(name)))
+        .filter(|p| p.is_file())
+        .filter_map(|p| {
+            let text = files::read_text(&p).ok()?;
+            // its comments are the code's, not titles
+            let all: Vec<Secret> = parse(&text).into_iter().map(|s| Secret { title: s.name.clone(), ..s }).collect();
+            let all: Vec<Secret> = all.into_iter().filter(|s| !s.value.is_empty()).collect();
+            (!all.is_empty()).then_some((p, all))
+        })
+        .collect()
+}
+
+/// Every key of the project: its own file's, then those only the code's env
+/// files have. A key is kept in one place, never copied to the other.
+pub fn everywhere(project: &Project, folders: &[PathBuf]) -> Vec<Secret> {
+    let mut all = load(project);
+    for (_, there) in in_code(folders) {
+        for s in there {
+            if !all.iter().any(|a| a.name == s.name) {
+                all.push(s);
+            }
+        }
+    }
+    all
+}
+
+/// Keeps a key where it already is: in the code's own env file when only
+/// that has it, else in the project's. The secret, whether it is new, and
+/// the file.
+pub fn keep(project: &Project, folders: &[PathBuf], title: &str, value: &str) -> Result<(Secret, bool, PathBuf)> {
+    let name = var_name(title);
+    let own = load(project).iter().any(|s| s.title.eq_ignore_ascii_case(title.trim()) || s.name == name);
+    let there = in_code(folders).into_iter().find_map(|(p, all)| {
+        let s = all.into_iter().find(|s| s.name == name || s.name.eq_ignore_ascii_case(title.trim()))?;
+        Some((p, s))
+    });
+    if let (false, Some((file, s))) = (own, there) {
+        let old = files::read_text(&file)?;
+        let s = Secret { value: value.to_string(), ..s };
+        files::write_atomic(&file, with_value(&old, &s).as_bytes())?;
+        return Ok((s, false, file));
+    }
+    let (s, new) = set(project, title, value)?;
+    Ok((s, new, path(project)))
+}
+
+/// The file's text with a variable's new value on its line; every other
+/// line as it was.
+fn with_value(old: &str, s: &Secret) -> String {
+    let mut text = String::new();
+    let mut written = false;
+    for line in old.lines() {
+        if assignment(line).is_some_and(|(name, _)| name == s.name) {
+            if !std::mem::replace(&mut written, true) {
+                let export = if line.trim_start().starts_with("export ") { "export " } else { "" };
+                text.push_str(&format!("{export}{}={}\n", s.name, quote(&s.value)));
+            }
+            continue;
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    text
+}
+
+/// The keys a command line names: $NAME, ${NAME} or %NAME%.
+pub fn named_in(command: &str, all: &[Secret]) -> Vec<String> {
+    let whole = |c: Option<char>| c.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+    all.iter()
+        .filter(|s| {
+            command.contains(&format!("${{{}}}", s.name))
+                || command.contains(&format!("%{}%", s.name))
+                || command
+                    .match_indices(&format!("${}", s.name))
+                    .any(|(i, m)| whole(command[i + m.len()..].chars().next()))
+        })
+        .map(|s| s.name.clone())
+        .collect()
+}
+
 pub fn load(project: &Project) -> Vec<Secret> {
     files::read_text(&path(project)).map(|text| parse(&text)).unwrap_or_default()
 }
@@ -108,22 +195,10 @@ pub fn set(project: &Project, title: &str, value: &str) -> Result<(Secret, bool)
     let all = parse(&old);
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     let found = all.iter().find(|s| s.title.eq_ignore_ascii_case(&title));
-    let mut text = String::new();
-    let (secret, new) = match found {
+    let (text, secret, new) = match found {
         Some(s) => {
             let s = Secret { value: value.to_string(), ..s.clone() };
-            let mut written = false;
-            for line in old.lines() {
-                if assignment(line).is_some_and(|(name, _)| name == s.name) {
-                    if !std::mem::replace(&mut written, true) {
-                        text.push_str(&format!("{}={}\n", s.name, quote(&s.value)));
-                    }
-                    continue;
-                }
-                text.push_str(line);
-                text.push('\n');
-            }
-            (s, false)
+            (with_value(&old, &s), s, false)
         }
         None => {
             let base = var_name(&title);
@@ -134,8 +209,8 @@ pub fn set(project: &Project, title: &str, value: &str) -> Result<(Secret, bool)
                 n += 1;
             }
             let s = Secret { title, name, value: value.to_string() };
-            text = format!("{}\n\n# {}\n{}={}\n", old.trim_end(), s.title, s.name, quote(&s.value));
-            (s, true)
+            let text = format!("{}\n\n# {}\n{}={}\n", old.trim_end(), s.title, s.name, quote(&s.value));
+            (text, s, true)
         }
     };
     files::write_atomic(&p, text.as_bytes())?;

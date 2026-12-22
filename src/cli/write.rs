@@ -38,6 +38,7 @@ use std::io::Read;
   pg write --rule \"Tests run with --release\" --group Tests
   pg write --decision \"Use Postgres\" --why \"Several writers\"
   pg write --error \"catalog checksum mismatch\" --cause \"CRLF\" --fix \"Normalize to LF\"
+  pg write --secret \"Build key\"                  # the user pastes it into a window; you never see it
   pg write --secret \"Build key\" -                # read from stdin
   pg write --tell \"I am changing refund.go\"
   pg write --ask \"Which address goes on invoices?\"
@@ -74,7 +75,8 @@ pub struct Args {
     #[arg(long, requires = "file", help_heading = "Notes and files")]
     attach: bool,
 
-    /// Save the next value in the project's env file. Use "-" to read from stdin
+    /// Keep a key under this title in the project's env file. Without a value a window opens for the user to paste
+    /// it, and you never see it (--description says there what it is for); "-" reads it from stdin
     #[arg(long, value_name = "TITLE", conflicts_with_all = ["rule", "decision", "error"], help_heading = "Project secrets")]
     secret: Option<String>,
 
@@ -113,7 +115,7 @@ pub struct Args {
     from: Option<String>,
 
     /// What a note or a stored file is about, for search and lists ("" takes it off)
-    #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with_all = ["user", "rule", "decision", "error", "secret"], help_heading = "Notes and files")]
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with_all = ["user", "rule", "decision", "error"], help_heading = "Notes and files")]
     description: Option<String>,
 
     /// A short title (default: the first sentence)
@@ -234,6 +236,13 @@ impl Args {
     }
 }
 
+impl Args {
+    /// A key named without its value: the user is asked for it.
+    pub(super) fn asks_for_a_key(&self) -> bool {
+        self.secret.is_some() && self.path.is_none() && self.text.is_empty()
+    }
+}
+
 fn mute(cx: &Context, id: &str, on: bool) -> Result<()> {
     let project = cx.need_project()?;
     let index = crate::index::Index::open(project)?;
@@ -300,7 +309,7 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     if !a.check.is_empty() {
         return check(cx, &a.check);
     }
-    if a.due.is_some() || (a.description.is_some() && a.text.is_empty() && a.file.is_empty()) {
+    if a.due.is_some() || (a.description.is_some() && a.secret.is_none() && a.text.is_empty() && a.file.is_empty()) {
         return note_items(cx, &a);
     }
     if a.file.len() > 1 || (a.file.len() == 1 && (a.attach || !is_text(&a.file[0]))) {
@@ -631,15 +640,20 @@ fn write_secret(cx: &Context, title: &str, a: &Args) -> Result<()> {
     } else {
         given.join(" ")
     };
-    if title.trim().is_empty() || value.trim().is_empty() {
-        return Err(fail(USAGE, "a secret needs a title and a value: pg write --secret \"Npm Api\" <value>"));
+    // no value given: the user pastes it into a window, unseen by the agent
+    if a.asks_for_a_key() && !title.trim().is_empty() {
+        return super::key_window::ask(cx, title, a.description.as_deref().unwrap_or(""));
     }
-    let (s, new) = crate::project::env::set(project, title, value.trim())?;
+    if title.trim().is_empty() || value.trim().is_empty() {
+        return Err(fail(USAGE, "a secret needs a title: pg write --secret \"Npm Api\" opens a window for its value"));
+    }
+    let (s, new, file) = crate::project::env::keep(project, &cx.code_dirs(project), title, value.trim())?;
     State::open(project)?.record(crate::state::journal::Did::Secret { title: s.title.clone(), new })?;
     println!(
-        "ok {} {}: use ${} in pg run (pg run -- <command with ${}>)",
+        "ok {} {} in {}: use ${} in pg run (pg run -- <command with ${}>)",
         s.show(),
         if new { "kept" } else { "replaced" },
+        file.file_name().map(|f| f.to_string_lossy()).unwrap_or_default(),
         s.name,
         s.name
     );

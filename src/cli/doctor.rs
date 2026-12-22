@@ -282,6 +282,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         }
         None => println!("code: no folder linked (pg open in the code's folder links it)"),
     }
+    for line in keys_out_of_place(cx, project) {
+        println!("{line}");
+    }
     for problem in crate::settings::Settings::load(&cx.home).problems {
         println!("config.toml, not read: {problem}");
     }
@@ -390,4 +393,35 @@ fn non_notes_do_not_traverse_links() -> Result<()> {
     std::os::unix::fs::symlink(dir.path(), memory.join("up"))?;
     assert_eq!(not_notes(&memory), (1, vec!["./".to_string()]));
     Ok(())
+}
+
+/// Keys where they should not be: a value in the code, an env file git
+/// takes in.
+fn keys_out_of_place(cx: &Context, project: &crate::project::Project) -> Vec<String> {
+    use crate::project::env;
+    const SHOWN: usize = 5;
+    let folders = cx.code_dirs(project);
+    let keys = env::everywhere(project, &folders);
+    let mut out = Vec::new();
+    for folder in &folders {
+        let found = super::hook::guard::in_code(&keys, folder);
+        if !found.is_empty() {
+            let more = found.len().saturating_sub(SHOWN);
+            let tail = if more > 0 { format!(" (+{more})") } else { String::new() };
+            out.push(format!(
+                "key in the code: {}{tail}: read it from the environment there, and make a new key if this was shared",
+                found.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    for (file, all) in env::in_code(&folders) {
+        if crate::code::git::would_take(&file) {
+            out.push(format!(
+                "{} holds {} and git would take it in: add it to .gitignore",
+                file.display(),
+                count(all.len() as i64, "value")
+            ));
+        }
+    }
+    out
 }

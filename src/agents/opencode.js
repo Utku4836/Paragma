@@ -7,6 +7,8 @@ const PG = "{{pg}}"
 const KEPT = 12
 const EDITS = { edit: "Edit", write: "Write", patch: "apply_patch", apply_patch: "apply_patch" }
 
+const SHELLS = { bash: "Bash", shell: "Bash" }
+
 function ask(event) {
   return new Promise((done) => {
     const quiet = () => done(undefined)
@@ -18,7 +20,7 @@ function ask(event) {
       pg.stdout.on("data", (part) => (out += part))
       pg.on("close", () => {
         try {
-          done(out ? JSON.parse(out).context : undefined)
+          done(out ? JSON.parse(out) : undefined)
         } catch {
           quiet()
         }
@@ -36,8 +38,10 @@ export default {
     const cwd = ctx.location.directory
     const given = new Map()
     const tell = async (session, name, more) => {
-      const text = await ask({ hook_event_name: name, session_id: session, cwd, ...more })
+      const answer = await ask({ hook_event_name: name, session_id: session, cwd, ...more })
+      const text = answer?.context
       if (text) given.set(session, [...(given.get(session) ?? []), text].slice(-KEPT))
+      return answer
     }
     const start = async (session, source) => {
       if (given.has(session)) return
@@ -73,11 +77,13 @@ export default {
       await start(event.sessionID, "compact")
     })
     await ctx.tool.hook("execute.before", async (event) => {
-      const tool = EDITS[event.tool]
-      if (tool) await tell(event.sessionID, "PreToolUse", { tool_name: tool, tool_input: input(event) })
+      const tool = EDITS[event.tool] ?? SHELLS[event.tool]
+      if (!tool) return
+      const answer = await tell(event.sessionID, "PreToolUse", { tool_name: tool, tool_input: input(event) })
+      if (answer?.deny) throw new Error(answer.deny)
     })
     await ctx.tool.hook("execute.after", async (event) => {
-      const tool = EDITS[event.tool] ?? (event.tool === "bash" || event.tool === "shell" ? "Bash" : undefined)
+      const tool = EDITS[event.tool] ?? SHELLS[event.tool]
       if (!tool) return
       const failed = event.status === "error"
       await tell(event.sessionID, failed ? "PostToolUseFailure" : "PostToolUse", {

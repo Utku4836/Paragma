@@ -50,6 +50,18 @@ impl Agent {
         if self == Agent::Antigravity { from_antigravity(&raw) } else { raw }
     }
 
+    /// The tool may not run, with why.
+    pub fn stop(self, why: &str) -> String {
+        match self {
+            Agent::Claude | Agent::Codex => json!({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": why,
+            }}),
+            Agent::Antigravity => json!({"decision": "deny", "reason": why}),
+            Agent::OpenCode => json!({"deny": why}),
+        }
+        .to_string()
+    }
+
     /// `text` for the agent at `event`; `shown` is the line the user sees.
     pub fn reply(self, event: &str, text: &str, shown: Option<&str>) -> String {
         match self {
@@ -93,8 +105,11 @@ fn from_antigravity(raw: &Value) -> Value {
     if call.is_object() {
         let args = &call["args"];
         let (tool, input) = match call["name"].as_str().unwrap_or("") {
-            "write_file" => ("Write", json!({"file_path": args["Path"]})),
-            "edit_file" => ("Edit", json!({"file_path": args["Path"]})),
+            "write_file" => ("Write", json!({"file_path": args["Path"], "content": args["Content"]})),
+            "edit_file" => (
+                "Edit",
+                json!({"file_path": args["Path"], "old_string": args["Target"], "new_string": args["Replacement"]}),
+            ),
             "read_file" => ("Read", json!({"file_path": args["Path"]})),
             "run_command" => ("Bash", json!({"command": args["CommandLine"]})),
             other => (other, json!({})),

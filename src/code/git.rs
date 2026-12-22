@@ -76,6 +76,14 @@ pub fn exclude_file(dir: &Path) -> Option<std::path::PathBuf> {
     Some(path)
 }
 
+/// Whether git tracks a file, or would with `git add`.
+pub fn would_take(file: &Path) -> bool {
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else { return false };
+    let name = name.to_string_lossy();
+    git(dir, &["ls-files", "--cached", "--others", "--exclude-standard", "--", &name])
+        .is_some_and(|t| !t.trim().is_empty())
+}
+
 /// The commits made in a span of time, oldest first: "1a2b3c4 subject".
 pub fn commits_between(dir: &Path, from: i64, to: i64) -> Vec<String> {
     let (from, to) = (format!("--since=@{}", from - 1), format!("--until=@{to}"));
