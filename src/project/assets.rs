@@ -654,7 +654,7 @@ pub(crate) fn show(project: &Project, query: Option<&str>, budget: usize) -> Res
     let mut terms = query.unwrap_or("").split_whitespace().map(FileSearchTerm::new).collect::<Vec<_>>();
     terms.sort_by_key(|t| !t.plain);
     let mut output = crate::output::Budget::new(budget);
-    let mut matches = 0;
+    let mut first_omitted = None;
     // One pass through approved evidence, with one lowercasing per excerpt.
     // Preserve the card order and the order of acceptance within each card.
     let mut by_source = std::collections::HashMap::<(String, String), Vec<excerpts::Excerpt>>::new();
@@ -677,7 +677,6 @@ pub(crate) fn show(project: &Project, query: Option<&str>, budget: usize) -> Res
         if !file_matches(&hay, &terms) {
             if let Some(group) = by_source.remove(&(asset.reference.clone(), asset.revision.clone())) {
                 for e in group {
-                    matches += 1;
                     if !output.add(&format!(
                         "{}@{}#{}  {} · {}: {}",
                         asset.reference,
@@ -687,13 +686,15 @@ pub(crate) fn show(project: &Project, query: Option<&str>, budget: usize) -> Res
                         e.origin,
                         crate::output::one_line(&e.text, 180)
                     )) {
+                        if output.out.is_empty() && first_omitted.is_none() {
+                            first_omitted = Some(format!("{}@{}#{}", asset.reference, asset.revision, e.selector));
+                        }
                         break;
                     }
                 }
             }
             continue;
         }
-        matches += 1;
         if !output.add(&format!(
             "{}  {}  {}{}",
             asset.reference,
@@ -701,11 +702,22 @@ pub(crate) fn show(project: &Project, query: Option<&str>, budget: usize) -> Res
             crate::docs::local::capabilities(Path::new(&asset.name)),
             if asset.title.is_empty() { String::new() } else { format!(" · {}", asset.title) }
         )) {
+            if output.out.is_empty() && first_omitted.is_none() {
+                first_omitted = Some(asset.reference);
+            }
             break;
         }
     }
-    if matches == 0 {
-        output.add("No matching managed files in this project.");
+    // Keep full rows unchanged whenever one fits. Only shorten a response
+    // that would otherwise be empty; never truncate a citation or its selector.
+    if output.out.is_empty() {
+        if let Some(reference) = first_omitted {
+            if !output.add(&reference) && !output.add("Match; raise --budget.") {
+                output.add("Match");
+            }
+        } else if !output.add("No matching managed files in this project.") && !output.add("No matches.") {
+            output.add("None");
+        }
     }
     print!("{}", output.out);
     Ok(())

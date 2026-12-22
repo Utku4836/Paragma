@@ -72,6 +72,30 @@ fn pinned(s: &str) -> String {
     field.split('#').next().unwrap().to_string()
 }
 #[test]
+fn small_file_budgets_distinguish_matches_without_truncating_references() {
+    let s = Sandbox::new();
+    let name = "a-long-enough-source-filename-to-exceed-the-short-budget.txt";
+    fs::write(s.work.join(name), "an approved line that is not in the title or filename\n").unwrap();
+    let id = handle(&s.pg(&["write", "sources", "--import-files", name, "--apply-files"], None, true));
+    s.pg(&["write", &id, "--excerpt", "line=1-1"], None, true);
+    let pin = pinned(&s.pg(&["read", "--attachment", &id], None, true));
+    let cite = format!("{pin}#line=1-1");
+
+    for (term, reference) in [("filename", id.as_str()), ("approved line", cite.as_str())] {
+        let budget = (reference.chars().count() * 2).div_ceil(7).to_string();
+        let find = |size: &str| s.pg(&["find", "--files", term, "--budget", size], None, true);
+        assert_eq!(find(&budget).trim(), reference);
+        assert_eq!(find("8").trim(), "Match; raise --budget.");
+        assert_eq!(find("2").trim(), "Match");
+        assert!(find("1").is_empty());
+        assert!(find("0").is_empty());
+        assert!(find("200").contains(name));
+    }
+    assert_eq!(s.pg(&["find", "--files", "absent", "--budget", "8"], None, true).trim(), "No matches.");
+    assert_eq!(s.pg(&["find", "--files", "absent", "--budget", "2"], None, true).trim(), "None");
+    assert!(s.pg(&["find", "--files", "absent", "--budget", "0"], None, true).is_empty());
+}
+#[test]
 fn file_citations_survive_annotation_relocation_and_versioned_edit() {
     let s = Sandbox::new();
     fs::write(s.work.join("model.py"), "one\nunique_evidence_line\n").unwrap();
