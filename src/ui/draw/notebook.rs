@@ -226,6 +226,9 @@ fn prepare(app: &App, row: &TreeRow, width: u16) -> markdown::Page {
         let when = crate::project::items::days_left(d).map(crate::project::items::when).unwrap_or_default();
         lines.push(Line::from(Span::styled(format!("Due {d}  {when}"), theme::warn())));
     }
+    if let Some(d) = note.props.text("description") {
+        lines.push(Line::from(Span::styled(d.to_string(), theme::dim())));
+    }
     let tags = note.props.list("tags");
     if !tags.is_empty() {
         lines.push(Line::from(Span::styled(format!("#{}", tags.join("   #")), theme::accent())));
