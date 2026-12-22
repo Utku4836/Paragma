@@ -61,6 +61,7 @@ enum How {
 }
 
 /// Open steps listed in full.
+const BEHIND_SHOWN: usize = 3;
 const STEPS_SHOWN: usize = 10;
 /// Characters of a step shown in the brief.
 const STEP_CHARS: usize = 160;
@@ -266,6 +267,7 @@ fn brief(
     let last_finish = state.last_finish();
     for f in &folders {
         crate::code::git::together_ahead(Path::new(f), TOGETHER_COMMITS);
+        crate::code::git::releases_ahead(Path::new(f));
         if let Some(at) = last_finish {
             crate::code::git::since_ahead(Path::new(f), at + 1);
         }
@@ -357,6 +359,17 @@ fn brief(
         }
         if open.len() > STEPS_SHOWN {
             b.add(&format!("+{} more: pg steps", open.len() - STEPS_SHOWN));
+        }
+    }
+    // what the releases and the code have moved past: shown, not changed
+    let behind = crate::record::current::left_behind(&index, state, &note, &folders)?;
+    if !behind.is_empty() {
+        b.add("may be out of date; ask the user, then change it (still right: pg write --confirm goal, step:<n> or <rule id>):");
+        for i in behind.iter().take(BEHIND_SHOWN) {
+            b.add(&format!("- {}", i.line));
+        }
+        if behind.len() > BEHIND_SHOWN {
+            b.add(&format!("+{} more: pg ls --review", behind.len() - BEHIND_SHOWN));
         }
     }
     // what waits on the user: not asked again, not forgotten

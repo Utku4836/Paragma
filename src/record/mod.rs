@@ -11,6 +11,7 @@
 //! - an error seen again and again is said to be worth a lesson (a skill in
 //!   the project's skills folder).
 
+pub mod current;
 pub mod related;
 pub mod secrets;
 pub mod signature;
@@ -282,20 +283,23 @@ fn write_decision(
         project,
         |index| {
             // (id, path, whether it is stored in the archive)
-            let old = match d.supersedes {
-                Some(old) => match index.note_by_ref(old)? {
-                    Some(row) if row.kind == Kind::Decision => Some((old.to_string(), row.path, false)),
-                    _ => match archived_decision(project, old) {
-                        Some(path) => Some((old.to_string(), path, true)),
-                        None => bail!("no decision {old:?} to supersede (pg find lists decisions)"),
+            let mut old: Vec<(String, String, bool)> = Vec::new();
+            for id in d.supersedes.unwrap_or("").split(',').map(str::trim).filter(|id| !id.is_empty()) {
+                let found = match index.note_by_ref(id)? {
+                    Some(row) if row.kind == Kind::Decision => (id.to_string(), row.path, false),
+                    _ => match archived_decision(project, id) {
+                        Some(path) => (id.to_string(), path, true),
+                        None => bail!("no decision {id:?} to supersede (pg find lists decisions)"),
                     },
-                },
-                None => None,
-            };
+                };
+                if !old.iter().any(|(o, _, _)| *o == found.0) {
+                    old.push(found);
+                }
+            }
             let near = nearest(index, Kind::Decision, d.text)?;
             if let Some((piece, score)) = near
                 .as_ref()
-                .filter(|(p, score)| *score >= SAME_TITLED_DECISION && old.as_ref().is_none_or(|(o, _, _)| *o != p.id))
+                .filter(|(p, score)| *score >= SAME_TITLED_DECISION && old.iter().all(|(o, _, _)| *o != p.id))
             {
                 let selected = crate::project::files::read_text(&project.note_file(&piece.path))?;
                 let n = Note::parse(&selected);
@@ -318,7 +322,7 @@ fn write_decision(
         |n, _exists, _index, (old, updated, near)| {
             let mut notes = Vec::new();
             if updated.is_none() {
-                if old.is_none()
+                if old.is_empty()
                     && let Some((piece, _)) =
                         near.as_ref().filter(|p| p.1 >= NEARLY_SAME && !contradicts(&p.0.text, d.text))
                 {
@@ -329,7 +333,7 @@ fn write_decision(
                         piece.id
                     ));
                 }
-                if old.is_none()
+                if old.is_empty()
                     && let Some((piece, _)) =
                         near.as_ref().filter(|p| p.1 >= SAME_SUBJECT && contradicts(&p.0.text, d.text))
                 {
@@ -352,8 +356,9 @@ fn write_decision(
                 n.props.set_text("status", "active");
                 n.props.set_text("date", date(now()));
             }
-            if let Some((superseded, _, _)) = &old {
-                n.props.set_text("supersedes", superseded.clone());
+            if !old.is_empty() {
+                let ids: Vec<&str> = old.iter().map(|(id, _, _)| id.as_str()).collect();
+                n.props.set_text("supersedes", ids.join(", "));
             }
             if let Some(c) = &d.commit {
                 n.props.set_text("commit", c.clone());
@@ -373,7 +378,7 @@ fn write_decision(
         let stamp = crate::project::files::NoteStamp::rendered(&saved_id, rendered.as_bytes());
         (rel, stamp)
     });
-    if let Some((old, path, archived)) = old {
+    for (old, path, archived) in old {
         supersede(project, &path, archived, &id)?;
         notes.push(if archived && updated.is_none() {
             format!("{old} (in {path}) is now superseded by {id}")

@@ -52,6 +52,8 @@ impl Step {
 pub fn version(text: &str) -> Option<Vec<u32>> {
     let first = text.trim().split(|c: char| c.is_whitespace() || c == ':' || c == ',' || c == ';').next()?;
     let first = first.split('-').next()?;
+    // "v1.6" as tags are written
+    let first = first.strip_prefix(['v', 'V']).unwrap_or(first);
     let parts: Vec<&str> = first.split('.').collect();
     if parts.len() < 2 {
         return None;
@@ -130,6 +132,15 @@ pub fn goal(note: &Note) -> String {
 
 pub fn set_goal(note: &mut Note, goal: &str) {
     note.set_section("Goal", goal);
+    note.props.set_text("goal_set", crate::output::date_time(crate::output::now()));
+}
+
+/// When the goal was written, if that was kept (goals before 1.7: no).
+pub fn goal_set(note: &Note) -> Option<i64> {
+    let set = note.props.text("goal_set")?;
+    let minutes = |t: &str| Some(t.get(..2)?.parse::<i64>().ok()? * 60 + t.get(3..5)?.parse::<i64>().ok()?);
+    let day = crate::output::parse_date(set)?;
+    Some(day + set.get(11..).and_then(minutes).unwrap_or(0) * 60)
 }
 
 /// A step or a question as the one line it is kept on.

@@ -233,6 +233,22 @@ pg ls --todo
 - **Tasks and questions.** Check a task with `pg write --check n4.2`. `pg write --ask "Which address goes on invoices?"` keeps the question in the brief until `pg write --answer 1 "The registered office"`.
 - **Housekeeping.** `pg ls` lists projects or notes. `pg mv` moves and renames. `pg rm` archives by default in `.archive/`. `pg undo` lists actions Paragma took on its own. Use the listed action number to reverse one.
 
+### What is out of date
+
+`pg open` compares memory with the code and shows what the project has moved past. Nothing changes by itself: the agent asks you.
+
+- **The goal or a step** names a version that has a release tag. A goal written after that release may name it.
+- **A rule** names a file in backticks that is no longer there.
+
+`pg ls --review` adds decisions that are on one subject, so that one can say what holds now, and decisions too long to be found well.
+
+```sh
+pg ls --review
+pg write --confirm goal             # still right: not asked again while it reads the same
+pg write --confirm step:4
+pg write --decision "Invoices go out by email, monthly" --supersedes d2,d9
+```
+
 ### Several commands at once
 
 `pg batch` runs commands in one call. Those that only look run side by side; one that changes memory or runs something waits for the ones before it, so a later command sees what an earlier one wrote.

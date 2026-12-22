@@ -408,6 +408,42 @@ pub fn branch(dir: &Path) -> Option<String> {
     Some(name.trim().to_string()).filter(|name| !name.is_empty())
 }
 
+/// A release: a tag that is a version ("v1.2.0", "1.2").
+pub struct Release {
+    pub name: String,
+    pub version: Vec<u32>,
+    pub at: i64,
+}
+
+/// Tags looked at, the highest versions first.
+const RELEASES: usize = 200;
+
+fn releases_args() -> Vec<String> {
+    let args =
+        ["for-each-ref", "--merged=HEAD", "--sort=-v:refname", "--format=%(refname:strip=2)%09%(creatordate:unix)"];
+    args.map(str::to_string).into_iter().chain([format!("--count={RELEASES}"), "refs/tags".into()]).collect()
+}
+
+/// Starts `releases` in the background, for a call later in this run.
+pub fn releases_ahead(dir: &Path) {
+    log_ahead(dir, releases_args());
+}
+
+/// The versions released up to the commit checked out. Previews
+/// ("v2.0.0-rc.1") and tags of one package among several are not counted.
+pub fn releases(dir: &Path) -> Vec<Release> {
+    if !is_repo(dir) {
+        return Vec::new();
+    }
+    let read = |line: &str| {
+        let (name, at) = line.split_once('\t')?;
+        let numbers = name.strip_prefix(['v', 'V']).unwrap_or(name);
+        let version = numbers.split('.').map(|n| n.parse().ok()).collect::<Option<Vec<u32>>>()?;
+        (version.len() > 1).then_some(Release { name: name.to_string(), version, at: at.trim().parse().ok()? })
+    };
+    log_once(dir, releases_args()).unwrap_or_default().lines().filter_map(read).collect()
+}
+
 /// The commit checked out (its first 12 characters).
 pub fn head(dir: &Path) -> Option<String> {
     let h = git(dir, &["rev-parse", "HEAD"])?;
