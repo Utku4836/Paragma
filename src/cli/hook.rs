@@ -220,7 +220,10 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
         }
         (_, None) => None,
         (Event::Open, Some(room)) => {
-            let source = event["source"].as_str().unwrap_or("");
+            let source = event["source"].as_str().unwrap_or("startup");
+            if !["startup", "resume", "clear", "compact"].contains(&source) {
+                return Ok(None); // a fork holds its brief already
+            }
             if source == "compact" {
                 state.forget_given()?; // what was given is gone from its context
             }

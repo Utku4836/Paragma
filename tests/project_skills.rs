@@ -270,7 +270,7 @@ fn simultaneous_native_replays_leave_one_run_and_no_false_skill_delivery() {
 }
 
 #[test]
-fn setup_does_not_subscribe_to_passive_events_and_preserves_unrelated_handlers() {
+fn setup_replaces_its_own_handlers_and_preserves_unrelated_ones() {
     let f = Fixture::new();
     for (agent, file) in [("codex", ".codex/hooks.json"), ("claude", ".claude/settings.local.json")] {
         let path = f.0.path().join("invoice").join(file);
@@ -289,9 +289,12 @@ fn setup_does_not_subscribe_to_passive_events_and_preserves_unrelated_handlers()
         .unwrap();
         f.pg("invoice", "setup", &["setup", agent, "--dir", ".", "--hooks"], true);
         let installed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(installed["hooks"]["UserPromptSubmit"], json!([group.clone()]));
-        assert!(installed["hooks"]["PreToolUse"].is_null() && installed["hooks"]["PreCompact"].is_null());
-        assert_eq!(installed["hooks"]["SessionStart"][0]["matcher"], "startup|resume");
+        // the other handler as it was, then one of Paragma's own in place of the old one
+        let prompt = installed["hooks"]["UserPromptSubmit"].as_array().unwrap();
+        assert!(prompt.len() == 2 && prompt[0] == group, "{prompt:?}");
+        assert_eq!(installed["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert!(installed["hooks"]["PreCompact"].is_null());
+        assert_eq!(installed["hooks"]["SessionStart"][0]["matcher"], "startup|resume|clear|compact");
         assert!(installed["hooks"]["PostToolUse"].is_array());
         assert!(!installed.to_string().contains("statusMessage"));
         f.pg("invoice", "setup", &["setup", agent, "--dir", ".", "--no-hooks"], true);
@@ -480,7 +483,7 @@ fn tools_with_examples_near_matches_other_projects_and_success_stay_quiet() {
 }
 
 #[test]
-fn only_a_valid_project_open_returns_local_context_and_debug_never_records_payloads() {
+fn hooks_answer_valid_events_only_and_never_record_payloads() {
     let f = Fixture::new();
     let cwd = f.0.path().join("invoice");
     const PRIVATE: &str = "private-fixture-no-raw-hook-content";
@@ -495,12 +498,11 @@ fn only_a_valid_project_open_returns_local_context_and_debug_never_records_paylo
         let raw = |value: Value| f.raw_hook("invoice", agent, &value.to_string());
         assert!(f.raw_hook("invoice", agent, "not valid json").is_empty());
         assert!(raw(json!({"hook_event_name":"SessionStart","cwd":cwd})).is_empty());
-        for source in ["compact", "clear", "other"] {
-            assert!(
-                raw(json!({"hook_event_name":"SessionStart","cwd":cwd,"session_id":"quiet","source":source}))
-                    .is_empty()
-            );
-        }
+        let from = |source: &str| {
+            raw(json!({"hook_event_name":"SessionStart","cwd":cwd,"session_id":"quiet","source":source}))
+        };
+        assert!(from("other").is_empty());
+        assert!(from("compact").contains("invoice") && from("clear").contains("invoice"));
         let mut start = json!({"hook_event_name":"SessionStart","cwd":cwd,"session_id":"quiet","event_id":"start"});
         let response: Value = serde_json::from_str(&raw(start.clone())).unwrap();
         assert_eq!(response.as_object().unwrap().len(), 1);
@@ -521,8 +523,11 @@ fn only_a_valid_project_open_returns_local_context_and_debug_never_records_paylo
         assert!(raw(json!({"hook_event_name":"SessionStart","cwd":cwd,"padding":PRIVATE.repeat(12000)})).is_empty());
         let event = json!({"hook_event_name":"PostToolUse","session_id":"edit-session","tool_use_id":"edit1",
             "cwd":cwd,"tool_name":"Edit","tool_input":{"file_path":"window.txt","old_string":PRIVATE}});
-        assert!(raw(event.clone()).is_empty());
-        assert!(raw(event).is_empty());
+        // the second conversation hears that the first is at the same file
+        let said = raw(event.clone());
+        assert!(!said.contains(PRIVATE), "{said}");
+        assert_eq!(said.contains("is changing window.txt too"), agent == "codex", "{said}");
+        assert!(raw(event).is_empty(), "the same delivery again");
     }
     let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
     assert_eq!(count("SELECT count(*) FROM events WHERE action='edit' AND target='window.txt'"), 2);
@@ -530,4 +535,9 @@ fn only_a_valid_project_open_returns_local_context_and_debug_never_records_paylo
     assert_eq!(count("SELECT count(*) FROM events WHERE action='after-edit' AND detail='n1* n2'"), 2);
     assert_eq!(count("SELECT count(*) FROM events WHERE action='after-edit-shown'"), 0);
     assert!(!fs::read_to_string(f.home().join("hook.log")).unwrap().contains(PRIVATE));
+    drop(db);
+    for name in ["state.db", "state.db-wal"] {
+        let kept = fs::read(f.home().join("projects/invoice/.pg").join(name)).unwrap_or_default();
+        assert!(!kept.windows(PRIVATE.len()).any(|w| w == PRIVATE.as_bytes()), "a message is not kept: {name}");
+    }
 }
