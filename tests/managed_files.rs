@@ -46,6 +46,7 @@ impl Sandbox {
             .env("PARAGMA_NO_USAGE", "1")
             .env("PARAGMA_LOOK", "off")
             .env("PARAGMA_SLEEP", "off")
+            .env("PARAGMA_VECTORS", "now")
             .env("PARAGMA_AUTONOMY", "off")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

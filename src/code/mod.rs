@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 /// (4: files marked linguist-vendored or -generated are left out; 5: Rust
 /// constants, statics and macros; 6: `new X()`, struct literals and
 /// generic calls `f::<T>()` are calls; 8: exclude the active data tree;
-/// 9: sources not in UTF-8).
-const SCHEMA_VERSION: &str = "9";
+/// 9: sources not in UTF-8; 10: vectors apart, for documented code).
+const SCHEMA_VERSION: &str = "10";
 
 const SCHEMA: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
@@ -52,11 +52,15 @@ CREATE TABLE symbols(
     doc TEXT,
     calls TEXT,
     body_hash INTEGER,
-    vec BLOB
+    -- the vector of what its comment says (embed/store.rs); none without one
+    key INTEGER
 );
 CREATE INDEX symbols_file ON symbols(folder, path);
 CREATE INDEX symbols_name ON symbols(name);
 ";
+
+/// Characters of a comment its vector is of.
+const SAID: usize = 240;
 
 /// A code folder linked to the project.
 #[derive(Clone, Debug)]
@@ -131,6 +135,7 @@ impl CodeIndex {
             let mut index = CodeIndex { db, folders: folders.clone(), private: ProjectBoundary::new(&home.root) };
             index.ensure_schema()?;
             let renames = index.sync(preview)?;
+            embed::store::after_sync(project, &index.db, true)?;
             index.folders.retain(|f| !index.private.data_path(&f.dir));
             Ok((!index.folders.is_empty()).then_some((index, renames)))
         })
@@ -173,7 +178,7 @@ impl CodeIndex {
     }
 
     fn schema_key(&self) -> String {
-        format!("{SCHEMA_VERSION}/{}/{}", embed::fingerprint(), self.private.source_scope_key())
+        format!("{SCHEMA_VERSION}/{}", self.private.source_scope_key())
     }
 
     fn ensure_schema(&mut self) -> Result<()> {
@@ -189,6 +194,7 @@ impl CodeIndex {
         if version(&tx).as_deref() != Some(wanted.as_str()) {
             tx.execute_batch("DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS symbols;")?;
             tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(embed::store::SCHEMA)?;
             tx.execute("INSERT INTO meta(key, value) VALUES ('schema', ?1)", [&wanted])?;
         }
         tx.commit()?;
@@ -271,10 +277,14 @@ impl CodeIndex {
                 params![folder, path, lang, mtime, *size as i64],
             )?;
             let mut insert = tx.prepare_cached(
-                "INSERT INTO symbols(folder, path, name, qualified, kind, start, end, signature, doc, calls, body_hash, vec)
+                "INSERT INTO symbols(folder, path, name, qualified, kind, start, end, signature, doc, calls, body_hash, key)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?;
-            for (s, v) in symbols {
+            for (s, said) in symbols {
+                let key = match said {
+                    Some(text) => Some(embed::store::want(&tx, &text)?),
+                    None => None,
+                };
                 insert.execute(params![
                     folder,
                     path,
@@ -287,7 +297,7 @@ impl CodeIndex {
                     s.doc,
                     s.calls.join(" "),
                     s.body_hash as i64,
-                    embed::to_bytes(&v)
+                    key
                 ])?;
                 added.push((folder.clone(), path.clone(), s.qualified, s.body_hash as i64));
             }
@@ -529,8 +539,10 @@ impl CodeIndex {
     }
 
     fn nearest_where(&self, text: &str, n: usize, filter: &str) -> Result<Vec<(Sym, f32)>> {
-        let q = embed::encoder().encode(text);
-        let mut st = self.db.prepare(&format!("SELECT rowid, vec FROM symbols WHERE {filter}"))?;
+        let q = embed::ask(text);
+        let mut st = self
+            .db
+            .prepare(&format!("SELECT s.rowid, v.vec FROM symbols s JOIN vectors v ON v.key = s.key WHERE {filter}"))?;
         let mut scored = Vec::new();
         let mut rows = st.query([])?;
         while let Some(row) = rows.next()? {
@@ -589,11 +601,16 @@ const MANY_NAMED: usize = 4;
 const SELECT: &str =
     "SELECT folder, path, name, qualified, kind, start, end, signature, doc, calls, body_hash FROM symbols";
 
-/// Parses changed files on every core, each symbol with its meaning vector
-/// (its name's words, its comment, its file); gone files get none.
-fn parse_all(folders: &[Folder], changed: &[Stale], private: &ProjectBoundary) -> Vec<Vec<(parse::Symbol, Vec<f32>)>> {
+/// Parses changed files on every core, each documented symbol with the text
+/// its vector is of (its name's words, its comment, its file); one without a
+/// comment is found by its name. Gone files have none.
+fn parse_all(
+    folders: &[Folder],
+    changed: &[Stale],
+    private: &ProjectBoundary,
+) -> Vec<Vec<(parse::Symbol, Option<String>)>> {
     let dir_of = |key: &str| folders.iter().find(|f| f.key == key).map(|f| f.dir.clone());
-    let one = |(folder, path, now): &Stale| -> Vec<(parse::Symbol, Vec<f32>)> {
+    let one = |(folder, path, now): &Stale| -> Vec<(parse::Symbol, Option<String>)> {
         let (Some(_), Some(lang), Some(dir)) = (now, Lang::of(path), dir_of(folder)) else { return Vec::new() };
         let source = dir.join(path);
         if private.excludes_checkout(&source) {
@@ -603,18 +620,19 @@ fn parse_all(folders: &[Folder], changed: &[Stale], private: &ProjectBoundary) -
         // with zero bytes is no text)
         match crate::project::files::read_text(&source) {
             Ok(src) if !src.contains('\0') => {
-                let enc = embed::encoder();
                 let file = path.replace(['/', '_', '.'], " ");
                 parse::symbols(lang, &src)
                     .into_iter()
                     .map(|s| {
-                        let words = crate::search::words_of(&s.qualified).join(" ");
-                        let v = enc.encode(&format!(
-                            "{words}. {}. {}{file}",
-                            s.doc,
-                            if s.about.is_empty() { String::new() } else { format!("{}. ", s.about) }
-                        ));
-                        (s, v)
+                        let said = !(s.doc.trim().is_empty() && s.about.trim().is_empty());
+                        let said = said.then(|| {
+                            let words = crate::search::words_of(&s.qualified).join(" ");
+                            let about = if s.about.is_empty() { String::new() } else { format!("{}. ", s.about) };
+                            // a function's comment says it in its first lines
+                            let doc: String = s.doc.chars().take(SAID).collect();
+                            format!("{words}. {doc}. {about}{file}")
+                        });
+                        (s, said)
                     })
                     .collect()
             }
@@ -712,7 +730,7 @@ mod file_lookup {
         let old_path = project.meta_dir().join("code.db");
         let old = Connection::open(&old_path)?;
         old.execute_batch(SCHEMA)?;
-        old.execute("INSERT INTO meta(key,value) VALUES ('schema',?1)", [format!("6/{}", embed::fingerprint())])?;
+        old.execute("INSERT INTO meta(key,value) VALUES ('schema',?1)", ["6/an-older-model"])?;
         let key = Links::load(&home).folders_of(&project.name).remove(0);
         old.execute("INSERT INTO files(folder,path,lang) VALUES (?1,'data-home/preferences.md','markdown')", [&key])?;
         old.execute(

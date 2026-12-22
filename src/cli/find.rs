@@ -50,7 +50,7 @@ pub struct Args {
 }
 
 /// Results below this share of the best score are not shown.
-const KEEP_RATIO: f64 = 0.45;
+const KEEP_RATIO: f64 = 0.3;
 /// Results shown as one line after the budget for full text is spent.
 const ONE_LINERS: usize = 5;
 /// A result shown in full to the conversation this recently is not shown
@@ -116,7 +116,15 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 println!("{line}");
             }
         }
-        return Err(fail(NOTHING_FOUND, format!("no results for {query:?}")));
+        let waiting: i64 = indexes.iter().map(|(_, i)| crate::embed::store::waiting(&i.db)).sum();
+        let later = match waiting {
+            0 => String::new(),
+            n => format!(
+                " by its words; {} not read for meaning yet (in the background, try again shortly)",
+                count(n, "text")
+            ),
+        };
+        return Err(fail(NOTHING_FOUND, format!("no results for {query:?}{later}")));
     }
     let top = hits.first().map(|h| h.1.score).unwrap_or(0.0);
     // what another record replaced: named in a line, not shown as if it held
@@ -334,7 +342,7 @@ const LIB_IN_FULL: usize = 2;
 
 /// How close in meaning a section of the project's documents must be to
 /// be listed.
-const DOC_MIN: f32 = 0.45;
+const DOC_MIN: f32 = 0.38;
 /// Sections listed.
 const DOCS: usize = 3;
 /// What a query word in a section's heading adds.

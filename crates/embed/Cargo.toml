@@ -1,0 +1,11 @@
+[package]
+name = "paragma-embed"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Text to meaning vectors: runs the ModernBERT model pg ships, on the CPU, without a runtime of its own"
+
+[dependencies]
+fst = "0.4"
+matrixmultiply = "0.3"

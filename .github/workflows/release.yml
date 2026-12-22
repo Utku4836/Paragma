@@ -32,10 +32,13 @@ jobs:
           have=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ "$want" = "$have" ] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $have"; exit 1; }
       - uses: actions/cache@v4
+        id: model
         with:
-          path: target/model-src
-          key: model-src-potion-multilingual-128M
-      - run: bash tools/build-model/fetch.sh
+          path: model
+          key: model-${{ hashFiles('tools/build-model/**', 'crates/embed/src/**') }}
+          enableCrossOsArchive: true
+      - if: steps.model.outputs.cache-hit != 'true'
+        run: bash tools/build-model/fetch.sh
       - uses: actions/upload-artifact@v4
         with:
           name: model

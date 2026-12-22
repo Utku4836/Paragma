@@ -353,10 +353,6 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     if let Some(h) = topic_hint(&project, &rel) {
         println!("{h}");
     }
-    // a note that has grown to hold unrelated topics: one note each
-    if let Some(t) = super::sleep::topics_of(&project, &rel) {
-        println!("{t}");
-    }
     for l in super::perceive::tail(&project) {
         println!("{l}");
     }

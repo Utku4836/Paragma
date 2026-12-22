@@ -24,27 +24,33 @@ use crate::project::Project;
 use anyhow::{Result, bail};
 
 // Similarity is the larger of meaning (cosine) and shared words (Jaccard).
-// Measured on pairs: the same rule reworded 0.96, "refund window 30 days"
-// and "... 14 days" 0.76, "database is locked (5)" and "sqlite: database
-// is locked" 0.86, "checksum mismatch: got <hex>" and "checksum mismatch
-// in testdata" 0.66, unrelated pairs below 0.4.
+// Measured on pairs: the same rule reworded 0.92 to 0.97, "within 30 days"
+// and "within 14 days" 0.80, "database is locked (5)" and "sqlite: database
+// is locked" 0.60, "checksum mismatch: got <hex>" and "checksum mismatch
+// in testdata" 0.55, unrelated pairs 0.2 to 0.3.
 
 /// A rule this close to an existing one is that rule reworded.
-const SAME_RULE: f32 = 0.93;
+const SAME_RULE: f32 = 0.90;
 /// A decision this close is the same decision again.
-const SAME_DECISION: f32 = 0.95;
+const SAME_DECISION: f32 = 0.92;
 /// A decision with the same title is the same one from this close.
-const SAME_TITLED_DECISION: f32 = 0.85;
+const SAME_TITLED_DECISION: f32 = 0.80;
 /// Decisions this close are about the same subject: worth checking for a
 /// contradiction.
-const SAME_SUBJECT: f32 = 0.65;
+const SAME_SUBJECT: f32 = 0.60;
 /// A rule or decision this close, not the same, is nearly the same: said,
 /// so the agent updates that one instead of keeping two.
-const NEARLY_SAME: f32 = 0.82;
+const NEARLY_SAME: f32 = 0.78;
 /// An error this close (or with the same signature) is the same error.
-const SAME_ERROR: f32 = 0.92;
+const SAME_ERROR: f32 = 0.90;
+/// An error line this close to a record's, with a word of its own shared, is
+/// known: its fix is shown. On 46 real records a line was at least 0.64
+/// alike with its own.
+const KNOWN_ERROR: f32 = 0.60;
 /// An error this close is related: linked, not merged.
-const RELATED_ERROR: f32 = 0.65;
+const RELATED_ERROR: f32 = 0.55;
+/// Records without a vector yet that a comparison reads itself.
+const UNREAD_NOW: usize = 8;
 /// An error (with the errors linked to it) seen this often is worth a
 /// lesson: a skill in the project's skills folder.
 pub const PROMOTE_SEEN: i64 = 3;
@@ -569,7 +575,7 @@ pub fn known_error(index: &Index, line: &str) -> Result<Option<String>> {
     // broken pipe" is)
     let mine = own_words(&message);
     Ok(near
-        .filter(|p| p.1 >= RELATED_ERROR)
+        .filter(|p| p.1 >= KNOWN_ERROR)
         .filter(|p| own_words(&what_it_says(Kind::Error, &p.0.text)).iter().any(|w| mine.contains(w)))
         .map(|p| p.0.path))
 }
@@ -688,21 +694,30 @@ fn promotion(index: &Index, n: &Note, project: &str) -> Result<Option<String>> {
     )))
 }
 
-/// The `n` pieces of a kind closest in meaning to `text`, closest first,
-/// with their similarity (the autonomous mode's candidates).
+/// The `n` pieces of a kind closest to `text`, closest first, with their
+/// similarity: by meaning (plain text with plain text: the search vectors
+/// also carry the title and the section) or by the words they share.
 pub fn near(index: &Index, kind: Kind, text: &str, n: usize) -> Result<Vec<(Piece, f32)>> {
-    let enc = embed::encoder();
-    let v = enc.encode(text);
+    let v = embed::ask(text);
     let mine = words(text);
-    let mut all: Vec<(Piece, f32)> = index
-        .pieces_of(kind)?
+    let mut pieces = index.pieces_said(kind)?;
+    // written a moment ago: a few are read now, not in the background
+    let mut unread: Vec<&mut (Piece, Vec<f32>)> = pieces.iter_mut().filter(|p| p.1.is_empty()).collect();
+    if (1..=UNREAD_NOW).contains(&unread.len()) {
+        let texts: Vec<String> = unread.iter().map(|p| said(kind, &p.0.text).unwrap_or_default()).collect();
+        for (p, v) in unread.iter_mut().zip(embed::store::vectors(&index.db, &texts)?) {
+            p.1 = v;
+        }
+    }
+    let mut all: Vec<(Piece, f32)> = pieces
         .into_iter()
-        .map(|p| {
-            let plain = what_it_says(kind, &p.text);
-            let s = embed::similarity(&v, &enc.encode(&plain)).max(overlap(&mine, &words(&plain)));
+        .map(|(p, said)| {
+            let s = embed::similarity(&v, &said).max(overlap(&mine, &words(&what_it_says(kind, &p.text))));
             (p, s)
         })
         .collect();
+    // of equal ones the last, as they were always compared
+    all.reverse();
     all.sort_by(|a, b| b.1.total_cmp(&a.1));
     all.truncate(n);
     Ok(all)
@@ -713,22 +728,16 @@ pub fn plain(kind: Kind, text: &str) -> String {
     what_it_says(kind, text)
 }
 
-/// The piece of a kind closest in meaning to `text`, with its similarity.
+/// What a piece says, when it is one records are compared with.
+pub fn said(kind: Kind, text: &str) -> Option<String> {
+    matches!(kind, Kind::Rule | Kind::Decision | Kind::Error)
+        .then(|| what_it_says(kind, text))
+        .filter(|t| !t.trim().is_empty())
+}
+
+/// The piece of a kind closest to `text`, with its similarity.
 fn nearest(index: &Index, kind: Kind, text: &str) -> Result<Option<(Piece, f32)>> {
-    // the index's vectors also carry the note's title and section; compare
-    // plain text with plain text, by meaning and by the words they share
-    let enc = embed::encoder();
-    let v = enc.encode(text);
-    let mine = words(text);
-    let best = index
-        .pieces_of(kind)?
-        .into_iter()
-        .map(|p| {
-            let plain = what_it_says(kind, &p.text);
-            let s = embed::similarity(&v, &enc.encode(&plain)).max(overlap(&mine, &words(&plain)));
-            (p, s)
-        })
-        .max_by(|a, b| a.1.total_cmp(&b.1));
+    let best = near(index, kind, text, 1)?.pop();
     if std::env::var_os("PG_EXPLAIN").is_some()
         && let Some((p, s)) = &best
     {

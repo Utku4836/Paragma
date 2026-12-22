@@ -27,12 +27,12 @@ pub enum Tidy {
 }
 
 /// Two notes this close in meaning say nearly the same.
-pub const SAME: f32 = 0.93;
+pub const SAME: f32 = 0.92;
 /// A note's parts this far apart on average are about different things.
 /// Measured: sections on unrelated things (a database, fonts, shipping)
-/// 0.13; sections that are sides of one topic in real notes (how it works,
-/// what was removed, measurements, what is left) 0.32 and above.
-pub const APART: f32 = 0.25;
+/// 0.22; sections that are sides of one topic (a refund's window, amount and
+/// method) 0.48 and above.
+pub const APART: f32 = 0.30;
 /// Parts needed before a note can be about several topics.
 pub const PARTS: usize = 3;
 

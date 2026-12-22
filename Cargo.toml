@@ -1,6 +1,6 @@
 [package]
 name = "paragma"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 description = "Agent-first memory: project notes as Markdown files, found by hybrid search"
 license = "MIT"
@@ -15,9 +15,8 @@ path = "src/main.rs"
 tempfile = "3"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-fst = "0.4"
+paragma-embed = { path = "crates/embed" }
 sha2 = "0.10"
-half = "2"
 regex = "1.13.1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -72,5 +71,13 @@ lto = "thin"
 codegen-units = 4
 strip = "symbols"
 
+# the model's sums, also in a test build: unoptimised they take seconds
+[profile.dev.package.paragma-embed]
+opt-level = 3
+[profile.dev.package.matrixmultiply]
+opt-level = 3
+[profile.dev.package.fst]
+opt-level = 3
+
 [workspace]
-members = [".", "tools/build-model"]
+members = [".", "crates/embed", "tools/build-model"]
