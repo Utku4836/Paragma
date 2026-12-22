@@ -34,14 +34,14 @@ With hooks, Claude Code, Codex, Antigravity and OpenCode get from memory what th
 | When | What the agent gets |
 | --- | --- |
 | A conversation starts, or was compacted | The project's brief |
-| You send a message | Up to two notes close to it in meaning, in any language; nothing when none is close |
+| You send a message | Up to two notes close to it in meaning, in any language, and the names of up to three more; nothing when none is close |
 | A file is about to change | Rules, decisions and errors recorded about that file or function |
 | A command fails | The recorded fix of that error |
 | A subagent starts | The project's rules |
 
 A note comes once in a conversation, as a short line with the ID to read the rest by. Hooks never block an edit or ask a question, call no model, and stay silent when memory does not answer within 0.75 seconds. Antigravity takes context only before a model call, so notes about a changed file arrive with the next one.
 
-How much comes is one setting, `memory.mode`, in `pg setup --set` or on the Settings tab: `normal`, `economical` (a shorter brief, one note at a time) or `manual` (nothing unasked; the agent asks).
+How much comes is one setting, `memory.mode`, in `pg setup --set` or on the Settings tab: `normal`, `economical` (a shorter brief, one note at a time, no names) or `manual` (nothing unasked; the agent asks).
 
 `pg ls --given` lists what the hooks gave lately and why. When a note does not belong, `pg write --mute <id>` stops it from coming unasked on every computer; it stays in memory and `pg find` still finds it. `--unmute` lets it speak again. Claude Code and Codex also show you a line with the IDs that came; `show = "off"` under `[memory]` in `~/.paragma/config.toml` hides it.
 
