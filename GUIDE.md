@@ -4,7 +4,7 @@
 
 ## Connect your agent
 
-Run `pg setup` in a terminal. Choose an agent, then choose **every conversation**, **this folder**, or a conversation from the agent's history. Selecting a past conversation sets up its working folder. Other chats in that folder can read the same instructions.
+Tell your agent "set up Paragma" and it follows [INSTALL.md](INSTALL.md), or run `pg setup` in a terminal: choose an agent, then **every conversation**, **this folder**, or a conversation from the agent's history (its folder is set up).
 
 | Agent | Global instructions | Folder instructions |
 | --- | --- | --- |
@@ -13,11 +13,18 @@ Run `pg setup` in a terminal. Choose an agent, then choose **every conversation*
 | Antigravity | `~/.gemini/AGENTS.md` | `AGENTS.md` |
 | OpenCode | `~/.config/opencode/AGENTS.md` | `AGENTS.md` |
 
-For scripts, `pg setup codex --global` and `pg setup claude --dir .` select a scope explicitly. `pg setup all --global` applies to all supported agents. Review the path printed by setup. Start a new chat to load the instructions.
+| To | Run |
+| --- | --- |
+| See what would change | `pg setup all --global --hooks --preview` |
+| Set up all agents found, or one | `pg setup all --global --hooks`, `pg setup claude --dir .` |
+| Try what is set up | `pg setup --check` |
+| See or change settings | `pg setup settings`, `pg setup --set memory.mode=economical` |
+| Repair, or refresh after an update | `pg setup --update` |
+| Take it out, notes stay | `pg setup --remove` |
 
-- **Inspect first.** `pg setup --list` shows global connections. `pg setup guide` prints a guide, as does `pg setup` without a terminal. Older releases may require `pg setup --help`.
-- **Explore a topic.** `pg setup hooks`, `pg setup mcp`, `pg setup import` and `pg setup sync` print help without changing settings.
-- **Upgrade.** The first CLI command after an update refreshes managed instructions, hooks and MCP entries while preserving user additions. `pg setup --update` runs the refresh explicitly. Check the project with `pg doctor`.
+Paragma writes only its own section, hooks and server entry; your lines stay. `--check` runs each hook as the agent does, on a memory made for the trial, and starts each MCP server. `--list`, `--check` and `settings` take `--json` for scripts. Start a new conversation to load the instructions.
+
+- **Upgrade.** The first command after an update refreshes what Paragma set up. `pg doctor` checks the project.
 - **Install without npm.** Download the executable for your platform from [Releases](https://github.com/Utku4836/Paragma/releases), check it against `SHA256SUMS`, put it on your `PATH` and run `pg setup`. The npm installer checks the executable too. If npm skips its install script, the first `pg` invocation can fetch the binary.
 
 ## Hooks
@@ -34,7 +41,7 @@ With hooks, Claude Code, Codex, Antigravity and OpenCode get from memory what th
 
 A note comes once in a conversation, as a short line with the ID to read the rest by. Hooks never block an edit or ask a question, call no model, and stay silent when memory does not answer within 0.75 seconds. Antigravity takes context only before a model call, so notes about a changed file arrive with the next one.
 
-How much comes is one setting, in `pg setup --mode` or on the Settings tab: `normal`, `economical` (a shorter brief, one note at a time) or `manual` (nothing unasked; the agent asks).
+How much comes is one setting, `memory.mode`, in `pg setup --set` or on the Settings tab: `normal`, `economical` (a shorter brief, one note at a time) or `manual` (nothing unasked; the agent asks).
 
 `pg ls --given` lists what the hooks gave lately and why. When a note does not belong, `pg write --mute <id>` stops it from coming unasked on every computer; it stays in memory and `pg find` still finds it. `--unmute` lets it speak again. Claude Code and Codex also show you a line with the IDs that came; `show = "off"` under `[memory]` in `~/.paragma/config.toml` hides it.
 
@@ -129,21 +136,11 @@ Your agent sends what it gets to its own provider, like anything it reads. Perso
 
 `pg personal` has the same commands under one name, with categories and tags to rename or merge. An older `preferences.md` is read into this store at the first change and left as it was.
 
-Checkout-based code and document search excludes the active Paragma data
-tree, even when a custom data home sits inside a checkout. Project notes
-otherwise continue to work in their own scope.
+### More about searching
 
-`pg find --contains refund_` adds up to three literal matches in qualified
-symbol names in one project. It does not change the default query policy.
-
-`pg find --why "<topic>"` names the project, record date when present,
-origin, status and observed ranking signals for the results it shows.
-Word matches and meaning matches are search evidence, not
-proof a record is true. A replaced decision is history; open its source
-with `pg read <id>`. Possible conflicts are two nearby decisions in the
-same project that appear to differ, not a ruling about which to apply.
-Project scope stays explicit and User remains a separate local
-lookup.
+- `pg find --contains refund_` adds up to three names in the code that hold these letters.
+- `pg find --why "<topic>"` says why each result came: its project, date, status and what matched. A match is a lead, not proof that a record is true. A replaced decision is history; two nearby decisions that differ are pointed out, not settled.
+- Code search leaves Paragma's own data folder out, also when it lies inside a checkout.
 
 ### Bridges between projects
 
@@ -194,9 +191,7 @@ pg ls --changed
 pg run -- go test ./...
 ```
 
-`pg run` compares failures against previous runs, flags flaky tests and brings up recorded fixes. `pg run --json -- go test ./...` gives scripts a structured result. Supported output formats include Cargo, pytest, unittest, Node, Jest, Vitest, Mocha and .NET. Counts depend on what each runner reports.
-
-To report skill use, open the full current project skill in this conversation, then run `pg run --used-skill <full-skill-path> -- <check>` after applying the relevant steps. Activity distinguishes a suggestion, an observed full open, and caller-reported use linked to a recorded command-reported pass. A changed checkout or skill revision, a generic command exit with no passing output, or an open in another conversation does not qualify. This records the caller's report and the command's output; it is not proof that tests ran, the skill was applied, or it caused the result.
+`pg run` tells new failures from old ones, names flaky tests and brings recorded fixes. It counts the tests of Cargo, pytest, unittest, Node, Jest, Vitest, Mocha and .NET. For scripts: `pg run --json -- go test ./...`. After following a project skill, `pg run --used-skill <skill path> -- <check>` links the skill to a passing check; it records what the caller says, not a proof.
 
 `pg finish` writes a handoff in the agent's own words. When a conversation
 changed the project and went quiet without one, the next `pg open` writes it
@@ -210,7 +205,9 @@ computer; it is neither kept nor sent anywhere. They do not read raw
 conversation files. For a transcript or memory export you intentionally
 choose, use the explicit `pg doctor --facts-from <file>` preview.
 
-For a stricter handoff, tag a step with `[branch:feature/refund]` and use `pg steps --branch` (or supply a name). Untagged steps stay visible with their original numbers. `pg finish "verified" --done 2 --check` requires passing tests from this conversation since the last handoff, unchanged Git snapshots and matching branch tags. A checked handoff needs a fresh `pg run`; old results and observations collected only after a shell command do not count. The Git-visible files, index, branch and commit are sampled before and after testing and checked again at handoff. Testing and handoff must start in the same linked Git worktree (its subdirectories are fine). This does not make the checkout immutable or cover ignored files. Keep generated reports in a Git-ignored location. `pg run --report results.xml -- pytest --junitxml=results.xml` requires a fresh JUnit XML or SARIF 2.1.0 file below the working directory (16 MiB max). Missing, stale or invalid reports, failed cases or active SARIF errors turn exit 0 into 1. Diagnostics alone do not count as tests. Large slowdowns versus at least three comparable runs are hints, not failures. `pg ls --changed` shows structural edits and moves; historical failures are suggestions, not coverage.
+**A checked handoff.** `pg finish "verified" --done 2 --check` closes a step only when tests passed in this conversation, after the last handoff, on the code as it is now. Run them with `pg run` in the same Git worktree; files Git ignores are not compared, so keep generated reports among them. A step tagged `[branch:feature/refund]` belongs to that branch: `pg steps --branch` lists its steps and the untagged ones.
+
+**Reports.** `pg run --report results.xml -- pytest --junitxml=results.xml` reads a JUnit XML or SARIF 2.1.0 file the command has just written (up to 16 MiB). A missing or old report, a failed case or a SARIF error makes the run fail.
 
 ### Write and maintain memory
 
@@ -325,7 +322,7 @@ cargo build --release --locked
 cargo test --release --locked
 ```
 
-The executable is in `target/release/`. See [package builds](INSTALL.md#build-packages-locally) for the optional client bundles.
+The executable is in `target/release/`. See [package builds](INSTALL.md#install-a-bundled-server) for the optional client bundles.
 
 ## Credits
 

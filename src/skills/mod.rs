@@ -108,6 +108,38 @@ pub fn installed(path: &std::path::Path) -> bool {
     std::fs::read_to_string(path).is_ok_and(|t| place(&t).is_some())
 }
 
+/// Whether the section is there as this version writes it.
+pub fn up_to_date(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|t| place(&t).is_some() && with_section(&t).is_none())
+}
+
+/// Takes the section out; what the user wrote, inside it too, stays. A file
+/// with nothing else in it goes.
+pub fn uninstall(path: &std::path::Path) -> Result<()> {
+    let old = std::fs::read_to_string(path)?;
+    let text = without_section(&old);
+    if text.trim().is_empty() {
+        std::fs::remove_file(path)?;
+    } else if text != old {
+        files::write_settings(path, text.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn without_section(old: &str) -> String {
+    let Some((i, end)) = place(old) else { return old.to_string() };
+    let theirs: String =
+        old[i..end].lines().filter(|l| !l.trim().is_empty() && !ours(l)).map(|l| format!("{l}\n")).collect();
+    let before = old[..i].trim_end_matches(['\n', '\r']);
+    let after = old[end..].trim_start_matches(['\n', '\r']);
+    let parts: Vec<&str> = [before, theirs.trim_end(), after].into_iter().filter(|p| !p.is_empty()).collect();
+    let mut text = parts.join("\n\n");
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
 /// pg before 1.1 kept copies of its general skills in
 /// `<home>/skills/paragma-<name>/`: taken out, with nothing else there.
 pub fn remove_general(home: &Home) {

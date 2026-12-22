@@ -148,6 +148,30 @@ pub fn installed(path: &Path) -> bool {
     })
 }
 
+/// The command line in the file that runs pg, as the agent runs it.
+pub fn command(agent: &str, path: &Path) -> Option<Vec<String>> {
+    if is_plugin(path) {
+        let text = std::fs::read_to_string(path).ok()?;
+        let exe = text.lines().find_map(|l| l.trim().strip_prefix("const PG = "))?;
+        let exe: String = serde_json::from_str(exe.trim_end_matches(';')).ok()?;
+        return Some(vec![exe, "hook".into(), agent.into()]);
+    }
+    let doc = read(path).ok()?;
+    let events = if agent == "antigravity" { &doc[ENTRY] } else { &doc["hooks"] };
+    let groups: Vec<&Value> = events.as_object()?.values().filter_map(Value::as_array).flatten().collect();
+    let h = groups
+        .iter()
+        .flat_map(|g| g["hooks"].as_array().map_or_else(|| vec![*g], |l| l.iter().collect()))
+        .find(|h| ours(h))?;
+    let program = h["command"].as_str()?;
+    Some(match h["args"].as_array().filter(|a| !a.is_empty()) {
+        Some(args) => {
+            std::iter::once(program).chain(args.iter().filter_map(Value::as_str)).map(str::to_string).collect()
+        }
+        None => program.split_whitespace().map(str::to_string).collect(),
+    })
+}
+
 fn is_plugin(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "js")
 }

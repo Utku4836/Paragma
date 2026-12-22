@@ -31,6 +31,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 mod guide;
+mod whole;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -70,9 +71,29 @@ struct Options {
     #[arg(long, conflicts_with_all = ["hooks", "no_hooks", "dir"])]
     no_mcp: bool,
 
-    /// Show global instructions, hook configuration and local MCP registrations
+    /// Show what is set up: instructions, hooks and MCP servers (with --json: the settings too)
     #[arg(long)]
     list: bool,
+
+    /// Try what is set up: each hook has to bring a trial note back, each MCP server to list its tools
+    #[arg(long, conflicts_with_all = ["global", "dir", "hooks", "no_hooks", "mcp", "no_mcp", "list"])]
+    check: bool,
+
+    /// Take out what pg set up for this agent, or everything without one; your memory stays
+    #[arg(long, conflicts_with_all = ["global", "dir", "hooks", "no_hooks", "mcp", "no_mcp", "list", "check"])]
+    remove: bool,
+
+    /// Only say what would be written or taken out
+    #[arg(long, conflicts_with_all = ["list", "check"])]
+    preview: bool,
+
+    /// Change a setting: memory.mode=economical, or =default (all of them: pg setup settings)
+    #[arg(long, value_name = "KEY=VALUE")]
+    set: Vec<String>,
+
+    /// With --list, --check or the topic settings: as JSON
+    #[arg(long)]
+    json: bool,
 
     /// Bring what pg set up (instructions, hooks, MCP servers) up to this version now; a new version does it by
     /// itself before its first command. Only Paragma's own lines change, never yours
@@ -162,6 +183,39 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         return super::import::run(cx, from);
     }
     let style = Style::new();
+    if !a.set.is_empty() {
+        let sets = std::mem::take(&mut a.set);
+        if agent.is_some() || a != Options::default() {
+            return Err(fail(USAGE, "run pg setup --set separately"));
+        }
+        return whole::set(&cx.home, &sets);
+    }
+    if agent.as_deref() == Some("settings") {
+        if a.json {
+            println!("{}", serde_json::to_string_pretty(&whole::settings_json(&cx.home))?);
+        } else {
+            print!("{}", whole::settings_text(&cx.home, &style));
+        }
+        return Ok(());
+    }
+    if a.check || a.remove {
+        let known = |id: &str| id == "all" || agents::find(id).is_some() || mcp::find(id).is_some();
+        if let Some(id) = agent.as_deref().filter(|id| !known(id)) {
+            return Err(fail(USAGE, format!("unknown agent {id:?} (pg setup --list names them)")));
+        }
+        return if a.check {
+            whole::check(cx, &style, agent.as_deref(), a.json)
+        } else {
+            whole::remove(cx, &style, agent.as_deref(), a.preview)
+        };
+    }
+    if a.list && a.json {
+        println!("{}", serde_json::to_string_pretty(&whole::state(&cx.home))?);
+        return Ok(());
+    }
+    if a.json {
+        return Err(fail(USAGE, "--json goes with --list, --check or pg setup settings"));
+    }
     if a.list {
         list(&style);
         return Ok(());
@@ -182,6 +236,14 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         return Ok(());
     };
     if a.mcp || a.no_mcp {
+        if a.preview {
+            let all = mcp::clients().into_iter().filter(|c| c.id == id || (id == "all" && c.installed));
+            for c in all {
+                let what = if a.mcp { "add Paragma's MCP server to" } else { "take Paragma's MCP server out of" };
+                println!("  would {what} {} ({})", c.name, c.files.first().map_or(String::new(), |f| agents::short(f)));
+            }
+            return Ok(());
+        }
         return mcp_setup(&cx.home, &style, id, a.mcp);
     }
     let chosen: Vec<Agent> = if id == "all" {
@@ -205,6 +267,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     for agent in &chosen {
         if a.no_hooks {
             let path = hooks::file(agent.id, folder.as_deref());
+            if a.preview {
+                println!("  would take Paragma's hooks out of {}", agents::short(&path));
+                continue;
+            }
             let what = match hooks::remove(&path)? {
                 hooks::Change::Written => "hooks taken out",
                 hooks::Change::Unchanged => "no hooks of Paragma there",
@@ -223,6 +289,13 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             None => agent.global.clone(),
         };
         let with_hooks = a.hooks.then(|| hooks::file(agent.id, folder.as_deref()));
+        if a.preview {
+            println!("  would write Paragma's section into {} (your lines stay)", agents::short(&path));
+            if let Some(f) = &with_hooks {
+                println!("  would add Paragma's hooks to {} (yours stay)", agents::short(f));
+            }
+            continue;
+        }
         for line in connect(&cx.home, &style, agent, &path, with_hooks.as_deref())? {
             println!("{line}");
         }

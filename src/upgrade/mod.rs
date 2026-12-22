@@ -174,16 +174,43 @@ pub enum Outcome {
     Failed(String),
 }
 
+/// Everywhere pg may have set something up.
+pub struct Places {
+    /// Instruction files.
+    pub sections: Vec<PathBuf>,
+    /// The agent and its file with hooks.
+    pub hooks: Vec<(String, PathBuf)>,
+}
+
+pub fn places(home: &Home) -> Places {
+    let mut sections = set_up_list(home);
+    let mut with_hooks = hooks_list(home);
+    if usual_place(home) {
+        add_new(&mut sections, agents::known().into_iter().map(|a| a.global));
+        for agent in hooks::AGENTS {
+            let file = hooks::file(agent, None);
+            if !with_hooks.iter().any(|(a, p)| a == agent && *p == file) {
+                with_hooks.push((agent.to_string(), file));
+            }
+        }
+    }
+    Places { sections, hooks: with_hooks }
+}
+
+/// Nothing is set up any more: the lists of where it was go too.
+pub fn forget(home: &Home) {
+    for list in [SETUP_LIST, HOOKS_LIST, MCP_LIST] {
+        let _ = std::fs::remove_file(home.root.join(list));
+    }
+}
+
 /// Brings everything pg set up to this version; what it did, one by one.
 pub fn update(home: &Home) -> Vec<Done> {
     skills::remove_general(home);
     let everywhere = usual_place(home);
     let mut out = Vec::new();
 
-    let mut sections = set_up_list(home);
-    if everywhere {
-        add_new(&mut sections, agents::known().into_iter().map(|a| a.global));
-    }
+    let Places { sections, hooks: with_hooks } = places(home);
     for file in sections.into_iter().filter(|f| skills::installed(f)) {
         let outcome = match skills::install(&file) {
             Ok(skills::Written::Unchanged) => Outcome::Unchanged,
@@ -195,15 +222,6 @@ pub fn update(home: &Home) -> Vec<Done> {
 
     // the hooks and the servers run this pg, wherever this version was put
     let Ok(exe) = std::env::current_exe() else { return out };
-    let mut with_hooks = hooks_list(home);
-    if everywhere {
-        for agent in hooks::AGENTS {
-            let file = hooks::file(agent, None);
-            if !with_hooks.iter().any(|(a, p)| a == agent && *p == file) {
-                with_hooks.push((agent.to_string(), file));
-            }
-        }
-    }
     for (agent, file) in with_hooks.into_iter().filter(|(_, f)| hooks::installed(f)) {
         let outcome = match hooks::install(&agent, &file, &exe) {
             Ok(hooks::Change::Unchanged) => Outcome::Unchanged,

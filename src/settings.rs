@@ -51,6 +51,15 @@ impl Default for Settings {
     }
 }
 
+/// A setting as it stands: "memory.mode", its value and what it does.
+pub struct Setting {
+    pub key: String,
+    pub value: String,
+    pub about: &'static str,
+    /// Written without quotes.
+    number: bool,
+}
+
 fn file(home: &Home) -> PathBuf {
     home.root.join("config.toml")
 }
@@ -111,52 +120,90 @@ impl Settings {
         Settings { theme, icons, notes_split, mode, show_given, skill_copies, personal, problems }
     }
 
-    /// config.toml as pg writes it: every setting with what it does.
-    fn text(&self) -> String {
-        let mut t = String::from(
-            "# Paragma's settings. pg reads this file on every run; the pg screen writes\n\
-             # it. Change a value and save: it holds from the next pg command. A value pg\n\
-             # cannot read is left out (pg doctor names it).\n\n[screen]\n",
-        );
-        for (key, value, about) in [
-            ("theme", format!("\"{}\"", self.theme), "auto (the terminal's background) | dark | light: the colours"),
-            (
-                "icons",
-                format!("\"{}\"", self.icons),
+    /// Every setting, in the order config.toml has them.
+    pub fn all(&self) -> Vec<Setting> {
+        let on = |b: bool| if b { "on" } else { "off" }.to_string();
+        let one = |key: &str, value: String, about| Setting { key: key.into(), value, about, number: false };
+        vec![
+            one("screen.theme", self.theme.clone(), "auto (the terminal's background) | dark | light: the colours"),
+            one(
+                "screen.icons",
+                self.icons.clone(),
                 "auto (nerd where the terminal is known to show them) | nerd | plain",
             ),
-            (
-                "notes_split",
-                self.notes_split.to_string(),
-                "Notes: the tree's share of the width in percent (drag the edge)",
-            ),
-        ] {
-            let setting = format!("{key} = {value}");
-            t.push_str(&format!("{setting:<30}# {about}\n"));
-        }
-        t.push_str("\n[memory]\n");
-        for (setting, about) in [
-            (
-                format!("mode = \"{}\"", self.mode),
+            Setting {
+                number: true,
+                ..one(
+                    "screen.notes_split",
+                    self.notes_split.to_string(),
+                    "Notes: the tree's share of the width in percent (drag the edge)",
+                )
+            },
+            one(
+                "memory.mode",
+                self.mode.clone(),
                 "normal | economical (shorter, fewer notes) | manual (only when asked): what hooks give",
             ),
-            (
-                format!("show = \"{}\"", if self.show_given { "on" } else { "off" }),
+            one(
+                "memory.show",
+                on(self.show_given),
                 "on | off: a line for you naming the notes the hooks gave (Claude Code, Codex)",
             ),
-            (
-                format!("skills = \"{}\"", if self.skill_copies { "on" } else { "off" }),
+            one(
+                "memory.skills",
+                on(self.skill_copies),
                 "on | off: project skills copied where agents look (.claude/skills, .agents/skills)",
             ),
-            (
-                format!("personal = \"{}\"", if self.personal { "on" } else { "off" }),
+            one(
+                "memory.personal",
+                on(self.personal),
                 "on | off: agents get your own notes when they matter (Memory tab)",
             ),
-        ] {
-            t.push_str(&format!("{setting:<30}# {about}\n"));
-        }
-        t
+        ]
     }
+
+    /// Sets each key to a value, or back to the default ("default"): all of
+    /// them or, when one cannot be, none.
+    pub fn set(home: &Home, changes: &[(String, String)]) -> Result<()> {
+        let mut all = Settings::load(home).all();
+        let default = Settings::default().all();
+        for (key, value) in changes {
+            let Some(i) = all.iter().position(|s| s.key == *key) else {
+                let known: Vec<&str> = all.iter().map(|s| s.key.as_str()).collect();
+                anyhow::bail!("no setting {key:?} (settings: {})", known.join(", "));
+            };
+            all[i].value = if value == "default" { default[i].value.clone() } else { value.clone() };
+        }
+        let wanted = Settings::from_text(&text_of(&all));
+        if let Some(problem) = wanted.problems.first() {
+            anyhow::bail!("{}; nothing was changed", problem.trim_end_matches("; the default is used"));
+        }
+        Settings::edit(home, |s| *s = wanted).map(drop)
+    }
+
+    /// config.toml as pg writes it: every setting with what it does.
+    fn text(&self) -> String {
+        text_of(&self.all())
+    }
+}
+
+fn text_of(all: &[Setting]) -> String {
+    let mut t = String::from(
+        "# Paragma's settings. pg reads this file on every run; the pg screen and\n\
+         # pg setup --set write it. Change a value and save: it holds from the next pg\n\
+         # command. A value pg cannot read is left out (pg doctor names it).\n",
+    );
+    let mut section = "";
+    for s in all {
+        let (of, key) = s.key.split_once('.').unwrap_or(("", &s.key));
+        if of != section {
+            t.push_str(&format!("\n[{of}]\n"));
+            section = of;
+        }
+        let value = if s.number { s.value.clone() } else { format!("\"{}\"", s.value) };
+        t.push_str(&format!("{:<30}# {}\n", format!("{key} = {value}"), s.about));
+    }
+    t
 }
 
 /// `section.name` → the value as written (quotes taken off), with the lines

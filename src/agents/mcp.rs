@@ -170,6 +170,29 @@ pub fn runs(c: &Client, exe: &Path) -> bool {
     entry["command"].as_str().is_some_and(same) && args == self::args(c)
 }
 
+/// The command line the app starts Paragma's server with.
+pub fn command(c: &Client) -> Option<Vec<String>> {
+    let file = c.files.first()?;
+    if c.id == "codex" {
+        let text = std::fs::read_to_string(file).ok()?;
+        let (a, b) = toml_block(&text)?;
+        let lines: Vec<&str> = text.lines().collect();
+        let value = |key: &str| {
+            lines[a..b].iter().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim()))
+        };
+        // a TOML string or list of strings as pg writes them reads as JSON;
+        // a literal one ('C:\\pg.exe') is taken as it stands
+        let program = value("command")?;
+        let program = serde_json::from_str(program).unwrap_or_else(|_| program.trim_matches('\'').to_string());
+        let args: Vec<String> = serde_json::from_str(value("args")?).ok()?;
+        return Some(std::iter::once(program).chain(args).collect());
+    }
+    let v = read_json(file).ok()?;
+    let entry = &v["mcpServers"][NAME];
+    let args = entry["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(str::to_string));
+    Some(std::iter::once(entry["command"].as_str()?.to_string()).chain(args).collect())
+}
+
 /// Puts (or updates) Paragma's server in the app.
 pub fn install(c: &Client, exe: &Path) -> Result<Change> {
     if let Some(cli) = &c.cli {

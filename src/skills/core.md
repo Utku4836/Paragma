@@ -1,12 +1,23 @@
-Paragma keeps this project's decisions, rules, open work, known fixes, skills and notes. Keep project work in the linked project; notes named `other:n3` come from a project this one is linked to (`pg link --with <project>`).
+Paragma (`pg`) keeps what one conversation should tell the next: this project's decisions, rules, steps, known fixes, skills and notes, and what the owner wants from every agent. Hooks bring much of it by themselves. Without them, run these commands yourself.
 
-- Start a new project in its working directory with `pg open <name> --goal "..."` (add `--step` and `--decision` as needed). In an already linked project, resume with `pg open`. Read the brief and check the next open step.
-- On an error, open a matching project skill before retrying. Read its trigger and checks, apply only the relevant approved steps, then rerun the original check. If no skill matches, use `pg find "<error or symbol>"` for known fixes and verify your own diagnosis.
-- Use `pg run -- <command>` for trusted builds and tests. `pg read <symbol>` shows callers and relevant tests before code changes. Send independent lookups together; put commands that depend on each other in one `pg batch`, in order.
-- Personal memory (`p` notes) is about the owner and holds in every project; what they say now comes first. When they state a lasting preference, correct how you work, or tell something about themselves worth knowing next time, keep it at once and say so in one line: `pg write --user "<one sentence>" --why "..."`. `--before commit` brings a rule right before such a command; add `--must` only when they call it very important. What you only conclude: `--guess`. Never keep credentials, health, or anything they ask you not to. A preference for this project alone is a project rule. More: `pg find --user "<topic>"`, `pg read --user <id>`.
-- Save useful decisions, rules and verified fixes with `pg write`. Link the reason or evidence. For a recurring task or failure, update the matching project skill rather than making a copy. Project skills live in `<project>-skills/`; start one with "When: ..." and "Not when: ...", and ask the owner before a new one.
-- Keep credentials out of notes, chat and command arguments. When you need one, run `pg write --secret "<title>"`: a window opens, the owner pastes it, and you use it as `$NAME` in `pg run -- <command>`.
-- Coordinate with `pg steps --take` and `pg write --tell`. Record a handoff with `pg finish` only when the owner requests it. Project activity is not a handoff. Do not mark work done without evidence.
-- Correct outdated records by superseding them (`--supersedes d4,d9` replaces several); preserve useful history. What `pg open` lists as possibly out of date, ask the owner about, then change it or keep it with `pg write --confirm <id>`. A decision is one sentence in your own words, the reason in `--why`. Use `pg undo` to inspect or reverse supported automatic changes.
+**Starting**
+- In a folder already linked to a project, `pg open`; read the brief and take the next step. A new project: `pg open <name> --goal "..." --step "..."`.
+- Before work on a topic: `pg find "<topic>"`, then `pg read <id>` for a result in full. Before you change a function: `pg read <function>` shows its callers and tests. `api:n3` is a note of a linked project (`pg link --with <project>`). Send independent lookups together.
 
-How to use a command well: `pg <command> --help`. How things are done in this project: `pg skill`.
+**Working**
+- Builds and tests: `pg run -- <command>`. On an error: a matching project skill first, then `pg find "<error line>"`. A known fix is a lead: check it against the code, then rerun what failed.
+- Keep what the code does not say with `pg write`, when it happens: `--decision "<one sentence>" --why "..."`, `--rule "..."`, `--error "<line>" --cause "..." --fix "..."`, or a note: `<folder>/<name> "..."`.
+- Work done again, or an error that came back, belongs in a skill in `<project>-skills/`: "When: ...", "Not when: ...", then the steps. Update the one there is; ask the owner before a new one.
+- A key: `pg write --secret "<title>"` opens a window for the owner to paste it. Use it as `$NAME` in `pg run -- <command>`. Keys never go into notes, code, chat or a command.
+- Others at work here: `pg steps --take <n>`, `pg write --tell "..."`.
+- What no longer holds is replaced, not left: `--supersedes <id>`. What `pg open` lists as possibly out of date, ask the owner about; then change it, or keep it with `pg write --confirm <id>`.
+
+**The owner** (`p` notes, the same in every project; what they say now comes first)
+- When they state a lasting preference, correct how you work or tell something worth knowing next time, keep it at once and say so in one line: `pg write --user "<one sentence>" --why "..."`. What you only conclude: `--guess`. For this project alone it is a project rule.
+- `--before commit` brings it right before such a command; `--must` only when they call it very important.
+- Never keep credentials, health, or what they ask you not to. More: `pg find --user "<topic>"`, `pg read --user <id>`.
+
+**Stopping**
+- Tick off only what you checked: `pg steps --done <n>`. When the owner asks for a handoff: `pg finish "<done; next>"`.
+
+`pg <command> --help` says how to use a command well, `pg skill` how things are done in this project, `pg setup guide` how to set up or change Paragma for the owner.
