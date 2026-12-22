@@ -22,17 +22,7 @@ Every new conversation starts from zero. You repeat the rules, explain old choic
 
 Paragma saves your project's decisions, rules and solved errors on your computer. The next conversation continues from there, even with another agent.
 
-## Decided on Monday, known on Thursday
-
-On Monday, Claude Code saves a decision:
-
-```sh
-pg write --decision "Count refunds from delivery" --why "The return period starts on receipt"
-```
-
-<img src=".github/assets/continuity.svg" width="100%" alt="On Monday, Claude Code saves the decision to count refunds from delivery in the project memory. On Thursday, Codex runs pg open and gets the decision with its reason.">
-
-On Thursday, Codex opens the project and gets a short brief with the decision and its reason.
+<img src=".github/assets/continuity.svg" width="100%" alt="One conversation saves something in the project memory. The next conversation, with another agent, already has it.">
 
 ## Get started
 
@@ -40,7 +30,7 @@ On Thursday, Codex opens the project and gets a short brief with the decision an
 2. Run `pg setup` and choose your agent.
 3. Run `pg open my-project` in your project folder.
 
-Then start a new conversation. Your agent has instructions to open the project itself. The [field guide](GUIDE.md) covers the rest.
+Then start a new conversation. Your agent has instructions to open the project itself, and to save decisions, rules and fixes with `pg write`. The [field guide](GUIDE.md) covers the rest.
 
 ## What it keeps
 
@@ -52,7 +42,7 @@ Then start a new conversation. Your agent has instructions to open the project i
 
 Search all of it with `pg find`:
 
-<img src=".github/assets/recall.svg" width="100%" alt="pg find with the words refund window. Among many notes, the first results are a decision, an error with its fix, and a rule.">
+<img src=".github/assets/recall.svg" width="100%" alt="A search with the words refund window brings up a decision, an error and a rule.">
 
 The last result shares no word with the search. It matched by meaning.
 
