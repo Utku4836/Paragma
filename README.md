@@ -9,7 +9,7 @@ npm install -g paragma
 ```
 
 <p align="center">
-  Paragma gives Claude Code, Codex and other coding agents a project memory that lasts between conversations.<br>
+  Paragma is a memory for Claude Code, Codex and other coding agents. It knows your project, and it knows you.<br>
   Install it yourself, or ask your agent to follow <a href="INSTALL.md">INSTALL.md</a>.
 </p>
 
@@ -20,25 +20,42 @@ npm install -g paragma
 
 Every new conversation starts from zero. You repeat the rules, explain old choices and hit the same bug again.
 
-Paragma saves your project's decisions, rules and solved errors on your computer. The next conversation continues from there, even with another agent.
+Paragma keeps your project's decisions, rules and solved errors, and how you like to work, on your computer. The next conversation continues from there, even with another agent.
 
 <img src=".github/assets/continuity.svg" width="100%" alt="One conversation saves something in the project memory. The next conversation, with another agent, already has it.">
 
 ## Get started
 
-1. Run `npm install -g paragma` on Windows, macOS or Linux.
-2. Run `pg setup` and choose your agent.
+1. Install it: `npm install -g paragma`. Without Node.js:
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/Utku4836/Paragma/main/install.sh | sh    # Linux, macOS
+   irm https://raw.githubusercontent.com/Utku4836/Paragma/main/install.ps1 | iex         # Windows PowerShell
+   ```
+
+2. Run `pg setup` and choose your agents. `pg setup --check` tries what was set up.
 3. Run `pg open my-project` in your project folder.
 
-Then start a new conversation. Your agent has instructions to open the project itself, and to save decisions, rules and fixes with `pg write`. The [field guide](GUIDE.md) covers the rest.
+Then start a new conversation. What the moment calls for comes by itself:
+
+| When | Your agent gets |
+| --- | --- |
+| A conversation starts | Where the project stands, and what you want from every agent |
+| You send a message | The notes close to it, in any language |
+| A file is about to change | The rules and decisions about it |
+| A command fails | The fix that worked last time |
 
 ## What it keeps
 
 - **Decisions** with their reasons, and **rules** to follow.
 - **Errors and fixes.** Run tests with [`pg run`](GUIDE.md#inspect-a-change), and a known error comes back with its fix.
+- **[You](GUIDE.md#personal-memory)**: say once how you like things, and every project knows. You can read, correct and forget all of it.
 - **[Open steps and handoffs](GUIDE.md#start-and-hand-off-work)** for the next conversation.
 - **[Project skills](GUIDE.md#project-skills)**: steps for repeated work, like publishing a release.
+- **[Keys](GUIDE.md#keys)** your agent can use and never sees.
 - **[Notes](GUIDE.md#notes-and-files-across-projects)** in Markdown, with links and attached files.
+
+It also points out [what is out of date](GUIDE.md#what-is-out-of-date), such as a goal for a version you have already released.
 
 Search all of it with `pg find`:
 
@@ -62,11 +79,11 @@ Run [`pg`](GUIDE.md#terminal) to browse and edit everything yourself:
 | OpenCode | ✓ | ✓ | – |
 | Claude Desktop, Cursor | – | – | ✓ |
 
-Instructions tell the agent how to use `pg`. Hooks bring the brief when a conversation starts, then the notes a message, a file or an error calls for. MCP offers `pg` as tools.
+Instructions tell the agent how to use `pg`. Hooks bring what the moment calls for, by themselves. MCP offers `pg` as tools.
 
 ## Your data
 
-Your notes are Markdown files in `~/.paragma/projects/`, outside your repository. Saving and searching run locally and need no model calls. Your agent still sends what it reads to its own provider.
+Your notes are Markdown files in `~/.paragma`, outside your repository. Saving and searching run locally and need no model calls. Your agent still sends what it reads to its own provider.
 
 [Sync](GUIDE.md#sync-and-backups) is optional: a Git repository, a cloud folder or WebDAV.
 
@@ -82,4 +99,4 @@ To install, yes. After that, saving and searching work offline. A daily update c
 
 ### How do I remove it?
 
-Run `pg setup all --no-mcp` and `pg setup all --global --no-hooks` (`--dir .` for one folder). Delete the Paragma section from your agent's instructions, then run `npm uninstall -g paragma`. Your notes stay in `~/.paragma` until you delete that folder.
+Run `pg setup --remove`. It takes out what Paragma added to your agents, leaves your own lines, and says how to remove the program. Your notes stay in `~/.paragma` until you delete that folder.

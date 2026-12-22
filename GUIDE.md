@@ -25,7 +25,7 @@ Tell your agent "set up Paragma" and it follows [INSTALL.md](INSTALL.md), or run
 Paragma writes only its own section, hooks and server entry; your lines stay. `--check` runs each hook as the agent does, on a memory made for the trial, and starts each MCP server. `--list`, `--check` and `settings` take `--json` for scripts. Start a new conversation to load the instructions.
 
 - **Upgrade.** The first command after an update refreshes what Paragma set up. `pg doctor` checks the project.
-- **Install without npm.** Download the executable for your platform from [Releases](https://github.com/Utku4836/Paragma/releases), check it against `SHA256SUMS`, put it on your `PATH` and run `pg setup`. The npm installer checks the executable too. If npm skips its install script, the first `pg` invocation can fetch the binary.
+- **Install without npm.** The one-line scripts in [INSTALL.md](INSTALL.md#1-find-or-install-pg) take the program from the latest release and check it. By hand: download it from [Releases](https://github.com/Utku4836/Paragma/releases), check it against `SHA256SUMS` and put it on your `PATH`. If npm skips its install script, the first `pg` fetches the program.
 
 ## Hooks
 
@@ -246,6 +246,18 @@ pg write --confirm step:4
 pg write --decision "Invoices go out by email, monthly" --supersedes d2,d9
 ```
 
+### Keys
+
+An agent that needs an API key runs `pg write --secret "Build Key"`. A terminal window opens with the project's env file and the name the key is kept under, you paste it, and the agent hears only that it was kept. The value is never shown, just its length. Over SSH or without a screen the agent gets a command for you to run yourself. `pg write --secret "Build Key" -` reads a value from stdin.
+
+- *Where they are.* In the project's own `<project>.env`, outside the source tree. A `.env` or `.env.local` in the code folder is recognised too: its names are listed, a key changed there stays there, and nothing is copied.
+- *Who gets them.* `pg run -- <command>` gives a command the keys its line names (`$BUILD_KEY`), and no others. A program that reads a key by itself gets it with `pg run --keys BUILD_KEY -- <command>`, remembered for that command. Values in the output are shown as `$BUILD_KEY`.
+- *Where they may not go.* With hooks, an edit or a commit that would put a key's value into the code is stopped, naming the key and the place. `pg doctor` looks for values already in the code and for env files Git would take in.
+
+Paragma has no general env file: each project keeps its own keys, and none cross a bridge.
+
+Project env files have a separate opt-in setting for sync. Keep local memory and its backups private.
+
 ### Several commands at once
 
 `pg batch` runs commands in one call. Those that only look run side by side; one that changes memory or runs something waits for the ones before it, so a later command sees what an earlier one wrote.
@@ -265,16 +277,6 @@ pg batch '[["write","plan/check","Verified"],["read","plan/check"]]'
 **Local maintenance.** Run `pg doctor --maintenance` to review failed and recovered runs, repeated error signatures, unread notes, code drift, likely duplicates and conflicts. The scores prioritise review; they do not change retrieval. The first interval covers 30 days. After reviewing, add `--checkpoint` to start a new interval and track folder growth. Neither command edits notes.
 
 Optional: in `pg setup` select **Local facts**, or run `pg setup --local-facts on` in a linked project. This permits `pg doctor --maintenance --facts-from FILE` (repeat for more files) to count Codex command exits and Claude Code tool results in selected JSONL exports, or checkboxes in Markdown memory exports, up to 16 MiB each. No automatic collection, model calls or transcript storage. It is off by default per project and computer. Check or revoke with `pg setup --local-facts status` or `pg setup --local-facts off`.
-
-**Keys.** An agent that needs an API key runs `pg write --secret "Build Key"`. A terminal window opens with the project's env file and the name the key is kept under, you paste it, and the agent hears only that it was kept. The value is never shown, just its length. Over SSH or without a screen the agent gets a command for you to run yourself. `pg write --secret "Build Key" -` reads a value from stdin.
-
-- *Where they are.* In the project's own `<project>.env`, outside the source tree. A `.env` or `.env.local` in the code folder is recognised too: its names are listed, a key changed there stays there, and nothing is copied.
-- *Who gets them.* `pg run -- <command>` gives a command the keys its line names (`$BUILD_KEY`), and no others. A program that reads a key by itself gets it with `pg run --keys BUILD_KEY -- <command>`, remembered for that command. Values in the output are shown as `$BUILD_KEY`.
-- *Where they may not go.* With hooks, an edit or a commit that would put a key's value into the code is stopped, naming the key and the place. `pg doctor` looks for values already in the code and for env files Git would take in.
-
-Paragma has no general env file: each project keeps its own keys, and none cross a bridge.
-
-Project env files have a separate opt-in setting for sync. Keep local memory and its backups private.
 
 Paragma coordinates its own configuration writes. If you use a separate
 editor, reload `config.toml` before saving changes made alongside setup or
