@@ -11,31 +11,25 @@ pub(super) fn topic(name: &str) -> Option<&'static str> {
     })
 }
 
-pub(super) const OVERVIEW: &str = "Paragma setup · pg setup guide
+pub(super) const OVERVIEW: &str = "Paragma setup · for the agent setting it up with the user
 
-1. Ask which agent and where it should read Paragma's instructions.
-   Use an ID below. Choose one scope, starting in the user's project folder.
-   pg setup codex --dir .          this folder
-   pg setup claude --global        every conversation
-   pg setup all --global           every agent found
+1. Ask: which agents (IDs below), every conversation (--global) or this folder
+   (--dir .), and how much should come by itself (normal, economical, manual).
+2. Show what would be written, and do it once the user agrees:
+   pg setup all --global --hooks --preview
+   pg setup all --global --hooks
+   pg setup --set memory.mode=economical      only when not normal
+3. Prove it: each hook has to bring a trial note back.
+   pg setup --check                           repair: pg setup --update
+   In Codex the user allows the hooks once in /hooks.
+4. pg open <name> --goal \"...\" in the project's folder, then a new conversation.
 
-2. Ask which extras the user wants. Read a topic before making changes.
-   Help only           Example after approval
-   pg setup hooks      pg setup codex --dir . --hooks
-   pg setup mcp        pg setup claude-desktop --mcp
-   pg setup sync       pg sync
-   pg setup import     pg setup --import notes.md
-   Ask whether local maintenance may count facts in explicitly chosen
-   Claude/Codex exports for this project. Off by default, no model:
-   pg setup --local-facts on    (or off; pg doctor --help)
-   Basic setup needs no API key or sync. Keep keys out of chat.
+Topics (help only)      pg setup hooks | mcp | sync | import
+Every setting           pg setup settings     change: pg setup --set <key>=<value>
+How everything stands   pg setup --list --json
+Take it out again       pg setup --remove --preview, then without --preview
 
-3. Check the result and start a new conversation to load the instructions.
-   pg setup --list     inspect global instructions, hooks and MCP
-   pg setup --help     all flags
-   In a linked project, run pg doctor. To link a folder first, run pg open
-   with the user's project name, for example pg open shop.
-   To refresh previous installations, use pg setup --update.
+No key or sync is needed. Keep keys out of chat. The whole path: INSTALL.md.
 
 Apps and instruction files on this computer";
 
@@ -54,6 +48,7 @@ Start a new conversation in the linked folder and check the project brief.
 Later the hooks give notes close to a message, what is recorded about a file
 being changed and known fixes, each once. Nothing close: nothing said.
 
+  pg setup --check              try them: a trial note has to come back
   pg setup --mode economical    less of it; manual: nothing unasked; normal
   pg ls --given                 what was given and why
   pg write --mute <id>          a note that should not come again

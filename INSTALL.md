@@ -1,108 +1,104 @@
 # Setting up Paragma for a user
 
-Run the commands on the machine where the user runs their agent. Start in the
-project folder if they want a project-specific setup.
+For the agent that was asked to set up Paragma. Run the commands on the
+computer where the user runs their agents. Ask only what is theirs to decide,
+show what will change before you change it, and prove at the end that it works.
 
-## Find or install pg
+## 1. Find or install pg
 
-Check `pg --version` first. If pg is missing, use Node.js 18 or later and run
-`npm install -g paragma`. Without Node.js, use the [standalone build](https://github.com/Utku4836/Paragma/releases)
-for this machine and put `pg` on the user's PATH.
+`pg --version`. If it is missing: `npm install -g paragma` (Node.js 18 or
+later). Without Node.js, take the [standalone build](https://github.com/Utku4836/Paragma/releases)
+for this computer, check it against `SHA256SUMS` and put `pg` on the PATH.
 
-Run `pg setup guide` to see available apps, global setup status and examples.
-Without a terminal, `pg setup` prints the same guide. In a terminal, `pg setup`
-opens the interactive setup screen. If the installed version doesn't recognize
-`guide`, use `pg setup --list` and `pg setup --help` in place of the topic guides.
+`pg setup --list --json` says which agents are here, what is set up already
+and every setting.
 
-If you're already connected over MCP, use the `pg` tool with
-`{"args":["setup","guide"]}`. Replace `guide` with a topic for details.
+## 2. Ask three things
 
-## Choose the scope
+1. **Which agents?** Claude Code, Codex, Antigravity, OpenCode, or all found.
+2. **Every conversation, or only this folder?** `--global` or `--dir .`
+3. **How much should come by itself?** `normal`, `economical` or `manual`.
 
-Ask which app the user wants to connect and whether the instructions should
-apply in this folder or in every conversation. Use the app ID from the guide.
-For example, choose **one** of these for Codex.
+## 3. Show, then set up
 
-- `pg setup codex --dir .` adds the instructions to this folder's AGENTS.md.
-- `pg setup codex --global` adds them to the user's global Codex instructions.
+```sh
+pg setup all --global --hooks --preview     # what would be written, and where
+pg setup all --global --hooks               # after the user agrees
+pg setup --set memory.mode=economical       # only when not normal
+```
 
-Paragma maintains its own section. Keep the user's other instructions intact.
+Use one agent's ID in place of `all`, such as `claude`. Paragma writes its own
+section and its own hooks; the user's lines stay as they are. An app without a
+shell, such as Claude Desktop or Cursor, gets the MCP server instead:
+`pg setup claude-desktop --mcp`.
+
+## 4. Prove it
+
+```sh
+pg setup --check
+```
+
+It runs each hook the way the agent does, on a memory made for the trial, and
+the hook has to bring a note back. Each MCP server has to start and list its
+tools. If something fails, `pg setup --update` writes it again; then check
+once more. In Codex, ask the user to allow the hooks in `/hooks`.
+
+## 5. Start the project, and get to know the user
+
+`pg open <name> --goal "..."` in the project's folder. If instructions or notes
+exist already, `pg setup --import` lists what they say and the project does not
+know yet; keep what the user approves.
+
+Offer to ask a few questions once, so that no agent has to ask again: how they
+like answers, what they work on, what they never want done without asking.
+Keep each answer with `pg write --user "<one sentence>"`. If they would rather
+not, leave it: agents keep such things as they come up.
+
+Then tell the user what was set up, and to start a new conversation: the
+project's brief should be there.
+
+## Only when the user wants it
+
+| What | How |
+| --- | --- |
+| The same memory on several computers | `pg setup sync`; choose the place and what goes there with the user |
+| One project hearing another | `pg link --with <project>` |
+| A key for a command | `pg write --secret "<title>"` opens a window; the user pastes it, you never see it |
+| Other settings | `pg setup settings`, then `pg setup --set <key>=<value>` |
+
+Keys never go into the chat or a command.
+
+## Take it out
+
+```sh
+pg setup --remove --preview
+pg setup --remove            # or one agent: pg setup claude --remove
+```
+
+Only what Paragma added goes. The notes stay in `~/.paragma` until the user
+deletes that folder. The program itself: `npm uninstall -g paragma`.
 
 ## Install a bundled server
 
-Choose **one** MCP installation per client. If `pg setup --list` already shows
-a server for that app, keep it or remove that registration with
-`pg setup <app> --no-mcp` before switching. Hooks and normal CLI instructions
-still work independently. The packages include their own pg executable.
-Use the archive for your OS and CPU. For a release download, check its
-SHA-256 against the release manifest.
+Releases include a Claude Desktop bundle, `paragma-desktop-<target>.mcpb`: open
+it and confirm in Claude Desktop. Choose one MCP installation per app; take out
+an earlier one with `pg setup <app> --no-mcp`.
 
-GitHub releases include the Claude Desktop bundle. For Claude Code and
-Codex, use `pg setup` for the standard connection. To use a plugin ZIP with
-one of those clients instead, build it locally as shown below. Older release
-archives are unchanged.
-
-| Client | Installation |
-| --- | --- |
-| Claude Desktop | Open `paragma-desktop-<target>.mcpb`, review the local server and confirm installation in Claude Desktop. |
-| Claude Code | Extract `paragma-claude-code-<target>.zip` into its own folder. Run `claude plugin validate <folder>` followed by `claude --plugin-dir <folder>` for a session. |
-| Codex | Extract `paragma-codex-<target>.zip` into a folder, including the hidden `.agents` directory. Run `codex plugin marketplace add <folder>` and `codex plugin add paragma@paragma-local`. |
-
-The server uses the same local memory as the CLI. When the client starts pg
-in the plugin directory, specify the intended project with the tool's
-`project` field. For an unambiguous default and project prompts, set
-`PARAGMA_PROJECT` in the server environment before starting the client.
-Run project builds from the actual source checkout. The bundle directory
-is never automatically linked as a code folder.
-
-To remove the local Codex plugin, run `codex plugin remove paragma@paragma-local`.
-For Claude Code, start a session without `--plugin-dir`. Remove the Desktop
-extension in Claude Desktop. Removing a bundle leaves project memory intact.
-
-### Build packages locally
-
-The release workflow uses Python 3.12 to build the Claude Desktop bundle
-from the same pg binary as the CLI. Without `--desktop-only`, the packaging
-script also builds the Claude Code and Codex ZIPs. For example, on Windows
-x64, after building pg:
+Plugin archives for Claude Code and Codex are built from source with Python
+3.12, after building pg:
 
 ```sh
 python tools/package-plugins.py target/release/pg.exe windows-x64
 ```
 
-Find the archives in `target/plugins/`. The supported target names match
-the GitHub build matrix (windows, linux or darwin with x64 or arm64).
-Use a native binary for the selected target. On Unix, preserve executable
-permissions when extracting the archive.
+They appear in `target/plugins/`; targets are `windows`, `linux` or `darwin`
+with `x64` or `arm64`. On Unix, keep the executable permission when extracting.
 
-## Offer the optional features
-
-Basic setup works locally without a key. Each topic below prints help.
-Run only the commands for the features the user wants.
-
-| Topic | What to ask |
+| Client | Installation |
 | --- | --- |
-| `pg setup hooks` | Should Claude Code or Codex run pg automatically? In which scope? |
-| `pg setup mcp` | Which apps should have pg tools in every conversation? |
-| `pg setup sync` | Should memory stay local or go to a private destination? |
-| `pg setup import` | Which existing instructions or notes should be brought in? |
+| Claude Code | Extract into its own folder, `claude plugin validate <folder>`, then `claude --plugin-dir <folder>` for a session |
+| Codex | Extract with the hidden `.agents` folder, `codex plugin marketplace add <folder>`, then `codex plugin add paragma@paragma-local`; out again with `codex plugin remove paragma@paragma-local` |
 
-The user enters keys locally. Keep them out of chat and command arguments.
-Before importing, link the intended project. The import only lists lines;
-show the user what you would keep before writing it.
-
-## Verify
-
-Check the path printed by setup. For folder instructions, verify the Memory
-(Paragma) section in that file. For global instructions or MCP, check
-`pg setup --list`. A global hook entry is configuration, not confirmation
-that the client accepted or ran it. For a folder-scoped hook, verify it in
-the client while working in that folder. For a linked project, run
-`pg doctor`. To link a new
-folder, use `pg open` with the user's project name, for example `pg open shop`.
-
-Report what changed and any remaining steps, such as reviewing hooks in
-Codex with `/hooks`. Start a new conversation in the linked folder and
-check that the expected project brief appears. No hook saves a handoff on
-its own.
-For MCP, restart the app and verify that `pg_open` is available.
+A bundled server uses the same memory as pg. When the client starts it outside
+the project's folder, name the project in the tool's `project` field or set
+`PARAGMA_PROJECT` for the server.

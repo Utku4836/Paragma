@@ -33,6 +33,14 @@ pub fn publish(project: &Project, folders: &[PathBuf]) -> usize {
     folders.iter().filter(|f| f.is_dir()).map(|f| into(project, f, &copies)).sum()
 }
 
+/// Whether the folder has a copy of one of the project's skills.
+pub fn any(project: &Project, folder: &Path) -> bool {
+    PLACES.iter().any(|(place, _)| {
+        let there = std::fs::read_dir(folder.join(place)).into_iter().flatten().flatten();
+        there.into_iter().any(|e| is_copy(&e.path().join("SKILL.md"), project))
+    })
+}
+
 /// Takes every copy out of these folders.
 pub fn withdraw(project: &Project, folders: &[PathBuf]) -> usize {
     folders.iter().map(|f| into(project, f, &[])).sum()
