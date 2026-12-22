@@ -129,7 +129,9 @@ python -I bench/perf/gate.py /tmp/base.json /tmp/new.json /tmp/quality.json
 This small PR smoke test is a **regression alarm**, not a statistical
 performance claim. The allowances are 1.5× + 35 ms for p50 and 2.5× +
 100 ms for p95 to absorb clock noise on shared hosts. Inspect full runs
-before tuning. It also enforces the 0.8.1 retrieval and fact floors,
+before tuning. A time outside its limit is measured a second time in both
+versions (`--again base2.json new2.json`) and fails only when it is outside
+again: a stall of the runner does not repeat, a regression does. It also enforces the 0.8.1 retrieval and fact floors,
 brief size, unchanged-code detection, stale labels, cold recovery and
 no archiving in off mode. A crashed operation is not a fast timing.
 
