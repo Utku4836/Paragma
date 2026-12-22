@@ -144,6 +144,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         for l in said {
             println!("{l}");
         }
+        if let Some(line) = again(project, &done) {
+            println!("{line}");
+        }
     }
     let note =
         files::read_text(&project.note_file(plan::FILE)).map(|t| crate::note::Note::parse(&t)).unwrap_or_default();
@@ -201,6 +204,17 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         println!("{line}");
     }
     Ok(())
+}
+
+/// The first of these steps that is work done for the third time.
+fn again(project: &crate::project::Project, done: &[usize]) -> Option<String> {
+    if done.is_empty() {
+        return None;
+    }
+    let note = files::read_text(&project.note_file(plan::FILE)).map(|t| crate::note::Note::parse(&t)).ok()?;
+    let steps = plan::steps(&note);
+    let closed = done.iter().filter_map(|n| steps.get(n.checked_sub(1)?)).filter(|s| s.done);
+    closed.into_iter().find_map(|s| super::finish::done_again(project, &s.text, false))
 }
 
 /// Plain Markdown tags work across machines, without changing the plan

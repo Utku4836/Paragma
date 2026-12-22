@@ -6,6 +6,9 @@ use crate::project::{Home, files};
 use anyhow::Result;
 
 pub const CORE: &str = include_str!("core.md");
+/// The same for an app that reaches pg over MCP: in its tools' words, and
+/// only what they can do.
+pub const MCP: &str = include_str!("mcp.md");
 
 const START: &str = "<!-- paragma:start -->";
 const END: &str = "<!-- paragma:end -->";

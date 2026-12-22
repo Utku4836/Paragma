@@ -158,11 +158,13 @@ Searches and hooks in `shop` then also bring what `api` knows, named `api:n3`, a
 
 A skill says how a recurring task is done in this project, such as publishing a release. Each project keeps its own in `<project>-skills/`, one procedure per file, grouped by topic. Start it with the lines `When:` and `Not when:`, then the steps, the pitfalls and how to check the result.
 
-**Agents find them by themselves.** Paragma keeps a copy of each skill in the project's code folders, in `.claude/skills/` for Claude Code and `.agents/skills/` for Codex, Antigravity and OpenCode. The copies follow the skills in memory, stay out of Git through `.git/info/exclude` and never touch a skill you put there yourself. Edit the one in memory. `skills = "off"` under `[memory]` in `~/.paragma/config.toml` takes the copies out.
+**Agents find them by themselves.** The skills live in Paragma. Agents only look in folders of their own, so Paragma also puts a copy there, in the project's code folders: `.claude/skills/` for Claude Code, `.agents/skills/` for Codex, Antigravity and OpenCode. The copies follow the skills in memory, stay out of Git through `.git/info/exclude` and never touch a skill you put there yourself. Edit the one in memory. `skills = "off"` under `[memory]` in `~/.paragma/config.toml` takes the copies out.
 
 **The right one comes with your message.** With hooks, "let's publish the new version" names the release skill before the agent starts. A failed test or build in `pg run` names the skill for that error.
 
-**They stay current.** `pg skill` lists them and points out one that names a file no longer in the code. When the same kind of work is handed off for the third time without a skill, `pg finish` says so, and the agent asks you whether to keep how it is done.
+**They stay current.** `pg skill` lists them and points out one that names a file no longer in the code.
+
+**Your agent writes them.** Work done for the third time, an error that came back in a third conversation, or several rules about one piece of work become a skill, without a question; the agent tells you in one line. `pg rm <skill>` takes one out again.
 
 ## Commands
 

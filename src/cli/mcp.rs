@@ -288,7 +288,7 @@ fn answer(cx: &Context, msg: &Value, hooked: bool, local_edits: bool) -> Option<
                     "protocolVersion": version,
                     "capabilities": protocol::capabilities(),
                     "serverInfo": protocol::info(),
-                    "instructions": if local_edits { format!("{}\nUse expected state and the exact pinned Project for local file edits.",crate::skills::CORE) } else {instructions(cx,hooked)},
+                    "instructions": if local_edits { format!("{}\nUse expected state and the exact pinned Project for local file edits.",crate::skills::MCP) } else {instructions(cx,hooked)},
                 }),
             )
         }
@@ -296,7 +296,7 @@ fn answer(cx: &Context, msg: &Value, hooked: bool, local_edits: bool) -> Option<
             id,
             json!({"supportedVersions":[protocol::CURRENT],
             "capabilities":protocol::capabilities(),"_meta":{"io.modelcontextprotocol/serverInfo":protocol::info()},
-            "instructions":crate::skills::CORE}),
+            "instructions":crate::skills::MCP}),
         ),
         "ping" => ok(id, json!({})),
         "tools/list" => ok(id, json!({ "tools": protocol::listed_tools() })),
@@ -309,10 +309,7 @@ fn answer(cx: &Context, msg: &Value, hooked: bool, local_edits: bool) -> Option<
 /// How to use Paragma, and the brief of the project linked to the folder
 /// (unless the app's hooks give it: the agent would read it twice).
 fn instructions(cx: &Context, hooked: bool) -> String {
-    let core = crate::skills::CORE;
-    let tools = "Use pg_<command> or pg with args. All accept project, budget (tokens, default 1200). \
-                 pg_batch runs independent reads together. Prompts are the selected project's skills. \
-                 User notes and commands are local CLI only, never available in project MCP.";
+    let how = crate::skills::MCP;
     let brief = match &cx.project {
         Some(_) if hooked => "\n\nParagma's hooks give this conversation the project's brief at its start.".to_string(),
         Some(project) => {
@@ -321,7 +318,7 @@ fn instructions(cx: &Context, hooked: bool) -> String {
         }
         None => "\n\nNo project is linked to this folder: pg_open with a name starts or continues one.".to_string(),
     };
-    format!("{core}\n{tools}{brief}")
+    format!("{how}{brief}")
 }
 
 /// Runs pg itself with these arguments, in the folder the server was
@@ -401,9 +398,11 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
             v.push("write".into());
             if let Some(r) = s(a, "rule") {
                 flag(&mut v, "--rule", Some(r));
+                flag(&mut v, "--supersedes", s(a, "supersedes"));
             } else if let Some(d) = s(a, "decision") {
                 flag(&mut v, "--decision", Some(d));
                 flag(&mut v, "--why", s(a, "why"));
+                flag(&mut v, "--supersedes", s(a, "supersedes"));
             } else if let Some(e) = s(a, "error") {
                 flag(&mut v, "--error", Some(e));
                 flag(&mut v, "--cause", s(a, "cause"));
@@ -434,6 +433,7 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
         "pg_run" => {
             v.push("run".into());
             flag(&mut v, "--report", s(a, "report"));
+            flag(&mut v, "--keys", s(a, "keys"));
             v.push("--".into());
             v.push(s(a, "command")?);
         }
@@ -441,7 +441,13 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
             v.push("steps".into());
             flag(&mut v, "--branch", s(a, "branch"));
             flag(&mut v, "--take", s(a, "take"));
-            for (key, f) in [("drop", "--drop"), ("defer", "--defer"), ("resume", "--resume"), ("reopen", "--reopen")] {
+            for (key, f) in [
+                ("done", "--done"),
+                ("drop", "--drop"),
+                ("defer", "--defer"),
+                ("resume", "--resume"),
+                ("reopen", "--reopen"),
+            ] {
                 flag(&mut v, f, numbers(key));
             }
             if let Some(n) = s(a, "edit") {
@@ -466,7 +472,13 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
         "pg_ls" => {
             v.push("ls".into());
             v.extend(s(a, "path"));
-            for (key, f) in [("code", "--code"), ("changed", "--changed"), ("todo", "--todo"), ("due", "--due")] {
+            for (key, f) in [
+                ("code", "--code"),
+                ("changed", "--changed"),
+                ("todo", "--todo"),
+                ("due", "--due"),
+                ("review", "--review"),
+            ] {
                 if a[key].as_bool() == Some(true) {
                     v.push(f.into());
                 }
@@ -563,29 +575,29 @@ fn tools() -> Value {
         tool(
             "pg_open",
             "Open project",
-            "Start or continue work. Give the user's full plan and decisions. Returns the brief.",
+            "Call this first. Returns where the project stands: goal, steps, rules, what waits. With name and goal it starts a project; give the whole plan as steps.",
             json!({"name":text,"goal":text,"steps":texts,"decisions":texts}),
             &[]
         ),
         tool(
             "pg_find",
             "Search memory",
-            "Search a question, error, symbol or library. Use in for another project or all for every project.",
+            "Search memory and code by words and meaning, in any language: a topic, an error line, a function, a library. in: another project; all: every project.",
             json!({"query":text,"all":flag,"in":text}),
             &["query"]
         ),
         tool(
             "pg_read",
             "Read record or code",
-            "Record ID, note or skill path, function, file#Function or file:10-20. Includes callers and tests.",
+            "One thing in full: a record by id (d4, r2, e1, n7), a note or skill by path, a function with its callers and tests, file#Function or file:10-20.",
             json!({"target":text,"graph":{"type":"boolean","description":"Inspect one hop of local record relationships; no file data, grants or changes."}}),
             &["target"]
         ),
         tool(
             "pg_write",
             "Record knowledge",
-            "Give one rule, decision+why, error+cause+fix, note or skill (path+text), confirm ID, tell, ask, or question+answer. description says what a note or stored file (path) is about.",
-            json!({"rule":text,"decision":text,"why":text,"error":text,"cause":text,"fix":text,
+            "Keep one thing: a decision (one sentence) with why, a rule, an error with cause and fix, or a note or skill as path and text. supersedes: ids it replaces (d2,d9). confirm: an id, goal or step:4 that still holds. tell: a line for the other conversations. ask, or question with answer: what waits on the user. description: what a note or file is about.",
+            json!({"rule":text,"decision":text,"why":text,"supersedes":text,"error":text,"cause":text,"fix":text,
                 "path":text,"text":text,"append":flag,"confirm":text,"tell":text,"ask":text,
                 "question":text,"answer":text,"description":text}),
             &[]
@@ -593,50 +605,50 @@ fn tools() -> Value {
         tool(
             "pg_run",
             "Run command",
-            "Run tests or builds. Use $NAME for stored keys. Returns failures and known fixes.",
-            json!({"command":text,"report":{"type":"string","description":"Fresh JUnit XML or SARIF 2.1 file produced by this command (relative path)."}}),
+            "Run a test, build or other command: new and old failures told apart, flaky tests named, known fixes given. $NAME puts in a stored key; keys: names for a program that reads them itself.",
+            json!({"command":text,"keys":text,"report":{"type":"string","description":"Fresh JUnit XML or SARIF 2.1 file produced by this command (relative path)."}}),
             &["command"]
         ),
         tool(
             "pg_steps",
             "Project steps",
-            "List, take or update numbered steps. Edit with text. All includes done and deferred.",
-            json!({"take":{"type":"integer"},"drop":steps,"defer":steps,"resume":steps,"reopen":steps,
+            "The numbered steps of the plan. take one before you work on it, done when it is checked; defer, resume, reopen, drop; edit with text. all: the done and deferred too.",
+            json!({"take":{"type":"integer"},"done":steps,"drop":steps,"defer":steps,"resume":steps,"reopen":steps,
                 "edit":{"type":"integer"},"text":text,"all":flag,"branch":{"type":"string","description":"List only: Git branch name, or @ for current."}}),
             &[]
         ),
         tool(
             "pg_finish",
             "Finish work",
-            "Record what was done and what is next. Give completed step numbers and any work left.",
+            "A handoff for the next conversation, when the user asks for one: what was done and what is next, the numbers of the steps done, what is left.",
             json!({"summary":text,"done":steps,"left":texts,"check":{"type":"boolean","description":"Require passing tests on unchanged code and matching [branch:NAME] tags before closing."}}),
             &["summary"]
         ),
         tool(
             "pg_ls",
             "List project contents",
-            "List projects, notes, code, affected callers, to-dos or due dates.",
-            json!({"path":text,"code":flag,"changed":flag,"todo":flag,"due":flag}),
+            "What there is: projects, notes, or a folder. code: the map of the code. changed: what the change reaches, callers and tests. review: what may be out of date, for the user to settle. todo, due.",
+            json!({"path":text,"code":flag,"changed":flag,"todo":flag,"due":flag,"review":flag}),
             &[]
         ),
         tool(
             "pg_undo",
             "Review automatic actions",
-            "List actions or undo one by number or last.",
+            "What Paragma did by itself, listed; which: a number or last takes it back.",
             json!({"which":text}),
             &[]
         ),
         tool(
             "pg_batch",
             "Run several calls",
-            "Calls as {tool, arguments} or argument arrays. Reads run side by side; a change waits for the ones before it.",
+            "Several calls at once, as {tool, arguments} or argument arrays. Reads run side by side; a change waits for the ones before it.",
             json!({"calls":{"type":"array","items":{"anyOf":[{"type":"object"},texts]}}}),
             &["calls"]
         ),
         tool(
             "pg",
             "Other pg commands",
-            "CLI arguments without pg, e.g. [\"setup\",\"guide\"] or [\"doctor\"].",
+            "Any other pg command, as its arguments without pg: [\"setup\",\"guide\"], [\"write\",\"--secret\",\"Build Key\"], [\"write\",\"--help\"].",
             json!({"args":texts}),
             &["args"]
         )
@@ -659,6 +671,16 @@ mod depth_tests {
             ["run", "--report", "test results.xml", "--", "run tests"]
         );
         assert_eq!(command("pg_steps", &json!({"branch":"@"})).unwrap(), ["steps", "--branch", "@"]);
+        assert_eq!(command("pg_steps", &json!({"done":[3, 4]})).unwrap(), ["steps", "--done", "3,4"]);
+        assert_eq!(command("pg_ls", &json!({"review":true})).unwrap(), ["ls", "--review"]);
+        assert_eq!(
+            command("pg_run", &json!({"command":"sh build.sh", "keys":"BUILD_KEY"})).unwrap(),
+            ["run", "--keys", "BUILD_KEY", "--", "sh build.sh"]
+        );
+        assert_eq!(
+            command("pg_write", &json!({"decision":"Monthly", "supersedes":"d2,d9"})).unwrap(),
+            ["write", "--decision", "Monthly", "--supersedes", "d2,d9"]
+        );
         assert_eq!(
             command("pg_finish", &json!({"summary":"ok", "done":[1, 2], "check":true})).unwrap(),
             ["finish", "ok", "--done", "1,2", "--check"]

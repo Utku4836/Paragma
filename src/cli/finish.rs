@@ -255,7 +255,7 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     if let Some(w) = warning {
         println!("{w}");
     }
-    if let Some(line) = done_again(project, &summary) {
+    if let Some(line) = done_again(project, &summary, true) {
         println!("{line}");
     }
     // a handoff without what is next (kernel/watch.rs)
@@ -367,15 +367,18 @@ mod tests;
 
 /// Handoffs this close in meaning tell of the same kind of work.
 const SAME_WORK: f32 = 0.72;
-/// Earlier ones before a skill is worth proposing.
+/// Earlier ones before it is worth a skill.
 const DONE_BEFORE: usize = 2;
 /// Handoffs looked back on.
 const HANDOFFS: usize = 40;
 
-/// The same kind of work for the third time, and no skill for it: worth
-/// writing down how it is done, or, with one close to it, worth bringing
-/// that up to date.
-fn done_again(project: &Project, summary: &str) -> Option<String> {
+/// Done steps looked back on.
+const STEPS: usize = 1000;
+
+/// The same kind of work for the third time, by the handoffs and the steps
+/// done, and no skill for it: the agent writes down how it is done, or, with
+/// one close to it, brings that up to date (said at a handoff only).
+pub(super) fn done_again(project: &Project, summary: &str, handoff: bool) -> Option<String> {
     let note = files::read_text(&project.note_file(plan::FILE)).map(|t| crate::note::Note::parse(&t)).ok()?;
     let said = |t: &str| one_line(t.split(';').next().unwrap_or(t).lines().next().unwrap_or(""), 200);
     let mine = said(summary);
@@ -383,11 +386,18 @@ fn done_again(project: &Project, summary: &str) -> Option<String> {
     texts.extend(
         plan::handoffs(&note)
             .into_iter()
-            .skip(1) // the one just written
+            .skip(usize::from(handoff)) // the one just written
             .filter(|h| !h.heading.ends_with("(written by pg)"))
             .take(HANDOFFS)
             .map(|h| said(&h.text)),
     );
+    // a handoff tells of steps too: each kind is compared with its own, so
+    // that one piece of work does not count twice
+    if !handoff {
+        texts.truncate(1);
+        let steps = plan::steps(&note);
+        texts.extend(steps.iter().rev().filter(|s| s.done && said(&s.text) != mine).take(STEPS).map(|s| said(&s.text)));
+    }
     let index = crate::index::Index::open(project).ok()?;
     let vectors = crate::embed::store::vectors(&index.db, &texts).ok()?;
     let (me, before) = vectors.split_first()?;
@@ -404,13 +414,16 @@ fn done_again(project: &Project, summary: &str) -> Option<String> {
         .map(|(s, v)| (s, crate::embed::similarity(me, v)))
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .filter(|(_, close)| *close >= 0.42);
+    if best.is_some() && !handoff {
+        return None;
+    }
     Some(match best {
         Some((skill, _)) => format!(
             "work like this was done {times} times before; its skill is {}: bring it up to date if a step changed (pg skill {})",
             skill.path, skill.path
         ),
         None => format!(
-            "work like this was done {times} times before and has no skill: ask the user whether to keep how it is done (pg write {}/<topic>/<name> \"When: ... Not when: ... Steps: ...\")",
+            "work like this was done {times} times before and has no skill: if it goes the same way each time, write it as one now, without asking, and tell the user in one line: pg write {}/<topic>/<name> \"When: ... Not when: ... Steps: ... Check: ...\"",
             crate::project::skills::folder(project)
         ),
     })

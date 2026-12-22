@@ -628,3 +628,35 @@ fn work_done_for_the_third_time_is_worth_a_skill() {
     let fourth = done("e", "Released version 1.4 to npm; next: rest");
     assert!(fourth.contains("its skill is invoice-skills/release/npm"), "{fourth}");
 }
+
+#[test]
+fn a_skill_is_written_without_a_question_for_repeated_steps_and_rules() {
+    let f = Fixture::new();
+    let pg = |args: &[&str]| f.pg("invoice", "steps", args, true);
+    for v in ["1.1", "1.2", "1.3"] {
+        pg(&["open", "--step", &format!("Release version {v} to npm")]);
+    }
+    pg(&["open", "--step", "Fix the rounding of totals"]);
+    let list = pg(&["steps"]);
+    let number = |text: &str| {
+        let line = list.lines().find(|l| l.contains(text)).unwrap();
+        line.split("] ").nth(1).unwrap().split('.').next().unwrap().to_string()
+    };
+    let done = |text: &str| pg(&["steps", "--done", &number(text)]);
+    assert!(!done("version 1.1").contains("no skill"));
+    assert!(!done("rounding").contains("no skill"));
+    assert!(!done("version 1.2").contains("no skill"));
+    let third = done("version 1.3");
+    assert!(third.contains("done 2 times before and has no skill") && third.contains("without asking"), "{third}");
+    // several rules on one piece of work
+    assert!(!pg(&["write", "--rule", "Release notes are written before a version is released."]).contains("one skill"));
+    assert!(!pg(&["write", "--rule", "A version is released only from the main branch."]).contains("one skill"));
+    assert!(!pg(&["write", "--rule", "Amounts are kept in cents."]).contains("one skill"));
+    pg(&["write", "--rule", "After a version is released, check it on npm."]);
+    let last = pg(&["write", "--rule", "Release a version only when the tests pass on every system."]);
+    assert!(last.contains("write that as one skill in invoice-skills/") && !last.contains("r3"), "{last}");
+    // nothing asks first any more
+    for text in [&third, &last, &pg(&["skill", "--core"])] {
+        assert!(!text.contains("ask the user whether") && !text.contains("ask the owner before"), "{text}");
+    }
+}
