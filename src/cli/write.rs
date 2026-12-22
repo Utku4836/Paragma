@@ -750,6 +750,9 @@ fn write_record(cx: &Context, a: &Args) -> Result<()> {
     for n in &w.notes {
         println!("{n}");
     }
+    if a.decision.as_ref().is_some_and(|d| d.chars().count() > record::current::LONG) {
+        println!("long for a decision: one sentence with what was decided is found better; the reason goes in --why");
+    }
     for l in super::perceive::tail(project) {
         println!("{l}");
     }
@@ -800,9 +803,50 @@ pub fn write_note(project: &Project, rel: &str, text: &str, append: bool) -> Res
 /// A record said to be still right after its code changed: it keeps the
 /// code as it is now (the hashes and the commit), so it is not marked again
 /// until that code changes again.
+/// Something pg asked about (pg ls --review) that still holds: not asked
+/// again while it reads the same.
+fn keep(cx: &Context, id: &str) -> Result<bool> {
+    use crate::record::current;
+    let id = id.replace(' ', "");
+    let of_the_plan = id == "goal" || id.starts_with("step:");
+    let of_decisions = id.contains(',');
+    // a rule or a decision is confirmed below when it was not asked about
+    if !of_the_plan && !of_decisions && !id.starts_with('r') {
+        return Ok(false);
+    }
+    let project = cx.need_project()?;
+    let index = crate::index::Index::open(project)?;
+    let state = State::open(project)?;
+    let asked = if of_decisions {
+        current::one_subject(&index, &state)?
+    } else {
+        let note = crate::project::files::read_text(&project.note_file(crate::project::plan::FILE))
+            .map(|t| crate::note::Note::parse(&t))
+            .unwrap_or_default();
+        current::left_behind(&index, &state, &note, &cx.code_dirs(project))?
+    };
+    let Some(item) = asked.iter().find(|i| i.id == id) else {
+        if of_the_plan || of_decisions {
+            println!("nothing asked about {id} (pg ls --review)");
+        }
+        return Ok(of_the_plan || of_decisions);
+    };
+    current::keep(&state, item)?;
+    state.record(crate::state::journal::Did::Write {
+        kind: "confirm".into(),
+        id: id.clone(),
+        what: "still right".into(),
+    })?;
+    println!("ok {id}: still right, not asked again while it reads the same");
+    Ok(true)
+}
+
 fn confirm(cx: &Context, id: &str) -> Result<()> {
     if id.starts_with('p') && id[1..].parse::<u64>().is_ok() {
         return super::personal::confirm(&cx.home, id);
+    }
+    if keep(cx, id)? {
+        return Ok(());
     }
     let (project, row) = super::read::locate(cx, id)?;
     // a draft rule pg wrote: confirmed, it is a rule (out of the drafts)

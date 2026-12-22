@@ -24,8 +24,8 @@ pub struct Args {
     /// List local User notes, optionally by category
     #[arg(long, conflicts_with_all = ["code", "todo", "all", "due", "changed"])]
     pub(super) user: bool,
-    /// With --user: guesses to confirm and notes that say the same
-    #[arg(long, requires = "user")]
+    /// What may be out of date, for the user to settle: a goal, steps and rules the code moved past, several decisions on one subject; with --user: guesses to confirm and notes that say the same
+    #[arg(long, conflicts_with_all = ["code","todo","due","changed","files","path"])]
     review: bool,
     /// A project, a folder of notes (project/folder), or a folder or file of the code
     path: Option<String>,
@@ -59,6 +59,40 @@ impl Args {
         }
         super::personal::scoped_list(home, budget, self.path)
     }
+}
+
+/// What may be out of date, for the user to settle. Nothing is changed.
+fn review(cx: &Context) -> Result<()> {
+    use crate::record::current;
+    let project = cx.need_project()?;
+    let index = Index::open(project)?;
+    let state = crate::state::State::open(project)?;
+    let note =
+        files::read_text(&project.note_file(crate::project::plan::FILE)).map(|t| Note::parse(&t)).unwrap_or_default();
+    let mut b = Budget::new(cx.budget);
+    let behind = current::left_behind(&index, &state, &note, &cx.code_dirs(project))?;
+    let subjects = current::one_subject(&index, &state)?;
+    let long = current::long(&index)?;
+    if behind.is_empty() && subjects.is_empty() && long.is_empty() {
+        println!("nothing to settle");
+        return Ok(());
+    }
+    b.add("for the user to settle; nothing is changed by itself (still right as it is: pg write --confirm <the ids>, such as goal, step:4, r2 or d3,d8):");
+    let all: Vec<_> = behind.iter().chain(&subjects).collect();
+    let shown = all.iter().take_while(|i| b.add(&format!("- {}", i.line))).count();
+    if shown < all.len() {
+        println!("{}{} more: pg ls --review --budget {}", b.out, all.len() - shown, cx.budget * 2);
+        return Ok(());
+    }
+    if !long.is_empty() {
+        b.add(&format!(
+            "- {} longer than one sentence or two: {}. Shorter, with the reason in --why: pg write --decision \"...\" --why \"...\" --supersedes <id>",
+            count(long.len() as i64, "decision"),
+            long.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    print!("{}", b.out);
+    Ok(())
 }
 
 /// What the hooks gave, newest first, each with why.
@@ -101,6 +135,9 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
     if a.given {
         return given(cx);
+    }
+    if a.review {
+        return review(cx);
     }
     if a.todo {
         return todos(cx, a.all);
