@@ -15,7 +15,7 @@ use std::path::Path;
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS vectors(key INTEGER PRIMARY KEY, vec BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS waiting(key INTEGER PRIMARY KEY, text TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS waiting(n INTEGER PRIMARY KEY, key INTEGER NOT NULL UNIQUE, text TEXT NOT NULL);
 ";
 
 /// Texts computed between two writes.
@@ -51,13 +51,14 @@ fn any_waiting(db: &Connection) -> bool {
     db.query_row("SELECT EXISTS (SELECT 1 FROM waiting)", [], |r| r.get(0)).unwrap_or(false)
 }
 
-/// Computes what waits, a batch at a time: nothing is locked meanwhile, and
+/// Computes what waits, a batch at a time, the newest first (what was just
+/// written is asked for soonest): nothing is locked meanwhile, and
 /// a run cut short loses one batch at most. How many.
 fn work(db: &Connection, threads: usize) -> Result<usize> {
     let mut done = 0;
     loop {
         let batch: Vec<(i64, String)> = db
-            .prepare_cached("SELECT key, text FROM waiting ORDER BY rowid LIMIT ?1")?
+            .prepare_cached("SELECT key, text FROM waiting ORDER BY n DESC LIMIT ?1")?
             .query_map([BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         if batch.is_empty() {

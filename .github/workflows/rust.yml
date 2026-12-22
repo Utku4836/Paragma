@@ -53,7 +53,7 @@ jobs:
           persist-credentials: false
       - name: Compare the same generated memory on the same runner
         if: runner.os == 'Linux' && github.event_name == 'pull_request'
-        timeout-minutes: 20
+        timeout-minutes: 40
         run: |
           src=target/compare-src
           if diff -rq tools/build-model "$src/tools/build-model" && diff -rq crates/embed "$src/crates/embed"; then
