@@ -346,7 +346,7 @@ impl Style {
     }
 
     /// No colours (tests).
-    #[cfg(all(test, paragma_local))]
+    #[cfg(test)]
     pub(super) fn plain() -> Style {
         Style { on: false }
     }
