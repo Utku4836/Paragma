@@ -11,20 +11,21 @@ pub(super) fn topic(name: &str) -> Option<&'static str> {
     })
 }
 
-pub(super) const OVERVIEW: &str = "Paragma setup · for the agent setting it up with the user
+pub(super) const OVERVIEW: &str = "Paragma setup · pg setup guide · for the agent setting it up with the user
 
 1. Ask: which agents (IDs below), every conversation (--global) or this folder
    (--dir .), and how much should come by itself (normal, economical, manual).
 2. Show what would be written, and do it once the user agrees:
    pg setup all --global --hooks --preview
-   pg setup all --global --hooks
+   pg setup all --global --hooks              or: pg setup codex --dir . --hooks
    pg setup --set memory.mode=economical      only when not normal
 3. Prove it: each hook has to bring a trial note back.
    pg setup --check                           repair: pg setup --update
    In Codex the user allows the hooks once in /hooks.
 4. pg open <name> --goal \"...\" in the project's folder, then a new conversation.
+   pg doctor checks a linked project.
 
-Topics (help only)      pg setup hooks | mcp | sync | import
+Topics, help only       pg setup hooks    pg setup mcp    pg setup sync    pg setup import
 Every setting           pg setup settings     change: pg setup --set <key>=<value>
 How everything stands   pg setup --list --json
 Take it out again       pg setup --remove --preview, then without --preview
