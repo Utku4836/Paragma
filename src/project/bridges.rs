@@ -57,9 +57,10 @@ pub fn set(project: &Project, other: &str, on: bool) -> Result<bool> {
         if on {
             all.push(other.to_string());
         }
-        match all.is_empty() {
-            true => drop(n.props.remove(KEY)),
-            false => n.props.set(KEY, Value::List(all)),
+        if all.is_empty() {
+            n.props.remove(KEY);
+        } else {
+            n.props.set(KEY, Value::List(all));
         }
         Ok(true)
     })?;

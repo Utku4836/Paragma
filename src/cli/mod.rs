@@ -464,7 +464,7 @@ fn not_let_in(home: &Home) -> String {
 /// (project/publish.rs), or takes them out when the setting is off.
 pub(crate) fn copy_skills(cx: &Context, project: &Project) {
     use crate::project::publish;
-    let folders: Vec<PathBuf> = cx.code_dirs(project).into_iter().map(PathBuf::from).collect();
+    let folders = cx.code_dirs(project);
     match crate::settings::Settings::load(&cx.home).skill_copies {
         true => publish::publish(project, &folders),
         false => publish::withdraw(project, &folders),

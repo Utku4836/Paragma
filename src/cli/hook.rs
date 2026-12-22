@@ -264,11 +264,14 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
         (Event::Tool | Event::ToolFailed, Some(_)) => {
             // Claude Code reports a failed command as a failure: this one went well
             let went_well = agent == Agent::Claude && kind == Event::Tool;
-            let Observed { errors, command, failing } = observe_tool(&cx, &project, &state, &event, kind, went_well)?;
+            let Observed { errors, command, failing, fixed } =
+                observe_tool(&cx, &project, &state, &event, kind, went_well)?;
             let (project, told) = (project.clone(), told()?);
             let home = Home { root: cx.home.root.clone() };
             if !agent.hears_tools() {
                 None
+            } else if let Some((tests, error)) = fixed {
+                in_time(move || say::for_a_fix(&project, &tests, &error))
             } else if errors.is_empty() {
                 others_there(&state)?
             } else {
@@ -450,6 +453,8 @@ struct Observed {
     errors: Vec<String>,
     command: String,
     failing: Vec<String>,
+    /// Tests that pass again, and the error they failed with.
+    fixed: Option<(Vec<String>, String)>,
 }
 
 /// Notes what a tool did, and gives the error lines of a failed command.
@@ -506,6 +511,7 @@ fn observe_tool(
                 errors: parsed.errors.into_iter().take(32).collect(),
                 command: crate::testrun::normalized(command),
                 failing: parsed.failed.into_iter().take(128).collect(),
+                fixed: None,
             }
         } else {
             Observed::default()
@@ -529,16 +535,20 @@ fn observe_tool(
         // a command began or that a suggested repair was followed.
         ..Run::default()
     };
+    let mut fixed = None;
     if exit == 0 && !failed {
-        let fixed = crate::testrun::judge(&run, &state.runs(Some(&run.command), HISTORY)?).fixed;
-        state.tests_fixed(&run.command, &fixed)?;
+        let history = state.runs(Some(&run.command), HISTORY)?;
+        let tests = crate::testrun::judge(&run, &history).fixed;
+        state.tests_fixed(&run.command, &tests)?;
+        let error = history.first().and_then(|r| r.errors.iter().find(|l| crate::record::says_something(l)).cloned());
+        fixed = error.filter(|_| !tests.is_empty()).map(|e| (tests, e));
     }
     state.record_run(&run)?;
     state.record(Did::Run { command: run.command.clone(), passed: exit == 0, failing: run.failing.len() })?;
     Ok(if exit == 0 && !failed {
-        Observed::default()
+        Observed { fixed, ..Observed::default() }
     } else {
-        Observed { errors: run.errors, command: run.command, failing: run.failing }
+        Observed { errors: run.errors, command: run.command, failing: run.failing, fixed: None }
     })
 }
 

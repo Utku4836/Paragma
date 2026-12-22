@@ -181,6 +181,24 @@ pub fn for_errors(home: &Home, project: &Project, told: &HashSet<String>, lines:
     Ok(None)
 }
 
+/// Tests pass again after an error memory does not know: worth keeping now,
+/// while the cause is known.
+pub fn for_a_fix(project: &Project, tests: &[String], error: &str) -> Result<Option<Said>> {
+    let index = Index::open(project)?;
+    if super::super::run::known(&index, project, error)?.is_some() {
+        return Ok(None);
+    }
+    let error = one_line(error, 160);
+    let tests = one_line(&tests.join(", "), 120);
+    Ok(Some(Said {
+        text: format!(
+            "Paragma: {tests} pass again; they failed with {error:?}, which memory does not know. If it can come back, keep it: \
+             pg write --error {error:?} --cause \"...\" --fix \"...\""
+        ),
+        ..Said::default()
+    }))
+}
+
 /// What a subagent must know: it sees neither the brief nor the message.
 pub fn for_subagent(project: &Project, room: Room) -> Result<Option<Said>> {
     let index = Index::open(project)?;

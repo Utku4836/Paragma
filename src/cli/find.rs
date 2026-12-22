@@ -513,9 +513,11 @@ mod replacement_tests {
             similar: 0,
         };
         let mut hits = [("web".into(), replacement)];
-        assert_eq!(replacement_lines(old(), &hits, true), ["api:d1 (replaced by api:d2)"]);
-        assert_eq!(replacement_lines(old(), &[], false), ["d1 (replaced by d2)"]);
+        let everywhere = |p: &str, id: &str| format!("{p}:{id}");
+        let here = |_: &str, id: &str| id.to_string();
+        assert_eq!(replacement_lines(old(), &hits, &everywhere), ["api:d1 (replaced by api:d2)"]);
+        assert_eq!(replacement_lines(old(), &[], &here), ["d1 (replaced by d2)"]);
         hits[0].0 = "api".into();
-        assert!(replacement_lines(old(), &hits, true).is_empty());
+        assert!(replacement_lines(old(), &hits, &everywhere).is_empty());
     }
 }

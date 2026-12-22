@@ -1,6 +1,6 @@
 # Paragma field guide
 
-[Overview](README.md) · [Agent setup](INSTALL.md) · [Hooks](#hooks) · [MCP](#mcp) · [Terminal](#terminal) · [Skills](#project-skills) · [Commands](#commands) · [Data controls](#data-controls) · [Sync](#sync-and-backups) · [Internals](#internals) · [Build](#building-from-source)
+[Overview](README.md) · [Agent setup](INSTALL.md) · [Hooks](#hooks) · [MCP](#mcp) · [Terminal](#terminal) · [Bridges](#bridges-between-projects) · [Skills](#project-skills) · [Commands](#commands) · [Data controls](#data-controls) · [Sync](#sync-and-backups) · [Internals](#internals) · [Build](#building-from-source)
 
 ## Connect your agent
 
@@ -158,21 +158,27 @@ same project that appear to differ, not a ruling about which to apply.
 Project scope stays explicit and User remains a separate local
 lookup.
 
+### Bridges between projects
+
+A bridge lets one project hear another. In `shop`:
+
+```sh
+pg link --with api            # shop hears api's notes, fixes and skills
+pg link --with api --both     # and api hears shop
+pg link --without api
+```
+
+Searches and hooks in `shop` then also bring what `api` knows, named `api:n3`, always as it is now and after shop's own. Nothing is copied. A bridge does not lead on to the other project's bridges, and neither `.env` files nor your personal notes cross one. `pg link` lists the bridges of a project; they are kept in its project note, so every computer has them.
+
 ### Project skills
 
-When a test fails again, Paragma looks for a matching fix. If the same problem keeps coming back, it can suggest saving a skill. An agent can also write a skill for a routine task such as publishing a release.
+A skill says how a recurring task is done in this project, such as publishing a release. Each project keeps its own in `<project>-skills/`, one procedure per file, grouped by topic. Start it with the lines `When:` and `Not when:`, then the steps, the pitfalls and how to check the result.
 
-Each project has a `<project>-skills/` folder. Keep one procedure per file, grouped by topic. Record when to use it, the steps, the pitfalls and how to verify the result. Link to the original error or test so the next agent can check the reasoning.
+**Agents find them by themselves.** Paragma keeps a copy of each skill in the project's code folders, in `.claude/skills/` for Claude Code and `.agents/skills/` for Codex, Antigravity and OpenCode. The copies follow the skills in memory, stay out of Git through `.git/info/exclude` and never touch a skill you put there yourself. Edit the one in memory. `skills = "off"` under `[memory]` in `~/.paragma/config.toml` takes the copies out.
 
-The project brief lists skills. `pg find` searches them with other notes, and `pg skill <name>` opens the full procedure.
+**The right one comes with your message.** With hooks, "let's publish the new version" names the release skill before the agent starts. A failed test or build in `pg run` names the skill for that error.
 
-Failed tests and builds can suggest a matching project skill through
-an explicit `pg run`. A quiet hook does not deliver the suggestion or mark it seen. Open the named skill with `pg read`, check that
-its trigger fits, then rerun the original check after any change. A
-suggestion is not a repair or a passing test. The same skill revision is not
-repeated in the same conversation, and skills in other projects are not
-suggested by this path. When no skill matches, use `pg find` to look for a
-known fix.
+**They stay current.** `pg skill` lists them and points out one that names a file no longer in the code. When the same kind of work is handed off for the third time without a skill, `pg finish` says so, and the agent asks you whether to keep how it is done.
 
 ## Commands
 

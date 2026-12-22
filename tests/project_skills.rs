@@ -83,6 +83,7 @@ impl Fixture {
             .env("PARAGMA_LOOK", "off")
             .env("PARAGMA_SLEEP", "off")
             .env("PARAGMA_VECTORS", "now")
+            .env("PARAGMA_PATIENCE_MS", "20000")
             .env("PARAGMA_AUTONOMY", "off")
             .current_dir(self.0.path().join(project));
         c

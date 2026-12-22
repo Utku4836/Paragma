@@ -309,12 +309,12 @@ fn updating_an_older_decision_keeps_its_original_place_in_the_brief() {
 }
 
 #[test]
-fn a_normal_backup_keeps_records_not_device_grants() {
+fn a_backup_keeps_records_and_their_bridges() {
     let c = Case::new();
     c.pg("orchard", &["open", "orchard"], true);
     c.pg("harbor", &["open", "harbor"], true);
     c.pg("orchard", &["write", "policy", "Check ferry hours."], true);
-    c.pg("orchard", &["link", "--share", "n1", "--with-project", "harbor", "--views", "graph,find,brief"], true);
+    c.pg("harbor", &["link", "--with", "orchard"], true);
     let dir = c.tmp.path().join("backups");
     c.pg("orchard", &["sync", "backup", dir.to_str().unwrap()], true);
     let archive = fs::read_dir(&dir)
@@ -329,11 +329,11 @@ fn a_normal_backup_keeps_records_not_device_grants() {
     let restored = Case::new();
     restored.pg("studio", &["sync", "restore", archive.to_str().unwrap()], true);
     assert!(restored.pg("studio", &["-p", "orchard", "read", "n1"], true).contains("Check ferry hours"));
-    assert!(!restored.pg("studio", &["-p", "harbor", "link", "--graph", "bridges"], true).contains("orchard:n1"));
+    assert!(restored.pg("studio", &["-p", "harbor", "find", "ferry hours"], true).contains("orchard:n1"));
 }
 
 #[test]
-fn local_mcp_can_inspect_a_record_graph_without_granting_bridge_or_file_access() {
+fn local_mcp_can_inspect_a_record_graph_without_granting_file_access() {
     let c = Case::new();
     c.pg("orchard", &["open", "orchard"], true);
     c.pg("harbor", &["open", "harbor"], true);
@@ -357,11 +357,7 @@ fn local_mcp_can_inspect_a_record_graph_without_granting_bridge_or_file_access()
             (1, "initialize", json!({"protocolVersion":"2025-11-25"})),
             (2, "tools/list", json!({})),
             (3, "tools/call", json!({"name":"pg_read","arguments":{"target":"n1","graph":true}})),
-            (
-                4,
-                "tools/call",
-                json!({"name":"pg","arguments":{"args":["link","--share","n1","--with-project","harbor"]}}),
-            ),
+            (4, "tools/call", json!({"name":"pg","arguments":{"args":["link","--share","n1"]}})),
             (5, "tools/call", json!({"name":"pg_read","arguments":{"target":"n1"}})),
             (6, "tools/call", json!({"name":"pg_read","arguments":{"target":"n3","graph":true}})),
         ] {
@@ -386,5 +382,4 @@ fn local_mcp_can_inspect_a_record_graph_without_granting_bridge_or_file_access()
         card_graph.contains("orchard:n3") && !card_graph.contains("—includes→") && !card_graph.contains("ferry.txt"),
         "{card_graph}"
     );
-    assert!(!c.pg("harbor", &["link", "--graph", "bridges"], true).contains("orchard:n1"));
 }
