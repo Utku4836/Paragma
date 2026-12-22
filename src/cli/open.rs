@@ -273,14 +273,10 @@ fn brief(
     let mut b = Budget::new(cx.budget);
     b.add(first);
     // a newer pg on npm
-    if let Some(line) = crate::decide::newer_line(&cx.home) {
+    if let Some(line) = crate::upgrade::latest::newer_line(&cx.home) {
         b.add(&line);
     }
-    crate::decide::check_latest_later(&cx.home);
-    // the autonomous mode: rules the user had to say again, what it asks
-    for line in crate::decide::brief_lines(&cx.home, project, state) {
-        b.add(&line);
-    }
+    crate::upgrade::latest::check_latest_later(&cx.home);
     if let How::New { similar } = how {
         for s in similar.iter().take(3) {
             let open = open_steps(cx.home.project(s).as_ref());
@@ -497,7 +493,6 @@ fn brief(
         count(of("note"), "note")
     ));
     // its size, kept a day at a time: what the upkeep saves, in numbers
-    crate::decide::measure(state, "brief", crate::output::tokens(&b.out) as u64);
     Ok(b.out)
 }
 

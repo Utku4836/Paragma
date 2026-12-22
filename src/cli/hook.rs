@@ -233,21 +233,9 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
             None
         }
     };
-    crate::decide::hook_seen(&state, agent.id(), name, started.elapsed().as_millis() as u64);
+    hook_seen(&state, agent.id(), name, started.elapsed().as_millis() as u64);
     if matches!(kind, Event::Open | Event::Stop) {
         crate::sync::trigger(&cx.home);
-    }
-    // Only detached maintenance for an opted-in project with permitted
-    // sources. Never run test/inline model work in an agent's hook process.
-    use crate::decide::settings::{Mode, Settings};
-    let settings = Settings::load(&cx.home);
-    if matches!(kind, Event::Open | Event::Stop)
-        && matches!(settings.mode, Mode::On | Mode::Dry)
-        && !settings.allowed.is_empty()
-        && !settings.projects_off.contains(&project.name)
-        && std::env::var_os("PARAGMA_TEND_INLINE").is_none()
-    {
-        crate::decide::start_detached(&cx.home, &project, &state);
     }
     Ok(response)
 }
@@ -526,6 +514,43 @@ fn calls_pg(command: &str) -> bool {
         })
 }
 
+/// A hook of an agent ran: when, which, how long (pg doctor and the status
+/// say whether the hooks fire, and how slow the slowest was this week).
+fn hook_seen(state: &State, agent: &str, event: &str, ms: u64) {
+    let now = crate::output::now();
+    let _ = state.set(&format!("hooks:{agent}"), &format!("{now} {ms} {event}"));
+    let slow_key = format!("hooks:{agent}:slow");
+    let slow = state.get(&slow_key).unwrap_or_default();
+    let mut parts = slow.split_whitespace();
+    let (old_ms, old_at) = (
+        parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0),
+        parts.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
+    );
+    if ms > old_ms || now - old_at > 7 * 86_400 {
+        let _ = state.set(&slow_key, &format!("{ms} {now} {event}"));
+    }
+}
+
+/// How the hooks fare, a line for each agent (Claude Code, Codex).
+pub(super) fn seen_lines(state: &State) -> Vec<String> {
+    let now = crate::output::now();
+    let mut out = Vec::new();
+    for (agent, name) in [("claude", "Claude Code"), ("codex", "Codex")] {
+        let Some(last) = state.get(&format!("hooks:{agent}")) else { continue };
+        let mut p = last.split_whitespace();
+        let at = p.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        let ms = p.next().unwrap_or("0");
+        let event = p.next().unwrap_or("");
+        let slow = state.get(&format!("hooks:{agent}:slow")).unwrap_or_default();
+        let slow_ms = slow.split_whitespace().next().unwrap_or("0");
+        out.push(format!(
+            "hooks of {name}: last {} ({event}, {ms} ms); slowest this week {slow_ms} ms",
+            crate::output::ago(at, now)
+        ));
+    }
+    out
+}
+
 /// Appends to `<home>/hook.log`, starting it again when it grew too big.
 fn log(line: &str) {
     let path: PathBuf = crate::project::Home::locate().root.join("hook.log");
@@ -537,7 +562,3 @@ fn log(line: &str) {
         let _ = writeln!(f, "{} {line}", now());
     }
 }
-
-#[cfg(test)]
-#[path = "hook_legacy_tests.rs"]
-mod legacy_tests;

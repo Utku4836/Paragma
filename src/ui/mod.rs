@@ -53,7 +53,7 @@ pub fn run(home: crate::project::Home, project: Option<crate::project::Project>)
         hook(info);
     }));
     // the colours for the terminal's background (config.toml's theme)
-    let settings = crate::decide::settings::Settings::load(&home);
+    let settings = crate::settings::Settings::load(&home);
     theme::set_light(theme::light_background(&settings.theme));
     theme::set_icons(&settings.icons);
     enter()?;
@@ -64,9 +64,8 @@ pub fn run(home: crate::project::Home, project: Option<crate::project::Project>)
     // the moment pg is typed
     let _ = term.draw(draw::opening);
     let mut app = app::App::new(home, project);
-    crate::remote::local::kick(&app.home, false);
-    let mut remote_poll = std::time::Instant::now();
-    let mut remote_user = crate::remote::local::scan_user_stamp(&app.home);
+    let mut user_poll = std::time::Instant::now();
+    let mut user_notes = crate::project::personal::Personal::store_stamp(&app.home);
     let result = (|| -> Result<()> {
         while !app.quit {
             // the frame shown whole: the terminal holds what is drawn until
@@ -101,14 +100,14 @@ pub fn run(home: crate::project::Home, project: Option<crate::project::Project>)
             let _ = execute!(stdout(), style);
             // the background's answers, the search typed, what agents changed
             app.tick();
-            if remote_poll.elapsed() >= Duration::from_millis(900) {
-                remote_poll = std::time::Instant::now();
-                crate::remote::local::kick(&app.home, false);
-                let received = crate::remote::local::scan_user_stamp(&app.home);
-                if received != remote_user && app.section == app::Section::User {
+            // User notes an agent wrote meanwhile
+            if user_poll.elapsed() >= Duration::from_millis(900) {
+                user_poll = std::time::Instant::now();
+                let now = crate::project::personal::Personal::store_stamp(&app.home);
+                if now != user_notes && app.section == app::Section::User {
                     app.refresh_user();
                 }
-                remote_user = received;
+                user_notes = now;
             }
             if app.quit && app.unsaved() {
                 app.quit = false;

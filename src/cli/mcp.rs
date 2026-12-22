@@ -9,13 +9,15 @@
 //! ```
 
 use super::Context;
-use crate::remote::file_exchange::{self, Grant as FileGrant, Selection as FileSelection, View as FileView};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
 mod file_edit;
+mod file_view;
 mod protocol;
+
+use file_view::{Grant as FileGrant, Selection as FileSelection, View as FileView};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -24,28 +26,14 @@ pub struct Args {
     #[arg(long)]
     client: Option<String>,
     /// Permit a specific file representation on the typed local Project file tool; repeat to add another.
-    #[arg(long = "file-access", value_enum, requires = "file_ref", conflicts_with = "remote_config")]
+    #[arg(long = "file-access", value_enum, requires = "file_ref")]
     file_access: Vec<FileView>,
     /// Exact stable managed file reference for the local Project file tool (requires -p and --file-access).
-    #[arg(long, requires = "file_access", conflicts_with = "remote_config")]
+    #[arg(long, requires = "file_access")]
     file_ref: Vec<String>,
     /// Explicit origin-only permission, e.g. annotate=file:n1:<id>. Repeat for each operation and reference.
-    #[arg(long, value_name = "OPERATION=REFERENCE", conflicts_with = "remote_config")]
+    #[arg(long, value_name = "OPERATION=REFERENCE")]
     file_mutation: Vec<String>,
-    /// Serve opt-in scoped remote memory on the configured loopback HTTP endpoint.
-    /// Hosted deployments require a TLS reverse proxy and explicit identity configuration.
-    #[arg(long, value_name = "CONFIG", conflicts_with = "client")]
-    pub remote_config: Option<std::path::PathBuf>,
-    /// Prepare a verified private repository listed in the service grants.
-    /// Creates only the dedicated memory branch and never changes the default branch.
-    #[arg(long, value_name = "REPOSITORY_ID", requires = "remote_config", conflicts_with = "owner_setup")]
-    pub remote_initialize: Option<u64>,
-    /// Sign in to GitHub and explicitly choose the verified destination for this client.
-    #[arg(long, value_name = "CLIENT_ID", requires = "remote_config")]
-    pub owner_setup: Option<String>,
-    /// Choose the independently granted User scope rather than Project.
-    #[arg(long, requires = "owner_setup")]
-    pub owner_user: bool,
 }
 
 impl Args {
@@ -79,7 +67,6 @@ pub fn run(cx: &Context, a: Args, explicit_project: bool) -> Result<()> {
     // tool calls run side by side: an app that sends several at once gets
     // each answer as soon as it is ready (pg's commands are safe together)
     let mut running = Vec::new();
-    let mut upkeep = None;
     let mut legacy = false;
     // bytes, not lines of text: a message that is not UTF-8 is answered as
     // an error, the server goes on
@@ -98,30 +85,6 @@ pub fn run(cx: &Context, a: Args, explicit_project: bool) -> Result<()> {
         if let Some(e) = protocol::version_error(&msg) {
             say(&out, &e)?;
             continue;
-        }
-        if !hooked
-            && !edit_grant.active()
-            && upkeep.is_none()
-            && matches!(msg["method"].as_str(), Some("initialize" | "server/discover" | "tools/call"))
-        {
-            // Dropping the sender on EOF also wakes a sleeping worker.
-            let (stop, rx) = std::sync::mpsc::channel::<()>();
-            let flag = pinned.map(|p| p.name.clone());
-            std::thread::spawn(move || {
-                let period = std::time::Duration::from_secs(crate::decide::EVERY as u64);
-                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(period) {
-                    let Ok(current) = super::context(flag.as_deref(), 0) else { continue };
-                    let Some(project) = current.project else { continue };
-                    let home = current.home;
-                    let settings = crate::decide::settings::Settings::load(&home);
-                    if settings.mode != crate::decide::settings::Mode::Off
-                        && !settings.projects_off.contains(&project.name)
-                    {
-                        crate::decide::start(&home, &project);
-                    }
-                }
-            });
-            upkeep = Some(stop);
         }
         if msg["method"] == "initialize" {
             legacy = matches!(msg["params"]["protocolVersion"].as_str(), Some("2024-11-05" | "2025-03-26"));
@@ -168,7 +131,7 @@ pub fn run(cx: &Context, a: Args, explicit_project: bool) -> Result<()> {
                     }
                 } else if is_file {
                     match file {
-                        Some((_, grant)) if catalog && grant.active() && serde_json::from_value::<file_exchange::CatalogSelection>(params["arguments"].clone()).is_ok() => {
+                        Some((_, grant)) if catalog && grant.active() && serde_json::from_value::<file_view::CatalogSelection>(params["arguments"].clone()).is_ok() => {
                             let payload=grant.catalog();
                             ok(id,json!({"content":[{"type":"text","text":payload.to_string()}],"structuredContent":payload,"isError":false}))
                         },
@@ -196,7 +159,7 @@ pub fn run(cx: &Context, a: Args, explicit_project: bool) -> Result<()> {
             if let (Some(result), Some(method)) = (r.get_mut("result"), msg["method"].as_str()) {
                 if matches!(method, "initialize" | "server/discover") {
                     result["capabilities"]["experimental"]["paragma/files"] =
-                        file_exchange::capabilities(&file_grant.views(), false);
+                        file_view::capabilities(&file_grant.views());
                     if edit_grant.active() {
                         result["capabilities"]["experimental"]["paragma/files"]["mutation"] = edit_grant.capabilities();
                     }
@@ -204,9 +167,9 @@ pub fn run(cx: &Context, a: Args, explicit_project: bool) -> Result<()> {
                     && let Some(tools) = result["tools"].as_array_mut()
                 {
                     if file_grant.active() {
-                        tools.push(file_exchange::catalog_schema());
+                        tools.push(file_view::catalog_schema());
                         tools.push(json!({"name":"pg_file_read","description":"Read an explicitly granted representation of one managed file in the pinned project.",
-                        "annotations":{"readOnlyHint":true,"openWorldHint":false},"inputSchema":file_exchange::selection_schema(&file_grant.views())}));
+                        "annotations":{"readOnlyHint":true,"openWorldHint":false},"inputSchema":file_view::selection_schema(&file_grant.views())}));
                     }
                     if edit_grant.active() {
                         tools.extend(file_edit::tools());
@@ -216,7 +179,6 @@ pub fn run(cx: &Context, a: Args, explicit_project: bool) -> Result<()> {
             say(&out, &protocol::format(r, msg["method"].as_str().unwrap_or(""), modern, legacy))?;
         }
     }
-    drop(upkeep);
     // the input closed: the calls still running answer first
     for t in running {
         let _ = t.join();
@@ -229,7 +191,7 @@ fn local_file(project: &crate::project::Project, grant: &FileGrant, id: Value, a
         .ok()
         .filter(|s| grant.allows(&s.reference, s.representation));
     if let Some(s) = selected
-        && let Ok(data) = file_exchange::from_local(project, &s)
+        && let Ok(data) = file_view::from_local(project, &s)
     {
         let payload = json!({"scope":"project","reference":s.reference,"data":data});
         return ok(
@@ -246,13 +208,10 @@ fn local_file(project: &crate::project::Project, grant: &FileGrant, id: Value, a
 /// The answer to one tool call: the pg command it stands for, run in `cwd`.
 fn call(cwd: &std::path::Path, id: Value, params: &Value) -> Value {
     let name = params["name"].as_str().unwrap_or("");
-    if !valid_order(&params["arguments"]) {
-        return error(id, -32602, "order must be [group:]step[/count] starting at 1");
-    }
     if name == "pg_batch" {
         return match batch_commands(&params["arguments"]) {
             Ok(commands) => {
-                if commands.iter().any(|member| super::remote_admin_args(member)) {
+                if commands.iter().any(|member| super::owner_only_args(member)) {
                     return error(
                         id,
                         -32602,
@@ -265,15 +224,6 @@ fn call(cwd: &std::path::Path, id: Value, params: &Value) -> Value {
                 if commands.iter().any(|member| super::private_user_args(member)) {
                     return error(id, -32602, "User is available through the local CLI, not project MCP");
                 }
-                if let Some(order) = s(&params["arguments"], "order") {
-                    let mut argv = vec!["--order".into(), order];
-                    if let Some(project) = s(&params["arguments"], "project") {
-                        argv.extend(["--project".into(), project]);
-                    }
-                    argv.extend(["batch".into(), json!(commands).to_string()]);
-                    let (code, text) = pg(cwd, &argv);
-                    return ok(id, json!({"content":[{"type":"text","text":text}],"isError":code != 0}));
-                }
                 let done = super::batch::run_all(cwd, &commands);
                 let failed = super::batch::any_failed(&commands, &done);
                 let text = super::batch::report(&commands, &done);
@@ -284,7 +234,7 @@ fn call(cwd: &std::path::Path, id: Value, params: &Value) -> Value {
     }
     match command(name, &params["arguments"]) {
         Some(mut argv) => {
-            if super::remote_admin_args(&argv) {
+            if super::owner_only_args(&argv) {
                 return error(
                     id,
                     -32602,
@@ -349,7 +299,7 @@ fn answer(cx: &Context, msg: &Value, hooked: bool, local_edits: bool) -> Option<
             "instructions":crate::skills::CORE}),
         ),
         "ping" => ok(id, json!({})),
-        "tools/list" => ok(id, json!({ "tools": protocol::listed_tools(cx) })),
+        "tools/list" => ok(id, json!({ "tools": protocol::listed_tools() })),
         "prompts/list" | "prompts/get" => protocol::prompts(cx, id, msg),
         "tools/call" => call(&cx.cwd, id, &msg["params"]),
         _ => error(id, -32601, &format!("no method {method:?}")),
@@ -360,7 +310,7 @@ fn answer(cx: &Context, msg: &Value, hooked: bool, local_edits: bool) -> Option<
 /// (unless the app's hooks give it: the agent would read it twice).
 fn instructions(cx: &Context, hooked: bool) -> String {
     let core = crate::skills::CORE;
-    let tools = "Use pg_<command> or pg with args. All accept project, budget (tokens, default 1200) and order. \
+    let tools = "Use pg_<command> or pg with args. All accept project, budget (tokens, default 1200). \
                  pg_batch runs independent reads together. Prompts are the selected project's skills. \
                  User notes and commands are local CLI only, never available in project MCP.";
     let brief = match &cx.project {
@@ -378,10 +328,6 @@ fn instructions(cx: &Context, hooked: bool) -> String {
 /// started in: its exit code and what it printed.
 fn pg(cwd: &std::path::Path, argv: &[String]) -> (i32, String) {
     super::batch::pg_for_project_mcp(cwd, argv)
-}
-
-fn valid_order(args: &Value) -> bool {
-    args.get("order").is_none() || s(args, "order").is_some_and(|v| v.parse::<super::order::Order>().is_ok())
 }
 
 fn s(v: &Value, key: &str) -> Option<String> {
@@ -468,14 +414,18 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
                 flag(&mut v, "--tell", Some(x));
             } else if let Some(q) = s(a, "ask") {
                 flag(&mut v, "--ask", Some(q));
-            } else if !a["answers"].is_null() {
-                flag(&mut v, "--answers", Some(a["answers"].to_string()));
             } else if let Some(q) = s(a, "question") {
                 flag(&mut v, "--answer", Some(q));
                 v.push(s(a, "answer")?);
             } else {
                 v.push(s(a, "path")?);
-                v.push(s(a, "text")?);
+                let about = s(a, "description");
+                match s(a, "text") {
+                    Some(text) => v.push(text),
+                    None if about.is_some() => {}
+                    None => return None,
+                }
+                flag(&mut v, "--description", about);
                 if a["append"].as_bool() == Some(true) {
                     v.push("--append".into());
                 }
@@ -513,44 +463,6 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
                 flag(&mut v, "--left", Some(l));
             }
         }
-        // the tools of before 0.6, for a client that still has their names:
-        // what took their place
-        "pg_tell" => {
-            v.push("write".into());
-            flag(&mut v, "--tell", Some(s(a, "text")?));
-        }
-        "pg_ask" => match s(a, "question") {
-            Some(q) => {
-                v.push("write".into());
-                flag(&mut v, "--ask", Some(q));
-            }
-            None => v.push("steps".into()),
-        },
-        "pg_answer" => {
-            v.push("write".into());
-            match &a["answers"] {
-                Value::Null => {
-                    flag(&mut v, "--answer", Some(s(a, "question")?));
-                    v.push(s(a, "answer")?);
-                }
-                many => flag(&mut v, "--answers", Some(many.to_string())),
-            }
-        }
-        "pg_ripple" => match s(a, "target") {
-            Some(t) => {
-                v.push("read".into());
-                v.push(t);
-            }
-            None => {
-                v.push("ls".into());
-                v.push("--changed".into());
-            }
-        },
-        "pg_tree" => {
-            v.push("ls".into());
-            v.push("--code".into());
-            v.extend(s(a, "path"));
-        }
         "pg_ls" => {
             v.push("ls".into());
             v.extend(s(a, "path"));
@@ -578,7 +490,6 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
     let mut out = Vec::new();
     flag(&mut out, "--project", s(a, "project"));
     flag(&mut out, "--budget", s(a, "budget"));
-    flag(&mut out, "--order", s(a, "order"));
     out.append(&mut v);
     Some(out)
 }
@@ -604,9 +515,6 @@ pub fn batch_commands(a: &Value) -> Result<Vec<Vec<String>>, String> {
         };
         if tool == "pg_batch" {
             return Err(format!("call {}: a batch inside a batch", i + 1));
-        }
-        if !valid_order(&args) {
-            return Err(format!("call {}: invalid order", i + 1));
         }
         for key in ["project", "budget"] {
             if args.get(key).is_none() && !a[key].is_null() {
@@ -635,7 +543,6 @@ fn tools() -> Value {
     let texts = json!({"type":"array","items":text});
     let steps = json!({"type":"array","items":{"type":"integer"}});
     let tool = |name: &str, title: &str, about: &str, mut fields: Value, required: &[&str]| {
-        fields["order"] = json!({"type":["integer","string"]});
         fields["project"] = text.clone();
         fields["budget"] = json!({"type":"integer"});
         let mut schema = json!({"type":"object","properties":fields});
@@ -677,10 +584,10 @@ fn tools() -> Value {
         tool(
             "pg_write",
             "Record knowledge",
-            "Give one rule, decision+why, error+cause+fix, note or skill (path+text), confirm ID, tell, ask, or question+answer. Answers may be batched.",
+            "Give one rule, decision+why, error+cause+fix, note or skill (path+text), confirm ID, tell, ask, or question+answer. description says what a note or stored file (path) is about.",
             json!({"rule":text,"decision":text,"why":text,"error":text,"cause":text,"fix":text,
                 "path":text,"text":text,"append":flag,"confirm":text,"tell":text,"ask":text,
-                "question":text,"answer":text,"answers":{"type":"array","items":{"type":"object","properties":{"question":text,"answer":text}}}}),
+                "question":text,"answer":text,"description":text}),
             &[]
         ),
         tool(
@@ -722,7 +629,7 @@ fn tools() -> Value {
         tool(
             "pg_batch",
             "Run several calls",
-            "Calls as {tool, arguments} or argument arrays. Reads can overlap. Use order for dependencies.",
+            "Calls as {tool, arguments} or argument arrays. Reads run side by side; a change waits for the ones before it.",
             json!({"calls":{"type":"array","items":{"anyOf":[{"type":"object"},texts]}}}),
             &["calls"]
         ),

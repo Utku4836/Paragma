@@ -3,13 +3,13 @@
 
 mod act;
 mod ask;
-mod autonomy;
 mod batch;
 mod doctor;
 mod find;
 mod finish;
 mod git;
 mod git_screen;
+mod help;
 pub mod hook;
 mod import;
 mod link;
@@ -18,7 +18,6 @@ mod ls;
 mod mcp;
 pub(crate) mod mv;
 mod open;
-mod order;
 pub(crate) mod perceive;
 mod personal;
 mod read;
@@ -74,7 +73,7 @@ Set up and keep:
   sync    Keep the memory on GitHub, a git host, a cloud folder or WebDAV; backups
   link    The folders a project's code is in
   doctor  Check the project's notes, code and indexes (--maintenance; --experts: what the three experts said and did; --usage)
-  skill   Paragma's instructions for agents, and the project's own skills
+  skill   The project's own skills: how things are done here
   batch   Several pg commands in one call, as JSON
   mcp     Paragma as an MCP server over stdio
 
@@ -99,10 +98,6 @@ struct Cli {
     #[arg(long, global = true, default_value_t = 1200)]
     budget: usize,
 
-    /// Run after earlier stages succeed. Use a fresh group for each chain, e.g. build42:1
-    #[arg(long, global = true, value_name = "[GROUP:]STEP[/COUNT]")]
-    order: Option<order::Order>,
-
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -110,10 +105,13 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Start or continue a project's work here and get its brief: goal, steps, last handoff, matching rules
+    #[command(after_help = help::OPEN)]
     Open(open::Args),
     /// End this conversation's work: tick off its steps, save its handoff for the next one
+    #[command(after_help = help::FINISH)]
     Finish(finish::Args),
     /// The project's steps with their numbers (as pg finish --done takes them); --drop or --edit one
+    #[command(after_help = help::STEPS)]
     Steps(steps::Args),
     /// Gone: pg write --ask "..." keeps a question; pg write --answer <number> "..." answers it; pg steps lists them
     #[command(hide = true)]
@@ -122,15 +120,19 @@ enum Command {
     #[command(hide = true)]
     Answer(Gone),
     /// Search memory: a topic, a question, an error line, a file or a code name
+    #[command(after_help = help::FIND)]
     Find(find::Args),
     /// Compatibility alias for the owner-local User scope
     #[command(hide = true)]
     Personal(personal::Args),
     /// Print a note (id, path), one rule, or code: file#Function, file:10-20
+    #[command(after_help = help::READ)]
     Read(read::Args),
     /// Write a note or folder/, a rule, decision or error (--rule, --decision, --error), or a secret (--secret)
+    #[command(after_help = help::WRITE)]
     Write(Box<write::Args>),
     /// Run the tests or a build: what fails, what is new, flaky or fixed, and the known fix
+    #[command(after_help = help::RUN)]
     Run(run::Args),
     /// The map of the project's code (now: pg ls --code, pg ls <code folder or file>)
     #[command(hide = true)]
@@ -144,24 +146,28 @@ enum Command {
     /// Several pg commands in one call, as JSON: those that only look run side by side, each answers on its own
     Batch(batch::Args),
     /// What pg did by itself (a handoff, a draft record, steps closed): listed, or one taken back
+    #[command(after_help = help::UNDO)]
     Undo(undo::Args),
     /// Projects, a project's folders and notes, its code (a code folder or file, --code), to-dos (--todo), due dates (--due)
+    #[command(after_help = help::LS)]
     Ls(ls::Args),
     /// The folders a project's code is in: list, link one (default: here), --replace the others, --remove one
     Link(link::Args),
     /// Rename or move a note, a folder or a project
-    #[command(alias = "rename")]
+    #[command(alias = "rename", after_help = help::MV)]
     Mv(mv::Args),
     /// Take a note, a rule, a folder or a project out of memory (kept in .archive/ unless --hard)
     Rm(rm::Args),
     /// Check the project's notes, code and indexes
+    #[command(after_help = help::DOCTOR)]
     Doctor(doctor::Args),
     /// Connect Paragma to your coding agents (Claude Code, Codex, Antigravity, OpenCode)
     Setup(setup::Args),
-    /// Paragma's instructions for agents: the core, or a skill (coding, projects, knowledge, maintenance)
+    /// The project's own skills: how things are done here; with a name, that skill
     Skill(skill::Args),
     /// Keep the memory in one place, the same on every computer (GitHub, any git host, a cloud folder, WebDAV);
     /// backups of the whole memory, and their restore
+    #[command(after_help = help::SYNC)]
     Sync(git::Args),
     /// pg sync, with the GitHub screen when alone in a terminal
     #[command(hide = true)]
@@ -177,16 +183,14 @@ enum Command {
     /// After a command, in the background: what the code's changes left behind, said at the next command
     #[command(hide = true)]
     Look(look::Args),
-    /// The autonomous mode's work, in the background (or every project: --all, from the system's scheduler)
+    /// Looks up npm's newest pg, in the background once a day, for the brief
     #[command(hide = true)]
-    Tend(TendArgs),
+    Latest,
 }
 
 impl Command {
-    fn remote_admin(&self) -> bool {
+    fn owner_only(&self) -> bool {
         match self {
-            Self::Sync(a) | Self::Git(a) => a.remote(),
-            Self::Mcp(a) => a.remote_config.is_some(),
             Self::Link(a) => a.needs_owner(),
             _ => false,
         }
@@ -218,12 +222,11 @@ impl Command {
     }
 }
 
-fn remote_admin_args(argv: &[String]) -> bool {
-    if !argv.iter().any(|s| s == "remote" || s == "link" || s == "--remote-config" || s.starts_with("--remote-config="))
-    {
+fn owner_only_args(argv: &[String]) -> bool {
+    if !argv.iter().any(|s| s == "link") {
         return false;
     }
-    parse_args(argv).is_ok_and(|cli| cli.command.is_some_and(|command| command.remote_admin()))
+    parse_args(argv).is_ok_and(|cli| cli.command.is_some_and(|command| command.owner_only()))
 }
 
 fn owner_file_args(argv: &[String]) -> bool {
@@ -235,20 +238,6 @@ fn private_user_args(argv: &[String]) -> bool {
         return false;
     }
     parse_args(argv).is_ok_and(|cli| cli.command.is_some_and(|command| command.private_user()))
-}
-
-#[derive(clap::Args)]
-struct TendArgs {
-    /// Every project the mode works in
-    #[arg(long)]
-    all: bool,
-    /// The labelled answers (what the user kept, took back, said yes or no
-    /// to) as JSON lines, to measure a model or a question on (bench/decide)
-    #[arg(long)]
-    labels: bool,
-    /// Look up npm's newest pg (once a day, in the background, for the brief)
-    #[arg(long)]
-    latest: bool,
 }
 
 /// Before a text argument that begins with a dash, for clap: it would take
@@ -267,6 +256,9 @@ fn parse_args(args: &[String]) -> std::result::Result<Cli, clap::Error> {
         Ok(cli) => return Ok(cli),
         Err(e) => e,
     };
+    if let Some(now) = removed(&error) {
+        return Err(Cli::command_error(now));
+    }
     let texts = batch::command_args(args).first().is_some_and(|c| TEXTS.contains(&c.as_str()));
     if error.kind() != clap::error::ErrorKind::UnknownArgument || !texts {
         return Err(error);
@@ -284,6 +276,56 @@ fn parse_args(args: &[String]) -> std::result::Result<Cli, clap::Error> {
         }
     }
     read(&marked).map_err(|_| error)
+}
+
+/// Options that are gone, with what to do instead.
+const REMOVED: &[(&str, &str)] = &[
+    ("--order", "put commands that depend on each other in one pg batch: each one waits for the ones before it"),
+    ("--remote-config", "pg sync connect keeps the memory the same on every computer"),
+    ("--autonomy", AUTONOMY),
+    ("--autonomy-key", AUTONOMY),
+    ("--orchestration", AUTONOMY),
+    ("--job-off", AUTONOMY),
+    ("--job-on", AUTONOMY),
+    ("--allow", AUTONOMY),
+    ("--provider", AUTONOMY),
+    ("--model", AUTONOMY),
+    ("--token-cap", AUTONOMY),
+    ("--commits-file", AUTONOMY),
+    ("--import-files", FILES),
+    ("--apply-files", FILES),
+    ("--expect-files", FILES),
+    ("--replace-text", "change the text in its own file and keep it again: pg write <note> --file <path> --attach"),
+    ("--excerpt", DESCRIBE),
+    ("--caption", DESCRIBE),
+    ("--forget-excerpts", DESCRIBE),
+    ("--file-tags", DESCRIBE),
+    ("--table", TABLE),
+    ("--under", TABLE),
+    ("--uncheck", "open the note and put [ ] back"),
+    ("--answers", "pg write --answer <number> \"...\" for each, together in one pg batch"),
+];
+const FILES: &str = "pg write <note> --file <path> --file <path> keeps them all";
+const DESCRIBE: &str = "say what the file is: pg write <file reference> --description \"...\"";
+const TABLE: &str = "read the note, change the table, and write it back";
+const AUTONOMY: &str = "the autonomous mode is out of pg; pg doctor lists what could be tidier";
+
+/// What took the place of the option this error is about, when it is gone.
+fn removed(error: &clap::Error) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue};
+    if error.kind() != clap::error::ErrorKind::UnknownArgument {
+        return None;
+    }
+    let Some(ContextValue::String(arg)) = error.get(ContextKind::InvalidArg) else { return None };
+    let name = arg.split(['=', ' ']).next()?;
+    REMOVED.iter().find(|(gone, _)| *gone == name).map(|(gone, now)| format!("{gone} is gone: {now}"))
+}
+
+impl Cli {
+    fn command_error(message: String) -> clap::Error {
+        use clap::CommandFactory;
+        Cli::command().error(clap::error::ErrorKind::UnknownArgument, message)
+    }
 }
 
 fn text_value(s: &str) -> std::result::Result<String, std::convert::Infallible> {
@@ -365,12 +407,7 @@ pub const NOT_FOUND: u8 = 3;
 pub fn run() -> ExitCode {
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let cli = parse_args(&args).unwrap_or_else(|e| e.exit());
-    let result = if cli.command.as_ref().is_some_and(|c| c.private_user() || c.remote_admin()) {
-        dispatch(cli)
-    } else {
-        order::dispatch(cli)
-    };
-    match result {
+    match dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => match e.downcast_ref::<Exit>() {
             Some(x) if x.code == NOTHING_FOUND => {
@@ -443,7 +480,7 @@ fn dispatch(cli: Cli) -> Result<()> {
     if !matches!(command, Command::Hook(_)) {
         crate::sync::format::ready(&Home::locate())?;
     }
-    if command.remote_admin() && std::env::var_os(personal::PROJECT_MCP).is_some() {
+    if command.owner_only() && std::env::var_os(personal::PROJECT_MCP).is_some() {
         return Err(fail(
             USAGE,
             "access configuration and unrestricted project graphs are local owner operations, not a project MCP tool",
@@ -455,36 +492,13 @@ fn dispatch(cli: Cli) -> Result<()> {
             "managed-file access requires separately granted typed MCP tools; the local owner can import files",
         ));
     }
-    if let Command::Mcp(a) = &command
-        && let Some(config) = &a.remote_config
-    {
-        if cli.project.is_some() || cli.order.is_some() {
-            return Err(fail(USAGE, "remote MCP uses explicit service grants, not a local checkout or command order"));
-        }
-        if let Some(client) = &a.owner_setup {
-            return crate::remote::owner_setup(config, client, a.owner_user);
-        }
-        return match a.remote_initialize {
-            Some(id) => crate::remote::initialize(config, id),
-            None => crate::remote::serve(config),
-        };
-    }
     if matches!(&command,Command::Mcp(a) if a.local_file_edits()) {
         let Command::Mcp(a) = command else { unreachable!() };
         return mcp::run(&context(cli.project.as_deref(), cli.budget)?, a, cli.project.is_some());
     }
-    let command = match command {
-        Command::Sync(a) | Command::Git(a) if a.remote() => {
-            if cli.project.is_some() || cli.order.is_some() {
-                return Err(fail(USAGE, "remote sync is configured independently of local command options"));
-            }
-            return a.run_remote();
-        }
-        command => command,
-    };
     let user_args = || -> Result<Home> {
-        if cli.project.is_some() || cli.order.is_some() {
-            return Err(fail(USAGE, "User scope cannot be combined with a project or an ordered project action"));
+        if cli.project.is_some() {
+            return Err(fail(USAGE, "User scope cannot be combined with a project"));
         }
         Ok(Home::locate())
     };
@@ -493,9 +507,7 @@ fn dispatch(cli: Cli) -> Result<()> {
     let command = match command {
         Command::Personal(a) => {
             let home = user_args()?;
-            let result = personal::run(&home, cli.budget, a);
-            crate::remote::local::kick(&home, result.is_ok());
-            return result;
+            return personal::run(&home, cli.budget, a);
         }
         Command::Find(a) if a.user => return a.run_user(&user_args()?, cli.budget),
         Command::Read(a) if a.user => return a.run_user(&user_args()?, cli.budget),
@@ -508,22 +520,16 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Read(a) if a.attachment => return a.run_attachment(&context(cli.project.as_deref(), cli.budget)?),
         Command::Write(a) if a.user => {
             let home = user_args()?;
-            let result = a.run_user(&home);
-            crate::remote::local::kick(&home, result.is_ok());
-            return result;
+            return a.run_user(&home);
         }
         Command::Ls(a) if a.user => return a.run_user(&user_args()?, cli.budget),
         Command::Mv(a) if a.user => {
             let home = user_args()?;
-            let result = a.run_user(&home);
-            crate::remote::local::kick(&home, result.is_ok());
-            return result;
+            return a.run_user(&home);
         }
         Command::Rm(a) if a.user => {
             let home = user_args()?;
-            let result = a.run_user(&home);
-            crate::remote::local::kick(&home, result.is_ok());
-            return result;
+            return a.run_user(&home);
         }
         command => command,
     };
@@ -563,19 +569,13 @@ fn dispatch(cli: Cli) -> Result<()> {
             | Command::Run(_)
             | Command::Ls(_)
     );
-    let tends = looks || matches!(cli.command, Command::Finish(_));
     let result = run_command(&cx, cli.command, cli.project.is_some());
     if looks && let Some(p) = &cx.project {
         look::start(&cx, p);
     }
-    // the autonomous mode: what waits, in the background
-    if tends && let Some(p) = &cx.project {
-        crate::decide::start(&cx.home, p);
-    }
     if syncs {
         crate::sync::trigger(&cx.home);
     }
-    crate::remote::local::kick(&cx.home, syncs && result.is_ok());
     result
 }
 
@@ -606,7 +606,7 @@ fn usage_of(c: &Command, project: Option<&Project>) -> Option<String> {
         Command::Setup(_) => "setup",
         Command::Skill(_) => "skill",
         Command::Sync(_) | Command::Git(_) => "sync",
-        Command::Mcp(_) | Command::Hook(_) | Command::Sleep(_) | Command::Look(_) | Command::Tend(_) => return None,
+        Command::Mcp(_) | Command::Hook(_) | Command::Sleep(_) | Command::Look(_) | Command::Latest => return None,
     };
     Some(name.to_string())
 }
@@ -631,7 +631,10 @@ fn run_command(cx: &Context, command: Command, explicit_project: bool) -> Result
         Command::Rm(a) => rm::run(cx, a),
         Command::Sleep(a) => sleep::run(cx, a),
         Command::Look(a) => look::run(cx, a),
-        Command::Tend(a) => tend(cx, a),
+        Command::Latest => {
+            crate::upgrade::latest::look_up_latest(&cx.home);
+            Ok(())
+        }
         Command::Tell(_) => Err(gone("tell")),
         Command::Batch(a) => batch::run(cx, a),
         Command::Undo(a) => undo::run(cx, a),
@@ -643,28 +646,6 @@ fn run_command(cx: &Context, command: Command, explicit_project: bool) -> Result
         Command::Sync(a) => git::run(cx, a, false),
         Command::Hook(_) => unreachable!("answered above"),
     }
-}
-
-/// The autonomous mode's background work: this project, or every one.
-fn tend(cx: &Context, a: TendArgs) -> Result<()> {
-    if a.latest {
-        crate::decide::look_up_latest(&cx.home);
-        return Ok(());
-    }
-    if a.labels {
-        let state = crate::state::State::open(cx.need_project()?)?;
-        for row in crate::decide::store::label_rows(&state) {
-            println!("{row}");
-        }
-        return Ok(());
-    }
-    if a.all {
-        for p in cx.home.projects() {
-            let _ = crate::decide::tend(&cx.home, &p);
-        }
-        return Ok(());
-    }
-    crate::decide::tend(&cx.home, cx.need_project()?)
 }
 
 /// The project: --project, else $PARAGMA_PROJECT, else the one linked to

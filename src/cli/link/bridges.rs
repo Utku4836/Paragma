@@ -6,8 +6,7 @@ use crate::{
     index::Index,
     note::{Kind, Note},
     output::{Budget, one_line},
-    project::{Home, Project, check_name, files::digest},
-    remote::local::{shareable_path, stable_project_indexed},
+    project::{Home, Project, check_name, files::digest, snapshot as stable},
     state::State,
 };
 use anyhow::{Context as _, Result, ensure};
@@ -76,8 +75,8 @@ fn actual(home: &Home, name: &str) -> Result<Project> {
     Ok(p)
 }
 fn snapshot(source: &Project, ix: &Index, path: &str, id: &str) -> Result<(Note, String)> {
-    shareable_path(path)?;
-    let raw = stable_project_indexed(source, path, ix)?.context("source not available")?;
+    stable::ordinary_path(path)?;
+    let raw = stable::text(source, path, ix)?.context("source not available")?;
     let note = Note::parse(&raw);
     if let Some(ty) = note.props.get("type") {
         ensure!(
@@ -85,10 +84,6 @@ fn snapshot(source: &Project, ix: &Index, path: &str, id: &str) -> Result<(Note,
             "only ordinary notes, decisions and errors can cross a project bridge"
         );
     }
-    ensure!(
-        !raw.trim_start_matches('\u{feff}').starts_with("<!-- paragma:remote-user"),
-        "User records cannot cross a project bridge"
-    );
     ensure!(
         note.id() == Some(id) && matches!(note.kind(), Kind::Note | Kind::Decision | Kind::Error),
         "record changed"

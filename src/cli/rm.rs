@@ -109,11 +109,6 @@ pub(crate) fn take_out(project: &Project, rel: &str, hard: bool) -> Result<Optio
     take_out_checked(project, rel, hard, None)
 }
 
-/// Move only the exact file that the autonomous journal identifies.
-pub(crate) fn archive_note(project: &Project, rel: &str, expected: &files::NoteStamp) -> Result<String> {
-    take_out_checked(project, rel, false, Some(expected))?.ok_or_else(|| anyhow::anyhow!("note not archived"))
-}
-
 fn take_out_checked(
     project: &Project,
     rel: &str,

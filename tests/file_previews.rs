@@ -56,9 +56,14 @@ fn citations_keep_their_selection_without_implicit_tools_or_profile_writes() {
     img.extend(30u32.to_be_bytes());
     fs::write(work.join("sample.png"), &img).unwrap();
     let shown = read(root, "sample.png#region=2,3,20,24", true);
-    assert!(shown.contains("[#region=2,3,20,24]") && shown.contains("no OCR requested"), "{shown}");
+    assert!(
+        shown.contains("[#region=2,3,20,24]")
+            && shown.contains("Open the file itself to see it")
+            && shown.contains("File: "),
+        "{shown}"
+    );
     assert!(read(root, "sample.png#region=2,3,25,24", false).contains("fit inside"));
-    assert!(read(root, "sample.png#ocr", false).contains("no tool was downloaded"));
+    assert!(read(root, "sample.png#ocr", false).contains("#region=x,y,width,height"));
     assert_eq!(fs::read(work.join("sample.png")).unwrap(), img);
 
     fs::write(work.join("opaque.bin"), b"private fixture\0bytes").unwrap();
@@ -104,50 +109,38 @@ fn fixtures() -> tempfile::TempDir {
     root
 }
 #[test]
-fn audio_and_pdf_report_native_evidence_or_exactly_which_optional_capability_is_missing() {
+fn recordings_say_their_length_and_where_they_are_and_a_pdf_what_it_needs() {
     let tmp = fixtures();
     let root = tmp.path();
     let out = read(root, "clip.wav#time=100-200", true);
-    assert!(out.contains("1600 frames") && out.contains("Peak 50.0% · RMS 50.0%"), "{out}");
-    assert!(read(root, "clip.wav#transcribe=100-200", false).contains("local transcription is not configured"));
+    assert!(
+        out.contains("0.3 seconds") && out.contains("Open the file itself to hear it") && out.contains("clip.wav"),
+        "{out}"
+    );
+    assert!(read(root, "clip.wav#time=100-400", false).contains("inside the recording"));
+    assert!(read(root, "clip.wav#transcribe=100-200", false).contains("#time=start-end"));
     assert!(read(root, "pages.pdf#page=2", false).contains("pdftotext"));
     for f in ["clip.flac", "clip.ogg"] {
-        assert!(read(root, f, true).contains("No stream decoded"));
-        assert!(read(root, &format!("{f}#time=100-200"), false).contains("ffmpeg"));
+        assert!(read(root, f, true).contains("bytes. Open the file itself"));
     }
-    assert!(read(root, "pages.pdf#ocr:eng", false).contains("select one page"));
     assert!(!root.join("memory").exists());
 }
 
 #[test]
-#[ignore = "requires installed Poppler, FFmpeg and Tesseract with English data; never downloads them"]
-fn installed_adapters_only_return_evidence_from_the_requested_page_rectangle_or_time_span() {
+#[ignore = "requires an installed Poppler; never downloads it"]
+fn a_pdf_gives_only_the_pages_asked_for() {
     let tmp = fixtures();
     let root = tmp.path();
-    let open = |s: &str| read_with(root, s, true, true).to_lowercase();
-    let out = open("pages.pdf#page=1-3");
+    let out = read_with(root, "pages.pdf#page=1-3", true, true).to_lowercase();
     assert!(
         out.contains("[#page=1]")
             && out.contains("north compass")
             && out.contains("[#page=2]")
-            && out.contains("no extractable")
+            && out.contains("no text on this page")
             && out.contains("[#page=3]")
             && out.contains("south aster"),
         "{out}"
     );
     assert!(!out.contains("orange compass"));
-    let out = open("pages.pdf#ocr:eng@page=2");
-    assert!(out.contains("[#page=2]") && out.contains("orange compass") && out.contains("purple teapot"), "{out}");
-    assert!(!out.contains("north compass") && !out.contains("south aster"));
-    let out = open("words.png#ocr:eng@0,110,760,120");
-    assert!(
-        out.contains("[#region=0,110,760,120]") && out.contains("purple teapot") && !out.contains("orange"),
-        "{out}"
-    );
-    let out = open("clip.flac#time=100-200");
-    assert!(out.contains("1600 frames") && out.contains("peak 50.0% · rms 50.0%"), "{out}");
-    let out = open("clip.ogg#time=100-200");
-    assert!(out.contains("[#time=100-200]") && out.contains("1600 frames") && !out.contains("rms 0.0%"), "{out}");
-    assert!(read_with(root, "clip.flac#time=200-400", false, true).contains("entire requested interval"));
     assert!(!root.join("memory").exists());
 }

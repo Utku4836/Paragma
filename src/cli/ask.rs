@@ -14,29 +14,6 @@ use crate::note::{Kind, Note};
 use crate::project::{Project, files, plan};
 use anyhow::Result;
 
-/// The answers a `--json` gives: (question, answer) pairs, in order.
-pub fn answers_of(text: &str) -> Result<Vec<(String, String)>, String> {
-    // a file saved by Windows tools may start with a byte order mark
-    let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}').trim())
-        .map_err(|e| format!("give the answers as JSON: [{{\"question\": \"2\", \"answer\": \"...\"}}] ({e})"))?;
-    let as_text = |x: &serde_json::Value| match x {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    };
-    let pairs: Vec<(String, String)> = match &v {
-        serde_json::Value::Object(m) => m.iter().filter_map(|(q, a)| Some((q.clone(), as_text(a)?))).collect(),
-        serde_json::Value::Array(items) => {
-            items.iter().filter_map(|i| Some((as_text(&i["question"])?, as_text(&i["answer"])?))).collect()
-        }
-        _ => Vec::new(),
-    };
-    if pairs.is_empty() {
-        return Err("no answers in it: [{\"question\": \"2\", \"answer\": \"...\"}]".into());
-    }
-    Ok(pairs)
-}
-
 /// Keeps a question for the user.
 pub fn keep(cx: &Context, question: &str) -> Result<()> {
     let project = cx.need_project()?;
@@ -64,30 +41,13 @@ pub fn keep(cx: &Context, question: &str) -> Result<()> {
 }
 
 /// The user's answer to one question (its number or words only it has).
-pub fn answer(cx: &Context, question: &str, answer: &str, cx_why: Option<&str>) -> Result<()> {
+pub fn answer(cx: &Context, question: &str, answer: &str) -> Result<()> {
     let project = cx.need_project()?;
-    // a question of pg's autonomous mode: p<n>, answered yes or no
-    if let Some(n) = question.trim().strip_prefix('p').and_then(|n| n.parse::<i64>().ok()) {
-        // "no: the attachments part is not done": yes or no, then the reason
-        let text = answer.trim();
-        let (word, why) = match text.split_once(|c: char| c == ':' || c == ',' || c.is_whitespace()) {
-            Some((w, rest)) => (w, Some(rest.trim().trim_start_matches([':', ',']).trim())),
-            None => (text, None),
-        };
-        let yes = match word.to_lowercase().as_str() {
-            "yes" | "y" | "evet" => true,
-            "no" | "n" | "hayır" | "hayir" => false,
-            _ => {
-                return Err(fail(
-                    USAGE,
-                    format!("answer p{n} with yes or no, and why: pg write --answer p{n} \"no: ...\""),
-                ));
-            }
-        };
-        let why = why.filter(|w| !w.is_empty()).or(cx_why);
-        let said = crate::decide::answer(&cx.home, project, n, yes, why).map_err(|e| fail(USAGE, e.to_string()))?;
-        println!("{said}");
-        return Ok(());
+    if question.trim().strip_prefix('p').is_some_and(|n| n.parse::<i64>().is_ok()) {
+        return Err(fail(
+            NOT_FOUND,
+            "questions named p<n> were the autonomous mode's, out of pg since 1.1: nothing waits on them (pg steps lists the open questions)",
+        ));
     }
     let mut text = answer.trim().to_string();
     if text.is_empty() {
@@ -113,53 +73,6 @@ pub fn answer(cx: &Context, question: &str, answer: &str, cx_why: Option<&str>) 
     let left = plan::questions(&read(project)).iter().filter(|q| q.answer.is_none()).count();
     if left > 0 {
         println!("still waiting on the user: {left} (pg steps)");
-    }
-    Ok(())
-}
-
-/// Many answers in one write: each answered or said why not, by number
-/// as the questions were before (an answer does not renumber them).
-pub fn answer_many(project: &Project, json: &str) -> Result<()> {
-    let text = match json.trim() {
-        "-" => {
-            let mut t = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut t)?;
-            t
-        }
-        j if !j.starts_with(['[', '{']) && std::path::Path::new(j).is_file() => {
-            files::read_text(std::path::Path::new(j))?
-        }
-        j => j.to_string(),
-    };
-    let mut pairs = answers_of(&text).map_err(|e| fail(USAGE, e))?;
-    let warning = super::mask_all(pairs.iter_mut().map(|(_, a)| a));
-    let (_, results) = update_note(project, plan::FILE, |n, exists, _| {
-        new_note(n, exists, project);
-        Ok(pairs.iter().map(|(q, a)| plan::answer(n, q, a)).collect::<Vec<_>>())
-    })?;
-    let mut failed = 0;
-    for ((q, _), r) in pairs.iter().zip(&results) {
-        match r {
-            Ok(text) => println!("ok answered: {text}"),
-            Err(0) => {
-                failed += 1;
-                println!("not answered: no open question {q:?} (pg steps lists them)");
-            }
-            Err(k) => {
-                failed += 1;
-                println!("not answered: {k} open questions have {q:?}: give its number");
-            }
-        }
-    }
-    if let Some(w) = warning {
-        println!("{w}");
-    }
-    let left = plan::questions(&read(project)).iter().filter(|q| q.answer.is_none()).count();
-    if left > 0 {
-        println!("still waiting on the user: {left} (pg steps)");
-    }
-    if failed == pairs.len() {
-        return Err(fail(NOT_FOUND, "none of them answered (above)"));
     }
     Ok(())
 }

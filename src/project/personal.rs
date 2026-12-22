@@ -396,39 +396,6 @@ impl Personal {
         Ok(self.next - 1)
     }
 
-    // Compute the exact local representation without changing labels or notes.
-    // A replay after the manifest commit can compare this projection while
-    // the same User lock is held, even if its replica receipt was not saved.
-    pub(crate) fn project_synced(&self, mut record: Preference) -> Result<Preference> {
-        ensure!(record.id > 0, "invalid owner record ID");
-        record.category = self.resolve(Label::Category, &record.category).or_else(|_| label(&record.category))?;
-        for tag in &mut record.tags {
-            *tag = self.resolve(Label::Tag, tag).or_else(|_| label(tag))?;
-        }
-        Ok(record)
-    }
-
-    // The opted-in owner replica calls this only under the existing User
-    // lock, after comparing the last committed local bytes of this exact ID.
-    pub(crate) fn adopt_synced(&mut self, record: Preference) -> Result<()> {
-        let record = self.project_synced(record)?;
-        if !self.categories.contains(&record.category) {
-            self.add_label(Label::Category, &record.category)?;
-        }
-        for tag in &record.tags {
-            if !self.tags.contains(tag) {
-                self.add_label(Label::Tag, tag)?;
-            }
-        }
-        self.next = self.next.max(record.id.checked_add(1).context("owner record ID exhausted")?);
-        if let Some(old) = self.records.iter_mut().find(|p| p.id == record.id) {
-            *old = record;
-        } else {
-            self.records.push(record);
-        }
-        self.validate()
-    }
-
     pub fn get(&self, id: u64) -> Result<&Preference> {
         self.records.iter().find(|r| r.id == id).with_context(|| format!("no preference p{id}"))
     }

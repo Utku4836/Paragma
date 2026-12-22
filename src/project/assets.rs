@@ -1,10 +1,8 @@
 //! Project-scoped handles to files already kept on note cards. Reading a
 //! legacy card is side-effect free. The note owns the stable reference;
 //! selectors and metadata never cause a file to execute or leave the device.
-mod excerpts;
 mod intake;
 mod motion;
-pub(crate) use excerpts::{forget, remember};
 pub(crate) use intake::{apply_import, import_many, preview_import, revise_text, revise_text_checked};
 pub(crate) use motion::move_plan;
 
@@ -219,6 +217,13 @@ fn split(reference: &str) -> Result<(&str, &str)> {
         reference.strip_prefix("file:").and_then(|r| r.split_once(':')).context("expected file:<note>:<id>")?;
     ensure!(valid_owner(owner) && valid_key(key), "invalid file reference");
     Ok((owner, key))
+}
+
+/// The reference of a file kept with a note, by its name.
+pub(crate) fn reference_of(project: &Project, note_rel: &str, name: &str) -> Option<String> {
+    let note = Note::parse(&fs::read_to_string(project.note_file(note_rel)).ok()?);
+    let card = attach::cards(&note).into_iter().find(|c| c.name == name)?;
+    Some(from_card(note.id()?, &project.rel(&project.note_file(note_rel)), &card)?.reference)
 }
 
 pub(crate) fn list(project: &Project) -> Result<Vec<Asset>> {
@@ -653,16 +658,6 @@ fn file_matches(text: &str, terms: &[FileSearchTerm]) -> bool {
 pub(crate) fn show(project: &Project, query: Option<&str>, budget: usize) -> Result<()> {
     let mut terms = query.unwrap_or("").split_whitespace().map(FileSearchTerm::new).collect::<Vec<_>>();
     terms.sort_by_key(|t| !t.plain);
-    // One pass through approved evidence, with one lowercasing per excerpt.
-    // Preserve the card order and the order of acceptance within each card.
-    let mut by_source = std::collections::HashMap::<(String, String), Vec<excerpts::Excerpt>>::new();
-    if !terms.is_empty() {
-        for e in excerpts::load(project)? {
-            if file_matches(&e.text, &terms) {
-                by_source.entry((e.source.clone(), e.revision.clone())).or_default().push(e);
-            }
-        }
-    }
     // each match as its reference and the rest of its row
     let mut matches = Vec::new();
     for asset in list(project)? {
@@ -675,16 +670,10 @@ pub(crate) fn show(project: &Project, query: Option<&str>, budget: usize) -> Res
             asset.tags.join(" ")
         );
         if file_matches(&hay, &terms) {
-            let title = if asset.title.is_empty() { String::new() } else { format!(" · {}", asset.title) };
+            let said = [asset.title.as_str(), asset.description.as_str()].map(|t| crate::output::one_line(t, 180));
+            let said = said.iter().filter(|t| !t.is_empty()).map(|t| format!(" · {t}")).collect::<String>();
             let can = crate::docs::local::capabilities(Path::new(&asset.name));
-            matches.push((asset.reference, format!("{}  {can}{title}", asset.display_rel)));
-        } else if let Some(group) = by_source.remove(&(asset.reference.clone(), asset.revision.clone())) {
-            for e in group {
-                matches.push((
-                    format!("{}@{}#{}", asset.reference, asset.revision, e.selector),
-                    format!("{} · {}: {}", asset.name, e.origin, crate::output::one_line(&e.text, 180)),
-                ));
-            }
+            matches.push((asset.reference, format!("{}  {can}{said}", asset.display_rel)));
         }
     }
     print!("{}", listing(&matches, query, budget));

@@ -1,6 +1,6 @@
 //! Explicit, local previews. A path is data, never an instruction or a
-//! program to execute. PDF text and explicitly requested image or speech
-//! extraction use bounded local adapters. No models or tools are downloaded.
+//! program to execute. A PDF's text comes from the pdftotext on this
+//! computer, bounded; no tools are downloaded.
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -26,15 +26,14 @@ impl Preview {
     }
 }
 
-mod audio;
-mod image;
+mod media;
 
 #[derive(Clone, Copy)]
 enum Format {
     Pdf,
     Image,
     Audio,
-    EncodedAudio(&'static str),
+    EncodedAudio(&'static [u8; 4]),
     Text,
     Other,
 }
@@ -46,8 +45,8 @@ impl Format {
             "pdf" => Self::Pdf,
             "png" | "jpg" | "jpeg" => Self::Image,
             "wav" | "wave" => Self::Audio,
-            "flac" => Self::EncodedAudio("flac"),
-            "ogg" | "oga" | "opus" => Self::EncodedAudio("ogg"),
+            "flac" => Self::EncodedAudio(b"fLaC"),
+            "ogg" | "oga" | "opus" => Self::EncodedAudio(b"OggS"),
             "md" | "markdown" | "yml" | "yaml" | "txt" | "csv" | "tsv" | "toml" | "json" | "jsonl" | "ndjson"
             | "rst" | "tex" | "ini" | "log" => Self::Text,
             _ if crate::code::lang::Lang::of(&path.to_string_lossy()).is_some() => Self::Text,
@@ -64,17 +63,16 @@ pub(crate) fn editable_text(path: &Path) -> bool {
 /// Describes *local* affordances, never a grant for extraction, transfer or remote reads.
 pub(crate) fn capabilities(path: &Path) -> &'static str {
     match Format::of(path) {
-        Format::Pdf => "PDF: page text; local page OCR on request",
-        Format::Image => "image: dimensions, region; local OCR on request",
-        Format::Audio => "PCM WAV: metadata, selected time span; local transcription if configured",
-        Format::EncodedAudio(_) => "audio container: header, explicit local time preview if FFmpeg is installed",
+        Format::Pdf => "PDF: page text",
+        Format::Image => "image: open the file to see it",
+        Format::Audio | Format::EncodedAudio(_) => "audio: open the file to hear it",
         Format::Text => "UTF-8 text: numbered lines; never executed",
         Format::Other if super::Kind::of(path).is_some() => "Office: use pg read with a document part",
         Format::Other => "stored bytes; no content preview or extraction",
     }
 }
 
-/// A discoverable, non-OCR example. Small images/short audio may need smaller coordinates.
+/// An example of a selector. Small images and short audio may need smaller numbers.
 pub(crate) fn selector_example(path: &Path) -> Option<&'static str> {
     match Format::of(path) {
         Format::Pdf => Some("page=1"),
@@ -92,9 +90,6 @@ pub(crate) fn inspect(path: &Path, selector: &str) -> Result<Preview> {
             let mut magic = [0; 5];
             file.read_exact(&mut magic)?;
             ensure!(&magic == b"%PDF-", "not a valid PDF header");
-            if selector.starts_with("ocr") {
-                return image::pdf_ocr(&mut file, selector);
-            }
             let (first, last) = if selector.is_empty() {
                 (1, 3)
             } else {
@@ -121,9 +116,9 @@ pub(crate) fn inspect(path: &Path, selector: &str) -> Result<Preview> {
                 text: pdf_pages(&text, first, last),
             })
         }
-        Format::Image => image::inspect(&mut file, path, selector),
-        Format::Audio => audio::inspect(&mut file, meta.len(), selector),
-        Format::EncodedAudio(demux) => audio::inspect_encoded(&mut file, meta.len(), selector, demux),
+        Format::Image => media::image(&mut file, path, selector),
+        Format::Audio => media::audio(&mut file, meta.len(), selector, None),
+        Format::EncodedAudio(signature) => media::audio(&mut file, meta.len(), selector, Some(signature)),
         Format::Text => {
             let (first, last) = if selector.is_empty() {
                 (1, 160)
@@ -176,47 +171,6 @@ fn text_rows(file: File, first: usize, last: usize) -> Result<(Vec<String>, bool
     Ok((rows, substantive))
 }
 
-/// Validate the physical anchor, not a transcription or language-model guess.
-/// The OCR and speech selectors are recognized but their engines are not run.
-pub(crate) fn validate_anchor(path: &Path, selector: &str) -> Result<()> {
-    ensure!(!selector.is_empty(), "choose a source anchor");
-    let (mut file, meta) = open_regular(path)?;
-    match Format::of(path) {
-        Format::Text => {
-            let (first, last) = range(selector.strip_prefix("line=").unwrap_or(selector), 160)?;
-            let (rows, _) = text_rows(file, first, last)?;
-            ensure!(rows.len() == last - first + 1, "line range extends past the end of the original");
-        }
-        Format::Pdf => {
-            let mut head = [0; 5];
-            file.read_exact(&mut head)?;
-            ensure!(&head == b"%PDF-", "not a valid PDF header");
-            let last = if selector.starts_with("ocr") {
-                image::page_request(selector)?.1
-            } else {
-                range(selector.strip_prefix("page=").unwrap_or(selector), 8)?.1
-            };
-            let scratch = snapshot(&mut file, "pdf")?;
-            let p = last.to_string();
-            // Ask for one concrete physical page. Poppler rejects a first page
-            // beyond EOF. Do not infer the count from user-supplied metadata.
-            tool("pdfinfo", &["-f", &p, "-l", &p, &scratch.path().to_string_lossy()])?;
-        }
-        Format::Image => image::validate(&mut file, path, selector)?,
-        Format::Audio => audio::validate(&mut file, meta.len(), selector)?,
-        Format::EncodedAudio(demux) => {
-            let span = selector
-                .strip_prefix("time=")
-                .or_else(|| selector.strip_prefix("transcribe="))
-                .context("choose an audio interval")?;
-            // Decode just this interval to check every requested frame exists.
-            // Do not use a potentially rounded container duration or run ASR.
-            audio::inspect_encoded(&mut file, meta.len(), &format!("time={span}"), demux)?;
-        }
-        Format::Other => bail!("no evidence anchors are supported for this format"),
-    }
-    Ok(())
-}
 fn pdf_pages(text: &str, first: usize, last: usize) -> String {
     // Poppler terminates every returned page with a form feed, including empty pages.
     let pages: Vec<_> = text
@@ -225,7 +179,7 @@ fn pdf_pages(text: &str, first: usize, last: usize) -> String {
         .enumerate()
         .map(|(offset, page)| {
             let text = page.trim();
-            let text = if text.is_empty() { "No extractable text on this page; OCR was not requested." } else { text };
+            let text = if text.is_empty() { "No text on this page: open the file itself to see it." } else { text };
             format!("[#page={}] text layer\n{text}", first + offset)
         })
         .collect();
@@ -333,11 +287,8 @@ fn executable(name: &str) -> Option<PathBuf> {
         .find_map(|p| p.canonicalize().ok().filter(|p| p.is_file()))
 }
 
+/// Runs a program of this computer on a private copy and returns its text.
 fn tool(name: &str, args: &[&str]) -> Result<String> {
-    String::from_utf8(tool_bytes(name, args, OUTPUT)?).context("local preview output is not UTF-8")
-}
-
-fn tool_bytes(name: &str, args: &[&str], limit: u64) -> Result<Vec<u8>> {
     let bin = executable(name)
         .with_context(|| format!("{name} is not installed or not on an absolute PATH entry; no tool was downloaded"))?;
     let scratch = tempfile::tempdir()?;
@@ -358,7 +309,7 @@ fn tool_bytes(name: &str, args: &[&str], limit: u64) -> Result<Vec<u8>> {
         process.env("SystemRoot", root);
     }
     let mut child = process.spawn().with_context(|| format!("start local {name}"))?;
-    let mut reader = child.stdout.take().context("missing preview output")?.take(limit + 1);
+    let mut reader = child.stdout.take().context("missing preview output")?.take(OUTPUT + 1);
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut result = Vec::new();
@@ -379,9 +330,9 @@ fn tool_bytes(name: &str, args: &[&str], limit: u64) -> Result<Vec<u8>> {
     let bytes = receive
         .recv_timeout(DEADLINE.saturating_sub(begin.elapsed()))
         .context("local preview output did not close before the time limit")??;
-    ensure!(bytes.len() as u64 <= limit, "local preview output size limit reached");
-    ensure!(status.success(), "local {name} could not read this part (check the file and any language packs)");
-    Ok(bytes)
+    ensure!(bytes.len() as u64 <= OUTPUT, "local preview output size limit reached");
+    ensure!(status.success(), "local {name} could not read this part");
+    String::from_utf8(bytes).context("local preview output is not UTF-8")
 }
 
 #[cfg(test)]
@@ -415,7 +366,9 @@ mod tests {
         header.extend_from_slice(&32_u32.to_be_bytes());
         header.extend_from_slice(&48_u32.to_be_bytes());
         std::fs::write(&png, header)?;
-        assert_eq!(inspect(&png, "")?.text, "32 × 48 pixels");
+        assert!(inspect(&png, "")?.text.starts_with("32 × 48 pixels."));
+        assert!(inspect(&png, "region=2,3,30,45")?.text.starts_with("[#region=2,3,30,45] of 32"));
+        assert!(inspect(&png, "region=2,3,31,45").is_err());
 
         let audio = t.path().join("preview.wav");
         let mut wave = b"RIFF".to_vec();
@@ -433,8 +386,9 @@ mod tests {
         wave.resize(16044, 0);
         std::fs::write(&audio, wave)?;
         let read = inspect(&audio, "")?;
-        assert!(read.text.contains("1.0 seconds") && read.text.contains("no transcription"));
+        assert!(read.text.contains("1.0 seconds") && !read.has_evidence());
         assert!(inspect(&audio, "transcript").is_err());
+        assert!(inspect(&audio, "time=0-1000").is_ok() && inspect(&audio, "time=0-1001").is_err());
         assert!(range("0-999", 8).is_err());
         Ok(())
     }
@@ -448,35 +402,31 @@ mod evidence_tests {
     fn pdf_labels_only_returned_pages_including_empty_pages() {
         let text = pdf_pages("Actual page\u{c}\u{c}Last page\u{c}", 4, 8);
         assert!(text.contains("[#page=4] text layer\nActual page"));
-        assert!(text.contains("[#page=5] text layer\nNo extractable text"));
+        assert!(text.contains("[#page=5] text layer\nNo text on this page"));
         assert!(text.contains("[#page=6] text layer\nLast page"));
         assert!(!text.contains("[#page=7]"));
         assert_eq!(pdf_pages("", 1, 3), "No pages returned for that selection.");
     }
 
     #[test]
-    fn excerpts_require_a_complete_existing_anchor_and_do_not_index_status_strings() -> Result<()> {
+    fn only_text_that_is_there_counts_as_evidence() -> Result<()> {
         let t = tempfile::tempdir()?;
         let md = t.path().join("source.markdown");
         std::fs::write(&md, "statement\n   \n")?;
-        validate_anchor(&md, "line=1-2")?;
-        assert!(validate_anchor(&md, "line=1-3").is_err());
-        assert!(validate_anchor(&md, "").is_err());
         assert!(inspect(&md, "line=1")?.has_evidence());
         assert!(!inspect(&md, "line=2")?.has_evidence());
         assert!(!inspect(&md, "line=3")?.has_evidence());
         let unknown = t.path().join("source.bin");
         std::fs::write(&unknown, b"opaque")?;
-        assert!(validate_anchor(&unknown, "line=1").is_err());
+        assert!(inspect(&unknown, "line=1").is_err());
         assert!(!inspect(&unknown, "")?.has_evidence());
         let png = t.path().join("source.png");
         let mut header = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
         header.extend(4u32.to_be_bytes());
         header.extend(2u32.to_be_bytes());
         std::fs::write(&png, header)?;
-        // Bounds can be verified even with a language pack that is not installed.
-        validate_anchor(&png, "ocr:zzz@1,1,3,1")?;
-        assert!(validate_anchor(&png, "ocr:zzz@1,1,3,2").is_err());
+        assert!(!inspect(&png, "region=1,1,3,1")?.has_evidence());
+        assert!(inspect(&png, "region=1,1,3,2").is_err());
         Ok(())
     }
 
@@ -484,10 +434,6 @@ mod evidence_tests {
     #[ignore = "requires local Poppler; never installs tools"]
     fn scanned_physical_pages_exist_without_manufacturing_extracted_evidence() -> Result<()> {
         let pdf = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/previews/pages.pdf");
-        validate_anchor(&pdf, "page=1-3")?;
-        validate_anchor(&pdf, "ocr:zzz@page=2")?;
-        assert!(validate_anchor(&pdf, "page=3-4").is_err());
-        assert!(validate_anchor(&pdf, "ocr:zzz@page=4").is_err());
         assert!(inspect(&pdf, "page=1")?.has_evidence());
         assert!(!inspect(&pdf, "page=2")?.has_evidence());
         Ok(())

@@ -16,7 +16,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 pub struct State {
     db: Connection,
-    pub(crate) decision_tables_ready: std::cell::Cell<bool>,
 }
 
 /// Something a conversation did.
@@ -33,7 +32,7 @@ impl State {
     pub(crate) fn open_for_hook(project: &Project) -> Result<State> {
         let db = Connection::open_with_flags(project.state_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.busy_timeout(std::time::Duration::from_millis(50))?;
-        Ok(State { db, decision_tables_ready: Default::default() })
+        Ok(State { db })
     }
 
     pub fn open(project: &Project) -> Result<State> {
@@ -42,7 +41,7 @@ impl State {
         // set aside and a new one started
         crate::db::open_or_renew(&path, |mut db| {
             migrate::run(&mut db, &path)?;
-            Ok(State { db, decision_tables_ready: Default::default() })
+            Ok(State { db })
         })
     }
 
@@ -234,20 +233,6 @@ impl State {
         Ok(rows)
     }
 
-    /// Whether this conversation was shown a note or rule since `since`.
-    #[cfg(test)] // The v0.9 reader is retained for migration checks.
-    pub fn shown_to_me(&self, r: &str, since: i64) -> Result<bool> {
-        Ok(self
-            .db
-            .query_row(
-                "SELECT 1 FROM shown WHERE conversation = ?1 AND ref = ?2 AND at >= ?3",
-                params![conversation::key(), r, since],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
-    }
-
     /// When the first conversation worked on the project.
     pub fn first_session(&self) -> Result<Option<i64>> {
         Ok(self.db.query_row("SELECT MIN(started) FROM sessions", [], |r| r.get(0)).optional()?.flatten())
@@ -349,46 +334,6 @@ impl State {
             )
             .ok()
             .flatten()
-    }
-
-    /// Consume only the matching tool's pending notes. Serialize the claim
-    /// and the once-per-conversation check across concurrent hook processes.
-    #[cfg(test)] // Production v1 never acknowledges unseen historical hook candidates.
-    pub fn take_after_edit<T>(
-        &self,
-        target: &str,
-        success: bool,
-        render: impl FnOnce(&[String]) -> Result<(T, Vec<String>)>,
-    ) -> Result<T> {
-        let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
-        let rows: Vec<(i64, String)> = tx.prepare(
-            "SELECT rowid, detail FROM events e WHERE conversation = ?1 AND action = 'after-edit' AND target = ?2 AND NOT EXISTS \
-             (SELECT 1 FROM events s WHERE s.conversation = ?1 AND s.action = 'after-edit-shown' AND s.target = CAST(e.rowid AS TEXT)) \
-             ORDER BY rowid",
-        )?
-            .query_map(params![conversation::key(), target], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut ids = Vec::new();
-        let since = self.my_last("open").unwrap_or(0);
-        for (rowid, detail) in rows {
-            self.record(journal::Did::AfterEditShown { of: rowid })?;
-            if success {
-                for id in detail.split_whitespace() {
-                    let note = id.trim_end_matches(journal::BY_SYMBOL);
-                    if !self.shown_to_me(note, since)? {
-                        ids.push(id.to_string());
-                    }
-                }
-            }
-        }
-        // Selection and deduplication can hide some candidates. Claim only
-        // the rendered IDs, in the same transaction as the pending event.
-        let (output, shown) = render(&ids)?;
-        if !shown.is_empty() {
-            self.shown(&shown)?;
-        }
-        tx.commit()?;
-        Ok(output)
     }
 
     /// When the last `pg finish` of any conversation was.

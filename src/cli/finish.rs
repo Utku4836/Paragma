@@ -63,6 +63,8 @@ const WRITTEN_SHOWN: usize = 10;
 const CHANGED_SHOWN: usize = 8;
 /// Notes about the changed code listed.
 const NOTES_SHOWN: usize = 8;
+/// Changed symbols whose callers and calls are looked at for such notes.
+const NEAR_LOOKED: usize = 60;
 
 pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     let project = cx.need_project()?;
@@ -121,12 +123,6 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
             written.push(id);
         }
     }
-    // what the steps were: an agent's ticks teach the autonomous mode
-    let steps_before = plan::steps(
-        &crate::project::files::read_text(&project.note_file(plan::FILE))
-            .map(|t| crate::note::Note::parse(&t))
-            .unwrap_or_default(),
-    );
     let (_, (closed, left, open, missed, named, worked)) = update_note(project, plan::FILE, |n, exists, _| {
         if !exists {
             n.props.set_text("type", Kind::Project.as_str());
@@ -218,7 +214,6 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
         }
         Ok((closed, left, open, missed, named, worked))
     })?;
-    crate::decide::observe_plan(project, &steps_before);
     state.set(&mine, &heading)?;
     // fixes shown whose tests still fail did not help (state/outcome.rs):
     // a line on each record (cli/act.rs)
@@ -313,10 +308,6 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
         println!("{}", h.text);
     }
     state.say(&hints.iter().map(|h| h.key.clone()).collect::<Vec<_>>())?;
-    // one upkeep task that needs writing, for an agent that has room
-    if let Some(l) = crate::decide::upkeep_task(project, &state) {
-        println!("{l}");
-    }
     super::sleep::start(cx, project);
     Ok(())
 }
@@ -336,17 +327,22 @@ fn list(code: &CodeIndex, changes: &[work::Change]) -> String {
 fn notes_about(code: &CodeIndex, index: &Index, changes: &[work::Change]) -> anyhow::Result<Vec<(Linked, String)>> {
     let notes = CodeNotes::load(index)?;
     let mut out: Vec<(Linked, String)> = Vec::new();
-    let mut add = |l: &Linked, via: String| {
+    let add = |out: &mut Vec<(Linked, String)>, l: &Linked, via: String| {
         if !out.iter().any(|(x, _)| x.id == l.id) {
             out.push((l.clone(), via));
         }
     };
     for c in changes {
         for l in notes.about(&c.path, c.symbol.as_ref().map(|s| s.qualified.as_str())) {
-            add(l, String::new());
+            add(&mut out, l, String::new());
         }
     }
-    for c in changes {
+    // only the first few are shown, and a change to hundreds of functions is
+    // not asked about one by one
+    for c in changes.iter().take(NEAR_LOOKED) {
+        if notes.is_empty() || out.len() >= NOTES_SHOWN {
+            break;
+        }
         let Some(s) = &c.symbol else { continue };
         let mut near = code.callers(&s.name)?;
         for call in s.calls.iter().take(20) {
@@ -354,7 +350,7 @@ fn notes_about(code: &CodeIndex, index: &Index, changes: &[work::Change]) -> any
         }
         for n in near {
             for l in notes.about(&n.path, Some(&n.qualified)) {
-                add(l, format!(" (via {})", n.qualified));
+                add(&mut out, l, format!(" (via {})", n.qualified));
             }
         }
     }

@@ -81,28 +81,6 @@ impl NoteStamp {
     }
 }
 
-/// Bytes observed for a target (including verified absence). Used by
-/// reviewed note edits; the caller verifies it under the mutation lock.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FileEvidence {
-    pub rel: String,
-    pub digest: Option<String>,
-}
-
-impl FileEvidence {
-    pub fn read(project: &super::Project, rel: &str) -> Result<Self> {
-        let data = regular_note_bytes(&project.note_file(rel))?;
-        Ok(Self { rel: rel.into(), digest: data.as_ref().map(|bytes| digest(bytes)) })
-    }
-
-    pub fn verify(&self, project: &super::Project, rel: &str) -> Result<()> {
-        if self.rel != rel || Self::read(project, rel)? != *self {
-            bail!("{rel} changed since review");
-        }
-        Ok(())
-    }
-}
-
 pub(crate) fn regular_note_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => Ok(Some(std::fs::read(path)?)),
@@ -119,7 +97,7 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
 
 /// Replaces `path` with `data` in one step, creating missing folders.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    write_atomic_with_access(path, data, false, false)
+    write_atomic_with_access(path, data, false)
 }
 
 /// Replaces a settings file of another program: behind a link (settings
@@ -135,15 +113,10 @@ pub fn write_settings(path: &Path, data: &[u8]) -> Result<()> {
 
 /// Replaces a private text file without first creating a world-readable copy.
 pub(crate) fn write_private_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    write_atomic_with_access(path, data, true, false)
+    write_atomic_with_access(path, data, true)
 }
 
-/// Make the replacement durable before beginning a dependent file update.
-pub(crate) fn write_private_durable(path: &Path, data: &[u8]) -> Result<()> {
-    write_atomic_with_access(path, data, true, true)
-}
-
-fn write_atomic_with_access(path: &Path, data: &[u8], _private: bool, durable: bool) -> Result<()> {
+fn write_atomic_with_access(path: &Path, data: &[u8], _private: bool) -> Result<()> {
     let dir = path.parent().context("file has no folder")?;
     std::fs::create_dir_all(dir).with_context(|| format!("make the folder {}", dir.display()))?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("note");
@@ -193,16 +166,8 @@ fn write_atomic_with_access(path: &Path, data: &[u8], _private: bool, durable: b
     // for an instant (antivirus, indexers, a parallel pg): try again briefly
     let mut tries = 0;
     loop {
-        match replace(&tmp, path, durable) {
-            Ok(()) => {
-                #[cfg(unix)]
-                if durable {
-                    // The temporary file is already synced. Persist the
-                    // directory entry before dependent writes can begin.
-                    File::open(dir)?.sync_all().with_context(|| format!("sync {}", dir.display()))?;
-                }
-                return Ok(());
-            }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
             Err(_) if tries < 50 => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(10));
@@ -213,23 +178,6 @@ fn write_atomic_with_access(path: &Path, data: &[u8], _private: bool, durable: b
             }
         }
     }
-}
-
-fn replace(from: &Path, to: &Path, _durable: bool) -> std::io::Result<()> {
-    #[cfg(windows)]
-    if _durable {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
-        let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
-        let (from, to) = (wide(from), wide(to));
-        // Both NUL-terminated buffers stay live for the call. There is no
-        // copy fallback: these files are neighbours on the same volume.
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        return Ok(());
-    }
-    std::fs::rename(from, to)
 }
 
 /// The temporary file `write_atomic` writes before it replaces `path`:

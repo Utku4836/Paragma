@@ -277,8 +277,8 @@ fn explicit_source_preview_neither_executes_the_attachment_nor_initializes_memor
         fs::create_dir(c.0.path().join(dir)).unwrap();
     }
     c.write("sample.sh", "#!/bin/sh\necho hello > ran.txt\n");
-    let incompatible = c.pg("preview", &["--order", "local:1", "read", "--attachment", "sample.sh"], false);
-    assert!(incompatible.contains("--attachment cannot be combined with --order"), "{incompatible}");
+    let gone = c.pg("preview", &["--order", "local:1", "read", "--attachment", "sample.sh"], false);
+    assert!(gone.contains("--order is gone: put commands that depend on each other in one pg batch"), "{gone}");
     assert!(!c.0.path().join("memory").exists());
     let out = c.pg("preview", &["read", "--attachment", "sample.sh#2"], true);
     assert!(out.contains("source text") && out.contains("echo hello > ran.txt"), "{out}");
@@ -568,7 +568,6 @@ fn setup_lists_local_hook_configuration_without_claiming_client_acceptance() {
         pg(&["setup", "--list"]).lines().any(|l| l.contains("Codex") && l.contains("hooks found; verify in client"))
     );
     assert!(pg(&["setup", "hooks"]).contains("does not prove that the client ran it"));
-    assert!(pg(&["setup", "autonomy"]).contains("and User notes are not model sources"));
 
     // Package names, not the test runner's cargo pg executable. The paths
     // are config text only: neither setup inspection nor removal runs the hooks.

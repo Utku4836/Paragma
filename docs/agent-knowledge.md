@@ -25,8 +25,7 @@ is readable in both directions: `pg link --graph step:1` shows its records.
 A missing target remains unresolved.
 Local stdio clients can inspect the same record relationships with
 `pg_read({"target":"n1","graph":true})`. This read-only view omits managed file
-cards; it cannot grant, revoke or alter links. The hosted catalog does not
-expose this local graph. Passing `--suggestions` also shows inferred candidates. Similar wording or
+cards; it cannot grant, revoke or alter links. Passing `--suggestions` also shows inferred candidates. Similar wording or
 an appearance in the same session is not proof of a dependency.
 
 ## Share one record with another local project
@@ -57,10 +56,9 @@ the source changes, the bridge no longer returns it until explicitly re-shared.
 Revocation prevents future results; it cannot erase text already returned
 to a client. Grants are device-local and one-way. They cannot traverse another
 grant or share User memory, skills, setup instructions, attachments, or recognized credential material.
-They do not authorize uploads or hosted MCP access. The owner can still select
+The owner can still select
 another local project directly using existing CLI commands.
 
 The brief distinguishes a suggestion shown from a source actually opened or
-an outcome an agent reported. If Decision recommends a next step, the brief
-cites an existing handoff. A ranking or reported use does not verify the claim. Retrying, changing an existing
-permission, or accepting an action remains subject to the existing gates.
+an outcome an agent reported. A ranking or reported use does not verify the
+claim.

@@ -250,16 +250,10 @@ impl App {
             return out;
         }
         let config = crate::sync::Config::load(&self.home);
-        let remote = crate::remote::local::summary(&self.home);
         let mut out = vec![SyncRow::Head("Status")];
         match &config {
             None => {
-                let line = if remote.is_some() {
-                    "No legacy sync destination."
-                } else {
-                    "Not connected: the memory is only on this computer."
-                };
-                out.push(SyncRow::Info(line.into(), false));
+                out.push(SyncRow::Info("Not connected: the memory is only on this computer.".into(), false));
             }
             Some(c) => {
                 let s = crate::sync::Status::load(&self.home);
@@ -296,10 +290,6 @@ impl App {
                 out.push(SyncRow::SyncNow);
                 out.push(SyncRow::Pause(c.paused));
             }
-        }
-        if let Some((line, alert)) = remote {
-            out.push(SyncRow::Head("Remote memory"));
-            out.push(SyncRow::Info(line, alert));
         }
         out.push(SyncRow::Head("Where"));
         match &config {
@@ -784,55 +774,6 @@ impl App {
                 args: vec!["doctor".into()],
                 project: true,
                 then: Then::Message("pg doctor".into()),
-            }),
-            (SetupRow::AutoMode { mode }, '\n') => {
-                let next = match mode {
-                    "off" => "dry",
-                    "dry" => "on",
-                    _ => "off",
-                };
-                self.act(pg(&["setup", "--autonomy", next], Then::Setup))
-            }
-            (SetupRow::AutoLayered { on }, '\n') => {
-                self.act(pg(&["setup", "--orchestration", if on { "off" } else { "on" }], Then::Setup))
-            }
-            (SetupRow::AutoKey { provider, .. }, '\n') => self.ask(
-                super::app::Ask::AutoKey,
-                &format!("{provider} key: save locally and test (no project data); empty removes it"),
-                "",
-            ),
-            (SetupRow::AutoSource { name, on, .. }, '\n') => {
-                let arg = if on { format!("-{name}") } else { name.to_string() };
-                self.act(pg(&["setup", "--allow", &arg], Then::Setup))
-            }
-            (SetupRow::AutoJob { name, on, .. }, '\n') => {
-                self.act(pg(&["setup", if on { "--job-off" } else { "--job-on" }, name], Then::Setup))
-            }
-            (SetupRow::AutoAsk { id, .. }, 'y' | '\n') => self.act(Act::Pg {
-                // the user's own answer, in the interface: a reason pg learns from
-                args: vec![
-                    "write".into(),
-                    "--answer".into(),
-                    format!("p{id}"),
-                    "yes: the user, in pg's interface".into(),
-                ],
-                project: true,
-                then: Then::Setup,
-            }),
-            (SetupRow::AutoAsk { id, .. }, 'n') => self.act(Act::Pg {
-                args: vec![
-                    "write".into(),
-                    "--answer".into(),
-                    format!("p{id}"),
-                    "no: the user, in pg's interface".into(),
-                ],
-                project: true,
-                then: Then::Setup,
-            }),
-            (SetupRow::AutoStatus, '\n') => self.act(Act::Pg {
-                args: vec!["setup".into(), "--autonomy".into(), "status".into()],
-                project: true,
-                then: Then::Message("Autonomous mode".into()),
             }),
             _ => {}
         }
@@ -1340,7 +1281,7 @@ impl App {
         }
         for (i, (s, _, name)) in SECTIONS.iter().enumerate() {
             let label = format!("Go to {name}");
-            let key = (i + 1) % 10;
+            let key = super::app::tab_of(*s) + 1;
             let item = PItem { label: label.clone(), hint: key.to_string(), act: PAct::Section(*s) };
             let score = fuzzy(text, &label);
             if !text.is_empty() && score == 0 {

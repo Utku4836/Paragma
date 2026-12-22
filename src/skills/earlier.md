@@ -81,3 +81,6 @@ Commands: open · find · read · write · run · finish · steps · ls · mv ·
 
 - Coordinate with `pg steps --take` and `pg write --tell`. Use `pg finish` to record an explicit handoff and completed steps. Do not mark work done without evidence.
 - At the start, if personal context matters, use `pg personal find "<topic>"` and `pg personal show <id>` for current, relevant information only. Keep user-stated personal facts, tastes, likes, and dislikes in Personal Brain, not project records. Save only at the owner's request with `pg personal add - --origin stated --source "<brief source>"` (local standard input); do not collect or preload personal information. Honor existing outbound sharing permissions before sending it to a model provider.
+- On an error, open a matching project skill before retrying. Read its trigger and checks, apply only the relevant approved steps, then rerun the original check. If no skill matches, use `pg find "<error or symbol>"` for known fixes and verify your own diagnosis. `pg skill repair` shows the workflow.
+- Use `pg run -- <command>` for trusted builds and tests. `pg read <symbol>` shows callers and relevant tests before code changes. Parallelize independent lookups; preserve dependencies with `pg batch` and `--order`.
+More: `pg skill coding`, `pg skill projects`, `pg skill knowledge`, `pg skill maintenance`.

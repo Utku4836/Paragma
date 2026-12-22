@@ -1,6 +1,6 @@
 [package]
 name = "paragma"
-version = "1.0.4"
+version = "1.1.0"
 edition = "2024"
 description = "Agent-first memory: project notes as Markdown files, found by hybrid search"
 license = "MIT"
@@ -52,12 +52,7 @@ zip = { version = "9.8", default-features = false, features = ["deflate"] }
 ratatui = "0.30"
 arboard = { version = "3", default-features = false }
 quick-xml = "0.37"
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time"] }
-subtle = { version = "2", default-features = false }
 base64 = "0.22"
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
-hkdf = "0.12"
 getrandom = "0.4"
 
 [target.'cfg(unix)'.dependencies]

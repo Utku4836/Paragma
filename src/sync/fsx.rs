@@ -41,6 +41,34 @@ pub fn write(p: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<()> {
     std::fs::write(p, bytes).with_context(|| format!("write {}", p.display()))
 }
 
+/// Makes `to` a copy of `from` that shares its bytes on the disk where the
+/// file system can (Btrfs, XFS, APFS); each stays its own file. Made at
+/// `scratch` and checked against `bytes`, what was read of `from`, before
+/// it takes its place. False: nothing changed, write the bytes instead.
+pub fn share(from: &Path, to: &Path, scratch: &Path, bytes: &[u8]) -> bool {
+    let made = std::fs::copy(from, scratch).is_ok()
+        && ordinary(scratch, to)
+        && std::fs::read(scratch).is_ok_and(|b| b == bytes)
+        && std::fs::rename(scratch, to).is_ok();
+    if !made {
+        let _ = std::fs::remove_file(scratch);
+    }
+    made
+}
+
+/// A copy takes its source's permissions along: the clone's file keeps its
+/// own, a new one is an ordinary file (git would send the change).
+#[cfg(unix)]
+fn ordinary(copy: &Path, to: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(to).map_or(0o644, |m| m.permissions().mode() & 0o777);
+    std::fs::set_permissions(copy, std::fs::Permissions::from_mode(mode)).is_ok()
+}
+#[cfg(not(unix))]
+fn ordinary(_: &Path, _: &Path) -> bool {
+    true
+}
+
 pub fn create_dir_all(p: impl AsRef<Path>) -> Result<()> {
     let p = p.as_ref();
     std::fs::create_dir_all(p).with_context(|| format!("make the folder {}", p.display()))

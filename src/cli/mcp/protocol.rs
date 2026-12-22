@@ -88,16 +88,11 @@ pub(super) fn prompts(cx: &Context, id: Value, msg: &Value) -> Value {
     ok(id, json!({"description":skill.about,"messages":[{"role":"user","content":{"type":"text","text":text}}]}))
 }
 
-pub(super) fn listed_tools(cx: &Context) -> Value {
-    use crate::decide::settings::{Mode, Settings};
+pub(super) fn listed_tools() -> Value {
     let mut tools = super::tools();
-    // With autonomous jobs enabled, a lookup can trigger a change to a
-    // note. Only advertise read-only lookups when that feature is off.
-    if Settings::load(&cx.home).mode == Mode::Off {
-        for tool in tools.as_array_mut().into_iter().flatten() {
-            if matches!(tool["name"].as_str(), Some("pg_read" | "pg_ls" | "pg_find")) {
-                tool["annotations"] = json!({"readOnlyHint":true});
-            }
+    for tool in tools.as_array_mut().into_iter().flatten() {
+        if matches!(tool["name"].as_str(), Some("pg_read" | "pg_ls" | "pg_find")) {
+            tool["annotations"] = json!({"readOnlyHint":true});
         }
     }
     tools

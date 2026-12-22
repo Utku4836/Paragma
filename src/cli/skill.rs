@@ -1,7 +1,6 @@
-//! pg skill: the instructions for agents. Without a name, Paragma's core
-//! (what pg setup writes), its skills and the project's own skills; with a
-//! name, that skill: Paragma's (coding, projects, knowledge, maintenance, repair) or one of the
-//! project's (`<project>-skills/`, by its name or path).
+//! pg skill: the project's own skills, how things are done here
+//! (`<project>-skills/`). Without a name, all of them; with one, that skill,
+//! by its name or path.
 
 use super::{Context, NOT_FOUND, fail};
 use crate::skills;
@@ -9,46 +8,46 @@ use anyhow::Result;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// coding, projects, knowledge, maintenance or repair; or one of the project's own skills (its name or path)
+    /// One of the project's skills (its name or path)
     name: Option<String>,
+    /// Paragma's instructions as pg setup writes them for an agent
+    #[arg(long, conflicts_with = "name")]
+    core: bool,
 }
 
+/// The skills pg had of its own before 1.1, and the help that holds what
+/// they said.
+const GENERAL: &[(&str, &str)] = &[
+    ("coding", "pg read --help, pg run --help"),
+    ("projects", "pg open --help, pg steps --help"),
+    ("knowledge", "pg write --help, pg find --help"),
+    ("maintenance", "pg doctor --help"),
+    ("repair", "pg run --help"),
+];
+
 pub fn run(cx: &Context, a: Args) -> Result<()> {
-    skills::write_copies(&cx.home)?;
-    let Some(name) = a.name else {
+    if a.core {
         print!("{}", skills::CORE);
-        let dir = cx.home.root.join("skills").to_string_lossy().replace('\\', "/");
-        println!("\nParagma's skills (copies in {dir}/paragma-<name>/SKILL.md):");
-        for (name, text) in skills::SKILLS {
-            let about = text.lines().find_map(|l| l.strip_prefix("description: ")).unwrap_or("");
-            println!("  pg skill {name}  {about}");
-        }
-        if let Some(project) = &cx.project {
-            let own = crate::project::skills::list(project);
+        return Ok(());
+    }
+    let Some(name) = a.name else {
+        let Some(project) = &cx.project else {
+            println!("no project is linked here; a project keeps its own skills (pg open <name>)");
+            return Ok(());
+        };
+        let own = crate::project::skills::list(project);
+        let folder = crate::project::skills::folder(project);
+        println!("{}'s skills ({}, in {folder}/):", project.name, own.len());
+        if own.is_empty() {
             println!(
-                "\n{}'s own skills ({}, in {}/):",
-                project.name,
-                own.len(),
-                crate::project::skills::folder(project)
+                "  none yet: a lesson worth keeping (an error that comes back, the way this project must be done): pg write {folder}/<topic>/<name> \"...\"",
             );
-            if own.is_empty() {
-                println!(
-                    "  none yet: a lesson worth keeping (an error that comes back, the way this project must be done): pg write {}/<topic>/<name> \"...\"",
-                    crate::project::skills::folder(project)
-                );
-            }
-            for s in own {
-                println!("  {}  {}", s.path, crate::output::one_line(&s.about, 80));
-            }
+        }
+        for s in own {
+            println!("  {}  {}", s.path, crate::output::one_line(&s.about, 80));
         }
         return Ok(());
     };
-    if let Some((_, text)) = skills::SKILLS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())) {
-        // without the front matter: that is for agents' skill folders
-        let body = text.split_once("\n---\n").map(|(_, b)| b).unwrap_or(text);
-        print!("{}", body.trim_start());
-        return Ok(());
-    }
     let own = cx.project.as_ref().map(|p| (p, crate::project::skills::named(p, &name)));
     match own {
         Some((project, found)) if found.len() == 1 => {
@@ -70,13 +69,12 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             let paths: Vec<&str> = found.iter().map(|s| s.path.as_str()).collect();
             Err(fail(NOT_FOUND, format!("{} skills named {name:?}: {} (give its path)", found.len(), paths.join(", "))))
         }
-        _ => {
-            let names: Vec<&str> = skills::SKILLS.iter().map(|(n, _)| *n).collect();
-            Err(fail(
-                NOT_FOUND,
-                format!("no skill {name:?} (Paragma's: {}; the project's: pg skill)", names.join(", ")),
-            ))
-        }
+        _ => Err(match GENERAL.iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())) {
+            Some((n, help)) => {
+                fail(NOT_FOUND, format!("pg skill {n} is gone: each command's help says it now ({help})"))
+            }
+            None => fail(NOT_FOUND, format!("no skill {name:?} in this project (pg skill lists them)")),
+        }),
     }
 }
 
@@ -116,17 +114,6 @@ pub(super) fn for_error(
     line: &str,
 ) -> Option<ErrorHint> {
     matching_skill(index, project, line, None)
-}
-
-/// A statusless hook is evidence only of text. Require the procedure to
-/// name that diagnostic exactly rather than trusting a near search hit.
-#[cfg(test)] // Historical exact-title advisory; v1 leaves statusless output unclaimed.
-pub(super) fn for_statusless_diagnostic(
-    index: &crate::index::Index,
-    project: &crate::project::Project,
-    message: &str,
-) -> Option<ErrorHint> {
-    matching_skill(index, project, message, Some(message))
 }
 
 fn matching_skill(

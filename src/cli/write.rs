@@ -28,7 +28,7 @@ use crate::note::Kind;
 use crate::project::{Project, check_name};
 use crate::record::{self, DecisionInput, ErrorInput, Written};
 use crate::state::State;
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use std::io::Read;
 
 #[derive(clap::Args)]
@@ -44,7 +44,7 @@ use std::io::Read;
   pg write --answer 2 \"The registered office\"")]
 pub struct Args {
     /// Write or edit a local User note instead of a project note
-    #[arg(long, conflicts_with_all = ["append","attach","secret","rule","group","decision","why","alternatives","supersedes","from","error","cause","fix","files","confirm","due","table","under","check","uncheck","tell","ask","answer","answers"])]
+    #[arg(long, conflicts_with_all = ["append","attach","secret","rule","group","decision","why","alternatives","supersedes","from","error","cause","fix","files","confirm","due","check","tell","ask","answer"])]
     pub(super) user: bool,
     /// Brief source for a User note, not a transcript
     #[arg(long, requires = "user")]
@@ -66,11 +66,11 @@ pub struct Args {
     #[arg(long, help_heading = "Notes and files")]
     append: bool,
 
-    /// Import text. Project notes can attach binaries; User accepts only explicit Markdown/text.
+    /// The text of a file as the note, or a file (picture, PDF, workbook...) kept with it; give it again for more files
     #[arg(long, value_name = "FILE", help_heading = "Notes and files")]
-    file: Option<std::path::PathBuf>,
+    file: Vec<std::path::PathBuf>,
 
-    /// Keep the original file with the note, even for text
+    /// Keep the file itself with the note, even for text
     #[arg(long, requires = "file", help_heading = "Notes and files")]
     attach: bool,
 
@@ -112,33 +112,10 @@ pub struct Args {
     #[arg(long, value_name = "SOURCE", value_parser = ["user", "agent", "web", "tool"], help_heading = "Record details")]
     from: Option<String>,
 
-    /// Inspect multiple original files for one project note; nothing changes without --apply-files
-    #[arg(long,num_args=1..,value_name="PATH",conflicts_with_all=["user","file","rule","decision","error","secret","append","replace_text","excerpt","forget_excerpts"])]
-    import_files: Vec<std::path::PathBuf>,
-    /// Verify an earlier preview receipt when committing a file batch
-    #[arg(long, requires = "apply_files")]
-    expect_files: Option<String>,
-    /// Commit the preflighted originals to the selected note
-    #[arg(long, requires = "import_files")]
-    apply_files: bool,
-    /// Replace editable UTF-8 content with stdin (-), retaining the pinned prior revision
-    #[arg(long,value_parser=["-"],conflicts_with_all=["user","file","append","excerpt","forget_excerpts","description","file_tags","title"])]
-    replace_text: Option<String>,
-    /// Explicitly accept a selected local excerpt into this project's file search
-    #[arg(long, value_name="SELECTOR",conflicts_with_all=["user","file","append","forget_excerpts","title","description","file_tags"])]
-    excerpt: Option<String>,
-    /// Supply a human caption for the selected anchor instead of extracting its contents
-    #[arg(long, requires = "excerpt")]
-    caption: Option<String>,
-    /// Remove this file's local derived search excerpts, without changing originals
-    #[arg(long,conflicts_with_all=["user","file","append","title","description","file_tags"])]
-    forget_excerpts: bool,
-    /// A description for the file handle named as the target
-    #[arg(long, conflicts_with_all=["user","file","rule","decision","error","secret","append"])]
+    /// What a note or a stored file is about, for search and lists ("" takes it off)
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with_all = ["user", "rule", "decision", "error", "secret"], help_heading = "Notes and files")]
     description: Option<String>,
-    /// Replace tags on the selected managed file
-    #[arg(long, value_delimiter=',', conflicts_with_all=["user","file","rule","decision","error","secret","append"])]
-    file_tags: Option<Vec<String>>,
+
     /// A short title (default: the first sentence)
     #[arg(long, allow_hyphen_values = true, help_heading = "Record details")]
     title: Option<String>,
@@ -167,21 +144,9 @@ pub struct Args {
     #[arg(long, value_name = "DATE", help_heading = "Notes and files")]
     due: Option<String>,
 
-    /// Edit a table with add "a | b | c", sort <column> (- for descending) or sum <column>
-    #[arg(long, num_args = 1.., value_name = "ACTION", allow_hyphen_values = true, help_heading = "Notes and files")]
-    table: Vec<String>,
-
-    /// With --table: the table under this heading (default: the note's first)
-    #[arg(long, value_name = "HEADING", requires = "table", help_heading = "Notes and files")]
-    under: Option<String>,
-
     /// Tick off a to-do: <note id>.<number> as pg ls --todo gives it (n4.2); several with commas
     #[arg(long, value_name = "TODO", value_delimiter = ',', conflicts_with_all = ["rule", "decision", "error", "secret"], help_heading = "Notes and files")]
     check: Vec<String>,
-
-    /// Open a ticked to-do again: <note id>.<number>
-    #[arg(long, value_name = "TODO", value_delimiter = ',', help_heading = "Notes and files")]
-    uncheck: Vec<String>,
 
     /// Tell other conversations here once, at their next pg command within a day
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with_all = ["rule", "decision", "error", "secret"], help_heading = "Conversations")]
@@ -194,21 +159,19 @@ pub struct Args {
     /// The user's answer to a question: its number (or words only it has); the answer follows
     #[arg(long, value_name = "QUESTION", conflicts_with_all = ["rule", "decision", "error", "secret", "tell", "ask"], help_heading = "Conversations")]
     answer: Option<String>,
-
-    /// Many answers at once, as JSON (or a file of it, - for stdin): [{"question": "2", "answer": "..."}] or {"2": "..."}
-    #[arg(long, value_name = "JSON", conflicts_with_all = ["rule", "decision", "error", "secret", "tell", "ask", "answer"], help_heading = "Conversations")]
-    answers: Option<String>,
 }
 
 impl Args {
     pub(super) fn owner_file_operation(&self) -> bool {
-        self.file.is_some()
-            || !self.import_files.is_empty()
+        !self.file.is_empty()
             || self.path.as_ref().is_some_and(|p| {
                 p.starts_with("file:") || p.split(['/', '\\']).any(|part| part.eq_ignore_ascii_case(".pg-files"))
             })
     }
     pub(super) fn run_user(self, home: &crate::project::Home) -> Result<()> {
+        if self.file.len() > 1 {
+            return Err(fail(USAGE, "one --file at a time in the User scope"));
+        }
         super::personal::scoped_write(
             home,
             super::personal::UserWrite {
@@ -218,7 +181,7 @@ impl Args {
                 category: self.category,
                 origin: self.origin,
                 title: self.title,
-                file: self.file,
+                file: self.file.into_iter().next(),
             },
         )
     }
@@ -230,16 +193,16 @@ impl Args {
             "tell"
         } else if self.ask.is_some() {
             "ask"
-        } else if self.answer.is_some() || self.answers.is_some() {
+        } else if self.answer.is_some() {
             "answer"
         } else if self.confirm.is_some() {
             "confirm"
-        } else if !self.check.is_empty() || !self.uncheck.is_empty() {
+        } else if !self.check.is_empty() {
             "check"
         } else if self.due.is_some() {
             "due"
-        } else if !self.table.is_empty() {
-            "table"
+        } else if self.description.is_some() {
+            "description"
         } else if self.secret.is_some() {
             "secret"
         } else if self.rule.is_some() {
@@ -248,7 +211,7 @@ impl Args {
             "decision"
         } else if self.error.is_some() {
             "error"
-        } else if self.file.is_some() && self.attach {
+        } else if self.attach {
             "file"
         } else {
             match (project, self.path.as_deref()) {
@@ -264,81 +227,22 @@ impl Args {
 }
 
 pub fn run(cx: &Context, mut a: Args) -> Result<()> {
-    if !a.import_files.is_empty() {
-        anyhow::ensure!(a.text.is_empty(), "give one owner note followed by --import-files paths");
-        let path = a.path.as_deref().context("choose an owner note for the selected files")?;
-        let project = cx.need_project()?;
-        let (owner, rel) = target(cx, path)?;
-        anyhow::ensure!(owner == project.name, "select the intended project explicitly");
-        let rows = if !a.apply_files {
-            let (ticket, rows) = crate::project::assets::preview_import(project, &rel, &a.import_files)?;
-            println!("Preview only. Add --apply-files --expect-files {ticket} to keep precisely this selection.");
-            rows
-        } else if let Some(ticket) = a.expect_files.as_deref() {
-            crate::project::assets::apply_import(project, &rel, &a.import_files, ticket)?
-        } else {
-            crate::project::assets::import_many(project, &rel, &a.import_files, true)?
-        };
-        for line in rows {
-            println!("{line}");
-        }
-        return Ok(());
-    }
     if let Some(reference) = a.path.as_deref().filter(|s| s.starts_with("file:")) {
-        if a.replace_text.is_some() {
-            let mut body = String::new();
-            std::io::stdin().take(1024 * 1024 + 1).read_to_string(&mut body)?;
-            crate::project::assets::revise_text(cx.need_project()?, reference, &body)?;
-            println!("ok: text revision saved; previous evidence retained");
-            return Ok(());
+        if a.description.is_none() && a.title.is_none() {
+            return Err(fail(USAGE, "say what the file is: --description \"...\" or --title \"...\""));
         }
-        if let Some(sel) = &a.excerpt {
-            crate::project::assets::remember(cx.need_project()?, reference, sel, a.caption.as_deref())?;
-            println!("ok: local excerpt saved; no upload");
-            return Ok(());
-        }
-        if a.forget_excerpts {
-            crate::project::assets::forget(cx.need_project()?, reference)?;
-            println!("ok: local excerpts removed; original unchanged");
-            return Ok(());
-        }
-        anyhow::ensure!(
-            a.text.is_empty()
-                && a.file.is_none()
-                && !a.user
-                && !a.append
-                && a.rule.is_none()
-                && a.decision.is_none()
-                && a.error.is_none()
-                && a.secret.is_none()
-                && a.tell.is_none()
-                && a.ask.is_none()
-                && a.answer.is_none()
-                && a.answers.is_none()
-                && a.confirm.is_none(),
-            "use --title, --description or --file-tags for a file reference"
-        );
         crate::project::assets::annotate(
             cx.need_project()?,
             reference,
             a.title.as_deref(),
             a.description.as_deref(),
-            a.file_tags.as_deref(),
+            None,
         )?;
-        println!("ok {reference}: metadata saved; original unchanged");
+        println!("ok {reference}: described; the file is as it was");
         return Ok(());
     }
-    anyhow::ensure!(
-        a.description.is_none()
-            && a.file_tags.is_none()
-            && a.replace_text.is_none()
-            && a.excerpt.is_none()
-            && !a.forget_excerpts,
-        "file operations require a file:<note>:<id> target"
-    );
-    if let Some(file) = &a.file
-        && crate::project::personal::ProjectBoundary::new(&cx.home.root).excludes(&cx.cwd.join(file))
-    {
+    let private = crate::project::personal::ProjectBoundary::new(&cx.home.root);
+    if a.file.iter().any(|file| private.excludes(&cx.cwd.join(file))) {
         return Err(fail(USAGE, "User memory is local; use the explicit --user scope"));
     }
     if let Some(text) = a.tell.clone() {
@@ -347,27 +251,28 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     if let Some(q) = a.ask.clone() {
         return super::ask::keep(cx, &q);
     }
-    if let Some(json) = &a.answers {
-        return super::ask::answer_many(cx.need_project()?, json);
-    }
     if let Some(q) = a.answer.clone() {
         // the answer is everything after the question's number
         let words: Vec<String> = a.path.iter().cloned().chain(a.text.iter().cloned()).collect();
-        return super::ask::answer(cx, &q, &words.join(" "), a.why.as_deref());
+        return super::ask::answer(cx, &q, &words.join(" "));
     }
     if let Some(id) = a.confirm.clone() {
         return confirm(cx, &id);
     }
-    if !a.check.is_empty() || !a.uncheck.is_empty() {
-        return check(cx, &a.check, &a.uncheck);
+    if !a.check.is_empty() {
+        return check(cx, &a.check);
     }
-    if a.due.is_some() || !a.table.is_empty() {
+    if a.due.is_some() || (a.description.is_some() && a.text.is_empty() && a.file.is_empty()) {
         return note_items(cx, &a);
     }
-    if let Some(f) = &a.file
-        && (a.attach || !is_text(f))
-    {
-        return attach(cx, &a, f);
+    if a.file.len() > 1 || (a.file.len() == 1 && (a.attach || !is_text(&a.file[0]))) {
+        for file in &a.file {
+            attach(cx, &a, file)?;
+        }
+        if a.description.is_some() {
+            note_items(cx, &a)?;
+        }
+        return Ok(());
     }
     if let Some(title) = a.secret.clone() {
         return write_secret(cx, &title, &a);
@@ -393,8 +298,8 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     let Some(path) = a.path.as_deref() else {
         return Err(fail(USAGE, "say where: pg write <note> \"text\" (or --rule, --decision, --error)"));
     };
-    // only words, no place: the autonomous mode sorts it (kind, folder)
-    if a.text.is_empty() && a.file.is_none() && path.trim().contains(char::is_whitespace) {
+    // only words, no place
+    if a.text.is_empty() && a.file.is_empty() && path.trim().contains(char::is_whitespace) {
         return plain_write(cx, path);
     }
     let mut text = text_of(&a)?;
@@ -424,14 +329,10 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
         ));
     }
     let (id, what) = write_note(&project, &rel, &text, a.append)?;
+    if let Some(d) = &a.description {
+        describe(&project, &project.rel(&project.note_file(&rel)), d)?;
+    }
     State::open(&project)?.touch_session(&cx.cwd.to_string_lossy())?;
-    crate::decide::queue(
-        &cx.home,
-        &project,
-        "sort",
-        serde_json::json!({"id": id, "kind": "note", "text": text, "rel": project.rel(&project.note_file(&rel)),
-                           "conversation": crate::state::conversation::key()}),
-    );
     println!("ok {}/{} ({id}, {what})", project.name, rel.trim_end_matches(".md"));
     // "notes/x" in shop, when a project is called notes: said aloud, so a
     // note meant for this project is not lost in the other one unseen
@@ -462,44 +363,38 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     Ok(())
 }
 
-/// `pg write "<words>"`: no place given. With the autonomous mode on, the
-/// model sorts it in the background (a rule, a decision, a step, or a note
-/// in its folder); off, it waits in inbox/.
+/// `pg write "<words>"`: no place given. Kept in inbox/ until someone
+/// says where it belongs.
 fn plain_write(cx: &Context, words: &str) -> Result<()> {
     let project = cx.need_project()?;
     let mut text = words.trim().to_string();
     let warning = super::mask_all([&mut text]);
-    let settings = crate::decide::settings::Settings::load(&cx.home);
     State::open(project)?.touch_session(&cx.cwd.to_string_lossy())?;
-    let keyless = crate::decide::settings::key(&cx.home, settings.key_var()).is_none();
-    if settings.mode == crate::decide::settings::Mode::Off
-        || !settings.works(&project.name, "sort", "writes")
-        || keyless
-    {
-        let rel = crate::decide::jobs::keep_in_inbox(project, &text)?;
-        println!(
-            "ok {}/{} (kept in inbox/: pg mv it to its folder, or write it with --rule, --decision, --error)",
-            project.name,
-            rel.trim_end_matches(".md")
-        );
-    } else {
-        // on disk at once: nothing is lost if the model is down or pg stops
-        let rel = crate::decide::jobs::keep_in_inbox(project, &text)?;
-        crate::decide::queue(
-            &cx.home,
-            project,
-            "sort",
-            serde_json::json!({"plain": true, "text": text, "inbox": rel, "conversation": crate::state::conversation::key()}),
-        );
-        println!(
-            "ok pg sorts it in the background (a rule, a decision, a step, or a note in its folder); it waits in {} meanwhile, and the next pg command says where it went",
-            rel.trim_end_matches(".md")
-        );
-    }
+    let rel = keep_in_inbox(project, &text)?;
+    println!(
+        "ok {}/{} (kept in inbox/: pg mv it to its folder, or write it with --rule, --decision, --error)",
+        project.name,
+        rel.trim_end_matches(".md")
+    );
     if let Some(w) = warning {
         println!("{w}");
     }
     Ok(())
+}
+
+/// A text kept as a note in inbox/, named after its start; its path.
+fn keep_in_inbox(project: &Project, text: &str) -> Result<String> {
+    let slug = crate::project::names::slug(&crate::output::one_line(text, 50));
+    let words: Vec<&str> = slug.split('-').filter(|w| !w.is_empty()).take(6).collect();
+    let base = if words.is_empty() { "note".to_string() } else { words.join("-") };
+    let mut rel = format!("inbox/{base}.md");
+    let mut n = 2;
+    while project.dir.join(&rel).exists() {
+        rel = format!("inbox/{base}-{n}.md");
+        n += 1;
+    }
+    write_note(project, &rel, text, false)?;
+    Ok(rel)
 }
 
 /// Whether a file is text to put in a note (UTF-8, no NUL, not a document).
@@ -538,25 +433,30 @@ fn attach(cx: &Context, a: &Args, file: &std::path::Path) -> Result<()> {
     }
     let kept = keep(&project, &rel, file).map_err(|e| fail(USAGE, e.to_string()))?;
     let note = rel.trim_end_matches(".md");
+    // its reference: how to read it again and say what it is
+    let reference = |name: &str| {
+        crate::project::assets::reference_of(&project, &rel, name).map_or(String::new(), |r| format!("; {r}"))
+    };
     let bytes = match &kept {
         Kept::New { name, size: s } => {
-            println!(
-                "ok {}/{note}: {name} kept with it ({}); the note lists it under Attachments",
-                project.name,
-                size(*s)
-            );
+            println!("ok {}/{note}: {name} kept with it ({}){}", project.name, size(*s), reference(name));
             *s
         }
         Kept::Version { name, size: s, old } => {
             println!(
-                "ok {}/{note}: {name} changed, kept as the new version ({}); the old one is {old}",
+                "ok {}/{note}: {name} changed, kept as the new version ({}); the old one is {old}{}",
                 project.name,
-                size(*s)
+                size(*s),
+                reference(name)
             );
             *s
         }
         Kept::Same { name } => {
-            println!("ok {}/{note}: {name} is kept already, the same (nothing copied)", project.name);
+            println!(
+                "ok {}/{note}: {name} is kept already, the same (nothing copied){}",
+                project.name,
+                reference(name)
+            );
             return Ok(());
         }
     };
@@ -582,9 +482,9 @@ fn attach(cx: &Context, a: &Args, file: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// A to-do ticked off or opened again, by "<note id>.<number>".
-fn check(cx: &Context, done: &[String], open: &[String]) -> Result<()> {
-    for (which, to) in done.iter().map(|w| (w, true)).chain(open.iter().map(|w| (w, false))) {
+/// A to-do ticked off, by "<note id>.<number>".
+fn check(cx: &Context, done: &[String]) -> Result<()> {
+    for which in done {
         let (id, n) =
             which.trim().rsplit_once('.').and_then(|(id, n)| Some((id, n.parse::<usize>().ok()?))).ok_or_else(
                 || {
@@ -595,10 +495,11 @@ fn check(cx: &Context, done: &[String], open: &[String]) -> Result<()> {
                 },
             )?;
         let (project, row) = super::read::locate(cx, id)?;
-        let (_, text) =
-            update_note(&project, &row.path, |note, _, _| Ok(crate::project::items::set_todo(&mut note.body, n, to)))?;
+        let (_, text) = update_note(&project, &row.path, |note, _, _| {
+            Ok(crate::project::items::set_todo(&mut note.body, n, true))
+        })?;
         match text {
-            Some(t) => println!("ok {id}.{n} {}: {t}", if to { "done" } else { "open again" }),
+            Some(t) => println!("ok {id}.{n} done: {t}"),
             None => {
                 return Err(fail(
                     NOT_FOUND,
@@ -610,14 +511,33 @@ fn check(cx: &Context, done: &[String], open: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// A note's due date or its table changed: the note must be there.
+/// What a note is about, in its properties; empty takes it off.
+fn describe(project: &Project, rel: &str, given: &str) -> Result<()> {
+    let mut text = crate::output::one_line(given, 900);
+    super::mask_all([&mut text]);
+    update_note(project, rel, |n, _, _| {
+        if text.is_empty() {
+            n.props.remove("description");
+        } else {
+            n.props.set_text("description", text.clone());
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// A note's description or due date changed: the note must be there.
 fn note_items(cx: &Context, a: &Args) -> Result<()> {
     use crate::project::items;
     let Some(path) = a.path.as_deref() else {
-        return Err(fail(USAGE, "say which note: pg write <note> --due 2026-12-01 (or --table ...)"));
+        return Err(fail(USAGE, "say which note: pg write <note> --due 2026-12-01 or --description \"...\""));
     };
     let (project, row) = super::read::locate(cx, path)?;
     let shown = row.path.trim_end_matches(".md").to_string();
+    if let Some(d) = &a.description {
+        describe(&project, &row.path, d)?;
+        println!("ok {shown} {}", if d.trim().is_empty() { "has no description now" } else { "described" });
+    }
     if let Some(given) = &a.due {
         let due = items::due_of(given).ok_or_else(|| {
             fail(USAGE, format!("give the date as 2026-12-01, +7d or +2w (none takes it off), not {given:?}"))
@@ -634,81 +554,6 @@ fn note_items(cx: &Context, a: &Args) -> Result<()> {
             Some(d) => println!("ok {shown} is due {due} ({})", items::when(d)),
             None => println!("ok {shown} has no due date now"),
         }
-    }
-    if a.table.is_empty() {
-        return Ok(());
-    }
-    let action = a.table[0].to_lowercase();
-    let value = a.table[1..].join(" ");
-    let under = a.under.as_deref();
-    let (_, said) = update_note(&project, &row.path, |n, _, _| {
-        let Some(t) = items::table(&n.body, under) else {
-            return Ok(Err(match under {
-                Some(h) => format!("{shown} has no table under {h:?}"),
-                None => format!("{shown} has no table: write one in it first (| a | b |, then |---|---|)"),
-            }));
-        };
-        let mut new = t.clone();
-        let msg = match action.as_str() {
-            "add" => {
-                let row = items::cells(&value);
-                if row.iter().all(|c| c.is_empty()) {
-                    return Ok(Err("give the row: --table add \"a | b | c\"".to_string()));
-                }
-                // before pg's total row, if there is one
-                let at = new.rows.iter().position(|r| items::is_total(r)).unwrap_or(new.rows.len());
-                new.rows.insert(at, row);
-                format!("a row added ({} now)", new.rows.len())
-            }
-            "sort" => {
-                let (desc, name) = match value.trim().strip_prefix('-') {
-                    Some(n) => (true, n),
-                    None => (false, value.trim()),
-                };
-                let Some(k) = items::column(&t, name) else {
-                    return Ok(Err(format!("no column {name:?}: {}", t.header.join(", "))));
-                };
-                let total: Vec<Vec<String>> = new.rows.iter().filter(|r| items::is_total(r)).cloned().collect();
-                new.rows.retain(|r| !items::is_total(r));
-                new.rows.sort_by(|x, y| {
-                    let (a, b) =
-                        (x.get(k).map(String::as_str).unwrap_or(""), y.get(k).map(String::as_str).unwrap_or(""));
-                    let o = match (items::number(a), items::number(b)) {
-                        (Some(p), Some(q)) => p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal),
-                        _ => a.to_lowercase().cmp(&b.to_lowercase()),
-                    };
-                    if desc { o.reverse() } else { o }
-                });
-                new.rows.extend(total);
-                format!("sorted by {}{}", t.header[k], if desc { ", highest first" } else { "" })
-            }
-            "sum" => {
-                let Some(k) = items::column(&t, value.trim()) else {
-                    return Ok(Err(format!("no column {:?}: {}", value.trim(), t.header.join(", "))));
-                };
-                new.rows.retain(|r| !items::is_total(r));
-                let sum: f64 = new.rows.iter().filter_map(|r| r.get(k).and_then(|c| items::number(c))).sum();
-                // the decimal mark the column uses
-                let comma = new.rows.iter().filter_map(|r| r.get(k)).any(|c| items::decimal_comma(c));
-                let mut total = vec![String::new(); t.header.len()];
-                total[0] = "**Total**".into();
-                let shown = if comma { items::cell_of(sum).replace('.', ",") } else { items::cell_of(sum) };
-                if k > 0 {
-                    total[k] = shown.clone();
-                } else {
-                    total[0] = format!("**Total** {shown}");
-                }
-                new.rows.push(total);
-                format!("{} total: {shown}", t.header[k])
-            }
-            other => return Ok(Err(format!("--table takes add, sort or sum, not {other:?}"))),
-        };
-        n.body = items::replace(&n.body, &t, &new);
-        Ok(Ok(msg))
-    })?;
-    match said {
-        Ok(m) => println!("ok {shown}: {m}"),
-        Err(e) => return Err(fail(USAGE, e)),
     }
     Ok(())
 }
@@ -838,32 +683,9 @@ fn write_record(cx: &Context, a: &Args) -> Result<()> {
         what: w.what.clone(),
     })?;
     state.touch_session(&cx.cwd.to_string_lossy())?;
-    // the autonomous mode: whether it replaces an earlier one, whether it steers
-    if w.what == "created" && a.supersedes.is_none() {
-        let text = a.rule.as_deref().or(a.decision.as_deref()).or(a.error.as_deref()).unwrap_or("");
-        let rel = crate::index::Index::open(project)?.note_by_ref(&w.id)?.map(|r| r.path).unwrap_or_default();
-        crate::decide::queue(
-            &cx.home,
-            project,
-            "sort",
-            serde_json::json!({"id": w.id, "kind": kind, "text": text, "rel": rel,
-                               "conversation": crate::state::conversation::key()}),
-        );
-    }
     println!("ok {} ({kind} {})", w.id, w.what);
-    // the autonomous mode decides whether it replaces the one it is near:
-    // the word rule's guess is not put before the agent then
-    let checks = kind != "error"
-        && a.supersedes.is_none()
-        && crate::decide::settings::Settings::load(&cx.home).works(&project.name, "sort", "writes");
-    let guess = |n: &str| n.starts_with("may contradict") || n.starts_with("nearly the same");
     for n in &w.notes {
-        if !(checks && guess(n)) {
-            println!("{n}");
-        }
-    }
-    if checks && w.notes.iter().any(|n| guess(n)) {
-        println!("pg checks in the background whether it replaces an earlier one (the next pg command says)");
+        println!("{n}");
     }
     for l in super::perceive::tail(project) {
         println!("{l}");
@@ -1066,7 +888,7 @@ fn target(cx: &Context, path: &str) -> Result<(String, String)> {
 }
 
 fn text_of(a: &Args) -> Result<String> {
-    if let Some(f) = &a.file {
+    if let Some(f) = a.file.first() {
         return Ok(std::fs::read_to_string(f)?);
     }
     if a.text.len() == 1 && a.text[0] == "-" {

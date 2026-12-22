@@ -360,18 +360,6 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             }
         }
     }
-    // the autonomous mode: which skill is about the first error; a third
-    // time with none, a skill asked for
-    if exit != 0
-        && let Some(line) = run.errors.first()
-    {
-        crate::decide::queue(
-            &cx.home,
-            project,
-            "error",
-            serde_json::json!({"line": line, "conversation": crate::state::conversation::key()}),
-        );
-    }
     if exit != 0 {
         // a name the build looked for in a library: what the library has
         for h in crate::libs::hints(&cx.home, &cx.code_dirs(project), &output).unwrap_or_default() {
@@ -556,10 +544,6 @@ fn finish(b: &Budget, exit: i32) -> ! {
 
 fn exit_with(exit: i32) -> ! {
     let _ = std::io::stdout().flush();
-    if let Err(e) = super::order::complete(exit == 0) {
-        eprintln!("pg: could not finish order: {e}");
-        std::process::exit(7);
-    }
     std::process::exit(if exit == 0 { 0 } else { exit.clamp(1, 255) });
 }
 
@@ -628,15 +612,6 @@ pub(super) fn known_elsewhere(cx: &Context, here: &crate::project::Project, line
 /// Files changed (by git) in the project's code folders, as output shows them.
 pub(super) fn changed_files(code: &CodeIndex) -> Vec<String> {
     code.folders.iter().flat_map(|f| code.changed(f).into_iter().map(|(p, _)| code.display(&f.key, &p))).collect()
-}
-
-/// Hooks observe only the result after a shell command. Keep
-/// their snapshots useful for history without treating them as a check.
-#[cfg(test)] // Historical single-sided snapshot, not v1 completion evidence.
-pub(super) fn code_state(code: &CodeIndex) -> String {
-    fingerprint(code.folders.iter().map(|f| f.key.clone()).collect(), None, code.source_scope())
-        .map(|s| s.code)
-        .unwrap_or_default()
 }
 
 /// Checked handoffs use only samples taken on both sides of a command.

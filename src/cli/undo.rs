@@ -45,10 +45,6 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         println!("what pg did by itself ({}), newest first:", open.len());
         for e in open.iter().rev().take(20) {
             println!("{}. {} ({})", e.seq, describe(e), ago(e.at, now()));
-            // the autonomous mode's: why, as the gate put it together
-            if let Some(why) = crate::decide::why(&state, e) {
-                println!("   why: {why}");
-            }
         }
         println!("take one back: pg undo <number>");
         return Ok(());
@@ -193,10 +189,13 @@ fn take_back(project: &Project, state: &State, e: &Entry) -> Result<String> {
             state.set("recipe:written", &before)?;
             Ok("the project note's commands are as they were".into())
         }
-        "model" => {
-            let _ = target;
-            crate::decide::act::undo(project, detail).map_err(|e| fail(USAGE, e.to_string()))
-        }
+        "model" => Err(fail(
+            USAGE,
+            format!(
+                "the autonomous mode did this and is out of pg since 1.1: put it right by hand ({target}). \
+                 What it archived is in the project's .archive folder (pg mv brings a note back)"
+            ),
+        )),
         other => Err(fail(USAGE, format!("this pg does not know how to take back {other:?}"))),
     }
 }

@@ -178,12 +178,6 @@ pub fn rule(project: &Project, text: &str, group: Option<&str>) -> Result<Writte
     write_rule(project, text, group, true)
 }
 
-// A proposal is allowed to add a rule, not rewrite the closest existing
-// one and then report a duplicate. Explicit writes still update in place.
-pub(crate) fn add_rule(project: &Project, text: &str) -> Result<Written> {
-    write_rule(project, text, None, false)
-}
-
 fn write_rule(project: &Project, text: &str, group: Option<&str>, update: bool) -> Result<Written> {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" "); // a rule is one line
     let (_, _, written, _) = update_note_selected(
@@ -262,16 +256,6 @@ fn replace_rule_line(n: &mut Note, exists: bool, piece: &Piece, text: &str) -> R
 
 pub fn decision(project: &Project, d: &DecisionInput) -> Result<Written> {
     Ok(write_decision(project, d, None)?.0)
-}
-
-pub(crate) fn add_decision(
-    project: &Project,
-    d: &DecisionInput,
-    rejected: bool,
-) -> Result<(Written, String, crate::project::files::NoteStamp)> {
-    let (written, created) = write_decision(project, d, Some(rejected))?;
-    let (rel, stamp) = created.ok_or_else(|| anyhow::anyhow!("missing created decision evidence"))?;
-    Ok((written, rel, stamp))
 }
 
 type CreatedDecision = (String, crate::project::files::NoteStamp);
@@ -383,9 +367,6 @@ fn write_decision(
     });
     if let Some((old, path, archived)) = old {
         supersede(project, &path, archived, &id)?;
-        if updated.is_none() {
-            crate::decide::observe_superseded(project, &old);
-        }
         notes.push(if archived && updated.is_none() {
             format!("{old} (in {path}) is now superseded by {id}")
         } else {
@@ -732,180 +713,6 @@ pub fn plain(kind: Kind, text: &str) -> String {
     what_it_says(kind, text)
 }
 
-/// A record replaced by another one written after it (the autonomous
-/// mode found it): a decision gets status superseded, its end and its
-/// successor; a rule's line moves to rules-replaced.md. Undone by
-/// `unretire`. Returns what to say.
-pub(crate) fn retire(
-    project: &Project,
-    old: &str,
-    new: &str,
-    expected: Option<&(crate::project::files::FileEvidence, crate::project::files::FileEvidence)>,
-) -> Result<String> {
-    use crate::project::files::{WriteLock, write_atomic};
-    use std::io::ErrorKind;
-    let _lock = WriteLock::take(&project.meta_dir())?;
-    let index = Index::open(project)?;
-    let Some(row) = index.note_by_ref(old)? else { bail!("no record {old:?}") };
-    let Some(replacement) = index.note_by_ref(new)? else { bail!("no record {new:?}") };
-    if old == new {
-        bail!("a record cannot replace itself");
-    }
-    if let Some((first, second)) = expected {
-        first.verify(project, &row.path)?;
-        second.verify(project, &replacement.path)?;
-    }
-    let primary = project.note_file(&row.path);
-    let original = std::fs::read(&primary)?;
-    let mut note = Note::parse(std::str::from_utf8(&original)?);
-    let secondary;
-    let mut other;
-    let said = format!("{old} is now superseded by {new}");
-    if row.kind == Kind::Decision {
-        if row.path == replacement.path || note.id() != Some(old) || note.props.text("status") == Some("superseded") {
-            bail!("{old} is no longer an active decision");
-        }
-        secondary = project.note_file(&replacement.path);
-        other = Note::parse(std::str::from_utf8(&std::fs::read(&secondary)?)?);
-        if other.id() != Some(new) || other.props.text("status") == Some("superseded") {
-            bail!("{new} is no longer an active decision");
-        }
-        note.props.set_text("status", "superseded");
-        note.props.set_text("superseded_by", new);
-        note.props.set_text("until", date(now()));
-        other.props.set_text("supersedes", old);
-    } else {
-        if row.path != RULES_FILE || replacement.path != RULES_FILE {
-            bail!("{old} and {new} must both be active rules");
-        }
-        let mut removed = None;
-        let mut found_replacement = false;
-        let kept: Vec<_> = note
-            .body
-            .lines()
-            .filter(|l| match rule_line(l) {
-                Some((id, text)) if id == old => {
-                    removed = Some(text);
-                    false
-                }
-                Some((id, _)) if id == new => {
-                    found_replacement = true;
-                    true
-                }
-                _ => true,
-            })
-            .collect();
-        let gone =
-            removed.filter(|text| !text.is_empty()).ok_or_else(|| anyhow::anyhow!("no rule {old:?} in force"))?;
-        if !found_replacement {
-            bail!("no rule {new:?} in force");
-        }
-        secondary = project.note_file(RULES_REPLACED_FILE);
-        other = match std::fs::read(&secondary) {
-            Ok(bytes) => Note::parse(std::str::from_utf8(&bytes)?),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                let mut n = Note::default();
-                n.props.set_text("type", Kind::Rule.as_str());
-                n.props.set_text("title", "Rules replaced");
-                n.props.set_text("status", "superseded");
-                n
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let section = other.section(DEFAULT_GROUP).unwrap_or_default();
-        let line = format!("- {old}: {gone} (until {}, replaced by {new})", date(now()));
-        other.set_section(DEFAULT_GROUP, &if section.is_empty() { line } else { format!("{section}\n{line}") });
-        note.body = kept.join("\n");
-    }
-    // Both snapshots were verified under the one writer lock. If the
-    // second write fails, put the original bytes back before releasing it.
-    write_atomic(&primary, note.render().as_bytes())?;
-    if let Err(error) = write_atomic(&secondary, other.render().as_bytes()) {
-        if let Err(restore) = write_atomic(&primary, &original) {
-            let detail = format!(
-                "changed {}, could not update {} or restore {} ({restore})",
-                row.path,
-                project.rel(&secondary),
-                row.path
-            );
-            return Err(error.context(RetireIncomplete(detail)));
-        }
-        return Err(error.context("record replacement was rolled back"));
-    }
-    // Derived index opens resync the files; their failure cannot turn the
-    // completed pair of writes into an unreported mutation.
-    Ok(said)
-}
-
-#[derive(Debug)]
-pub(crate) struct RetireIncomplete(pub String);
-
-impl std::fmt::Display for RetireIncomplete {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-/// `retire` taken back: the decision in force again, or the rule's line
-/// back in rules.md (in General).
-pub fn unretire(project: &Project, old: &str) -> Result<String> {
-    let index = Index::open(project)?;
-    if let Some(row) = index.note_by_ref(old)?
-        && row.kind == Kind::Decision
-    {
-        update_note(project, &row.path, |n, exists, _| {
-            if !exists || n.id() != Some(old) {
-                bail!("{old} is no longer at {}", row.path);
-            }
-            n.props.set_text("status", "active");
-            n.props.remove("superseded_by");
-            n.props.remove("until");
-            Ok(())
-        })?;
-        return Ok(format!("{old} is in force again"));
-    }
-    let mut text = String::new();
-    update_note(project, RULES_REPLACED_FILE, |n, exists, _| {
-        if !exists {
-            bail!("{old} is not among the replaced rules");
-        }
-        let lines: Vec<String> = n
-            .body
-            .lines()
-            .filter(|l| match rule_line(l) {
-                Some((rid, t)) if rid == old => {
-                    text = t.rsplit_once(" (until ").map_or(t, |(x, _)| x).to_string();
-                    false
-                }
-                _ => true,
-            })
-            .map(str::to_string)
-            .collect();
-        if text.is_empty() {
-            bail!("{old} is not among the replaced rules");
-        }
-        n.body = lines.join("\n");
-        Ok(())
-    })?;
-    update_note(project, RULES_FILE, |n, _, _| {
-        let section = n.section(DEFAULT_GROUP).unwrap_or_default();
-        let line = format!("- {old}: {text}");
-        n.set_section(
-            DEFAULT_GROUP,
-            &if section.is_empty() {
-                line
-            } else {
-                format!(
-                    "{section}
-{line}"
-                )
-            },
-        );
-        Ok(())
-    })?;
-    Ok(format!("{old} is in force again"))
-}
-
 /// The piece of a kind closest in meaning to `text`, with its similarity.
 fn nearest(index: &Index, kind: Kind, text: &str) -> Result<Option<(Piece, f32)>> {
     // the index's vectors also carry the note's title and section; compare
@@ -1170,30 +977,6 @@ mod locked_record_tests {
         assert!(std::fs::read_to_string(project.note_file("decisions/shared-title"))?.contains(a));
         assert!(std::fs::read_to_string(project.note_file("decisions/shared-title-2"))?.contains(b));
         assert_eq!(Index::open(&project)?.notes_of(Kind::Decision)?.len(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn automatic_adds_cannot_edit_an_existing_match_and_stamp_names_the_created_file() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let project = test_project(&temp)?;
-        let rule_text = "Reconcile the billing report before settlement";
-        add_rule(&project, rule_text)?;
-        let rules_file = project.note_file(RULES_FILE);
-        let before = std::fs::read(&rules_file)?;
-        assert!(add_rule(&project, rule_text).is_err());
-        assert_eq!(std::fs::read(rules_file)?, before);
-
-        let decision_text = input("Send the audit summary once each month", None);
-        let (d, path, stamp) = add_decision(&project, &decision_text, true)?;
-        let file = project.note_file(&path);
-        assert_eq!(stamp.verify(&file)?.id(), Some(d.id.as_str()));
-        let before = std::fs::read(&file)?;
-        assert!(add_decision(&project, &decision_text, false).is_err());
-        assert_eq!(std::fs::read(&file)?, before);
-        let saved = decision(&project, &decision_text)?;
-        assert_eq!(saved.id, d.id);
-        assert_eq!(Index::open(&project)?.notes_of(Kind::Decision)?.len(), 1);
         Ok(())
     }
 }

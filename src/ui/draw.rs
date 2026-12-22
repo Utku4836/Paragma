@@ -2,7 +2,9 @@
 //! or User content, and the relevant keyboard shortcuts.
 //! Each frame also keeps where things are, for the mouse (`App::hits`).
 
-use super::app::{App, Focus, FoldOf, Hit, HomeRow, Modal, PlanRow, SECTIONS, Section, SyncRow, SyncView};
+use super::app::{
+    App, Focus, FoldOf, Hit, HomeRow, Modal, PlanRow, SECTIONS, Section, SyncRow, SyncView, TABS, tab_of,
+};
 use super::data::{AgentState, SetupRow};
 use super::markdown;
 use super::theme::{self, mark};
@@ -178,37 +180,25 @@ fn sync_chip<'a>(app: &App) -> Option<Span<'a>> {
     })
 }
 
-/// At small widths shorten the actual section names rather than
-/// substituting unrelated glyphs. The User scope remains named.
+/// The five tabs across the top; where their names do not fit, their
+/// numbers.
 fn draw_section_tabs(f: &mut Frame, app: &mut App, area: Rect) {
     if area.height == 0 {
         return;
     }
-    const SHORT: [&str; super::app::N] =
-        ["Home", "Proj", "Notes", "Plan", "Files", "Agents", "Act", "Sync", "Setup", "User"];
-    let names_fit = SECTIONS.iter().map(|(_, _, label)| label.len() + 2).sum::<usize>() < area.width as usize;
-    let short_fit = SHORT.iter().map(|label| label.len() + 2).sum::<usize>() < area.width as usize;
+    let shown = tab_of(if app.open.is_some() { Section::Notes } else { app.section });
+    let names_fit = TABS.iter().map(|(name, _)| name.len() + 2).sum::<usize>() < area.width as usize;
     let mut x = area.x + 1;
     let end = area.right();
-    for (i, (section, _, label)) in SECTIONS.iter().enumerate() {
-        let chosen = if app.open.is_some() { *section == Section::Notes } else { *section == app.section };
-        let key = (i + 1) % 10;
-        let text = if names_fit {
-            format!(" {label}")
-        } else if short_fit {
-            format!(" {}", SHORT[i])
-        } else if *section == Section::User && area.width >= 28 {
-            " 0 User".into()
-        } else {
-            key.to_string()
-        };
+    for (i, (name, _)) in TABS.iter().enumerate() {
+        let text = if names_fit { format!(" {name}") } else { (i + 1).to_string() };
         let w = text.len() as u16;
         if x.saturating_add(w) > end {
             break;
         }
         let r = Rect { x, y: area.y, width: w, height: 1 };
         let hovered = app.hover.is_some_and(|(hx, hy)| r.contains((hx, hy).into()));
-        let style = if chosen {
+        let style = if i == shown {
             theme::focus_text().add_modifier(Modifier::UNDERLINED)
         } else if hovered {
             theme::hovered()
@@ -216,7 +206,7 @@ fn draw_section_tabs(f: &mut Frame, app: &mut App, area: Rect) {
             theme::dim()
         };
         f.render_widget(Span::styled(text, style), r);
-        app.hits.push((r, Hit::Section(i)));
+        app.hits.push((r, Hit::Group(i)));
         x += w + u16::from(area.width >= 18);
     }
     if let Some(chip) = sync_chip(app) {
@@ -256,7 +246,7 @@ fn draw_page_header(f: &mut Frame, app: &mut App, area: Rect) {
             Section::Notes if app.project.is_some() => {
                 &[("/ Find", "search"), ("n New note", "notebook-new"), ("Ctrl+K Open", "palette")]
             }
-            Section::Home if app.project.is_some() => &[("Ctrl+K Open", "palette"), ("4 Plan", "page-plan")],
+            Section::Home if app.project.is_some() => &[("Ctrl+K Open", "palette"), ("3 Plan", "page-plan")],
             Section::Activity => &[("F5 Refresh", "page-refresh")],
             Section::Plan => &[("a Add step", "page-step")],
             _ => &[("Ctrl+K Open", "palette")],
@@ -279,6 +269,21 @@ fn draw_page_header(f: &mut Frame, app: &mut App, area: Rect) {
         Span::styled(format!(" {}", fit(&label, width.saturating_sub(1) as usize)), theme::focus_text()),
         Rect { width, ..area },
     );
+    // the other sections of this tab, a click away (or the tab's number again)
+    let mut x = area.x + (Span::raw(label.as_str()).width() as u16 + 4).min(width);
+    for other in TABS[tab_of(section)].1.iter().filter(|s| app.open.is_none() && **s != section) {
+        let i = super::app::index(*other);
+        let name = SECTIONS[i].2;
+        let w = name.len() as u16;
+        if x + w > end {
+            break;
+        }
+        let r = Rect { x, y: area.y, width: w, height: 1 };
+        let hovered = app.hover.is_some_and(|(hx, hy)| r.contains((hx, hy).into()));
+        f.render_widget(Span::styled(name, if hovered { theme::hovered() } else { theme::dim() }), r);
+        app.hits.push((r, Hit::Section(i)));
+        x += w + 2;
+    }
     f.render_widget(Span::styled("─".repeat(area.width as usize), theme::faint()), Rect { y: area.y + 1, ..area });
 }
 
@@ -647,9 +652,8 @@ fn draw_home_welcome(f: &mut Frame, app: &mut App, area: Rect) {
     if rest.width >= 90 && !right.is_empty() {
         let c = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(app.home_split), Constraint::Percentage(100 - app.home_split)])
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
             .split(rest);
-        split_edge(app, super::app::Split::Home, rest, c[1].x);
         draw_column(f, app, c[0], &left, &lines, cur, focused);
         draw_column(f, app, c[1], &right, &lines, cur, focused);
     } else {
@@ -1460,56 +1464,6 @@ fn draw_setup(f: &mut Frame, app: &mut App, area: Rect) {
                 Span::styled(format!("  {:<28}", "Check this project"), bold),
                 Span::styled("pg doctor: notes, code and indexes", theme::faint()),
             ]),
-            SetupRow::AutoMode { mode } => Line::from(vec![
-                Span::styled(format!("  {:<28}", "Autonomous mode"), bold),
-                Span::styled(
-                    match *mode {
-                        "on" => "on",
-                        "dry" => "dry: decides and logs, changes nothing",
-                        _ => "off: pg works as before",
-                    },
-                    if *mode == "on" { theme::accent() } else { theme::dim() },
-                ),
-                Span::styled("   Enter: off, dry, on", theme::faint()),
-            ]),
-            SetupRow::AutoLayered { on } => Line::from(vec![
-                Span::styled(format!("  {:<28}", "  Layered orchestration"), bold),
-                Span::styled(
-                    if *on {
-                        "on: the jobs propose, an action reviewer approves before anything changes"
-                    } else {
-                        "off: one decision model decides and acts"
-                    },
-                    if *on { theme::accent() } else { theme::dim() },
-                ),
-                Span::styled("   Enter: on, off", theme::faint()),
-            ]),
-            SetupRow::AutoKey { set, provider, model } => Line::from(vec![
-                Span::styled(format!("  {:<28}", format!("Key ({provider})")), bold),
-                Span::styled(
-                    if *set { format!("set · {model}") } else { "none: Enter to give it".into() },
-                    theme::dim(),
-                ),
-            ]),
-            SetupRow::AutoSource { name, about, on } => Line::from(vec![
-                Span::styled(format!("  may see {:<20}", name), bold),
-                on_off(*on),
-                Span::styled(format!("   {about}"), theme::faint()),
-            ]),
-            SetupRow::AutoJob { name, about, on } => Line::from(vec![
-                Span::styled(format!("  work: {:<22}", name), bold),
-                on_off(*on),
-                Span::styled(format!("   {about}"), theme::faint()),
-            ]),
-            SetupRow::AutoAsk { id, text } => Line::from(vec![
-                Span::styled(format!("  asks p{id}  "), theme::accent()),
-                Span::styled(fit(text, 90), theme::text()),
-                Span::styled("   y / n", theme::faint()),
-            ]),
-            SetupRow::AutoStatus => Line::from(vec![
-                Span::styled(format!("  {:<28}", "Status"), bold),
-                Span::styled("what it did lately, its key tested", theme::faint()),
-            ]),
         })
         .collect();
     let list = Rect { height: inner.height.saturating_sub(2), ..inner };
@@ -1777,7 +1731,7 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
                 vec![("Enter", "open"), ("n", "new note"), ("Ctrl+K", "commands"), ("/", "search"), ("q", "quit")]
             }
             Section::Projects => {
-                vec![("Enter", "open"), ("n", "new project"), ("/", "search"), ("Tab", "sections"), ("q", "quit")]
+                vec![("Enter", "open"), ("n", "new project"), ("/", "search"), ("Tab", "tabs"), ("q", "quit")]
             }
             Section::Notes => vec![
                 ("Enter", "edit"),
@@ -1912,11 +1866,8 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(m) = app.modal.clone() else { return };
     match m {
         Modal::Input { title, text, ask } => {
-            let text = if matches!(ask, super::app::Ask::DavPassword | super::app::Ask::AutoKey) {
-                "•".repeat(text.chars().count())
-            } else {
-                text
-            };
+            let text =
+                if matches!(ask, super::app::Ask::DavPassword) { "•".repeat(text.chars().count()) } else { text };
             let r = centered(area, 76, 5);
             f.render_widget(Clear, r);
             let b = block(&title, true);
@@ -2082,8 +2033,8 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
             let rows: Vec<(&str, &str)> = vec![
                 ("Ctrl+K", "commands and notes: type a part of the name"),
                 ("/", "search the memory as you type"),
-                ("1 … 9", "a section: Home, Projects, Notes, Plan, Files, Agents, Activity, Sync, Setup"),
-                ("Tab", "between the sections and the list"),
+                ("1 … 5", "a tab: Home, Notes, Plan, Memory, Settings; the number again: the next page in it"),
+                ("Tab", "between the tabs and the list; ← → go along every page"),
                 ("Enter / double click", "open, choose"),
                 ("Esc", "back;  q quits"),
                 ("drag, drop", "a note onto a folder moves it; a file dropped on the window is kept with a note"),

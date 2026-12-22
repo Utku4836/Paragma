@@ -48,8 +48,7 @@ archives are unchanged.
 | Claude Code | Extract `paragma-claude-code-<target>.zip` into its own folder. Run `claude plugin validate <folder>` followed by `claude --plugin-dir <folder>` for a session. |
 | Codex | Extract `paragma-codex-<target>.zip` into a folder, including the hidden `.agents` directory. Run `codex plugin marketplace add <folder>` and `codex plugin add paragma@paragma-local`. |
 
-The coding plugins include the coding, projects and knowledge skills. The
-server uses the same local memory as the CLI. When the client starts pg
+The server uses the same local memory as the CLI. When the client starts pg
 in the plugin directory, specify the intended project with the tool's
 `project` field. For an unambiguous default and project prompts, set
 `PARAGMA_PROJECT` in the server environment before starting the client.
@@ -85,13 +84,12 @@ Run only the commands for the features the user wants.
 | --- | --- |
 | `pg setup hooks` | Should Claude Code or Codex run pg automatically? In which scope? |
 | `pg setup mcp` | Which apps should have pg tools in every conversation? |
-| `pg setup autonomy` | Which provider may receive which data? Should it log or apply decisions? |
 | `pg setup sync` | Should memory stay local or go to a private destination? |
-| `pg setup import` | Which existing instructions or notes may the model process? |
+| `pg setup import` | Which existing instructions or notes should be brought in? |
 
 The user enters keys locally. Keep them out of chat and command arguments.
-Before importing, link the intended project and confirm the user wants its
-text sent to the model. Show the proposed entries before using `--yes`.
+Before importing, link the intended project. The import only lists lines;
+show the user what you would keep before writing it.
 
 ## Verify
 

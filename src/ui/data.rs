@@ -442,21 +442,6 @@ pub fn links_of(p: &Project, cache: &mut Cache, rel: &str) -> (Vec<String>, Vec<
     catalog.connections(rel).map(|links| (links.from.clone(), links.to.clone())).unwrap_or_default()
 }
 
-#[cfg(all(test, paragma_local))]
-pub fn all_notes(p: &Project, cache: &mut Cache) -> Vec<(String, String)> {
-    Catalog::build(p, &crate::project::scan::notes(&p.dir), cache).notes.into_iter().map(|n| (n.rel, n.title)).collect()
-}
-
-#[cfg(all(test, paragma_local))]
-pub fn folder_notes(p: &Project, cache: &mut Cache, folder: &str) -> Vec<(String, String)> {
-    Catalog::build(p, &crate::project::scan::notes(&p.dir), cache).folders.remove(folder).unwrap_or_default()
-}
-
-#[cfg(all(test, paragma_local))]
-pub fn due(p: &Project, cache: &mut Cache) -> Vec<(String, String, i64)> {
-    Catalog::build(p, &crate::project::scan::notes(&p.dir), cache).due
-}
-
 /// A signature of what the project's files and pg's state are now: when it
 /// changes, the interface reads again (an agent wrote, a sync came in).
 pub fn signature(p: &Project) -> u64 {
@@ -954,39 +939,6 @@ pub enum SetupRow {
         on: bool,
     },
     Doctor,
-    /// The autonomous mode: off, dry, on.
-    AutoMode {
-        mode: &'static str,
-    },
-    /// Layered orchestration: the jobs stage, an action reviewer approves.
-    AutoLayered {
-        on: bool,
-    },
-    /// Its key: set or not (never shown).
-    AutoKey {
-        set: bool,
-        provider: String,
-        model: String,
-    },
-    /// What may be sent to the model.
-    AutoSource {
-        name: &'static str,
-        about: &'static str,
-        on: bool,
-    },
-    /// A kind of its work.
-    AutoJob {
-        name: &'static str,
-        about: &'static str,
-        on: bool,
-    },
-    /// A question it asks in this project.
-    AutoAsk {
-        id: i64,
-        text: String,
-    },
-    /// What it did lately (pg setup --autonomy status).
-    AutoStatus,
 }
 
 impl SetupRow {
@@ -997,7 +949,7 @@ impl SetupRow {
 }
 
 /// What is set up for each agent, read from the agents' own files.
-pub fn setup_rows(home: &Home, project: Option<&Project>) -> Vec<SetupRow> {
+pub fn setup_rows() -> Vec<SetupRow> {
     let mut out = vec![SetupRow::UpdateAll, SetupRow::Head("Agents: instructions in every conversation, hooks")];
     for a in crate::agents::known() {
         let hooks = crate::agents::hooks::AGENTS
@@ -1023,44 +975,6 @@ pub fn setup_rows(home: &Home, project: Option<&Project>) -> Vec<SetupRow> {
     }
     out.push(SetupRow::Head("This project"));
     out.push(SetupRow::Doctor);
-    // the autonomous mode: its switch, key, what it may see, its kinds of work
-    use crate::decide::settings::{self, JOBS, Mode, SOURCES, Settings};
-    let s = Settings::load(home);
-    out.push(SetupRow::Head(
-        "Autonomous mode: a decision model keeps the memory tidy (pg undo takes back what it did)",
-    ));
-    let mode = match s.mode {
-        Mode::Off => "off",
-        Mode::Dry => "dry",
-        Mode::On | Mode::Now => "on",
-    };
-    out.push(SetupRow::AutoMode { mode });
-    if s.binding_pending() {
-        out.push(SetupRow::Head(settings::RECOVER_BINDING));
-        return out;
-    }
-    out.push(SetupRow::AutoLayered { on: s.layered });
-    let key = settings::key(home, s.key_var());
-    out.push(SetupRow::AutoKey {
-        set: key.is_some(),
-        provider: s.provider.clone(),
-        model: crate::decide::discovery::status(home, &s, key.as_deref()),
-    });
-    for (name, about) in SOURCES {
-        out.push(SetupRow::AutoSource { name, about, on: s.allowed.iter().any(|a| a == name) });
-    }
-    for (name, about) in JOBS {
-        out.push(SetupRow::AutoJob { name, about, on: !s.jobs_off.iter().any(|j| j == name) });
-    }
-    if let Some(p) = project
-        && s.mode != Mode::Off
-        && let Ok(state) = crate::state::State::open(p)
-    {
-        for a in crate::decide::store::open_asks(&state).into_iter().take(8) {
-            out.push(SetupRow::AutoAsk { id: a.id, text: a.text });
-        }
-    }
-    out.push(SetupRow::AutoStatus);
     out
 }
 

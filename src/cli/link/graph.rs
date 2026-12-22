@@ -6,8 +6,7 @@ use crate::{
     index::{Index, update_note_checked},
     note::{Note, Value},
     output::Budget,
-    project::{Project, plan},
-    remote::local::stable_project_indexed,
+    project::{Project, plan, snapshot},
 };
 use anyhow::{Context as _, Result, ensure};
 
@@ -76,7 +75,7 @@ pub(super) fn run(cx: &Context, p: &Project, id: &str, a: &super::Args) -> Resul
     // A numbered step keeps its slot even when dropped. Link it to records
     // only for literal [[record ID]] references; topic overlap is not proof.
     let ix = Index::open(p)?;
-    let plan_read = stable_project_indexed(p, plan::FILE, &ix);
+    let plan_read = snapshot::text(p, plan::FILE, &ix);
     let plan = if id.starts_with("step:") { plan_read? } else { plan_read.ok().flatten() }
         .map(|raw| plan::steps(&Note::parse(&raw)))
         .unwrap_or_default();
@@ -99,7 +98,7 @@ pub(super) fn run(cx: &Context, p: &Project, id: &str, a: &super::Args) -> Resul
     }
     ensure!(local_id(id), "select a local project record ID");
     let row = ix.note_by_ref(id)?.context("unknown local project record")?;
-    let raw = stable_project_indexed(p, &row.path, &ix)?.context("local source no longer available")?;
+    let raw = snapshot::text(p, &row.path, &ix)?.context("local source no longer available")?;
     let n = Note::parse(&raw);
     if let (Some(target), Some(relation)) = (target, relation) {
         ensure!(row.id == id && n.id() == Some(id), "record an edge on a whole note, not a single rule line");

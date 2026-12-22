@@ -55,6 +55,11 @@ const BEFORE: &str = "refs/paragma/before";
 /// A git lock older than this (seconds) was left by a git that died: the
 /// sync lock is held, no other git of pg's works in the clone.
 const STALE_LOCK: u64 = 60;
+/// In the clone's .git: the big files whose copy in the clone was made to
+/// share its bytes on the disk with the project's, each with its fingerprint.
+const SHARED: &str = "paragma-shared";
+/// A file of this size or more is copied so that the disk holds it once.
+const BIG: usize = 1 << 20;
 /// Pushes tried while other computers push too.
 const PUSHES: usize = 3;
 
@@ -299,6 +304,8 @@ impl<'a> Mirror<'a> {
         let projects = self.home.projects_dir();
         let root = self.root();
         let mut seen = std::collections::HashSet::new();
+        let was_shared = std::fs::read_to_string(self.pending(SHARED)).unwrap_or_default();
+        let mut shared = String::new();
         let local = self.local_files()?;
         let total = local.len();
         for (i, rel) in local.into_iter().enumerate() {
@@ -307,12 +314,24 @@ impl<'a> Mirror<'a> {
             let Some(bytes) = super::fsx::read_optional(projects.join(&rel))? else { continue };
             seen.insert(rel.clone());
             let to = root.join(&rel);
-            if super::fsx::read_optional(&to)?.as_deref() != Some(bytes.as_slice()) {
+            let line = (bytes.len() >= BIG).then(|| format!("{:016x} {rel}", fingerprint(&bytes)));
+            let same = super::fsx::read_optional(&to)?.as_deref() == Some(bytes.as_slice());
+            if !same || line.as_ref().is_some_and(|l| !was_shared.lines().any(|w| w == l)) {
                 if let Some(d) = to.parent() {
                     crate::sync::fsx::create_dir_all(d)?;
                 }
-                crate::sync::fsx::write(&to, &bytes)?;
+                let copied = line.is_some()
+                    && super::fsx::share(&projects.join(&rel), &to, &self.pending("paragma-copy"), &bytes);
+                if !copied && !same {
+                    crate::sync::fsx::write(&to, &bytes)?;
+                }
             }
+            if let Some(l) = line {
+                shared += &format!("{l}\n");
+            }
+        }
+        if shared != was_shared {
+            crate::sync::fsx::write(self.pending(SHARED), &shared)?;
         }
         let held = self.held();
         for rel in self.clone_files()? {
@@ -1129,6 +1148,23 @@ mod safe_sync {
         let p = d.path().join("not-a-directory");
         std::fs::write(&p, b"not a directory")?;
         assert!(walk(&p, "", &mut vec![], &|_, _| true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_shared_copy_has_the_same_bytes_and_its_own_life() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let (from, to, scratch) = (d.path().join("a.bin"), d.path().join("b.bin"), d.path().join("scratch"));
+        let bytes = vec![7u8; BIG];
+        std::fs::write(&from, &bytes)?;
+        std::fs::write(&to, b"older")?;
+        assert!(crate::sync::fsx::share(&from, &to, &scratch, &bytes));
+        assert!(std::fs::read(&to)? == bytes && !scratch.exists());
+        std::fs::write(&from, b"changed")?;
+        assert!(std::fs::read(&to)? == bytes, "a change on one side stays there");
+        // changed since it was read: the copy is not taken
+        assert!(!crate::sync::fsx::share(&from, &to, &scratch, &bytes));
+        assert!(std::fs::read(&to)? == bytes && !scratch.exists());
         Ok(())
     }
 

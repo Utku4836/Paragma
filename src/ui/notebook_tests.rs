@@ -547,9 +547,9 @@ fn responsive_header_and_private_user_navigation_keep_context_separate() {
         app.go(Section::Home);
         let home = screen(&mut app, width, 26);
         assert!(home.contains("Home · Atlas") && home.contains("Ctrl+K Open"), "{home}");
-        assert!(home.contains("User") && !home.contains("Fixture Desk"), "{home}");
+        assert!(home.contains("Memory") && !home.contains("Fixture Desk"), "{home}");
         assert!(app.user.rows.is_empty());
-        press(&mut app, KeyCode::Char('0'));
+        press(&mut app, KeyCode::Char('4'));
         assert_eq!(app.section, Section::User);
         let user = screen(&mut app, width, 26);
         assert!(user.contains("Fixture Desk") && user.contains("/ Find") && user.contains("n Add"), "{user}");
@@ -589,7 +589,7 @@ fn home_keeps_the_same_navigation_and_feed_order_in_full_screen() {
     let full = screen(&mut app, 148, 36);
     for output in [&narrow, &full] {
         let tabs = output.lines().next().unwrap();
-        for tab in ["Home", "Projects", "Notes", "Activity", "User"] {
+        for tab in ["Home", "Notes", "Plan", "Memory", "Settings"] {
             assert!(tabs.contains(tab), "{tabs}");
         }
         assert!(output.contains("Home · Atlas") && output.contains("Ctrl+K Open"), "{output}");
@@ -633,14 +633,19 @@ fn parked_note_title_uses_its_project_after_switching_contexts() {
 }
 
 #[test]
-fn user_palette_hints_match_the_zero_shortcut() {
+fn palette_hints_match_the_tab_numbers() {
     use super::app::{PAct, index};
     let (_tmp, mut app, _) = library();
-    assert!(app.palette_items("go to user").iter().any(|i| i.act == PAct::Section(Section::User) && i.hint == "0"));
+    assert!(app.palette_items("go to memory").iter().any(|i| i.act == PAct::Section(Section::User) && i.hint == "4"));
     app.palette_recent = vec![format!("section:{}", index(Section::User))];
-    assert_eq!(app.palette_items("")[0].hint, "used last · 0");
-    press(&mut app, KeyCode::Char('0'));
+    assert_eq!(app.palette_items("")[0].hint, "used last · 4");
+    press(&mut app, KeyCode::Char('4'));
     assert_eq!(app.section, Section::User);
+    // a tab's number again: the next page in it
+    for section in [Section::Home, Section::Projects, Section::Agents, Section::Activity, Section::Home] {
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(app.section, section);
+    }
 }
 
 #[test]

@@ -319,11 +319,6 @@ impl CodeIndex {
         crate::project::files::read_text(source)
     }
 
-    #[cfg(test)] // Used to recognize historical post-command snapshots in migration fixtures.
-    pub(crate) fn source_scope(&self) -> &ProjectBoundary {
-        &self.private
-    }
-
     pub(crate) fn changed(&self, folder: &Folder) -> git::Changed {
         git::changed(&folder.dir, &self.private)
     }
@@ -485,6 +480,11 @@ impl CodeIndex {
         let like = format!("% {literal} %");
         let rows = self.query(&format!("{SELECT} WHERE ' ' || calls || ' ' LIKE ?1 ESCAPE '!'"), params![like])?;
         Ok(rows)
+    }
+
+    /// Every symbol with what it calls, in the order `callers` gives them.
+    pub(super) fn all_symbols(&self) -> Result<Vec<Sym>> {
+        self.query(SELECT, [])
     }
 
     /// The call graph: every function and type (folder, path, qualified
