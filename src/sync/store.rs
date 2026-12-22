@@ -16,7 +16,7 @@
 //! and compared.
 
 use super::repo::{conflict_name, device_dir, fingerprint, kept, remove_empty_dirs, union, walk};
-use super::{Config, MARKER};
+use super::{Config, MARKER, format};
 use crate::project::Home;
 use crate::project::files::{WriteLock, write_atomic};
 use anyhow::{Context, Result, bail};
@@ -283,11 +283,18 @@ impl<'a> Mirror<'a> {
     }
 
     fn mark(&self, moved_to: Option<Value>) -> Result<()> {
-        let mut v = json!({ "paragma": 1, "id": self.config.id, "env": self.env.get(), "env_at": self.config.env_at });
-        if let Some(m) = moved_to {
-            v["moved_to"] = m;
-        }
-        self.store.write(MARKER, (serde_json::to_string_pretty(&v)? + "\n").as_bytes()).map(|_| ())
+        let was = self.known_marker()?;
+        let at = was.as_ref().and_then(|m| m["env_at"].as_i64()).unwrap_or(0).max(self.config.env_at);
+        let text = format::marker_text(was.as_ref(), &self.config.id, self.env.get(), at, moved_to)?;
+        self.store.write(MARKER, text.as_bytes()).map(|_| ())
+    }
+
+    /// The marker of a memory kept in a way this pg knows; another one is
+    /// left alone.
+    fn known_marker(&self) -> Result<Option<Value>> {
+        let marker = self.marker_checked()?;
+        marker.as_ref().map_or(Ok(()), format::check_marker)?;
+        Ok(marker)
     }
 
     /// The .env setting changed last, on any computer, counts.
@@ -366,13 +373,18 @@ impl<'a> Mirror<'a> {
             // the whole folder gone is not every note taken out by someone
             base.clear();
         }
-        match self.marker_checked()? {
+        let marker = self.known_marker()?;
+        out.pg = format::newest(marker.as_ref());
+        match marker {
             Some(m) => {
                 if let Some(to) = m.get("moved_to").filter(|v| !v.is_null()) {
                     out.moved_to = Some(to.to_string());
                     return Ok(());
                 }
                 self.settle_env(&m)?;
+                if format::behind(&m) {
+                    self.mark(None)?;
+                }
             }
             // synced here before, and the memory is not there now: never
             // taken as everything deleted
@@ -742,6 +754,7 @@ impl<'a> Mirror<'a> {
     /// Joining a place that already holds a memory: the first sync with
     /// no base joins both sides (a note both have keeps both sides' lines).
     pub fn restore(&self) -> Result<Outcome> {
+        self.known_marker()?;
         let _ = std::fs::remove_file(self.manifest_path());
         let _ = std::fs::remove_dir_all(&self.base_dir);
         // connected to on purpose: a note that the memory left is taken out
@@ -772,6 +785,7 @@ impl<'a> Mirror<'a> {
 
     /// The memory there, whole: each file's path and bytes.
     pub fn read_all(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        self.known_marker()?;
         let mut out = Vec::new();
         for rel in self.there_files()? {
             let bytes = self.store.read(&rel)?;
@@ -783,6 +797,7 @@ impl<'a> Mirror<'a> {
     /// There made what this computer's memory is (what was there only
     /// taken out), then synced as one.
     pub fn replace(&self) -> Result<Outcome> {
+        self.known_marker()?;
         let projects = self.home.projects_dir();
         let here: BTreeSet<String> = self.local_files()?.into_iter().collect();
         let held = self.held();

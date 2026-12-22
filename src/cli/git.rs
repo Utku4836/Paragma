@@ -428,6 +428,10 @@ pub fn status_lines(s: &Status) -> Vec<String> {
     if !s.conflicts.is_empty() {
         out.push(format!("changed on two computers, the other version kept beside: {}", s.conflicts.join(", ")));
     }
+    // (the error above says the rest)
+    if s.format == 0 {
+        out.extend(sync::format::newer_line(s));
+    }
     out
 }
 

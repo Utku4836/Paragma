@@ -423,6 +423,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         use std::io::IsTerminal;
         if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
             let home = Home::locate();
+            crate::sync::format::ready(&home)?;
             crate::upgrade::run(&home);
             crate::sync::backup::daily_check(&home);
             let cx = context(cli.project.as_deref(), cli.budget)?;
@@ -437,6 +438,10 @@ fn dispatch(cli: Cli) -> Result<()> {
         && setup::show_guide(a)?
     {
         return Ok(());
+    }
+    // An agent's hook only observes, and must not fail its command.
+    if !matches!(command, Command::Hook(_)) {
+        crate::sync::format::ready(&Home::locate())?;
     }
     if command.remote_admin() && std::env::var_os(personal::PROJECT_MCP).is_some() {
         return Err(fail(

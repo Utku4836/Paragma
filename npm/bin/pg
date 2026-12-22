@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Runs the native pg binary for this computer, downloading it first when
 // the install did not (install scripts turned off, or no network then).
-// On Windows the first call also points npm's shims at the binary, so the
-// calls after it do not go through Node (see install.js, direct).
+// The first call also points npm's pg command at the binary, so the calls
+// after it do not go through Node (see install.js, direct).
 "use strict";
 const { spawnSync } = require("child_process");
 const fs = require("fs");
@@ -27,7 +27,7 @@ async function main() {
   try {
     direct(exe);
   } catch {
-    // the shims stay as npm wrote them: pg still works, through Node
+    // the command stays as npm wrote it: pg still works, through Node
   }
   const r = spawnSync(exe, process.argv.slice(2), { stdio: "inherit" });
   if (r.error) {
