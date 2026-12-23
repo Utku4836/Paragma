@@ -596,7 +596,7 @@ pub fn due_soon(f: &Facts) -> Vec<Hint> {
         .dues
         .iter()
         .filter_map(|(id, title, date)| {
-            let days = (crate::output::parse_date(date)? - today) / 86_400;
+            let days = (crate::project::items::due_day(date)? - today) / 86_400;
             (days <= DUE_AHEAD).then_some((days, id.as_str(), title.as_str(), date.as_str()))
         })
         .collect();
@@ -621,6 +621,27 @@ pub fn due_soon(f: &Facts) -> Vec<Hint> {
         ),
         why: "a due date is near or past".into(),
     }]
+}
+
+#[cfg(test)]
+mod calendar_due_tests {
+    use super::*;
+
+    #[test]
+    fn an_impossible_imported_date_does_not_enter_the_due_brief() {
+        let facts = Facts {
+            now: crate::output::parse_date("2027-03-01").unwrap(),
+            dues: vec![
+                ("n1".into(), "invalid".into(), "2027-02-29".into()),
+                ("n2".into(), "valid".into(), "2027-03-01".into()),
+            ],
+            ..Facts::default()
+        };
+        let hints = due_soon(&facts);
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].text.contains("n2 valid 2027-03-01 (today)"));
+        assert!(!hints[0].text.contains("n1"));
+    }
 }
 
 #[cfg(all(test, paragma_local))]
