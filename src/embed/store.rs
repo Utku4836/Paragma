@@ -59,6 +59,10 @@ fn any_waiting(db: &Connection) -> bool {
 fn work(db: &Connection, threads: usize) -> Result<usize> {
     let mut done = 0;
     loop {
+        // its project was removed or archived meanwhile: nobody will ask
+        if db.path().is_some_and(|p| !p.is_empty() && !Path::new(p).exists()) {
+            return Ok(done);
+        }
         let batch: Vec<(i64, String)> = db
             .prepare_cached("SELECT key, text FROM waiting ORDER BY n DESC LIMIT ?1")?
             .query_map([BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
