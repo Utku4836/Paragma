@@ -182,6 +182,8 @@ pg finish "Client tests pass; migrate refunds next" --done 1
 
 Later chats run `pg open`. Use `pg steps --edit 2 "Migrate refunds and verify totals"` to clarify a step. Use `--defer` to postpone, `--resume` to bring it back or `--drop` for work you no longer plan to do. Each conversation has its own handoff. A second `pg finish` in the same conversation updates it.
 
+**The order is yours.** `pg steps --move 4 --after 7` puts step 4 behind step 7, `--after end` behind every other, `--after none` back to its number. No step's number changes. `pg steps --ask-first 5` marks a step the agent asks you about before it starts. A to-do in a note that names a step, `- [ ] Print receipts [step:3]`, is ticked when that step is done.
+
 ### Inspect a change
 
 ```sh
@@ -198,7 +200,9 @@ pg run -- go test ./...
 `pg finish` writes a handoff in the agent's own words. When a conversation
 changed the project and went quiet without one, the next `pg open` writes it
 from what is on record: the notes, files and runs of that conversation and
-the commits made meanwhile, marked "(written by pg)". It never replaces one an
+the commits made meanwhile, marked "(written by pg)". It says which step the
+work was at, which check failed last and which files were left uncommitted, and
+names the agent's own log of the conversation. It never replaces one an
 agent wrote, gives way when that conversation writes its own, and `pg undo`
 takes it back. In `manual` mode pg writes none.
 
@@ -208,6 +212,10 @@ conversation files. For a transcript or memory export you intentionally
 choose, use the explicit `pg doctor --facts-from <file>` preview.
 
 **A checked handoff.** `pg finish "verified" --done 2 --check` closes a step only when tests passed in this conversation, after the last handoff, on the code as it is now. Run them with `pg run` in the same Git worktree; files Git ignores are not compared, so keep generated reports among them. A step tagged `[branch:feature/refund]` belongs to that branch: `pg steps --branch` lists its steps and the untagged ones.
+
+**Measurements.** `pg run --measure "frame time" -- ./bench` keeps the numbers a command prints, such as `12.3 ms` or `frames: 60`, in the note `measurements/frame-time` and tells what changed since the last run.
+
+**Usage limits.** When the agent's 5-hour or weekly limit passes 90%, pg tells it to keep its work, and at 95% to stop at a safe place. Codex keeps these numbers itself. Claude Code gives them only to its status line: have yours write them to `~/.claude/limit.json` as `{"five_hour":{"used_percentage":40,"resets_at":1798086600},"seven_day":{"used_percentage":20,"resets_at":1798282800},"written_at":1798071850}`.
 
 **Reports.** `pg run --report results.xml -- pytest --junitxml=results.xml` reads a JUnit XML or SARIF 2.1.0 file the command has just written (up to 16 MiB). A missing or old report, a failed case or a SARIF error makes the run fail.
 
@@ -227,10 +235,12 @@ pg ls --todo
 ```
 
 - **Decisions and rules.** `--alternatives` captures options considered for a decision. `--supersedes d1` keeps a previous decision's history. `pg write --confirm e1` marks an older record as checked against current code. Substitute your IDs throughout.
+- **Titles.** `pg write d5 --title "Refund window"` gives a record a short title later. Its text and number stay.
+- **Where a topic stands.** `pg find "refunds" --summary` puts what holds on one page: decisions, rules, open steps and questions, known errors and notes. What was replaced is left out.
 - **Files and dates.** `pg write money/budget --file budget.xlsx --attach` keeps the file. Read a range with `pg read 'budget.xlsx#Sheet1!A1:D9'`. Set a reminder with `pg write money/budget --due +7d` or clear it with `--due none`.
 - **Descriptions.** `pg write money/budget --description "Yearly plan, approved in May"` says what a note is about. The same works for a stored file by its reference from `pg ls --files`. Search and lists show it.
 - **Tasks and questions.** Check a task with `pg write --check n4.2`. `pg write --ask "Which address goes on invoices?"` keeps the question in the brief until `pg write --answer 1 "The registered office"`.
-- **Housekeeping.** `pg ls` lists projects or notes. `pg mv` moves and renames. `pg rm` archives by default in `.archive/`. `pg undo` lists actions Paragma took on its own. Use the listed action number to reverse one.
+- **Housekeeping.** `pg ls` lists projects or notes. `pg mv` moves and renames. `pg rm` archives by default in `.archive/`; `pg read .archive/<note>` still opens it, and a search says when an archived note fits better. `pg undo` lists actions Paragma took on its own. Use the listed action number to reverse one.
 
 ### What is out of date
 

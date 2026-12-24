@@ -244,7 +244,8 @@ fn call(cwd: &std::path::Path, id: Value, params: &Value) -> Value {
             if super::private_user_args(&argv) {
                 return error(id, -32602, "User is available through the local CLI, not project MCP");
             }
-            if name == "pg_find" {
+            // a page of its own has no list of matches beside it
+            if name == "pg_find" && params["arguments"]["summary"].as_bool() != Some(true) {
                 argv.push("--mcp-result".into());
             }
             let (code, text) = pg(cwd, &argv);
@@ -384,6 +385,9 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
                 v.push("--all".into());
             }
             flag(&mut v, "--in", s(a, "in"));
+            if a["summary"].as_bool() == Some(true) {
+                v.push("--summary".into());
+            }
         }
         "pg_read" => {
             if a["graph"].as_bool() == Some(true) {
@@ -419,12 +423,14 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
             } else {
                 v.push(s(a, "path")?);
                 let about = s(a, "description");
+                let title = s(a, "title");
                 match s(a, "text") {
                     Some(text) => v.push(text),
-                    None if about.is_some() => {}
+                    None if about.is_some() || title.is_some() => {}
                     None => return None,
                 }
                 flag(&mut v, "--description", about);
+                flag(&mut v, "--title", title);
                 if a["append"].as_bool() == Some(true) {
                     v.push("--append".into());
                 }
@@ -434,6 +440,7 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
             v.push("run".into());
             flag(&mut v, "--report", s(a, "report"));
             flag(&mut v, "--keys", s(a, "keys"));
+            flag(&mut v, "--measure", s(a, "measure"));
             v.push("--".into());
             v.push(s(a, "command")?);
         }
@@ -447,9 +454,12 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
                 ("defer", "--defer"),
                 ("resume", "--resume"),
                 ("reopen", "--reopen"),
+                ("move", "--move"),
+                ("ask_first", "--ask-first"),
             ] {
                 flag(&mut v, f, numbers(key));
             }
+            flag(&mut v, "--after", s(a, "after"));
             if let Some(n) = s(a, "edit") {
                 flag(&mut v, "--edit", Some(n));
                 v.push(s(a, "text")?);
@@ -582,8 +592,8 @@ fn tools() -> Value {
         tool(
             "pg_find",
             "Search memory",
-            "Search memory and code by words and meaning, in any language: a topic, an error line, a function, a library. in: another project; all: every project.",
-            json!({"query":text,"all":flag,"in":text}),
+            "Search memory and code by words and meaning, in any language: a topic, an error line, a function, a library. in: another project; all: every project; summary: where a topic stands now, on one page.",
+            json!({"query":text,"all":flag,"in":text,"summary":flag}),
             &["query"]
         ),
         tool(
@@ -596,24 +606,25 @@ fn tools() -> Value {
         tool(
             "pg_write",
             "Record knowledge",
-            "Keep one thing: a decision (one sentence) with why, a rule, an error with cause and fix, or a note or skill as path and text. supersedes: ids it replaces (d2,d9). confirm: an id, goal or step:4 that still holds. tell: a line for the other conversations. ask, or question with answer: what waits on the user. description: what a note or file is about.",
+            "Keep one thing: a decision (one sentence) with why, a rule, an error with cause and fix, or a note or skill as path and text. supersedes: ids it replaces (d2,d9). confirm: an id, goal or step:4 that still holds. tell: a line for the other conversations. ask, or question with answer: what waits on the user. description: what a note or file is about. title with path (an id, d5): a short title for a record that has a long one.",
             json!({"rule":text,"decision":text,"why":text,"supersedes":text,"error":text,"cause":text,"fix":text,
                 "path":text,"text":text,"append":flag,"confirm":text,"tell":text,"ask":text,
-                "question":text,"answer":text,"description":text}),
+                "question":text,"answer":text,"description":text,"title":text}),
             &[]
         ),
         tool(
             "pg_run",
             "Run command",
-            "Run a test, build or other command: new and old failures told apart, flaky tests named, known fixes given. $NAME puts in a stored key; keys: names for a program that reads them itself.",
-            json!({"command":text,"keys":text,"report":{"type":"string","description":"Fresh JUnit XML or SARIF 2.1 file produced by this command (relative path)."}}),
+            "Run a test, build or other command: new and old failures told apart, flaky tests named, known fixes given. $NAME puts in a stored key; keys: names for a program that reads them itself. measure: a name to keep the numbers it prints under, told against the last time.",
+            json!({"command":text,"keys":text,"measure":text,"report":{"type":"string","description":"Fresh JUnit XML or SARIF 2.1 file produced by this command (relative path)."}}),
             &["command"]
         ),
         tool(
             "pg_steps",
             "Project steps",
-            "The numbered steps of the plan. take one before you work on it, done when it is checked; defer, resume, reopen, drop; edit with text. all: the done and deferred too.",
+            "The numbered steps of the plan. take one before you work on it, done when it is checked; defer, resume, reopen, drop; edit with text; move with after (a step's number, end or none) for the order; ask_first for steps the user wants to be asked about before they start. all: the done and deferred too.",
             json!({"take":{"type":"integer"},"done":steps,"drop":steps,"defer":steps,"resume":steps,"reopen":steps,
+                "move":steps,"after":text,"ask_first":steps,
                 "edit":{"type":"integer"},"text":text,"all":flag,"branch":{"type":"string","description":"List only: Git branch name, or @ for current."}}),
             &[]
         ),
@@ -671,6 +682,11 @@ mod depth_tests {
             ["run", "--report", "test results.xml", "--", "run tests"]
         );
         assert_eq!(command("pg_steps", &json!({"branch":"@"})).unwrap(), ["steps", "--branch", "@"]);
+        assert_eq!(
+            command("pg_steps", &json!({"move":[4],"after":"end"})).unwrap(),
+            ["steps", "--move", "4", "--after", "end"]
+        );
+        assert_eq!(command("pg_write", &json!({"path":"d5","title":"Refund window"})).unwrap().len(), 4);
         assert_eq!(command("pg_steps", &json!({"done":[3, 4]})).unwrap(), ["steps", "--done", "3,4"]);
         assert_eq!(command("pg_ls", &json!({"review":true})).unwrap(), ["ls", "--review"]);
         assert_eq!(

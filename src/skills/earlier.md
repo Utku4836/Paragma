@@ -100,3 +100,6 @@ Paragma keeps this project's decisions, rules, open work, known fixes, skills an
 - Correct outdated records by superseding them (`--supersedes d4,d9` replaces several); preserve useful history. What `pg open` lists as possibly out of date, ask the owner about, then change it or keep it with `pg write --confirm <id>`. A decision is one sentence in your own words, the reason in `--why`. Use `pg undo` to inspect or reverse supported automatic changes.
 How to use a command well: `pg <command> --help`. How things are done in this project: `pg skill`.
 - Work done again, or an error that came back, belongs in a skill in `<project>-skills/`: "When: ...", "Not when: ...", then the steps. Update the one there is; ask the owner before a new one.
+- Before work on a topic: `pg find "<topic>"`, then `pg read <id>` for a result in full. Before you change a function: `pg read <function>` shows its callers and tests. `api:n3` is a note of a linked project (`pg link --with <project>`). Send independent lookups together.
+- Builds and tests: `pg run -- <command>`. On an error: a matching project skill first, then `pg find "<error line>"`. A known fix is a lead: check it against the code, then rerun what failed.
+- Others at work here: `pg steps --take <n>`, `pg write --tell "..."`.

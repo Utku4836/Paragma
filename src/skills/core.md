@@ -2,14 +2,14 @@ Paragma (`pg`) keeps what one conversation should tell the next: this project's 
 
 **Starting**
 - In a folder already linked to a project, `pg open`; read the brief and take the next step. A new project: `pg open <name> --goal "..." --step "..."`.
-- Before work on a topic: `pg find "<topic>"`, then `pg read <id>` for a result in full. Before you change a function: `pg read <function>` shows its callers and tests. `api:n3` is a note of a linked project (`pg link --with <project>`). Send independent lookups together.
+- Before work on a topic: `pg find "<topic>"`, then `pg read <id>` for a result in full; `pg find "<topic>" --summary` is where it stands, on one page. Before you change a function: `pg read <function>` shows its callers and tests. `api:n3` is a note of a linked project (`pg link --with <project>`). Send independent lookups together.
 
 **Working**
-- Builds and tests: `pg run -- <command>`. On an error: a matching project skill first, then `pg find "<error line>"`. A known fix is a lead: check it against the code, then rerun what failed.
+- Builds and tests: `pg run -- <command>`; a benchmark: `pg run --measure "<name>" -- <command>` tells its numbers against the last time. On an error: a matching project skill first, then `pg find "<error line>"`. A known fix is a lead: check it against the code, then rerun what failed.
 - Keep what the code does not say with `pg write`, when it happens: `--decision "<one sentence>" --why "..."`, `--rule "..."`, `--error "<line>" --cause "..." --fix "..."`, or a note: `<folder>/<name> "..."`.
 - Work done for the third time, an error that came back, several rules about one piece of work: write it as a skill yourself, without asking, and say so in one line. `pg write <project>-skills/<topic>/<name> "..."`: "When: ...", "Not when: ...", the steps, the traps, the check. Update the one there is before you open another. What must always hold stays a rule.
 - A key: `pg write --secret "<title>"` opens a window for the owner to paste it. Use it as `$NAME` in `pg run -- <command>`. Keys never go into notes, code, chat or a command.
-- Others at work here: `pg steps --take <n>`, `pg write --tell "..."`.
+- The plan: `pg steps --take <n>` for the step you work on, `--move <n> --after <m>` for the order, `--ask-first <n>` for what the owner wants to be asked about. To the others at work here: `pg write --tell "..."`.
 - What no longer holds is replaced, not left: `--supersedes <id>`. What `pg open` lists as possibly out of date, ask the owner about; then change it, or keep it with `pg write --confirm <id>`.
 
 **The owner** (`p` notes, the same in every project; what they say now comes first)
