@@ -134,7 +134,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 count(n, "text")
             ),
         };
-        return Err(fail(NOTHING_FOUND, format!("no results for {query:?}{later}")));
+        let old = match super::archive::better(&projects[0], &query, std::iter::empty()) {
+            Some(l) if !several => format!("; {l}"),
+            _ => String::new(),
+        };
+        return Err(fail(NOTHING_FOUND, format!("no results for {query:?}{later}{old}")));
     }
     let top = hits.first().map(|h| h.1.score).unwrap_or(0.0);
     // what another record replaced: named in a line, not shown as if it held
@@ -275,6 +279,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         if let Some(l) = crate::search::graph::line(&links) {
             b.add(&l.replacen("connected:", &format!("{} is connected to:", best.id), 1));
         }
+    }
+    if !several && let Some(l) = super::archive::better(&projects[0], &query, hits.iter().map(|(_, h)| h.text.as_str()))
+    {
+        b.add(&l);
     }
     if !replaced.is_empty() {
         b.add(&format!("replaced, not in force: {} (pg read <id> for its history)", replaced.join(", ")));

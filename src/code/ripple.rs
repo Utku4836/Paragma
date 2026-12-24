@@ -351,6 +351,16 @@ fn norm(sig: &str) -> String {
     sig.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(['{', ':', ';']).trim().to_string()
 }
 
+/// What callers depend on in a signature. A Rust constant's value is not
+/// part of it: its first line, kept as the signature, holds both.
+fn shape(lang: Lang, s: &parse::Symbol) -> String {
+    let sig = norm(&s.signature);
+    match sig.split_once(" = ") {
+        Some((typed, _)) if lang == Lang::Rust && s.kind == "const" => typed.to_string(),
+        _ => sig,
+    }
+}
+
 /// The changes since the last commit that reach other code, in every code
 /// folder; `only`: just these files (folder key, path).
 pub fn of_changes(code: &CodeIndex, only: Option<&[(String, String)]>) -> Result<Vec<Ripple>> {
@@ -413,7 +423,7 @@ pub fn of_changes(code: &CodeIndex, only: Option<&[(String, String)]>) -> Result
                     let added: Vec<String> = now.iter().filter(|x| !was.contains(x)).cloned().collect();
                     if removed.is_empty() && added.is_empty() { How::Body } else { How::Fields { removed, added } }
                 }
-                Some(a) if norm(&a.signature) != norm(&b.signature) => {
+                Some(a) if shape(lang, a) != shape(lang, b) => {
                     How::Signature { was: norm(&b.signature), now: norm(&a.signature) }
                 }
                 Some(a) if a.body_hash != b.body_hash => How::Body,
@@ -677,6 +687,8 @@ fn named_at(
     changed: &HashMap<(String, String), Vec<(usize, usize)>>,
 ) -> Vec<(String, String, usize, bool)> {
     let gone = matches!(r.how, How::Renamed { .. } | How::Removed);
+    // a constant is used by its name alone, anywhere in a line
+    let constant = r.name.chars().any(char::is_uppercase) && !r.name.chars().any(char::is_lowercase);
     let mut out = Vec::new();
     let lang_of_def = Lang::of(&r.path);
     for file in sources.files.clone().iter() {
@@ -723,7 +735,9 @@ fn named_at(
             }
             // as a call or a value: name( name) name, name; new Name; not
             // inside a word, not after a field access of another name only
-            if !named_as_code(l, &r.name, gone) {
+            if !named_as_code(l, &r.name, gone || constant)
+                || (gone && lang_of_def == Some(Lang::Rust) && only_a_field(l, r))
+            {
                 continue;
             }
             // a line the same change touched was looked at already
@@ -778,6 +792,30 @@ fn named_as_code(line: &str, name: &str, gone: bool) -> bool {
         }
     }
     false
+}
+
+/// Whether every use of the name on a Rust line is a field's (`x.recent`
+/// with no call, `recent: 3`) or a local's (`let recent`): fields and
+/// functions have names of their own in Rust. For a method, a bare word is
+/// not it either: it is called on something or named through its type.
+fn only_a_field(line: &str, r: &Ripple) -> bool {
+    let method = r.qualified.contains('.') && !r.name.starts_with(char::is_uppercase);
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    !line.match_indices(&r.name).any(|(i, _)| {
+        let (before, after) = (&line[..i], &line[i + r.name.len()..]);
+        if before.ends_with(word) || after.starts_with(word) {
+            return false;
+        }
+        let (before, after) = (before.trim_end(), after.trim_start());
+        let called = after.starts_with('(') || after.starts_with("::");
+        let through = before.ends_with("::");
+        if before.ends_with('.') && !before.ends_with("..") {
+            return called;
+        }
+        let named =
+            (after.starts_with(':') && !after.starts_with("::")) || before.ends_with("let") || before.ends_with("mut");
+        through || called || (!method && !named)
+    })
 }
 
 /// The callers and tests of a changed symbol.

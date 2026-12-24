@@ -12,7 +12,8 @@ use tempfile::TempDir;
 const SKILL: &str = "invoice-skills/billing/refund-window";
 const ERROR: &str = "error: refund window policy mismatch";
 const REPAIR: &str = "# Refund window policy mismatch\n\nChange window.txt to approved. Rerun the original check.\n";
-const NEED: &str = "no matching project skill for this error";
+/// Never said: that there is no skill is no news about an error.
+const NEED: &str = "no matching project skill";
 
 struct Fixture(TempDir);
 
@@ -195,7 +196,7 @@ fn neither_another_project_nor_an_unrelated_error_gets_a_skill() {
 #[test]
 fn a_new_revision_is_visible_even_if_the_failure_is_unchanged() {
     let f = Fixture::new();
-    assert!(f.run("invoice", "a", false).contains(NEED));
+    assert!(!f.run("invoice", "a", false).contains(NEED));
     f.add_skill();
     assert!(f.run("invoice", "a", false).contains(SKILL));
     assert!(!f.run("invoice", "a", false).contains(SKILL));
@@ -341,7 +342,7 @@ fn retired_skills_are_not_recommended_as_current() {
     fs::write(path, format!("---\nstatus: superseded\n---\n{REPAIR}")).unwrap();
     assert!(f.hook("invoice", "claude", "old", ERROR).is_empty());
     let text = f.run("invoice", "claude:old", false);
-    assert!(text.contains(NEED) && !text.contains(SKILL), "{text}");
+    assert!(!text.contains(NEED) && !text.contains(SKILL), "{text}");
 }
 
 #[test]

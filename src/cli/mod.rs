@@ -2,6 +2,7 @@
 //! command line and works out which project a command is about.
 
 mod act;
+mod archive;
 mod ask;
 mod batch;
 mod doctor;

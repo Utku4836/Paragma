@@ -592,7 +592,9 @@ fn observe_tool(
     })
 }
 
-/// Another conversation at work on a file this one just changed, said once.
+/// What a tool call that went well is told of: another conversation at work
+/// on a file this one just changed, and the agent's usage limit running out.
+/// Each said once.
 fn others_there(state: &State) -> Result<Option<Said>> {
     let now = now();
     let facts = crate::kernel::Facts {
@@ -601,9 +603,11 @@ fn others_there(state: &State) -> Result<Option<Said>> {
         journal: state.journal(now - crate::kernel::conversations::HOLD)?,
         folders: state.folders(now - crate::kernel::conversations::HOLD)?,
         said: state.said()?,
+        limits: crate::limits::of(conversation::key(), now),
         ..Default::default()
     };
-    let hints = crate::kernel::conversations::same_files(&facts);
+    let mut hints = crate::kernel::conversations::near_limit(&facts);
+    hints.extend(crate::kernel::conversations::same_files(&facts));
     let new: Vec<_> = hints.into_iter().filter(|h| !facts.said.contains(&h.key)).collect();
     state.say(&new.iter().map(|h| h.key.clone()).collect::<Vec<_>>())?;
     let lines: Vec<String> = new.into_iter().map(|h| h.text).collect();

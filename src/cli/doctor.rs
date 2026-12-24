@@ -145,7 +145,7 @@ fn experts(cx: &Context, project: &crate::project::Project) -> Result<()> {
         "stuck" => "steps left open through several handoffs",
         "thin-handoff" => "a handoff without what is next",
         "unplanned" => "work without a recorded plan",
-        "long" => "an hour of work without a handoff",
+        "limit" => "the agent's usage limit running out",
         "due" => "a due date near or past",
         "keep" => "a document read again and again",
         "tidy" => "notes to tidy",

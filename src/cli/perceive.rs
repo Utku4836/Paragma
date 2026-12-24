@@ -41,6 +41,7 @@ fn others(project: &Project, state: &State) -> Result<Vec<String>> {
         folders: state.folders(now - LOOK_BACK)?,
         said: state.said()?,
         steps: open_steps(project),
+        limits: crate::limits::of(conversation::key(), now),
         ..Facts::default()
     };
     // where the kept files came from, only when documents were read lately
@@ -133,6 +134,7 @@ pub fn facts(project: &Project, state: &State, compacted: bool) -> Result<Facts>
         reads: state.reads(now - LOOK_BACK)?,
         dues,
         kept: Vec::new(),
+        limits: crate::limits::of(conversation::key(), now),
     };
     crate::output::mark("perceive: done");
     Ok(facts)

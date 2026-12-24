@@ -50,6 +50,18 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         print!("{done}");
         return Ok(());
     }
+    // a note taken out of the memory, by its path in the archive
+    if let Some(p) = &cx.project
+        && let Some(text) = super::archive::read(p, &a.target)
+    {
+        let mut b = Budget::new(cx.budget);
+        let path = a.target.trim_end_matches(".md");
+        let back = path.trim_start_matches(super::rm::ARCHIVE).trim_start_matches('/');
+        b.add(&format!("[archived] {path}\n(taken out, not in force; back with: pg mv {path} {back})"));
+        body(&mut b, Note::parse(&text).body.trim(), &a.target, cx.budget);
+        print!("{}", b.out);
+        return Ok(());
+    }
     let looks_like_code = a.target.contains('#') || lines_of(&a.target).is_some() || Lang::of(&a.target).is_some();
     if looks_like_code && let Some(done) = read_code(cx, &a.target)? {
         print!("{done}");
@@ -135,19 +147,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             b.add(&format!("{k}: {v}"));
         }
     }
-    let opened_in_full = b.add(note.body.trim());
-    if !opened_in_full {
-        // too long for the budget: as much as fits, then where the rest is
-        let mut lines = note.body.lines();
-        let mut n = 0;
-        for l in lines.by_ref() {
-            if !b.add(l) {
-                break;
-            }
-            n += 1;
-        }
-        b.out.push_str(&format!("... more below line {n}: pg read {} --budget {}\n", a.target, cx.budget * 2));
-    }
+    let opened_in_full = body(&mut b, &note.body, &a.target, cx.budget);
     // a note without an id: by its path, as search names it
     {
         let me = if row.id.is_empty() { row.path.trim_end_matches(".md").to_string() } else { row.id.clone() };
@@ -349,6 +349,23 @@ fn shown_in_full(project: &Project, index: &Index, id: &str) {
     }
 }
 
+/// A note's text, whole when it fits; else as much as does, then where the
+/// rest is. Whether it was whole.
+fn body(b: &mut Budget, text: &str, target: &str, budget: usize) -> bool {
+    if b.add(text.trim()) {
+        return true;
+    }
+    let mut n = 0;
+    for l in text.lines() {
+        if !b.add(l) {
+            break;
+        }
+        n += 1;
+    }
+    b.out.push_str(&format!("... more below line {n}: pg read {target} --budget {}\n", budget * 2));
+    false
+}
+
 /// A read this soon after a search is about it.
 const PICK_WITHIN: i64 = 600;
 
@@ -380,6 +397,7 @@ pub fn locate(cx: &Context, target: &str) -> Result<(Project, NoteRow)> {
             }
         }
     }
+    let own = candidates.first().cloned();
     for (p, r) in candidates {
         let index = Index::open(&p)?;
         let path = if r.ends_with(".md") { r.clone() } else { format!("{r}.md") };
@@ -391,7 +409,9 @@ pub fn locate(cx: &Context, target: &str) -> Result<(Project, NoteRow)> {
             return Ok((p, row));
         }
     }
-    Err(fail(NOT_FOUND, format!("no note {target:?} (pg ls lists notes, pg find searches them)")))
+    let hint = own.and_then(|(p, r)| super::archive::elsewhere(&p, &r));
+    let hint = hint.unwrap_or_else(|| "pg ls lists notes, pg find searches them".into());
+    Err(fail(NOT_FOUND, format!("no note {target:?} ({hint})")))
 }
 
 /// "file:40-60" -> ("file", 40, 60); "file:40" -> ("file", 40, 40).
