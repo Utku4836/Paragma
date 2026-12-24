@@ -96,7 +96,11 @@ pub(crate) fn due_day(value: &str) -> Option<i64> {
         return None;
     }
     let day = parse_date(value)?;
-    (crate::output::date(day) == value).then_some(day)
+    // date() prints the year as a number. In the ten-byte input only
+    // leading year zeroes may precede that spelling (e.g. 0004-02-29).
+    let civil = crate::output::date(day);
+    let padding = value.strip_suffix(civil.as_str())?;
+    padding.bytes().all(|b| b == b'0').then_some(day)
 }
 
 /// Days from today to a due date (negative: past).

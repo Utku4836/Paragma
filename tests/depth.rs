@@ -124,15 +124,19 @@ fn due_dates_are_real_calendar_days_and_rejected_edits_leave_the_note_alone() {
     let c = Checkout::new();
     c.pg("a", &["write", "design/deadline", "Schedule design signoff"], true);
     let file = c.0.path().join("memory/projects/shop/design/deadline.md");
-    c.pg("a", &["write", "design/deadline", "--due", "2000-02-29"], true);
+    for day in ["0001-01-01", "0004-02-29", "0999-12-31", "2000-02-29"] {
+        c.pg("a", &["write", "design/deadline", "--due", day], true);
+        let property = format!("due: {day}");
+        assert!(fs::read_to_string(&file).unwrap().lines().any(|line| line == property));
+        let listed = c.pg("a", &["ls", "--due"], true);
+        assert!(listed.contains(day) && listed.contains("deadline"), "{listed}");
+    }
     let original = fs::read_to_string(&file).unwrap();
-    for bad in ["1900-02-29", "2027-02-29", "2027-04-31", "2028-02-29junk"] {
+    for bad in ["0100-02-29", "0999-04-31", "1900-02-29", "2027-02-29", "2027-04-31", "2028-02-29junk"] {
         let out = c.pg("a", &["write", "design/deadline", "--description", "unwanted", "--due", bad], false);
         assert!(out.contains("give the date"), "{out}");
         assert_eq!(fs::read_to_string(&file).unwrap(), original);
     }
-    let valid = c.pg("a", &["ls", "--due"], true);
-    assert!(valid.contains("2000-02-29") && valid.contains("deadline"), "{valid}");
     for value in ["+2w", "+7d", "none"] {
         c.pg("a", &["write", "design/deadline", "--due", value], true);
     }
