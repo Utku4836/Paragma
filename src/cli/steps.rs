@@ -7,6 +7,8 @@
 //! pg steps --reopen 4          open a step closed by mistake again
 //! pg steps --drop 4,7          take steps out of the plan
 //! pg steps --edit 4 "text"     rewrite a step
+//! pg steps --move 4 --after 7  step 4 comes after step 7 (--after end: last; --after none: by its number)
+//! pg steps --ask-first 4       the user is asked before step 4 starts
 //! ```
 
 use super::{Context, NOT_FOUND, USAGE, fail};
@@ -22,7 +24,7 @@ pub struct Args {
     #[arg(long)]
     all: bool,
     /// Show steps for this Git branch or NAME, plus untagged steps. Tag a step with [branch:NAME].
-    #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "@", conflicts_with_all = ["take", "drop", "defer", "resume", "reopen", "done", "edit"])]
+    #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "@", conflicts_with_all = ["take", "drop", "defer", "resume", "reopen", "done", "edit", "place", "ask_first"])]
     branch: Option<String>,
     /// Leave steps for later on purpose, by number (4,7): out of the brief's open steps until --resume
     #[arg(long, value_delimiter = ',', value_name = "NUMBERS")]
@@ -48,7 +50,16 @@ pub struct Args {
     /// Take a step, by number: the other conversations here see it taken until this one hands off or goes quiet
     #[arg(long, value_name = "NUMBER")]
     take: Option<usize>,
-    /// With --take: take it even when another conversation has it
+    /// Put steps elsewhere in the order, by number, with --after; no number changes
+    #[arg(long = "move", value_delimiter = ',', value_name = "NUMBERS", requires = "after", conflicts_with = "edit")]
+    place: Vec<String>,
+    /// With --move: a step's number, "end" (after every other) or "none" (by number again)
+    #[arg(long, value_name = "NUMBER", requires = "place")]
+    after: Option<String>,
+    /// The user is to be asked before these steps start, by number: --take stops there until --force
+    #[arg(long, value_delimiter = ',', value_name = "NUMBERS", conflicts_with = "edit")]
+    ask_first: Vec<String>,
+    /// With --take: take it even when another conversation has it, or once the user was asked
     #[arg(long, requires = "take")]
     force: bool,
 }
@@ -82,6 +93,13 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         let reopen = numbers(&a.reopen, "--reopen")?;
         let done = numbers(&a.done, "--done")?;
         let mut drop = numbers(&a.drop, "--drop")?;
+        let moved = numbers(&a.place, "--move")?;
+        let ask_first = numbers(&a.ask_first, "--ask-first")?;
+        let place = match a.after.as_deref() {
+            None | Some("none") => None,
+            Some("end") => Some(plan::After::End),
+            Some(n) => Some(plan::After::Step(numbers(&[n.to_string()], "--after")?[0])),
+        };
         let (_, said) = update_note(project, plan::FILE, |n, exists, _| {
             if !exists {
                 n.props.set_text("type", Kind::Project.as_str());
@@ -89,10 +107,45 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             }
             let mut said = Vec::new();
             if let Some(number) = a.edit {
+                let old = number.checked_sub(1).and_then(|i| plan::steps(n).get(i).map(|s| s.text.clone()));
+                let text = plan::rewritten(old.as_deref().unwrap_or_default(), &text);
                 match plan::edit_number(n, number, &text) {
                     Some(_) => said.push(format!("ok step {number} rewritten")),
                     None => return Err(fail(NOT_FOUND, format!("no step {number} (pg steps --all lists them)"))),
                 }
+            }
+            let all = plan::steps(n);
+            let open = |number: usize| number.checked_sub(1).and_then(|i| all.get(i)).filter(|s| s.pending());
+            if let Some(plan::After::Step(to)) = place {
+                if open(to).is_none() {
+                    return Err(fail(NOT_FOUND, format!("no open step {to} to come after (pg steps lists them)")));
+                }
+                // behind a step that waits for it: neither would ever start
+                let mut at = Some(to);
+                for _ in 0..all.len() {
+                    let Some(now) = at else { break };
+                    if moved.contains(&now) {
+                        return Err(fail(USAGE, format!("step {now} would wait for itself: step {to} comes after it")));
+                    }
+                    at = plan::waits_for(&all, now);
+                }
+            }
+            for (list, what) in [(&moved, "moved"), (&ask_first, "to ask the user about first")] {
+                if list.is_empty() {
+                    continue;
+                }
+                let mut changed: i64 = 0;
+                for &number in list {
+                    let Some(step) = open(number) else {
+                        said.push(format!("no open step {number}"));
+                        continue;
+                    };
+                    let text =
+                        if what == "moved" { plan::placed(&step.text, place) } else { plan::asking(&step.text, true) };
+                    plan::edit_number(n, number, &text);
+                    changed += 1;
+                }
+                said.insert(0, format!("ok {} {what}", count(changed, "step")));
             }
             for (list, later, what) in [(&defer, true, "deferred"), (&resume, false, "back in the work")] {
                 if list.is_empty() {
@@ -143,6 +196,19 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         })?;
         for l in said {
             println!("{l}");
+        }
+        for line in tick_notes(project, &done)? {
+            println!("{line}");
+        }
+        // done while the last check still fails: said, the step stays closed
+        if !done.is_empty()
+            && let Some(run) = state.my_last_run()?.filter(|r| r.exit != 0)
+        {
+            println!(
+                "the last check here failed: {} (exit {}); closed too early? pg steps --reopen <number>",
+                crate::output::one_line(&run.command, 80),
+                run.exit
+            );
         }
         if let Some(line) = again(project, &done) {
             println!("{line}");
@@ -206,6 +272,46 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     Ok(())
 }
 
+/// Ticks the to-dos in the project's notes that name a closed step
+/// (`- [ ] Print receipts [step:3]`): one piece of work, ticked once.
+pub(super) fn tick_notes(project: &crate::project::Project, done: &[usize]) -> Result<Vec<String>> {
+    let mut said = Vec::new();
+    if done.is_empty() {
+        return Ok(said);
+    }
+    let closed: Vec<String> = {
+        let note =
+            files::read_text(&project.note_file(plan::FILE)).map(|t| crate::note::Note::parse(&t)).unwrap_or_default();
+        let steps = plan::steps(&note);
+        done.iter()
+            .filter(|n| n.checked_sub(1).and_then(|i| steps.get(i)).is_some_and(|s| s.done))
+            .map(|n| format!("[step:{n}]"))
+            .collect()
+    };
+    for n in crate::project::scan::notes(&project.dir) {
+        let rel = n.rel.as_str();
+        let text = if rel == plan::FILE { String::new() } else { files::read_text(&project.dir.join(rel))? };
+        if !closed.iter().any(|t| text.contains(t.as_str())) {
+            continue;
+        }
+        let (_, ticked) = update_note(project, rel, |note, _, _| {
+            let open: Vec<usize> = crate::project::items::todos(&note.body)
+                .into_iter()
+                .filter(|t| !t.done && closed.iter().any(|c| t.text.contains(c.as_str())))
+                .map(|t| t.number)
+                .collect();
+            for n in &open {
+                crate::project::items::set_todo(&mut note.body, *n, true);
+            }
+            Ok(open.len())
+        })?;
+        if ticked > 0 {
+            said.push(format!("ticked too: {} in {}", count(ticked as i64, "to-do"), rel.trim_end_matches(".md")));
+        }
+    }
+    Ok(said)
+}
+
 /// The first of these steps that is work done for the third time.
 fn again(project: &crate::project::Project, done: &[usize]) -> Option<String> {
     if done.is_empty() {
@@ -251,6 +357,15 @@ fn take(
         return Err(fail(
             USAGE,
             format!("step {number} is {mark}: leave it, or take it over with pg steps --take {number} --force"),
+        ));
+    }
+    if plan::asks_first(&step.text) && !force {
+        return Err(fail(
+            USAGE,
+            format!(
+                "the plan says to ask the user before step {number} ({}): ask, or keep the question with pg write --ask \"...\"; once they answered, pg steps --take {number} --force",
+                crate::output::one_line(&step.text, 60)
+            ),
         ));
     }
     // the others see who took it: where this conversation works
@@ -301,5 +416,7 @@ impl Args {
             || !self.resume.is_empty()
             || !self.reopen.is_empty()
             || !self.done.is_empty()
+            || !self.place.is_empty()
+            || !self.ask_first.is_empty()
     }
 }

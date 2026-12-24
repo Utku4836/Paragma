@@ -848,15 +848,25 @@ pub(crate) fn contradicts(a: &str, b: &str) -> bool {
     negative(&left) != negative(&right) || directions(&left).into_iter().zip(directions(&right)).any(|(x, y)| x * y < 0)
 }
 
+/// Whether a text gives no short title of its own: its first sentence is
+/// longer than one, and is cut.
+pub fn title_is_cut(text: &str) -> bool {
+    let first = sentences(text).map(str::trim).find(|s| !s.is_empty()).unwrap_or("");
+    first.chars().count() > TITLE
+}
+
+/// Characters of a title.
+const TITLE: usize = 60;
+
 /// A short title: the first sentence, cut at a word near 60 characters.
 fn title_of(text: &str) -> String {
     let first = sentences(text).map(str::trim).find(|s| !s.is_empty()).unwrap_or("");
-    if first.chars().count() <= 60 {
+    if first.chars().count() <= TITLE {
         return first.to_string();
     }
     let mut out = String::new();
     for w in first.split_whitespace() {
-        if out.chars().count() + w.chars().count() > 60 {
+        if out.chars().count() + w.chars().count() > TITLE {
             break;
         }
         if !out.is_empty() {

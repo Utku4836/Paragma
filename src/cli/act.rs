@@ -85,12 +85,44 @@ pub fn handoffs_for_stopped(
         state.say(&[format!("cut:{}:{}", s.conversation, s.last_seq)])?;
         let who = if s.folder.is_empty() { "a conversation" } else { &s.folder };
         said.push(format!(
-            "{who} stopped without a handoff ({}); pg wrote one from what it did: {}.{commits} (pg undo {seq})",
+            "{who} stopped without a handoff ({}); pg wrote one from what it did: {}.{commits} (pg undo {seq}){}",
             ago(s.last_at, now()),
-            s.what
+            s.what,
+            // on this computer only: not kept with the handoff
+            log_of(&s.conversation).map(|p| format!("; its own log: {}", p.display())).unwrap_or_default()
         ));
     }
     Ok(said)
+}
+
+/// The log an agent keeps of a conversation, on this computer: what was said
+/// last is read there when the handoff is not enough. pg copies none of it.
+fn log_of(conversation: &str) -> Option<std::path::PathBuf> {
+    let (agent, id) = conversation.split_once(':')?;
+    if id.len() < 8 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    let home = |var: &str, folder: &str| {
+        std::env::var_os(var).map(std::path::PathBuf::from).or_else(|| Some(std::env::home_dir()?.join(folder)))
+    };
+    let (root, depth) = match agent {
+        "claude" => (home("CLAUDE_CONFIG_DIR", ".claude")?.join("projects"), 1),
+        "codex" => (home("CODEX_HOME", ".codex")?.join("sessions"), 3),
+        _ => return None,
+    };
+    let mut folders = vec![root];
+    for _ in 0..depth {
+        folders = folders
+            .iter()
+            .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+    }
+    folders.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten()).map(|e| e.path()).find(|p| {
+        p.extension().is_some_and(|x| x == "jsonl")
+            && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with(id))
+    })
 }
 
 /// Where a conversation cut short left its work: the step it had taken, the

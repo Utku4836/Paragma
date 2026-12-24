@@ -32,6 +32,7 @@ mod setup_screen;
 mod skill;
 mod sleep;
 mod steps;
+mod summary;
 mod target;
 mod tell;
 mod tree;

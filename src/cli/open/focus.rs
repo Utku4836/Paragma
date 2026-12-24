@@ -30,7 +30,7 @@ pub(super) struct Input<'a> {
 pub(super) fn write(b: &mut Budget, f: Input<'_>) {
     let ordered = plan::in_order(f.steps);
     let owned = ordered.iter().find(|(n, _)| f.claims.get(n).is_some_and(|c| c.conversation == f.facts.me));
-    let free = ordered.iter().find(|(n, _)| !f.claims.contains_key(n));
+    let free = ordered.iter().find(|(n, _)| !f.claims.contains_key(n) && plan::waits_for(f.steps, *n).is_none());
     let failed = f.state.my_last_run().ok().flatten().filter(|r| {
         r.exit != 0 && (!r.failing.is_empty() || !r.errors.is_empty()) && f.facts.now.saturating_sub(r.at) < RECENT
     });
@@ -53,6 +53,8 @@ pub(super) fn write(b: &mut Budget, f: Input<'_>) {
     if let Some((n, step)) = owned.or(free) {
         let label = if owned.is_some() {
             "Working on"
+        } else if plan::asks_first(&step.text) {
+            "Ask the user before starting"
         } else if f.questions.is_empty() {
             "Next available step"
         } else {

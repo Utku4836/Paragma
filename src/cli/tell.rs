@@ -1,6 +1,6 @@
 //! A short note for the other conversations working on the project ("I am
 //! changing refund.go, leave it"): pg write --tell. Each one sees it once,
-//! at its next brief or pg command, for a day.
+//! at its next brief or pg command; one nobody has seen waits up to two weeks.
 
 use super::{Context, USAGE, fail};
 use crate::state::State;
@@ -17,7 +17,9 @@ pub fn tell(cx: &Context, text: &str) -> Result<()> {
     let state = State::open(project)?;
     state.record(Did::Told { text })?;
     state.touch_session(&cx.cwd.to_string_lossy())?;
-    println!("ok told: the other conversations here see it once, at their next pg command (for a day)");
+    println!(
+        "ok told: the other conversations here see it once, at their next pg command; the next one to come sees it if none is here"
+    );
     if let Some(w) = warning {
         println!("{w}");
     }

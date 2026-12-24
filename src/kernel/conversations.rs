@@ -214,6 +214,8 @@ pub fn same_files(f: &Facts) -> Vec<Hint> {
 pub const HOLD: i64 = 60 * 60;
 /// A note between conversations is news this long.
 pub const NEWS: i64 = 24 * 60 * 60;
+/// One that no conversation has seen yet waits this long for the next.
+const WAITS: i64 = 14 * 24 * 60 * 60;
 
 /// Who has taken a step.
 #[derive(Clone, Debug, PartialEq)]
@@ -268,7 +270,11 @@ pub fn claim_mark(f: &Facts, claims: &std::collections::BTreeMap<usize, Claim>, 
 pub fn told(f: &Facts) -> Vec<Hint> {
     f.journal
         .iter()
-        .filter(|e| e.conversation != f.me && f.now - e.at < NEWS)
+        .filter(|e| e.conversation != f.me)
+        .filter(|e| {
+            let seen = || f.said_log.iter().any(|s| s.key == format!("told:{}", e.seq));
+            f.now - e.at < NEWS || (f.now - e.at < WAITS && !seen())
+        })
         .filter_map(|e| match &e.did {
             Did::Told { text } => {
                 let who = if e.conversation == INTERFACE {

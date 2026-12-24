@@ -37,6 +37,10 @@ pub struct Args {
     #[arg(long, conflicts_with = "all")]
     contains: bool,
 
+    /// Where the topic stands now, on one page: what is decided, the rules, what is open, known errors, notes
+    #[arg(long, conflicts_with_all = ["all", "contains", "mcp_result", "why", "user"])]
+    summary: bool,
+
     /// Explain displayed sources, match signals and possible decision conflicts.
     #[arg(long)]
     why: bool,
@@ -139,6 +143,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             _ => String::new(),
         };
         return Err(fail(NOTHING_FOUND, format!("no results for {query:?}{later}{old}")));
+    }
+    if a.summary && !several {
+        let own = hits.into_iter().filter(|(p, _)| *p == projects[0].name).map(|(_, h)| h).collect();
+        return super::summary::print(&projects[0], &query, own, cx.budget);
     }
     let top = hits.first().map(|h| h.1.score).unwrap_or(0.0);
     // what another record replaced: named in a line, not shown as if it held

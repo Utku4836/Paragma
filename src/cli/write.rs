@@ -159,7 +159,7 @@ pub struct Args {
     #[arg(long, value_name = "TODO", value_delimiter = ',', conflicts_with_all = ["rule", "decision", "error", "secret"], help_heading = "Notes and files")]
     check: Vec<String>,
 
-    /// Tell other conversations here once, at their next pg command within a day
+    /// Tell other conversations here once, at their next pg command (it waits for the next one when none is here)
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with_all = ["rule", "decision", "error", "secret"], help_heading = "Conversations")]
     tell: Option<String>,
 
@@ -323,6 +323,16 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
     if !a.check.is_empty() {
         return check(cx, &a.check);
+    }
+    if let (Some(title), Some(path)) = (&a.title, &a.path)
+        && a.text.is_empty()
+        && a.file.is_empty()
+        && a.secret.is_none()
+        && a.decision.is_none()
+        && a.error.is_none()
+        && !a.attach
+    {
+        return retitle(cx, path, title);
     }
     if a.due.is_some() || (a.description.is_some() && a.secret.is_none() && a.text.is_empty() && a.file.is_empty()) {
         return note_items(cx, &a);
@@ -569,6 +579,27 @@ fn check(cx: &Context, done: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// A record or note called something else; its id, path and text stay.
+fn retitle(cx: &Context, id: &str, title: &str) -> Result<()> {
+    let title = crate::output::one_line(title.trim(), 80);
+    if title.is_empty() {
+        return Err(fail(USAGE, "give the title: pg write d5 --title \"Refund window\""));
+    }
+    if crate::record::secrets::mask(&title).0 != title {
+        return Err(fail(USAGE, "a title is shown everywhere: no key in it"));
+    }
+    let (project, row) = super::read::locate(cx, id)?;
+    if row.kind == Kind::Project {
+        return Err(fail(USAGE, "a project is renamed with pg mv"));
+    }
+    update_note(&project, &row.path, |n, _, _| {
+        n.props.set_text("title", title.clone());
+        Ok(())
+    })?;
+    println!("ok {id} is now called: {title}");
+    Ok(())
+}
+
 /// What a note is about, in its properties; empty takes it off.
 fn describe(project: &Project, rel: &str, given: &str) -> Result<()> {
     let mut text = crate::output::one_line(given, 900);
@@ -752,6 +783,13 @@ fn write_record(cx: &Context, a: &Args) -> Result<()> {
     }
     if a.decision.as_ref().is_some_and(|d| d.chars().count() > record::current::LONG) {
         println!("long for a decision: one sentence with what was decided is found better; the reason goes in --why");
+    }
+    // new records only: an updated one has its title already
+    if w.what == "created" && a.title.is_none() && a.decision.as_deref().is_some_and(record::title_is_cut) {
+        println!(
+            "its title is the start of a long sentence; a short one tells it apart: pg write {} --title \"...\"",
+            w.id
+        );
     }
     for l in super::perceive::tail(project) {
         println!("{l}");
