@@ -99,7 +99,7 @@ pub fn spread(pieces: &[(String, Vec<f32>)]) -> Option<f32> {
             pairs += 1;
         }
     }
-    (pairs > 0).then(|| sum / pairs as f32)
+    if pairs > 0 { Some(sum / pairs as f32) } else { None }
 }
 
 /// Compute the same upper triangle, but score several notes at once.
@@ -212,6 +212,15 @@ mod pairing {
         let mut got = Vec::new();
         matching(rows, |i, j| got.push((i, j)));
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn spread_averages_only_pairs_of_headed_parts() {
+        let mut parts =
+            vec![(String::new(), vec![9.0, 9.0]), ("First".into(), vec![1.0, 0.0]), ("Second".into(), vec![1.0, 0.0])];
+        assert_eq!(spread(&parts), None);
+        parts.push(("Third".into(), vec![0.0, 1.0]));
+        assert_eq!(spread(&parts), Some(1.0 / 3.0));
     }
 
     #[test]
