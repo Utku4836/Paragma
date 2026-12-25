@@ -44,8 +44,8 @@ use std::io::Read;
   pg write --ask \"Which address goes on invoices?\"
   pg write --answer 2 \"The registered office\"")]
 pub struct Args {
-    /// Write or edit a local User note instead of a project note
-    #[arg(long, conflicts_with_all = ["append","attach","secret","rule","group","decision","alternatives","supersedes","from","error","cause","fix","files","confirm","due","check","tell","ask","answer"])]
+    /// Keep something about the user in personal memory, the same in every project (or edit a note there by its id)
+    #[arg(long, conflicts_with_all = ["append","attach","secret","rule","group","decision","alternatives","supersedes","from","error","cause","fix","files","confirm","due","check","tell","ask","answer","mute","unmute"])]
     pub(super) user: bool,
     /// With --user: what you concluded yourself, not the user's own word; asked about later, not followed as a rule
     #[arg(long, requires = "user", conflicts_with = "origin")]
@@ -159,7 +159,7 @@ pub struct Args {
     #[arg(long, value_name = "TODO", value_delimiter = ',', conflicts_with_all = ["rule", "decision", "error", "secret"], help_heading = "Notes and files")]
     check: Vec<String>,
 
-    /// Tell other conversations here once, at their next pg command within a day
+    /// Tell other conversations here once, at their next pg command (it waits for the next one when none is here)
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with_all = ["rule", "decision", "error", "secret"], help_heading = "Conversations")]
     tell: Option<String>,
 
@@ -249,6 +249,9 @@ impl Args {
 }
 
 impl Args {
+    fn is_record(&self) -> bool {
+        self.rule.is_some() || self.decision.is_some() || self.error.is_some()
+    }
     /// A key named without its value: the user is asked for it.
     pub(super) fn asks_for_a_key(&self) -> bool {
         self.secret.is_some() && self.path.is_none() && self.text.is_empty()
@@ -301,40 +304,65 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     if a.file.iter().any(|file| private.excludes(&cx.cwd.join(file))) {
         return Err(fail(USAGE, "User memory is local; use the explicit --user scope"));
     }
-    if let Some(text) = a.tell.clone() {
-        return super::tell::tell(cx, &text);
-    }
-    if a.why.is_some() && a.decision.is_none() && a.rule.is_none() {
-        return Err(fail(USAGE, "--why goes with --decision or --user"));
+    one_thing(&a)?;
+    // words after it are the rest of what is said, or more of the same
+    let rest = a.path.iter().chain(&a.text).cloned().collect::<Vec<_>>();
+    if let Some(text) = &a.tell {
+        return super::tell::tell(cx, &[std::slice::from_ref(text), &rest[..]].concat().join(" "));
     }
     if let Some(id) = a.mute.as_deref().or(a.unmute.as_deref()) {
-        return mute(cx, id, a.mute.is_some());
+        for id in std::iter::once(id).chain(rest.iter().map(String::as_str)).flat_map(|ids| ids.split(',')) {
+            mute(cx, id.trim(), a.mute.is_some())?;
+        }
+        return Ok(());
     }
-    if let Some(q) = a.ask.clone() {
-        return super::ask::keep(cx, &q);
+    if let Some(q) = &a.ask {
+        return super::ask::keep(cx, &[std::slice::from_ref(q), &rest[..]].concat().join(" "));
     }
     if let Some(q) = a.answer.clone() {
         // the answer is everything after the question's number
-        let words: Vec<String> = a.path.iter().cloned().chain(a.text.iter().cloned()).collect();
-        return super::ask::answer(cx, &q, &words.join(" "));
+        return super::ask::answer(cx, &q, &rest.join(" "));
     }
-    if let Some(id) = a.confirm.clone() {
-        return confirm(cx, &id);
+    if let Some(id) = &a.confirm {
+        return std::iter::once(id).chain(&rest).try_for_each(|id| confirm(cx, id));
     }
     if !a.check.is_empty() {
-        return check(cx, &a.check);
+        return check(cx, &[&a.check[..], &rest[..]].concat());
     }
-    if a.due.is_some() || (a.description.is_some() && a.secret.is_none() && a.text.is_empty() && a.file.is_empty()) {
+    if !(a.text.is_empty() && a.file.is_empty()) && a.secret.is_none() && !a.is_record() {
+        a.path = a.path.take().map(|p| note_of_id(cx, p)).transpose()?;
+    }
+    if let (Some(title), Some(path)) = (&a.title, &a.path)
+        && a.text.is_empty()
+        && a.file.is_empty()
+        && a.secret.is_none()
+        && a.decision.is_none()
+        && a.error.is_none()
+        && !a.attach
+    {
+        return retitle(cx, path, title);
+    }
+    let items = a.secret.is_none() && (a.due.is_some() || a.description.is_some());
+    if items && a.text.is_empty() && a.file.is_empty() {
         return note_items(cx, &a);
     }
     if a.file.len() > 1 || (a.file.len() == 1 && (a.attach || !is_text(&a.file[0]))) {
         for file in &a.file {
             attach(cx, &a, file)?;
         }
-        if a.description.is_some() {
-            note_items(cx, &a)?;
+        // what was said with the files: in the note, after what it holds
+        let mut said = given_text(&a)?;
+        if !said.trim().is_empty() {
+            let warning = super::mask_all([&mut said]);
+            let (project, rel) = target(cx, a.path.as_deref().unwrap_or_default().trim_end_matches('/'))?;
+            let project = cx.home.project(&project).ok_or_else(|| fail(NOT_FOUND, "the note is gone"))?;
+            let (id, what) = write_note(&project, &rel, &said, true)?;
+            println!("ok {}/{} ({id}, text {what})", project.name, rel.trim_end_matches(".md"));
+            if let Some(w) = warning {
+                println!("{w}");
+            }
         }
-        return Ok(());
+        return note_details(cx, &a, a.path.as_deref().unwrap_or_default());
     }
     if let Some(title) = a.secret.clone() {
         return write_secret(cx, &title, &a);
@@ -391,9 +419,7 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
         ));
     }
     let (id, what) = write_note(&project, &rel, &text, a.append)?;
-    if let Some(d) = &a.description {
-        describe(&project, &project.rel(&project.note_file(&rel)), d)?;
-    }
+    note_details(cx, &a, &format!("{}/{}", project.name, rel.trim_end_matches(".md")))?;
     State::open(&project)?.touch_session(&cx.cwd.to_string_lossy())?;
     println!("ok {}/{} ({id}, {what})", project.name, rel.trim_end_matches(".md"));
     // "notes/x" in shop, when a project is called notes: said aloud, so a
@@ -417,6 +443,104 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
     for l in super::perceive::tail(&project) {
         println!("{l}");
+    }
+    Ok(())
+}
+
+/// One command does one thing: what does not go together is refused by
+/// name, so nothing given is left out without a word.
+fn one_thing(a: &Args) -> Result<()> {
+    let record = [("--rule", a.rule.is_some()), ("--decision", a.decision.is_some()), ("--error", a.error.is_some())];
+    let alone = [
+        ("--secret", a.secret.is_some()),
+        ("--tell", a.tell.is_some()),
+        ("--ask", a.ask.is_some()),
+        ("--answer", a.answer.is_some()),
+        ("--mute", a.mute.is_some()),
+        ("--unmute", a.unmute.is_some()),
+        ("--confirm", a.confirm.is_some()),
+        ("--check", !a.check.is_empty()),
+    ];
+    let of_a_note = [
+        ("--append", a.append),
+        ("--file", !a.file.is_empty()),
+        ("--attach", a.attach),
+        ("--due", a.due.is_some()),
+        ("--description", a.description.is_some()),
+    ];
+    let details = [
+        ("--why", a.why.is_some(), &["--decision", "--rule"][..]),
+        ("--alternatives", a.alternatives.is_some(), &["--decision"]),
+        ("--supersedes", a.supersedes.is_some(), &["--decision", "--rule"]),
+        ("--group", a.group.is_some(), &["--rule"]),
+        ("--cause", a.cause.is_some(), &["--error"]),
+        ("--fix", a.fix.is_some(), &["--error"]),
+        ("--files", !a.files.is_empty(), &["--error"]),
+    ];
+    let given = |of: &[(&'static str, bool)]| of.iter().filter(|o| o.1).map(|o| o.0).collect::<Vec<_>>();
+    let mains = [given(&record), given(&alone)].concat();
+    if mains.len() > 1 {
+        return Err(fail(USAGE, format!("{} are things of their own: one command each", mains.join(" and "))));
+    }
+    let main = mains.first().copied();
+    if let Some(main) = main {
+        let mut stray = given(&of_a_note);
+        // what a key is for is shown in the window the user pastes it into
+        stray.retain(|o| !(main == "--secret" && *o == "--description" && a.asks_for_a_key()));
+        stray.extend((a.from.is_some() && !given(&record).contains(&main)).then_some("--from"));
+        stray.extend((a.title.is_some() && !["--decision", "--error"].contains(&main)).then_some("--title"));
+        if !stray.is_empty() {
+            return Err(fail(USAGE, format!("{} does not go with {main}: one command each", stray.join(", "))));
+        }
+    }
+    for (option, given, with) in details {
+        if given && !main.is_some_and(|m| with.contains(&m)) {
+            let hint = if option == "--why" { " (an error has --cause; about the user: --user)" } else { "" };
+            return Err(fail(USAGE, format!("{option} goes with {}{hint}", with.join(" or "))));
+        }
+    }
+    Ok(())
+}
+
+/// A note named by its id is that note, not a new one called "n4". A record
+/// is written with its own option.
+fn note_of_id(cx: &Context, path: String) -> Result<String> {
+    let Some(project) = &cx.project else { return Ok(path) };
+    if path.contains(['/', ' ']) || project.note_file(&path).exists() {
+        return Ok(path);
+    }
+    let Some(row) = crate::index::Index::open(project)?.note_by_ref(&path)? else { return Ok(path) };
+    let own = match row.kind {
+        Kind::Rule => "--rule \"...\" --supersedes",
+        Kind::Decision => "--decision \"...\" --supersedes",
+        Kind::Error => "--error \"<its line>\" --cause \"...\" --fix \"...\" writes",
+        Kind::Project => return Err(fail(USAGE, "the project's own note: pg open --goal, pg steps, pg finish")),
+        _ => return Ok(row.path.trim_end_matches(".md").to_string()),
+    };
+    Err(fail(
+        USAGE,
+        format!("{path} is a record: pg write {own} {path} (a short title: pg write {path} --title \"...\")"),
+    ))
+}
+
+/// The rest of what was given with a note: its title, source, description
+/// and due date.
+fn note_details(cx: &Context, a: &Args, path: &str) -> Result<()> {
+    let said = a.from.as_deref().and_then(record::source);
+    if a.title.is_some() || said.is_some() {
+        let (project, row) = super::read::locate(cx, path)?;
+        update_note(&project, &row.path, |n, _, _| {
+            if let Some(t) = &a.title {
+                n.props.set_text("title", crate::output::one_line(t.trim(), 80));
+            }
+            if let Some(said) = said {
+                n.props.set_text("from", said);
+            }
+            Ok(())
+        })?;
+    }
+    if a.description.is_some() || a.due.is_some() {
+        note_items_at(cx, a, path)?;
     }
     Ok(())
 }
@@ -569,9 +693,35 @@ fn check(cx: &Context, done: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// A record or note called something else; its id, path and text stay.
+fn retitle(cx: &Context, id: &str, title: &str) -> Result<()> {
+    let title = crate::output::one_line(title.trim(), 80);
+    if title.is_empty() {
+        return Err(fail(USAGE, "give the title: pg write d5 --title \"Refund window\""));
+    }
+    if crate::record::secrets::mask(&title).0 != title {
+        return Err(fail(USAGE, "a title is shown everywhere: no key in it"));
+    }
+    let (project, row) = super::read::locate(cx, id)?;
+    if row.kind == Kind::Project {
+        return Err(fail(USAGE, "a project is renamed with pg mv"));
+    }
+    update_note(&project, &row.path, |n, _, _| {
+        n.props.set_text("title", title.clone());
+        Ok(())
+    })?;
+    println!("ok {id} is now called: {title}");
+    Ok(())
+}
+
 /// What a note is about, in its properties; empty takes it off.
 fn describe(project: &Project, rel: &str, given: &str) -> Result<()> {
     let mut text = crate::output::one_line(given, 900);
+    if text.ends_with("...") && !given.trim_end().ends_with("...")
+        || text.ends_with('…') && !given.trim_end().ends_with('…')
+    {
+        println!("the description is cut at 900 characters: more of it belongs in the note");
+    }
     super::mask_all([&mut text]);
     update_note(project, rel, |n, _, _| {
         if text.is_empty() {
@@ -586,10 +736,14 @@ fn describe(project: &Project, rel: &str, given: &str) -> Result<()> {
 
 /// A note's description or due date changed: the note must be there.
 fn note_items(cx: &Context, a: &Args) -> Result<()> {
-    use crate::project::items;
     let Some(path) = a.path.as_deref() else {
         return Err(fail(USAGE, "say which note: pg write <note> --due 2026-12-01 or --description \"...\""));
     };
+    note_details(cx, a, path)
+}
+
+fn note_items_at(cx: &Context, a: &Args, path: &str) -> Result<()> {
+    use crate::project::items;
     let (project, row) = super::read::locate(cx, path)?;
     let shown = row.path.trim_end_matches(".md").to_string();
     if let Some(d) = &a.description {
@@ -689,7 +843,12 @@ fn write_record(cx: &Context, a: &Args) -> Result<()> {
         return Err(fail(USAGE, "--supersedes goes with --decision or --rule: the one that replaces it"));
     }
     let (kind, w): (&str, Written) = if let Some(text) = &a.rule {
-        let text = record::rule_from(text, a.from.as_deref());
+        // a rule is one line: its reason stands at the end of it
+        let text = match a.why.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+            Some(why) => format!("{} (why: {why})", text.trim()),
+            None => text.clone(),
+        };
+        let text = record::rule_from(&text, a.from.as_deref());
         match &a.supersedes {
             Some(old) => (
                 "rule",
@@ -739,6 +898,16 @@ fn write_record(cx: &Context, a: &Args) -> Result<()> {
             Ok(())
         })?;
     }
+    // a record written again keeps its own title, unless one is given
+    if kind != "rule"
+        && let Some(title) = a.title.as_deref().map(|t| crate::output::one_line(t.trim(), 80)).filter(|t| !t.is_empty())
+        && let Some(row) = crate::index::Index::open(project)?.note_by_ref(&w.id)?
+    {
+        crate::index::update_note(project, &row.path, |n, _, _| {
+            n.props.set_text("title", title);
+            Ok(())
+        })?;
+    }
     let state = State::open(project)?;
     state.record(crate::state::journal::Did::Write {
         kind: kind.to_string(),
@@ -750,8 +919,22 @@ fn write_record(cx: &Context, a: &Args) -> Result<()> {
     for n in &w.notes {
         println!("{n}");
     }
+    if let Some(rule) = &a.rule
+        && let Some((id, text)) = record::rule_elsewhere(&cx.home, project, rule)
+    {
+        println!(
+            "{id} says much the same ({text}). If the user wants it in every project: pg write --user \"...\", then pg rm the rules"
+        );
+    }
     if a.decision.as_ref().is_some_and(|d| d.chars().count() > record::current::LONG) {
         println!("long for a decision: one sentence with what was decided is found better; the reason goes in --why");
+    }
+    // new records only: an updated one has its title already
+    if w.what == "created" && a.title.is_none() && a.decision.as_deref().is_some_and(record::title_is_cut) {
+        println!(
+            "its title is the start of a long sentence; a short one tells it apart: pg write {} --title \"...\"",
+            w.id
+        );
     }
     for l in super::perceive::tail(project) {
         println!("{l}");
@@ -846,6 +1029,12 @@ fn confirm(cx: &Context, id: &str) -> Result<()> {
         return super::personal::confirm(&cx.home, id);
     }
     if keep(cx, id)? {
+        return Ok(());
+    }
+    if let Some(project) = &cx.project
+        && crate::record::back_in_force(project, id)?
+    {
+        println!("ok {id}: in force again");
         return Ok(());
     }
     let (project, row) = super::read::locate(cx, id)?;
@@ -997,10 +1186,15 @@ fn target(cx: &Context, path: &str) -> Result<(String, String)> {
     }
 }
 
+/// The text of a note: what was given, then the text of the file.
 fn text_of(a: &Args) -> Result<String> {
-    if let Some(f) = a.file.first() {
-        return Ok(std::fs::read_to_string(f)?);
-    }
+    let said = given_text(a)?;
+    let Some(f) = a.file.first() else { return Ok(said) };
+    let file = std::fs::read_to_string(f)?;
+    Ok(if said.trim().is_empty() { file } else { format!("{}\n\n{file}", said.trim_end()) })
+}
+
+fn given_text(a: &Args) -> Result<String> {
     if a.text.len() == 1 && a.text[0] == "-" {
         let mut s = String::new();
         std::io::stdin().read_to_string(&mut s)?;

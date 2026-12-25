@@ -404,10 +404,6 @@ fn brief(
     for line in &advice {
         b.add(line);
     }
-    // what the code's changes left behind, looked at after an earlier command
-    for line in super::look::pending(state) {
-        b.add(&line);
-    }
     let now = now();
     crate::output::mark("brief: before since_last");
     if let Some(line) = arrived(project, state)? {

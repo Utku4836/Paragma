@@ -28,6 +28,9 @@ pub struct Event {
 /// What the hooks gave, remembered for `pg ls --given`.
 const GIVEN_KEPT: usize = 50;
 
+/// Records written this close to each other, in seconds, are of the same work.
+const SAME_WORK: i64 = 300;
+
 impl State {
     /// Best-effort observation by a native client, not an application
     /// command. Never create, migrate, set aside or wait on a busy profile.
@@ -85,14 +88,16 @@ impl State {
             .unwrap_or_default()
     }
 
-    /// The records written in the conversations that wrote `id` (on this
-    /// computer: the history is not synced).
+    /// The records written within minutes of `id`, in the same conversation
+    /// (on this computer: the history is not synced). A conversation goes on
+    /// for hours and over many subjects: all it wrote is not about one.
     pub fn written_with(&self, id: &str) -> Result<Vec<String>> {
         let mut st = self.db.prepare_cached(
-            "SELECT DISTINCT e.detail FROM events e WHERE e.action = 'write' AND e.conversation IN \
-             (SELECT conversation FROM events WHERE action = 'write' AND (detail = ?1 OR detail LIKE ?2)) ORDER BY e.rowid",
+            "SELECT DISTINCT e.detail FROM events e JOIN events o ON o.conversation = e.conversation \
+             AND o.action = 'write' AND (o.detail = ?1 OR o.detail LIKE ?2) AND abs(e.at - o.at) <= ?3 \
+             WHERE e.action = 'write' ORDER BY e.rowid",
         )?;
-        let rows = st.query_map(params![id, format!("{id} %")], |r| r.get::<_, String>(0))?;
+        let rows = st.query_map(params![id, format!("{id} %"), SAME_WORK], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for d in rows.flatten() {
             let x = d.split(' ').next().unwrap_or("").to_string();
@@ -360,6 +365,11 @@ impl State {
             }
         }
         Ok(run)
+    }
+
+    /// The last command another conversation ran, since `since`.
+    pub fn last_run_of(&self, conversation: &str, since: i64) -> Result<Option<Run>> {
+        Ok(self.read_runs(None, Some(conversation), since, 1)?.pop())
     }
 
     /// What this conversation did `action` to since `since`, each once, in

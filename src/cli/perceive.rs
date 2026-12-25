@@ -14,16 +14,12 @@ const LOOK_BACK: i64 = 14 * 86_400;
 /// Runs read for what works here.
 const RUNS: usize = 300;
 
-/// What the three experts add to a command's own answer, as lines: the
-/// callers a code change left as they were (looked at in the background
-/// after an earlier command, cli/look.rs), notes from the other
-/// conversations not said to this one yet, and what this conversation's
-/// own work calls for (a plan, a handoff); remembered as said. Cheap: the
-/// log of the last day and the project note.
+/// What is added to a command's own answer, as lines: notes from the other
+/// conversations not said to this one yet, and what this conversation's own
+/// work calls for; remembered as said. Cheap: the log of the last day and
+/// the project note.
 pub fn news(project: &Project, state: &State) -> Result<Vec<String>> {
-    let mut lines: Vec<String> = super::look::pending(state);
-    lines.extend(others(project, state)?);
-    Ok(lines)
+    others(project, state)
 }
 
 /// What any command adds after its own lines (none when the project's

@@ -53,6 +53,11 @@ pub struct Args {
     #[arg(long, value_name = "NAMES", value_delimiter = ',')]
     keys: Vec<String>,
 
+    /// Keep the numbers it prints ("12.3 ms", "frames: 60") under this name, in the note measurements/<name>, and
+    /// say what changed since the last time. Only of a run that went well
+    #[arg(long, value_name = "NAME")]
+    measure: Option<String>,
+
     /// Report use of an opened project skill alongside the recorded check result
     #[arg(long, value_name = "PROJECT_SKILL")]
     used_skill: Option<String>,
@@ -353,6 +358,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             run.errors.len(),
             one_line(&run.errors[0], 100)
         ));
+        if known(&index, project, &run.errors[0])?.is_none() {
+            unexplained = Some((run.errors[0].clone(), Vec::new()));
+        }
     } else if exit != 0 && !run.errors.is_empty() {
         b.add("errors:");
         // lines already said as part of an error above are not errors again
@@ -425,8 +433,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             b.add(&format!("library: {h}"));
         }
     }
-    // a change that left callers as they were, passing or not
-    if let Some(c) = &code {
+    // a change that left callers as they were; a build that fails names them itself
+    if exit == 0
+        && let Some(c) = &code
+    {
         for w in super::ripple::warnings(project, c, None, false) {
             b.add(&format!("ripple: {w}"));
         }
@@ -453,7 +463,12 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     } else if exit == 0 && !tests_seen {
         tail(&mut b, &output, 60, &mut log); // not a test run (an API call, a script): its output is the answer
     }
+    let keep = |line: &str| format!("keep:{}", record::signature::normalize(line));
+    let unexplained = unexplained.filter(|(line, _)| {
+        !said.contains(&keep(line)) && worth_keeping(line, &state.runs(None, LOOK_BACK).unwrap_or_default())
+    });
     if let Some((line, files)) = unexplained {
+        state.say(&[keep(&line)])?;
         let files = if files.is_empty() { String::new() } else { format!(" --files {}", files.join(",")) };
         b.add(&format!(
             "once fixed, remember it: pg write --error {:?} --cause \"...\" --fix \"...\"{files}",
@@ -520,6 +535,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             b.add("Skill use reported: the recorded command reported a passing check on unchanged linked source.");
         } else {
             b.add("Skill use not recorded: a command-reported pass, matching checkout and current opened revision are required.");
+        }
+    }
+    if let Some(name) = &a.measure {
+        for line in measured(cx, project, name, exit, &output)? {
+            b.add(&line);
         }
     }
     // a test that failed and passed with the same code: a draft record
@@ -641,6 +661,69 @@ pub(super) fn known(index: &Index, project: &crate::project::Project, line: &str
     let track = State::open(project).and_then(|s| s.track(&id)).ok().and_then(|t| t.describe());
     let track = track.map(|t| format!("{t}; ")).unwrap_or_default();
     Ok(Some(format!("{id}{}: fix: {fix} ({track}pg read {id})", seen.unwrap_or_default())))
+}
+
+/// Keeps the numbers of a run that went well in their note, and tells them
+/// against the last ones.
+fn measured(
+    cx: &Context,
+    project: &crate::project::Project,
+    name: &str,
+    exit: i32,
+    output: &str,
+) -> Result<Vec<String>> {
+    if exit != 0 {
+        return Ok(vec!["not measured: the command failed".into()]);
+    }
+    let values = testrun::measure::read(output);
+    if values.is_empty() {
+        return Ok(vec!["not measured: no number with a unit (12.3 ms) or a name (frames: 60) in the output".into()]);
+    }
+    let slug = crate::project::names::slug(name);
+    if slug.is_empty() {
+        return Err(fail(USAGE, "--measure takes a name: --measure \"frame time\""));
+    }
+    let commit =
+        crate::code::head_commit(&cx.home, project).map(|c| format!(" · {}", c.chars().take(9).collect::<String>()));
+    let heading = format!("{}{}", crate::output::date_time(crate::output::now()), commit.unwrap_or_default());
+    let rel = format!("measurements/{slug}.md");
+    let (_, said) = crate::index::update_note(project, &rel, |n, exists, _| {
+        if !exists {
+            n.props.set_text("title", one_line(name, 80));
+        }
+        let (body, said) = testrun::measure::add(&n.body, &heading, &values);
+        n.body = body;
+        Ok(said)
+    })?;
+    let mut out = vec![format!("measured, kept in measurements/{slug}:")];
+    out.extend(said);
+    Ok(out)
+}
+
+/// Earlier runs looked through for the same error.
+const LOOK_BACK: usize = 200;
+/// Failing runs an error held out for before it is worth a record.
+const HELD_OUT: usize = 2;
+
+/// Whether an error is worth a record: it held out against more than one
+/// attempt, or it is back after the command passed. A slip fixed at the
+/// first attempt teaches the next conversation nothing.
+/// `earlier`: the runs before this one, the latest first.
+fn worth_keeping(line: &str, earlier: &[Run]) -> bool {
+    let sig = record::signature::normalize(line);
+    let mut seen = 0;
+    let mut passed: Vec<&str> = Vec::new();
+    for r in earlier {
+        if r.exit == 0 {
+            passed.push(&r.command);
+        } else if r.errors.iter().any(|e| record::signature::normalize(e) == sig) {
+            seen += 1;
+            if seen >= HELD_OUT || passed.contains(&r.command.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The record id a `known` line is about, when it is in this project.

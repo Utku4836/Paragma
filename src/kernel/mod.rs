@@ -112,11 +112,10 @@ pub fn brief_hints(f: &Facts, tokens: usize) -> Vec<Hint> {
 }
 
 /// What any command adds: notes the other conversations left, and what
-/// this conversation's own work calls for (a plan, a handoff), once.
+/// this conversation's own work calls for (a plan), once.
 pub fn news_hints(f: &Facts, tokens: usize) -> Vec<Hint> {
     let mut hints = conversations::told(f);
     hints.extend(conversations::unplanned_work(f));
-    hints.extend(conversations::long_work(f));
     hints.extend(conversations::keep_file(f));
     hints.extend(conversations::same_files(f));
     decide(f, hints, Phase::Middle, tokens)

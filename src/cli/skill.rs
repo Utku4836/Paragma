@@ -194,16 +194,7 @@ fn matching_skill(
             ),
         });
     }
-    if exact_title.is_some() {
-        return None; // never turn ambiguous output into an unmet-skill report
-    }
-    let sig = crate::record::signature::normalize(line);
-    Some(ErrorHint {
-        key: format!("project-skill-miss:{:x}", Sha256::digest(sig.as_bytes())),
-        text: "  no matching project skill for this error".into(),
-        source: None,
-        statusless: false,
-    })
+    None
 }
 
 /// Read only bounded regular files in this project's own skill folder.

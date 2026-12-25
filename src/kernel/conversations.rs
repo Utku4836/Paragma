@@ -214,6 +214,8 @@ pub fn same_files(f: &Facts) -> Vec<Hint> {
 pub const HOLD: i64 = 60 * 60;
 /// A note between conversations is news this long.
 pub const NEWS: i64 = 24 * 60 * 60;
+/// One that no conversation has seen yet waits this long for the next.
+const WAITS: i64 = 14 * 24 * 60 * 60;
 
 /// Who has taken a step.
 #[derive(Clone, Debug, PartialEq)]
@@ -268,7 +270,11 @@ pub fn claim_mark(f: &Facts, claims: &std::collections::BTreeMap<usize, Claim>, 
 pub fn told(f: &Facts) -> Vec<Hint> {
     f.journal
         .iter()
-        .filter(|e| e.conversation != f.me && f.now - e.at < NEWS)
+        .filter(|e| e.conversation != f.me)
+        .filter(|e| {
+            let seen = || f.said_log.iter().any(|s| s.key == format!("told:{}", e.seq));
+            f.now - e.at < NEWS || (f.now - e.at < WAITS && !seen())
+        })
         .filter_map(|e| match &e.did {
             Did::Told { text } => {
                 let who = if e.conversation == INTERFACE {
@@ -494,8 +500,6 @@ pub fn thin_handoff(summary: &str, open_steps: usize) -> Option<Hint> {
     })
 }
 
-/// Minutes of work since the last handoff before it is worth one now.
-pub const LONG_WORK: i64 = 60 * 60;
 /// Days before a due date it is said.
 pub const DUE_AHEAD: i64 = 2;
 
@@ -525,26 +529,6 @@ pub fn unplanned_work(f: &Facts) -> Vec<Hint> {
         weight: 70,
         text: "this work has no recorded plan: pg open --goal \"...\" --step \"...\" (every step of the user's plan, also the later ones, and --decision for each decision): the next conversation knows only what is recorded".into(),
         why: "code changed or tests ran, no step recorded, none open".into(),
-    }]
-}
-
-/// An hour or more of work since this conversation's last handoff, and it
-/// is still at it: a handoff now keeps it if the conversation ends without
-/// one (it is replaced at the end).
-pub fn long_work(f: &Facts) -> Vec<Hint> {
-    let mine = mine_since_handoff(f);
-    let Some(first) = mine.iter().find(|e| e.did.changes()) else { return Vec::new() };
-    if f.now - first.at < LONG_WORK {
-        return Vec::new();
-    }
-    vec![Hint {
-        key: format!("long:{}:{}", f.me, first.seq),
-        weight: 45,
-        text: format!(
-            "{} of work since the last handoff: pg finish \"<what was done>; <what is next>\" keeps it now (go on after it; the next one replaces it)",
-            crate::output::ago(first.at, f.now).trim_end_matches(" ago")
-        ),
-        why: "an hour of changes without a handoff".into(),
     }]
 }
 

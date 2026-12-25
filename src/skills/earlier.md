@@ -100,3 +100,11 @@ Paragma keeps this project's decisions, rules, open work, known fixes, skills an
 - Correct outdated records by superseding them (`--supersedes d4,d9` replaces several); preserve useful history. What `pg open` lists as possibly out of date, ask the owner about, then change it or keep it with `pg write --confirm <id>`. A decision is one sentence in your own words, the reason in `--why`. Use `pg undo` to inspect or reverse supported automatic changes.
 How to use a command well: `pg <command> --help`. How things are done in this project: `pg skill`.
 - Work done again, or an error that came back, belongs in a skill in `<project>-skills/`: "When: ...", "Not when: ...", then the steps. Update the one there is; ask the owner before a new one.
+- Before work on a topic: `pg find "<topic>"`, then `pg read <id>` for a result in full. Before you change a function: `pg read <function>` shows its callers and tests. `api:n3` is a note of a linked project (`pg link --with <project>`). Send independent lookups together.
+- Builds and tests: `pg run -- <command>`. On an error: a matching project skill first, then `pg find "<error line>"`. A known fix is a lead: check it against the code, then rerun what failed.
+- Others at work here: `pg steps --take <n>`, `pg write --tell "..."`.
+**The owner** (`p` notes, the same in every project; what they say now comes first)
+- When they state a lasting preference, correct how you work or tell something worth knowing next time, keep it at once and say so in one line: `pg write --user "<one sentence>" --why "..."`. What you only conclude: `--guess`. For this project alone it is a project rule.
+- `--before commit` brings it right before such a command; `--must` only when they call it very important.
+- Never keep credentials, health, or what they ask you not to. More: `pg find --user "<topic>"`, `pg read --user <id>`.
+Paragma (`pg`) keeps what one conversation should tell the next: this project's decisions, rules, steps, known fixes, skills and notes, and what the owner wants from every agent. Hooks bring much of it by themselves. Without them, run these commands yourself.

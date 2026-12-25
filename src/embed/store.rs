@@ -53,10 +53,16 @@ fn any_waiting(db: &Connection) -> bool {
 
 /// Computes what waits, a batch at a time, the newest first (what was just
 /// written is asked for soonest): nothing is locked meanwhile, and
-/// a run cut short loses one batch at most. How many.
+/// a run cut short loses one batch at most. How many. It stops when a whole
+/// batch stays on the list all the same (a damaged index, or another pg that
+/// took it out first): the same texts again would never end.
 fn work(db: &Connection, threads: usize) -> Result<usize> {
     let mut done = 0;
     loop {
+        // its project was removed or archived meanwhile: nobody will ask
+        if db.path().is_some_and(|p| !p.is_empty() && !Path::new(p).exists()) {
+            return Ok(done);
+        }
         let batch: Vec<(i64, String)> = db
             .prepare_cached("SELECT key, text FROM waiting ORDER BY n DESC LIMIT ?1")?
             .query_map([BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -67,19 +73,23 @@ fn work(db: &Connection, threads: usize) -> Result<usize> {
         let texts: Vec<&str> = batch.iter().map(|b| b.1.as_str()).collect();
         let vectors = super::read(&texts, threads);
         let tx = db.unchecked_transaction()?;
+        let mut left = 0;
         for ((key, _), v) in batch.iter().zip(vectors) {
-            keep(&tx, *key, &v)?;
+            left += keep(&tx, *key, &v)?;
         }
         tx.commit()?;
-        done += batch.len();
+        done += left;
+        if left == 0 {
+            return Ok(done);
+        }
     }
 }
 
-fn keep(db: &Connection, key: i64, v: &[f32]) -> Result<()> {
+/// Stores a text's vector and takes the text off the list: how many left it.
+fn keep(db: &Connection, key: i64, v: &[f32]) -> Result<usize> {
     db.prepare_cached("INSERT OR REPLACE INTO vectors(key, vec) VALUES (?1, ?2)")?
         .execute(params![key, super::to_bytes(v)])?;
-    db.prepare_cached("DELETE FROM waiting WHERE key = ?1")?.execute([key])?;
-    Ok(())
+    Ok(db.prepare_cached("DELETE FROM waiting WHERE key = ?1")?.execute([key])?)
 }
 
 /// The vectors of these texts, computing the ones not stored (for work

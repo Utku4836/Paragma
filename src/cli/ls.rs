@@ -21,7 +21,7 @@ pub struct Args {
     /// List managed files and stable references in the selected project
     #[arg(long, conflicts_with_all = ["user","code","todo","due","changed","path"])]
     files: bool,
-    /// List local User notes, optionally by category
+    /// List personal memory (about the user, in every project), optionally by category
     #[arg(long, conflicts_with_all = ["code", "todo", "all", "due", "changed"])]
     pub(super) user: bool,
     /// What may be out of date, for the user to settle: a goal, steps and rules the code moved past, several decisions on one subject; with --user: guesses to confirm and notes that say the same
@@ -284,6 +284,9 @@ fn list_projects(cx: &Context) -> Result<()> {
             if last.is_empty() { String::new() } else { format!(", last change {last}") }
         ));
     }
+    if let Some(l) = super::personal::count_line(&cx.home) {
+        b.add(&l);
+    }
     print!("{}", b.out);
     Ok(())
 }
@@ -305,6 +308,9 @@ fn list_folder(cx: &Context, project: &Project, folder: &str) -> Result<()> {
         let code = Links::load(&cx.home).folders_of(&project.name);
         if !code.is_empty() {
             b.add(&format!("code: {}", code.join(", ")));
+        }
+        if let Some(l) = super::personal::count_line(&cx.home) {
+            b.add(&l);
         }
     }
     for sub in scan::folders(&dir) {

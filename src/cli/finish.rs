@@ -233,6 +233,10 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     if !named.is_empty() {
         println!("closed: {} (a wrong one: pg steps --reopen <number>)", named.join("; "));
     }
+    let closed_numbers: Vec<usize> = named.iter().filter_map(|n| n.split('.').next()?.trim().parse().ok()).collect();
+    for line in super::steps::tick_notes(project, &closed_numbers)? {
+        println!("{line}");
+    }
     if !worked.is_empty() {
         let numbers: Vec<&str> = worked.iter().filter_map(|w| w.split('.').next()).collect();
         println!(

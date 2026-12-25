@@ -39,8 +39,7 @@ impl Fixture {
             .env("PARAGMA_HOME", r.join("memory"))
             .env("PARAGMA_NO_SYNC", "1")
             .env("PARAGMA_VECTORS", "off")
-            .env("PARAGMA_AUTONOMY", "off")
-            .env("PARAGMA_LOOK", "off");
+            .env("PARAGMA_AUTONOMY", "off");
         cmd
     }
     fn pg(&self, args: &[&str]) -> String {

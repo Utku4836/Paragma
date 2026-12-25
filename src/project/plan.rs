@@ -86,7 +86,99 @@ pub fn in_order(steps: &[Step]) -> Vec<(usize, &Step)> {
         };
         (group, v.unwrap_or_default(), *n)
     });
-    open
+    // then what the plan itself says: a step tagged [after:7] behind step 7
+    // while that is open, [after:end] behind all that are not
+    let (mut out, mut wait): (Vec<_>, Vec<_>) = open.into_iter().partition(|(_, s)| after(&s.text).is_none());
+    while !wait.is_empty() {
+        let open = |n: usize, list: &[(usize, &Step)]| list.iter().any(|(m, _)| *m == n);
+        // the first whose turn it is; one that waits for itself in a circle
+        // is taken as it stands
+        let ready = |(n, s): &(usize, &Step)| match after(&s.text) {
+            Some(After::Step(m)) => m == *n || !open(m, &wait),
+            _ => !wait.iter().any(|(_, s)| matches!(after(&s.text), Some(After::Step(_)))),
+        };
+        let i = wait.iter().position(ready).unwrap_or(0);
+        let next = wait.remove(i);
+        let at = match after(&next.1.text) {
+            Some(After::Step(m)) => match out.iter().position(|(n, _)| *n == m) {
+                // behind it, and behind those already waiting for it
+                Some(p) => {
+                    let same = |s: &Step| after(&s.text) == Some(After::Step(m));
+                    p + 1 + out[p + 1..].iter().take_while(|(_, s)| same(s)).count()
+                }
+                // done or taken out: nothing to wait for any more
+                None => out.iter().position(|(n, _)| *n > next.0).unwrap_or(out.len()),
+            },
+            _ => out.len(),
+        };
+        out.insert(at, next);
+    }
+    out
+}
+
+/// What a step waits for, by its tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum After {
+    Step(usize),
+    /// Every other step.
+    End,
+}
+
+/// The value of a tag in a step's text: [after:7], [branch:main].
+fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.split_whitespace()
+        .find_map(|t| t.strip_prefix('[')?.strip_suffix(']')?.strip_prefix(name)?.strip_prefix(':'))
+        .filter(|v| !v.is_empty())
+}
+
+pub fn after(text: &str) -> Option<After> {
+    match tag(text, "after")? {
+        "end" => Some(After::End),
+        n => n.parse().ok().map(After::Step),
+    }
+}
+
+/// The tag of a step the user is asked about before it starts.
+pub const ASK_FIRST: &str = "[ask-first]";
+
+pub fn asks_first(text: &str) -> bool {
+    text.split_whitespace().any(|t| t == ASK_FIRST)
+}
+
+/// The open step this one waits for, if any.
+pub fn waits_for(steps: &[Step], n: usize) -> Option<usize> {
+    let step = steps.get(n.checked_sub(1)?)?;
+    match after(&step.text)? {
+        After::Step(m) if m != n => steps.get(m.checked_sub(1)?).filter(|s| s.open()).map(|_| m),
+        _ => None,
+    }
+}
+
+/// A step's text with its place in the order: `None` takes the tag out.
+pub fn placed(text: &str, place: Option<After>) -> String {
+    let mut words: Vec<String> = text.split(' ').filter(|w| after(w).is_none()).map(str::to_string).collect();
+    match place {
+        Some(After::Step(n)) => words.push(format!("[after:{n}]")),
+        Some(After::End) => words.push("[after:end]".into()),
+        None => {}
+    }
+    words.join(" ")
+}
+
+/// A rewritten step keeps its place and its stop, unless the new text says
+/// otherwise.
+pub fn rewritten(old: &str, new: &str) -> String {
+    let mut text = new.trim().to_string();
+    if after(new).is_none() {
+        text = placed(&text, after(old));
+    }
+    if asks_first(old) { asking(&text, true) } else { text }
+}
+
+/// A step's text with or without the tag to ask first.
+pub fn asking(text: &str, on: bool) -> String {
+    let bare = text.split(' ').filter(|w| *w != ASK_FIRST).collect::<Vec<_>>().join(" ");
+    if on { format!("{bare} {ASK_FIRST}") } else { bare }
 }
 
 /// The version the work is at: the one the last step done names (steps
@@ -105,7 +197,8 @@ pub struct Question {
 }
 
 /// "1. Products" as a step's text: its own number would show twice next
-/// to the one pg gives it.
+/// to the one pg gives it. "2. sürüm" is another thing: a number with a
+/// small letter after it is an ordinal, part of the text.
 fn without_number(text: &str) -> &str {
     let t = text.trim();
     let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
@@ -114,7 +207,7 @@ fn without_number(text: &str) -> &str {
     }
     let rest = &t[digits..];
     match rest.strip_prefix(['.', ')']) {
-        Some(r) if r.starts_with(' ') => r.trim_start(),
+        Some(r) if r.starts_with(' ') && !r.trim_start().starts_with(char::is_lowercase) => r.trim_start(),
         _ => t,
     }
 }
@@ -159,11 +252,21 @@ fn step_line(line: &str) -> Option<Step> {
     } else {
         (true, false, false, l.strip_prefix("- [x] ").or_else(|| l.strip_prefix("- [X] "))?)
     };
-    Some(Step { done, deferred, dropped, text: without_number(text).to_string() })
+    Some(Step { done, deferred, dropped, text: text.trim().to_string() })
 }
 
 pub fn steps(note: &Note) -> Vec<Step> {
-    note.section("Steps").unwrap_or_default().lines().filter_map(step_line).collect()
+    let mut steps: Vec<Step> = note.section("Steps").unwrap_or_default().lines().filter_map(step_line).collect();
+    let several = |texts: &mut dyn Iterator<Item = &str>| texts.collect::<std::collections::HashSet<_>>().len();
+    // numbers that tell steps apart ("1. Phase", "2. Phase") stay
+    if several(&mut steps.iter().map(|s| without_number(&s.text)))
+        == several(&mut steps.iter().map(|s| s.text.as_str()))
+    {
+        for s in &mut steps {
+            s.text = without_number(&s.text).to_string();
+        }
+    }
+    steps
 }
 
 /// A section's list with its items made `items`: a line whose item did not
@@ -292,8 +395,12 @@ pub fn answer(note: &mut Note, which: &str, answer: &str) -> Result<String, usiz
 /// Adds an open step; false when the same step is already open.
 pub fn add_step(note: &mut Note, text: &str) -> bool {
     let line = one_line(text);
-    let text = without_number(&line);
     let mut steps = steps(note);
+    let there = |t: &str| steps.iter().any(|s| s.pending() && s.text == t);
+    // the next of a numbered list whose items read the same without it
+    let next = line.trim_start().starts_with(&format!("{}", steps.len() + 1));
+    let text = without_number(&line);
+    let text = if there(text) && next { line.trim() } else { text };
     if text.is_empty() || steps.iter().any(|s| s.pending() && s.text == text) {
         return false;
     }

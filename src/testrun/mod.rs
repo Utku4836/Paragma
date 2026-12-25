@@ -5,6 +5,7 @@
 
 pub mod compact;
 pub mod explain;
+pub mod measure;
 pub mod parse;
 pub mod report;
 

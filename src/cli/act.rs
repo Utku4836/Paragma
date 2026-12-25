@@ -23,6 +23,8 @@ pub const DRAFT_RULES: &str = "Drafts (written by pg)";
 const BY_PG: &str = "(written by pg)";
 /// Commits named in such a handoff.
 const COMMITS: usize = 6;
+/// Files left without a commit named in it.
+const UNCOMMITTED: usize = 8;
 /// A commit this long after a conversation's last sign may still be its.
 const AFTER: i64 = 120;
 
@@ -59,7 +61,8 @@ pub fn handoffs_for_stopped(
             (false, 0) => format!(" Commits in that time: {}.", commits.join("; ")),
             (false, n) => format!(" Commits in that time: {} and {n} before them.", commits.join("; ")),
         };
-        let text = format!("Stopped without a handoff; from what it did: {}.{commits}", s.what);
+        let left = left_off(state, facts, &s, folders);
+        let text = format!("Stopped without a handoff; from what it did: {}.{commits}{left}", s.what);
         let (text, _) = crate::record::secrets::mask(&text);
         update_note(project, plan::FILE, |n, exists, _| {
             if !exists {
@@ -82,12 +85,106 @@ pub fn handoffs_for_stopped(
         state.say(&[format!("cut:{}:{}", s.conversation, s.last_seq)])?;
         let who = if s.folder.is_empty() { "a conversation" } else { &s.folder };
         said.push(format!(
-            "{who} stopped without a handoff ({}); pg wrote one from what it did: {}.{commits} (pg undo {seq})",
+            "{who} stopped without a handoff ({}); pg wrote one from what it did: {}.{commits} (pg undo {seq}){}",
             ago(s.last_at, now()),
-            s.what
+            s.what,
+            // on this computer only: not kept with the handoff
+            log_of(&s.conversation).map(|p| format!("; its own log: {}", p.display())).unwrap_or_default()
         ));
     }
     Ok(said)
+}
+
+/// The log an agent keeps of a conversation, on this computer: what was said
+/// last is read there when the handoff is not enough. pg copies none of it.
+fn log_of(conversation: &str) -> Option<std::path::PathBuf> {
+    let (agent, id) = conversation.split_once(':')?;
+    if id.len() < 8 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    let home = |var: &str, folder: &str| {
+        std::env::var_os(var).map(std::path::PathBuf::from).or_else(|| Some(std::env::home_dir()?.join(folder)))
+    };
+    let (root, depth) = match agent {
+        "claude" => (home("CLAUDE_CONFIG_DIR", ".claude")?.join("projects"), 1),
+        "codex" => (home("CODEX_HOME", ".codex")?.join("sessions"), 3),
+        _ => return None,
+    };
+    let mut folders = vec![root];
+    for _ in 0..depth {
+        folders = folders
+            .iter()
+            .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+    }
+    folders.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten()).map(|e| e.path()).find(|p| {
+        p.extension().is_some_and(|x| x == "jsonl")
+            && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with(id))
+    })
+}
+
+/// Where a conversation cut short left its work: the step it had taken, the
+/// check that failed last with its first error, and the files it left
+/// without a commit. What the next one needs to go on, and would otherwise
+/// look for.
+fn left_off(
+    state: &State,
+    facts: &Facts,
+    s: &crate::kernel::conversations::Stopped,
+    folders: &[std::path::PathBuf],
+) -> String {
+    use crate::output::{flat, one_line};
+    let mut out = String::new();
+    let step =
+        facts.journal.iter().rev().filter(|e| e.conversation == s.conversation && e.at >= s.first_at).find_map(|e| {
+            match e.did {
+                Did::Take { step } if step > 0 => Some(step),
+                _ => None,
+            }
+        });
+    if let Some((n, text)) = step.and_then(|n| facts.steps.iter().find(|(m, _)| *m == n)) {
+        out.push_str(&format!(" It was at step {n}: {}.", one_line(text, 80).trim_end_matches('.')));
+    }
+    if let Ok(Some(run)) = state.last_run_of(&s.conversation, s.first_at)
+        && run.exit != 0
+    {
+        let error = run.errors.first().map(|e| format!(": {}", flat(e, 160))).unwrap_or_default();
+        out.push_str(&format!(
+            " Its last check failed, start there: pg run -- {}{error}.",
+            one_line(&run.command, 120)
+        ));
+    }
+    let written = |f: &std::path::Path| {
+        let at = std::fs::metadata(f).and_then(|m| m.modified()).ok()?;
+        Some(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
+    };
+    // a file another conversation is known to have edited is that one's
+    let edited = |p: &str, mine: bool| {
+        facts.journal.iter().any(|e| {
+            (e.conversation == s.conversation) == mine
+                && matches!(&e.did, Did::Edit { file } if file == p || file.ends_with(&format!("/{p}")))
+        })
+    };
+    let mut files: Vec<String> = Vec::new();
+    for folder in folders {
+        let changed = crate::code::git::checkout_status(folder).map(|c| c.paths).unwrap_or_default();
+        // of its time: the user's own changes, before or since, are not its
+        files.extend(
+            changed
+                .into_iter()
+                .filter(|p| edited(p, true) || !edited(p, false))
+                .filter(|p| written(&folder.join(p)).is_some_and(|at| at >= s.first_at && at <= s.last_at + AFTER)),
+        );
+    }
+    if !files.is_empty() {
+        let more = files.len().saturating_sub(UNCOMMITTED);
+        let more = if more > 0 { format!(" (+{more})") } else { String::new() };
+        files.truncate(UNCOMMITTED);
+        out.push_str(&format!(" Changed in that time, not committed: {}{more}.", files.join(", ")));
+    }
+    out
 }
 
 /// Errors whose known fix was shown in several conversations

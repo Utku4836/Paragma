@@ -21,6 +21,10 @@ pub const BEFORE: &str = "before ";
 pub const MUST: &str = "must";
 /// A note this close to the message is worth giving.
 const SPEAK: f32 = 0.42;
+/// ... and this close, when personal memory itself was asked.
+pub const ASKED: f32 = 0.30;
+/// Personal notes named beside the results of a project's search.
+const BESIDE: usize = 2;
 /// Two notes this close say the same.
 pub const SAME: f32 = 0.88;
 /// ... or are on the same subject: worth a look before a second one is kept.
@@ -67,6 +71,18 @@ pub fn near<'a>(home: &Home, p: &'a Personal, text: &str) -> Result<Vec<(f32, &'
     Ok(out)
 }
 
+/// The notes a search of a project's memory is also about, as lines.
+pub fn asked(home: &Home, query: &str) -> Result<Vec<String>> {
+    let p = Personal::load(home)?;
+    Ok(near(home, &p, query)?
+        .into_iter()
+        .take_while(|(close, _)| *close >= SPEAK)
+        .filter(|(_, r)| open_ones(&p).any(|o| o.id == r.id))
+        .take(BESIDE)
+        .map(|(_, r)| line(r))
+        .collect())
+}
+
 pub fn has(r: &Preference, tag: &str) -> bool {
     r.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
 }
@@ -88,20 +104,77 @@ pub fn for_message(home: &Home, told: &HashSet<String>, message: &str) -> Result
     Ok(found.map(|(close, r)| (format!("p{}", r.id), line(r), close)))
 }
 
+/// A command without the text it only carries: a here-document's body and
+/// quoted strings are a file or a message, not what is run. What `sh -c`
+/// and the like take in quotes is.
+fn spoken(command: &str) -> String {
+    let mut out = String::new();
+    let mut ends: Vec<String> = Vec::new();
+    let mut quote: Option<(char, bool)> = None;
+    for line in command.split_inclusive('\n') {
+        if let Some(end) = ends.first() {
+            if line.trim() == end {
+                ends.remove(0);
+            }
+            continue;
+        }
+        let mut before = ' ';
+        for (i, c) in line.char_indices() {
+            match quote {
+                Some((q, _)) if c == q && before != '\\' => quote = None,
+                Some((_, run)) => out.extend(run.then_some(c)),
+                None if matches!(c, '\'' | '"') && before != '\\' => {
+                    let run = out
+                        .split_whitespace()
+                        .last()
+                        .is_some_and(|w| w.starts_with('-') && !w.starts_with("--") && w.ends_with('c'));
+                    quote = Some((c, run));
+                    out.push(' ');
+                }
+                None => {
+                    if c == '<' && before == '<' && !line[i + 1..].starts_with('<') && !line[..i - 1].ends_with('<') {
+                        let word = line[i + 1..].trim_start_matches('-').trim_start();
+                        let end: String = word
+                            .trim_start_matches(['\'', '"', '\\'])
+                            .chars()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                            .collect();
+                        ends.extend((!end.is_empty()).then_some(end));
+                    }
+                    out.push(c);
+                }
+            }
+            before = if before == '\\' && c == '\\' { ' ' } else { c };
+        }
+    }
+    out
+}
+
 /// Notes to read before a command: tagged "before <word>", the word among
 /// the command's own. With each, whether it must be read first.
 pub fn before(home: &Home, told: &HashSet<String>, command: &str) -> Result<Vec<(String, String, bool)>> {
     let p = Personal::load(home)?;
-    let words: HashSet<String> = command
-        .split(|c: char| !c.is_alphanumeric() && c != '-')
-        .filter(|w| !w.is_empty() && !w.starts_with('-'))
-        .map(str::to_lowercase)
+    // each command of the line, as its words
+    let commands: Vec<Vec<String>> = spoken(command)
+        .split([';', '&', '|', '\n'])
+        .map(|c| {
+            c.split(|c: char| !c.is_alphanumeric() && c != '-')
+                .filter(|w| !w.is_empty() && !w.starts_with('-'))
+                .map(str::to_lowercase)
+                .collect()
+        })
         .collect();
+    // "git push": its words in their order, whatever stands between
+    let holds = |said: &str| {
+        let said = said.to_lowercase();
+        commands.iter().any(|c| {
+            let mut words = c.iter();
+            !said.trim().is_empty() && said.split_whitespace().all(|w| words.any(|x| x == w))
+        })
+    };
     Ok(open_ones(&p)
         .filter(|r| r.origin == Origin::Stated && !told.contains(&format!("p{}", r.id)))
-        .filter(|r| {
-            r.tags.iter().filter_map(|t| t.strip_prefix(BEFORE)).any(|w| words.contains(&w.trim().to_lowercase()))
-        })
+        .filter(|r| r.tags.iter().filter_map(|t| t.strip_prefix(BEFORE)).any(&holds))
         .map(|r| (format!("p{}", r.id), line(r), has(r, MUST)))
         .collect())
 }
@@ -200,4 +273,27 @@ pub fn tags(p: &mut Personal, before: Option<&str>, must: bool) -> Result<Vec<St
         }
     }
     p.tags_for(&wanted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spoken;
+
+    #[test]
+    fn a_command_is_what_runs_not_the_text_it_carries() {
+        for (command, has) in [
+            ("git commit -m 'fix'", true),
+            ("cd x && git add -A && git commit -qm \"a \\\"b\\\" c\"", true),
+            ("bash -c 'git commit -m x'", true),
+            ("sh -lc \"git commit\"", true),
+            ("cat > a.md <<'E'\nhow to commit\nE\ngit commit", true),
+            ("cat > a.md <<'E'\nhow to commit\nE\nls", false),
+            ("cat <<-EOF | wc\ncommit\nEOF", false),
+            ("echo \"commit later\"", false),
+            ("grep -rn 'commit' src", false),
+            ("cat <<< commit", true),
+        ] {
+            assert_eq!(spoken(command).contains("commit"), has, "{command}: {:?}", spoken(command));
+        }
+    }
 }
