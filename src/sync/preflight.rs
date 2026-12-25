@@ -61,6 +61,8 @@ pub fn memory(home: &Home, env: bool, files_on: bool, limit_mb: u64, skip: &[Str
     if kept_n > 0 {
         let how = if !files_on {
             "they stay here".to_string()
+        } else if limit_mb >= 1 << 30 {
+            "they go too".to_string()
         } else if over > 0 {
             format!("they go, up to {limit_mb} MB each ({over} larger stay here)")
         } else {

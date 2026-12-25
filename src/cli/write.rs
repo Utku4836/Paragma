@@ -1076,7 +1076,8 @@ fn keep(cx: &Context, id: &str) -> Result<bool> {
     let of_the_plan = id == "goal" || id.starts_with("step:");
     let of_decisions = id.contains(',');
     // a rule or a decision is confirmed below when it was not asked about
-    if !of_the_plan && !of_decisions && !id.starts_with('r') {
+    let a_decision = !of_decisions && id.starts_with('d');
+    if !of_the_plan && !of_decisions && !a_decision && !id.starts_with('r') {
         return Ok(false);
     }
     let project = cx.need_project()?;
@@ -1084,6 +1085,8 @@ fn keep(cx: &Context, id: &str) -> Result<bool> {
     let state = State::open(project)?;
     let asked = if of_decisions {
         current::one_subject(&index, &state)?
+    } else if a_decision {
+        current::planned(&index, &state, &cx.code_dirs(project))?
     } else {
         let note = crate::project::files::read_text(&project.note_file(crate::project::plan::FILE))
             .map(|t| crate::note::Note::parse(&t))

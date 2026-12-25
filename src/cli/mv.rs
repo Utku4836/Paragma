@@ -137,19 +137,49 @@ fn destination(cx: &Context, from: &Project, to: &str) -> (Project, String) {
     (from.clone(), to.to_string())
 }
 
+/// The names a project had, in its own note: a computer that syncs follows
+/// its rename by them.
+pub(crate) const RENAMED_FROM: &str = "renamed_from";
+
 fn rename_project(cx: &Context, p: &Project, to: &str) -> Result<()> {
     check_name(to).map_err(|e| fail(USAGE, e.to_string()))?;
     if cx.home.project(to).is_some() {
         return Err(fail(USAGE, format!("project {to} already exists")));
     }
-    let folders = cx.code_dirs(p);
-    let hearing = crate::project::bridges::hearing(&cx.home, p);
+    rename_everywhere(&cx.home, p, to)?;
+    println!("ok project {} -> {to}", p.name);
+    Ok(())
+}
+
+/// Where a file of project `from` is once the project is called `to`.
+pub(crate) fn renamed_path(rel: &str, from: &str, to: &str) -> String {
+    let rest = rel.strip_prefix(&format!("{from}/")).unwrap_or(rel);
+    if rest == format!("{from}.env") {
+        return format!("{to}/{to}.env");
+    }
+    for kind in ["skills", "archive"] {
+        if let Some(rest) = rest.strip_prefix(&format!("{from}-{kind}/")) {
+            return format!("{to}/{to}-{kind}/{rest}");
+        }
+    }
+    format!("{to}/{rest}")
+}
+
+/// The project under its new name, with all that is named after it.
+pub(crate) fn rename_everywhere(home: &crate::project::Home, p: &Project, to: &str) -> Result<()> {
+    let folders: Vec<std::path::PathBuf> = Links::load(home)
+        .folders_of(&p.name)
+        .into_iter()
+        .map(Into::into)
+        .filter(|d: &std::path::PathBuf| d.is_dir())
+        .collect();
+    let hearing = crate::project::bridges::hearing(home, p);
     crate::project::publish::withdraw(p, &folders);
     // not under the project's lock: Windows does not move a folder with an
     // open file in it (rename retries while another pg holds one)
-    rename(&p.dir, &cx.home.projects_dir().join(to))?;
-    Links::rename_project(&cx.home, &p.name, to)?;
-    let renamed = cx.home.project(to).expect("just renamed");
+    rename(&p.dir, &home.projects_dir().join(to))?;
+    Links::rename_project(home, &p.name, to)?;
+    let renamed = home.project(to).expect("just renamed");
     // the env file is named after the project
     let old_env = renamed.dir.join(format!("{}.env", p.name));
     if old_env.exists() {
@@ -158,6 +188,10 @@ fn rename_project(cx: &Context, p: &Project, to: &str) -> Result<()> {
     if renamed.note_file(crate::project::plan::FILE).exists() {
         update_note(&renamed, crate::project::plan::FILE, |n, _, _| {
             n.props.set_text("title", to);
+            let mut names = n.props.list(RENAMED_FROM);
+            names.retain(|n| n != to && *n != p.name);
+            names.push(p.name.clone());
+            n.props.set(RENAMED_FROM, crate::note::Value::List(names));
             Ok(())
         })?;
     }
@@ -178,15 +212,14 @@ fn rename_project(cx: &Context, p: &Project, to: &str) -> Result<()> {
     }
     // the projects that heard it still do
     for name in hearing {
-        if let Some(other) = cx.home.project(&name) {
+        if let Some(other) = home.project(&name) {
             crate::project::bridges::set(&other, &p.name, false)?;
             crate::project::bridges::set(&other, to, true)?;
         }
     }
-    if crate::settings::Settings::load(&cx.home).skill_copies {
+    if crate::settings::Settings::load(home).skill_copies {
         crate::project::publish::publish(&renamed, &folders);
     }
-    println!("ok project {} -> {to}", p.name);
     Ok(())
 }
 

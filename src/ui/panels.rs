@@ -1547,7 +1547,8 @@ impl App {
     // ---------- pasted text, files dropped on the window ----------
 
     pub fn paste(&mut self, text: &str) {
-        let line = text.lines().next().unwrap_or("").to_string();
+        // (a terminal may paste a line's end as a bare carriage return)
+        let line = text.split(['\n', '\r']).next().unwrap_or("").to_string();
         match self.modal.as_mut() {
             Some(Modal::Input { text: t, .. }) => return t.push_str(&line),
             Some(Modal::Palette { text: t, .. }) => {

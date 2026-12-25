@@ -127,6 +127,31 @@ pub fn left_behind(index: &Index, state: &State, note: &Note, folders: &[PathBuf
     Ok(out)
 }
 
+/// Decisions that name only versions that have come out since they were
+/// made: where they planned those, they are history by now.
+pub fn planned(index: &Index, state: &State, folders: &[PathBuf]) -> Result<Vec<Item>> {
+    let releases = Releases::of(folders);
+    if releases.0.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for p in index.pieces_of(Kind::Decision)? {
+        let text = super::plain(Kind::Decision, &p.text);
+        let made = index.props_at(&p.path)["date"].as_str().and_then(crate::output::parse_date);
+        let (Some(made), named) = (made, versions(&text)) else { continue };
+        if named.is_empty() || !named.iter().all(|(_, v)| releases.out_since(v).is_some_and(|at| at >= made)) {
+            continue;
+        }
+        if out.iter().any(|i: &Item| i.id == p.id) {
+            continue;
+        }
+        out.push(Item::new(p.id.clone(), &p.text, format!("{} {}", p.id, one_line(&text, 90))));
+    }
+    out.sort_by_key(|i| std::cmp::Reverse(number(&i.id)));
+    out.retain(|i| state.get(&i.key).is_none());
+    Ok(out)
+}
+
 fn number(id: &str) -> u64 {
     id.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(0)
 }

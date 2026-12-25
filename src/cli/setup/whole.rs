@@ -272,6 +272,11 @@ pub fn remove(cx: &Context, style: &Style, only: Option<&str>, preview: bool) ->
     for (agent, file) in places.hooks.iter().filter(|(a, f)| wanted(a) && hooks::installed(f)) {
         act(format!("{agent} hooks in {}", agents::short(file)), &|| hooks::remove(file).map(drop));
     }
+    for (agent, file) in places.hooks.iter().filter(|(a, f)| wanted(a) && hooks::unreadable(f)) {
+        act(format!("{agent} hooks in {}", agents::short(file)), &|| {
+            anyhow::bail!("the file is not valid JSON: correct it, then run this again; nothing in it was changed")
+        });
+    }
     for file in places.sections.iter().filter(|f| skills::installed(f)) {
         // a folder's AGENTS.md is read by several agents: it goes with all of them
         let readers: Vec<&str> = agents::known()

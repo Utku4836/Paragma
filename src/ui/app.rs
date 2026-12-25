@@ -1711,6 +1711,40 @@ impl App {
         self.offer_links();
     }
 
+    /// The open notes that were moved are open at their new place: what is
+    /// typed goes on in the same note.
+    fn follow_move(&mut self, from: &str) {
+        let Some(p) = self.project.clone() else { return };
+        let from = from.trim_end_matches(".md").trim_end_matches('/').to_string();
+        let moved = crate::state::State::open(&p).ok().and_then(|s| s.journal_of("mv", crate::output::now() - 60).ok());
+        let Some(to) = moved.and_then(|all| {
+            all.into_iter().rev().find_map(|e| match e.did {
+                crate::state::journal::Did::Mv { from: f, to }
+                    if f.trim_end_matches(".md").trim_end_matches('/') == from =>
+                {
+                    Some(to.trim_end_matches(".md").trim_end_matches('/').to_string())
+                }
+                _ => None,
+            })
+        }) else {
+            return;
+        };
+        for o in self.open.iter_mut().chain(self.tabs.iter_mut()).filter(|o| o.project == p.name) {
+            let rel = o.rel.trim_end_matches(".md").to_string();
+            let new = if rel == from {
+                to.clone()
+            } else if let Some(rest) = rel.strip_prefix(&format!("{from}/")) {
+                format!("{to}/{rest}")
+            } else {
+                continue;
+            };
+            o.rel = format!("{new}.md");
+            if let Ok(text) = crate::project::files::read_text(&p.dir.join(&o.rel)) {
+                o.base = text;
+            }
+        }
+    }
+
     /// The notes whose names have the [[link]] being typed.
     fn offer_links(&mut self) {
         let Some(typed) = self.open.as_ref().and_then(|o| o.ed.link_prefix()) else {
@@ -1719,6 +1753,10 @@ impl App {
             }
             return;
         };
+        // the names are of the project in view; the note may be another one's
+        if self.open.as_ref().map(|o| o.project.clone()) != self.project_name() {
+            return;
+        }
         let t = typed.to_lowercase();
         let names: Vec<String> = self
             .catalog
@@ -1918,7 +1956,15 @@ impl App {
                 KeyCode::End => self.message_scroll = usize::MAX,
                 _ => self.modal = None,
             },
-            Modal::Help => self.modal = None,
+            Modal::Help => match k.code {
+                KeyCode::Down | KeyCode::Char('j') => self.message_scroll = self.message_scroll.saturating_add(1),
+                KeyCode::Up | KeyCode::Char('k') => self.message_scroll = self.message_scroll.saturating_sub(1),
+                KeyCode::PageDown => self.message_scroll = self.message_scroll.saturating_add(10),
+                KeyCode::PageUp => self.message_scroll = self.message_scroll.saturating_sub(10),
+                KeyCode::Home => self.message_scroll = 0,
+                KeyCode::End => self.message_scroll = usize::MAX,
+                _ => self.modal = None,
+            },
             Modal::Input { ask, title, mut text } => match k.code {
                 KeyCode::Esc => self.modal = None,
                 KeyCode::Enter => {
@@ -1981,6 +2027,14 @@ impl App {
             },
             Modal::Folders(p) => self.picker_key(*p, k),
             Modal::Changed { theirs } => match k.code {
+                // gone from its place: there is nothing to join or to read again
+                KeyCode::Char('m' | 'r') if theirs.is_none() => {
+                    self.modal = None;
+                    self.say(
+                        "the note was moved or taken out meanwhile; Ctrl+S then k saves your text as a note here",
+                        true,
+                    );
+                }
                 KeyCode::Char('m') => {
                     self.modal = None;
                     self.merge(theirs.as_deref().unwrap_or_default());
@@ -2037,11 +2091,12 @@ impl App {
             Ask::NewNote => {
                 let rel = text.trim_matches('/').trim_end_matches(".md").to_string();
                 let Some(p) = self.project.clone() else { return };
-                let title = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+                if let Some(e) = rel.split('/').find_map(|part| crate::project::check_name(part).err()) {
+                    return self.say(e.to_string(), true);
+                }
                 match crate::index::update_note(&p, &format!("{rel}.md"), |n, exists, _| {
                     if !exists {
                         n.props.set_text("type", crate::note::Kind::Note.as_str());
-                        n.props.set_text("title", title.clone());
                     }
                     Ok(())
                 }) {
@@ -2061,25 +2116,38 @@ impl App {
                 }
             }
             Ask::NewFolder => {
-                let f = format!("{}/", text.trim_matches('/'));
-                if run(self, vec!["write".into(), f.clone()]) {
-                    self.expanded.insert(f);
-                    self.reload();
+                let Some(p) = self.project.clone() else { return };
+                let f = text.trim_matches('/').to_string();
+                if let Some(e) = f.split('/').find_map(|part| crate::project::check_name(part).err()) {
+                    return self.say(e.to_string(), true);
+                }
+                match std::fs::create_dir_all(p.dir.join(&f)) {
+                    Ok(()) => {
+                        self.expanded.insert(format!("{f}/"));
+                        self.reload();
+                        self.say(format!("ok {f}/"), false);
+                    }
+                    Err(e) => self.say(e.to_string(), true),
                 }
             }
             Ask::Move(from) => {
-                if text != from {
-                    run(self, vec!["mv".into(), from, text]);
+                if text != from && run(self, vec!["mv".into(), from.clone(), text.clone()]) {
+                    self.follow_move(&from);
                 }
             }
             Ask::NewProject => {
-                let p = format!("{}/", text.trim_matches('/'));
-                self.projects.clear();
-                if run(self, vec!["write".into(), p]) {
-                    self.projects = data::projects(&self.home);
-                    if let Some(i) = self.projects.iter().position(|r| r.name == text.trim_matches('/')) {
-                        self.choose_project(i);
+                if self.home.project(&text).is_some() {
+                    return self.say(format!("project {text} is there already"), true);
+                }
+                match self.home.create_project(&text) {
+                    Ok(p) => {
+                        self.projects = data::projects(&self.home);
+                        if let Some(i) = self.projects.iter().position(|r| r.name == p.name) {
+                            self.choose_project(i);
+                        }
+                        self.say(format!("ok project {}", p.name), false);
                     }
+                    Err(e) => self.say(e.to_string(), true),
                 }
             }
             Ask::AddStep => {
@@ -2090,16 +2158,16 @@ impl App {
                 }
             }
             Ask::EditStep(n) => {
-                run(self, vec!["steps".into(), "--edit".into(), n.to_string(), text]);
+                run(self, vec!["steps".into(), "--edit".into(), n.to_string(), "--".into(), text]);
             }
             Ask::Answer(n) => {
-                run(self, vec!["write".into(), "--answer".into(), n.to_string(), text]);
+                run(self, vec!["write".into(), "--answer".into(), n.to_string(), "--".into(), text]);
             }
             Ask::Question => {
-                run(self, vec!["write".into(), "--ask".into(), text]);
+                run(self, vec!["write".into(), format!("--ask={text}")]);
             }
             Ask::Tell => {
-                run(self, vec!["write".into(), "--tell".into(), text]);
+                run(self, vec!["write".into(), format!("--tell={text}")]);
             }
             Ask::Attach => {
                 // the path first, then the note it goes with

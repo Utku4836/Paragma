@@ -96,6 +96,10 @@ pub fn part(path: &Path, which: &str) -> Result<Part> {
     {
         return Ok(all[n - 1].clone());
     }
+    // a number is a place, not a word to look for in the names
+    if which.parse::<i64>().is_ok() {
+        bail!("{} has {} parts, no part {which}: {}", path.display(), all.len(), names.join(", "));
+    }
     let lower = which.to_lowercase();
     if let Some(p) = all.iter().find(|p| p.name.to_lowercase() == lower) {
         return Ok(p.clone());

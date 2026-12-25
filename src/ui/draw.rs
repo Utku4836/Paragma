@@ -23,7 +23,7 @@ const SPIN: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"]
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
-    if !matches!(app.modal, Some(Modal::Message { .. })) {
+    if !matches!(app.modal, Some(Modal::Message { .. } | Modal::Help)) {
         app.message_scroll = 0;
     }
     let area = f.area();
@@ -902,7 +902,10 @@ fn no_project(f: &mut Frame, area: Rect, title: &str) {
     let b = block(title, true);
     let inner = b.inner(area);
     f.render_widget(b, area);
-    f.render_widget(Paragraph::new(Span::styled("Choose a project first (2: Projects).", theme::dim())), inner);
+    f.render_widget(
+        Paragraph::new(Span::styled("Choose a project first (Projects, on Home: 1).", theme::dim())),
+        inner,
+    );
 }
 
 fn draw_plan(f: &mut Frame, app: &mut App, area: Rect) {
@@ -1427,7 +1430,7 @@ fn draw_setup(f: &mut Frame, app: &mut App, area: Rect) {
                 Span::styled(
                     match who.as_str() {
                         "off" => "the search on this computer chooses the notes near your message",
-                        _ => "your message and up to ten notes near it go to Google, which says what fits",
+                        _ => "your message and up to ten notes near it go to Google: what fits, and what to keep about you",
                     },
                     theme::faint(),
                 ),
@@ -2064,7 +2067,8 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
             let b = block("Keys", true);
             let inner = b.inner(r);
             f.render_widget(b, r);
-            f.render_widget(Paragraph::new(lines), inner);
+            app.message_scroll = app.message_scroll.min(lines.len().saturating_sub(inner.height as usize));
+            f.render_widget(Paragraph::new(lines).scroll((app.message_scroll as u16, 0)), inner);
         }
     }
 }

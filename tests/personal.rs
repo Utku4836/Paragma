@@ -366,7 +366,9 @@ fn reading_one_user_note_does_not_open_an_unrelated_missing_note() {
     fs::rename(&removed, removed.with_extension("off")).unwrap();
     assert!(f.pg("harbor", &["read", "--user", "p1"], true).contains(ORIGINAL));
     f.pg("harbor", &["read", "--user", "p2"], false);
-    f.pg("harbor", &["ls", "--user"], false);
+    // the others are listed; the one that cannot be read is named on stderr
+    let all = f.pg("harbor", &["ls", "--user"], true);
+    assert!(all.contains(ORIGINAL) && !all.contains(CORRECTED), "{all}");
 }
 
 impl Fixture {

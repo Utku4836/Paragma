@@ -315,6 +315,15 @@ fn rules(text: &str) -> BTreeMap<String, String> {
 /// gave to another rule meanwhile gets the next free one, with what is kept
 /// about it.
 fn room_for_rules(base: Option<&str>, here: &mut String, there: &str) -> Vec<(String, String)> {
+    let out = rules_to_move(base, here, there);
+    for (from, to) in &out {
+        *here = renamed(here, from, to);
+    }
+    out
+}
+
+/// Those rules, each with its next number.
+pub fn rules_to_move(base: Option<&str>, here: &str, there: &str) -> Vec<(String, String)> {
     let (old, mine, theirs) = (base.map(rules).unwrap_or_default(), rules(here), rules(there));
     let number = |id: &String| id.get(1..).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
     let mut last = old.keys().chain(mine.keys()).chain(theirs.keys()).map(number).max().unwrap_or(0);
@@ -324,9 +333,6 @@ fn room_for_rules(base: Option<&str>, here: &mut String, there: &str) -> Vec<(St
             last += 1;
             out.push((id.clone(), format!("r{last}")));
         }
-    }
-    for (from, to) in &out {
-        *here = renamed(here, from, to);
     }
     out
 }

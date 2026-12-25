@@ -95,6 +95,20 @@ impl Settings {
         Ok(settings)
     }
 
+    /// Takes out of config.toml what this pg has no setting for: sections of
+    /// features that are gone. A file with a key an older pg kept in it is
+    /// left alone.
+    pub fn drop_unknown(home: &Home) {
+        let Ok(text) = std::fs::read_to_string(file(home)) else { return };
+        let (values, _) = parse(&text);
+        let known: Vec<String> = Settings::default().all().into_iter().map(|s| s.key).collect();
+        let a_key = |k: &str, v: &str| k.starts_with("keys.") && !matches!(v, "" | "saved");
+        if values.iter().any(|(k, v)| a_key(k, v)) || values.keys().all(|k| known.contains(k)) {
+            return;
+        }
+        let _ = Settings::edit(home, |_| {});
+    }
+
     fn from_text(text: &str) -> Settings {
         let (values, mut problems) = parse(text);
         let default = Settings::default();

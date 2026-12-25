@@ -27,9 +27,19 @@ pub fn key(secrets: &[Secret]) -> Option<&Secret> {
     KEYS.iter().find_map(|k| secrets.iter().find(|s| s.name == *k)).filter(|s| !s.value.trim().is_empty())
 }
 
-/// How likely each note holds what the message calls for, 0 to 1, in the
-/// order of `notes`.
-pub fn weigh(key: &Secret, message: &str, notes: &[String]) -> Result<Vec<f32>> {
+/// Whether the user said something to keep about them. Of 36 messages in
+/// three languages it told 15 of 16 such ones, and none of the others.
+const LASTING: &str = "Does the user state something lasting in this message: a wish or rule for how the agent should work, a correction of how it works, or a fact about themselves, that will still hold in later conversations and other projects (not just an instruction for the task at hand)?";
+
+/// What the advisor says of a message, each from 0 to 1.
+pub struct Advice {
+    /// How likely each note holds what the message calls for, in their order.
+    pub notes: Vec<f32>,
+    /// How likely the user stated something lasting about themselves.
+    pub lasting: f32,
+}
+
+pub fn weigh(key: &Secret, message: &str, notes: &[String]) -> Result<Advice> {
     let clean = |text: &str, most: usize| {
         let line: String = text
             .lines()
@@ -39,13 +49,15 @@ pub fn weigh(key: &Secret, message: &str, notes: &[String]) -> Result<Vec<f32>> 
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        crate::record::secrets::mask(&line.chars().take(most).collect::<String>()).0
+        // masked before it is cut: half a key is not known as one
+        crate::record::secrets::mask(&line).0.chars().take(most).collect::<String>()
     };
-    let mut input = format!(
-        "The user of a coding agent just wrote: {:?}\n\nNotes from the project's memory:",
-        clean(message, MESSAGE)
-    );
+    let mut input = format!("The user of a coding agent just wrote: {:?}", clean(message, MESSAGE));
+    if !notes.is_empty() {
+        input.push_str("\n\nNotes from the project's memory:");
+    }
     let mut questions = serde_json::Map::new();
+    questions.insert("lasting".into(), json!({"type": "noul", "instructions": LASTING}));
     for (i, note) in notes.iter().enumerate() {
         input.push_str(&format!("\n[n{i}] {}", clean(note, NOTE)));
         questions.insert(
@@ -56,8 +68,9 @@ pub fn weigh(key: &Secret, message: &str, notes: &[String]) -> Result<Vec<f32>> 
         );
     }
     let answer = post(key, &json!({"model": MODEL, "input": input, "questions": questions}))?;
-    let of = |i: usize| answer["answers"][format!("n{i}")]["noul"].as_f64().map(|p| p as f32);
-    (0..notes.len()).map(of).collect::<Option<Vec<_>>>().context("an answer without every note")
+    let of = |name: &str| answer["answers"][name]["noul"].as_f64().map(|p| p as f32);
+    let notes = (0..notes.len()).map(|i| of(&format!("n{i}"))).collect::<Option<Vec<_>>>();
+    Ok(Advice { notes: notes.context("an answer without every note")?, lasting: of("lasting").unwrap_or(0.0) })
 }
 
 /// One request, through curl as pg's other calls: the key goes in on its

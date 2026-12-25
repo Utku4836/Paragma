@@ -94,6 +94,13 @@ fn update_locked<T>(
         files::clear_leftovers(dir);
     }
     let old = match files::read_text(&file) {
+        // (read with a mark in place of what is no UTF-8: writing that back
+        // would lose the bytes)
+        Ok(text)
+            if text.contains('\u{fffd}') && std::fs::read(&file).is_ok_and(|b| std::str::from_utf8(&b).is_err()) =>
+        {
+            bail!("{rel} is not UTF-8 text; save it as UTF-8 first, nothing was changed");
+        }
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),

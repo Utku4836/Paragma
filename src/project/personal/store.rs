@@ -185,32 +185,135 @@ struct Snapshot {
     manifest: Option<String>,
     legacy_digest: Option<String>,
     disk: HashMap<PathBuf, String>,
+    /// Notes whose file cannot be read: left as they are, and said.
+    broken: Vec<(Ref, String)>,
+}
+
+/// One damaged file hides one note, not all of them.
+fn say_broken(broken: &[(Ref, String)]) {
+    static SAID: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+    for (_, what) in broken {
+        if SAID.lock().is_ok_and(|mut said| said.insert(what.clone())) {
+            crate::output::warn(&format!("a personal note cannot be read and is left out: {what}"));
+        }
+    }
+}
+
+/// The list of notes made again from the notes themselves, when it was lost
+/// or damaged: of each, the version saved last.
+fn rebuilt(home: &Home, root: &Path) -> Result<Option<Manifest>> {
+    let mut found: HashMap<u64, (i64, Ref)> = HashMap::new();
+    let mut folders = vec![root.join("notes")];
+    let mut tags = BTreeSet::new();
+    while let Some(dir) = folders.pop() {
+        if !directory(&dir, false).unwrap_or(false) {
+            continue;
+        }
+        for e in fs::read_dir(&dir).context("list User notes")?.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let Some(note) = read(&path, NOTE_LIMIT).ok().flatten().and_then(|t| parse(&t).ok()) else { continue };
+            let Some(revision) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.rsplit('-').next()) else {
+                continue;
+            };
+            let entry = Ref {
+                id: note.id,
+                category: note.category.clone(),
+                title: note.title.clone(),
+                revision: revision.to_string(),
+            };
+            if entry.path(root, false).ok().as_ref() != Some(&path) {
+                continue;
+            }
+            if found.get(&note.id).is_none_or(|(at, _)| *at < note.updated) {
+                tags.extend(note.tags.iter().cloned());
+                found.insert(note.id, (note.updated, entry));
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let empty = Personal::decode(None)?;
+    let mut files: Vec<Ref> = found.into_values().map(|(_, r)| r).collect();
+    files.sort_by_key(|r| r.id);
+    let mut categories = empty.categories;
+    for r in &files {
+        if !categories.iter().any(|c| fold(c) == fold(&r.category)) {
+            categories.push(r.category.clone());
+        }
+    }
+    let mut all_tags = empty.tags;
+    for t in tags {
+        if !all_tags.iter().any(|x| fold(x) == fold(&t)) {
+            all_tags.push(t);
+        }
+    }
+    Ok(Some(Manifest {
+        format: 1,
+        next: files.last().map_or(1, |r| r.id + 1),
+        display_name: empty.display_name,
+        categories,
+        tags: all_tags,
+        cue: empty.cue,
+        legacy_digest: raw(home)?.as_ref().map(|s| files::digest(s.as_bytes())),
+        files,
+    }))
 }
 
 fn snapshot(home: &Home, root: &Path, manifest: Option<String>) -> Result<Snapshot> {
-    let Some(text) = manifest else {
+    // lost, or cut in the middle; another pg's list, which is whole, is not
+    // touched
+    let damaged = manifest.as_deref().is_none_or(|t| serde_json::from_str::<serde_json::Value>(t).is_err());
+    let again = if damaged { rebuilt(home, root)? } else { None };
+    if manifest.is_none() && again.is_none() {
         let legacy = raw(home)?;
         return Ok(Snapshot {
             personal: Personal::decode(legacy.as_deref())?,
             manifest: None,
             legacy_digest: legacy.as_ref().map(|s| files::digest(s.as_bytes())),
             disk: HashMap::new(),
+            broken: Vec::new(),
         });
+    }
+    let loaded = match again {
+        Some(m) => m,
+        None => parse_manifest(manifest.as_deref().unwrap_or_default())?,
     };
-    let loaded = parse_manifest(&text)?;
+    let mut broken = Vec::new();
     let mut disk = HashMap::new();
     let mut notes = Vec::new();
     let mut total = 0;
-    for entry in &loaded.files {
-        let file = entry.path(root, false)?;
-        let bytes = read(&file, NOTE_LIMIT)?.context("a User note is missing")?;
+    for entry in loaded.files {
+        let file = match entry.path(root, false) {
+            Ok(file) => file,
+            Err(e) => {
+                let said = format!("p{} ({e:#})", entry.id);
+                broken.push((entry, said));
+                continue;
+            }
+        };
+        let read_one = || -> Result<(String, Preference)> {
+            let bytes = read(&file, NOTE_LIMIT)?.context("a User note is missing")?;
+            let record = parse(&bytes)?;
+            ensure!(
+                record.id == entry.id && record.category == entry.category && record.title == entry.title,
+                "User note metadata disagrees with its manifest"
+            );
+            Ok((bytes, record))
+        };
+        let (bytes, record) = match read_one() {
+            Ok(one) => one,
+            Err(e) => {
+                broken.push((entry, format!("{} ({e:#})", file.display())));
+                continue;
+            }
+        };
         total += bytes.len();
         ensure!(total as u64 <= USER_BYTES, "User notes exceed 8 MiB");
-        let record = parse(&bytes)?;
-        ensure!(
-            record.id == entry.id && record.category == entry.category && record.title == entry.title,
-            "User note metadata disagrees with its manifest"
-        );
         ensure!(disk.insert(file, files::digest(bytes.as_bytes())).is_none(), "duplicated User note path");
         notes.push(record);
     }
@@ -223,7 +326,7 @@ fn snapshot(home: &Home, root: &Path, manifest: Option<String>) -> Result<Snapsh
         cue: loaded.cue,
     };
     personal.validate()?;
-    Ok(Snapshot { personal, manifest: Some(text), legacy_digest: loaded.legacy_digest, disk })
+    Ok(Snapshot { personal, manifest, legacy_digest: loaded.legacy_digest, disk, broken })
 }
 
 fn parse_manifest(text: &str) -> Result<Manifest> {
@@ -267,7 +370,8 @@ pub(super) fn read_note(home: &Home, id: u64) -> Result<Preference> {
             personal.records.into_iter().next().context("User note is missing")
         })();
         if read(&manifest, MANIFEST_BYTES)? == before {
-            return selected;
+            // (a damaged list or note: as the whole memory reads it)
+            return selected.or_else(|_| Ok(load(home)?.get(id)?.clone()));
         }
     }
     anyhow::bail!("User memory changed repeatedly; retry the command")
@@ -285,7 +389,10 @@ pub(super) fn load(home: &Home) -> Result<Personal> {
         let before = read(&manifest, MANIFEST_BYTES)?;
         let loaded = snapshot(home, &root, before.clone());
         if read(&manifest, MANIFEST_BYTES)? == before {
-            return loaded.map(|state| state.personal);
+            return loaded.map(|state| {
+                say_broken(&state.broken);
+                state.personal
+            });
         }
     }
     anyhow::bail!("User memory changed repeatedly; retry the command")
@@ -314,7 +421,7 @@ pub(super) fn change<T>(home: &Home, edit: impl FnOnce(&mut Personal) -> Result<
     } else {
         None
     };
-    let Snapshot { mut personal, manifest, legacy_digest, disk } = snapshot(home, &root, before)?;
+    let Snapshot { mut personal, manifest, legacy_digest, disk, broken } = snapshot(home, &root, before)?;
     let answer = edit(&mut personal)?;
     personal.validate()?;
     let mut entries = Vec::new();
@@ -348,6 +455,8 @@ pub(super) fn change<T>(home: &Home, edit: impl FnOnce(&mut Personal) -> Result<
         retained.insert(path);
         entries.push(entry);
     }
+    say_broken(&broken);
+    entries.extend(broken.into_iter().map(|(entry, _)| entry));
     let importing = manifest.is_none();
     let next = Manifest {
         format: 1,
@@ -389,4 +498,24 @@ pub(super) fn change<T>(home: &Home, edit: impl FnOnce(&mut Personal) -> Result<
         }
     }
     Ok(answer)
+}
+
+/// Where a text that another one took the place of is kept.
+const REPLACED: &str = "replaced.md";
+
+/// Keeps what a note said before other words took its place.
+pub fn keep_replaced(home: &Home, id: u64, text: &str) -> Result<()> {
+    let file = home.root.join("user").join(REPLACED);
+    let old = read(&file, USER_BYTES)?.unwrap_or_else(|| "# What personal notes said before\n".into());
+    let line = format!("- p{id} ({}): {}", crate::output::date(crate::output::now()), text.replace('\n', " "));
+    files::write_private_atomic(&file, format!("{}\n{line}\n", old.trim_end()).as_bytes())
+}
+
+/// A note that is forgotten is forgotten here too.
+pub fn forget_replaced(home: &Home, id: u64) -> Result<()> {
+    let file = home.root.join("user").join(REPLACED);
+    let Some(old) = read(&file, USER_BYTES)? else { return Ok(()) };
+    let mark = format!("- p{id} (");
+    let kept: String = old.lines().filter(|l| !l.starts_with(&mark)).map(|l| format!("{l}\n")).collect();
+    if kept != old { files::write_private_atomic(&file, kept.as_bytes()) } else { Ok(()) }
 }

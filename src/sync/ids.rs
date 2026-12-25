@@ -95,31 +95,91 @@ pub fn make_room(
                 new.push((id.clone(), format!("{kind}{l}")));
             }
         }
-        for m in &ours {
-            let Some(text) = read(&m.rel)? else { continue };
-            let old: HashSet<&str> = m.base.as_deref().map(|b| b.lines().collect()).unwrap_or_default();
-            // a line both sides had names what it named then
-            let now: String = text
-                .split_inclusive('\n')
-                .map(|l| {
-                    if old.contains(l.trim_end_matches(['\r', '\n'])) {
-                        return l.to_string();
-                    }
-                    // (in one step each: a new number may be another's old one)
-                    let marked = new
-                        .iter()
-                        .enumerate()
-                        .fold(l.to_string(), |l, (i, (from, _))| renamed(&l, from, &format!("\u{1}{i}\u{1}")));
-                    new.iter().enumerate().fold(marked, |l, (i, (_, to))| l.replace(&format!("\u{1}{i}\u{1}"), to))
-                })
-                .collect();
-            if now != text {
-                write_atomic(&projects.join(&m.rel), now.as_bytes())?;
-            }
-        }
+        exchange(projects, &ours, &new)?;
         said.extend(new.into_iter().map(|(from, to)| format!("{name}: {from} is now {to}")));
     }
     Ok(said)
+}
+
+/// Whether this is a project's rules file.
+pub fn is_rules(rel: &str) -> bool {
+    rel.split_once('/').is_some_and(|(_, f)| f == crate::record::RULES_FILE)
+}
+
+/// The names a project had before, as its note tells them.
+pub fn names_before(project_note: &str) -> Vec<String> {
+    split_props(project_note).0.list(crate::cli::mv::RENAMED_FROM)
+}
+
+/// Another computer calls a project `name` now, and its note says what it
+/// was called: the project of that name here is renamed too, when it is
+/// `gone` there. The old name.
+pub fn follow_rename(
+    home: &crate::project::Home,
+    name: &str,
+    project_note: &str,
+    gone: impl Fn(&str) -> bool,
+) -> Result<Option<String>> {
+    if home.project(name).is_some() || crate::project::check_name(name).is_err() {
+        return Ok(None);
+    }
+    for old in names_before(project_note).iter().rev().filter(|old| *old != name) {
+        if gone(old)
+            && let Some(p) = home.project(old)
+        {
+            crate::cli::mv::rename_everywhere(home, &p, name)?;
+            return Ok(Some(old.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// Rules written here since the last sync that leave their numbers to the
+/// rules `theirs` (the other computers' rules file) gave them to: here and
+/// where this computer's new text names them.
+pub fn make_room_for_rules(projects: &Path, mine: &[Mine], rel: &str, theirs: &str) -> Result<Vec<String>> {
+    let Some(rules) = mine.iter().find(|m| m.rel == rel) else { return Ok(Vec::new()) };
+    let Some(here) = super::fsx::read_optional(projects.join(rel))?.and_then(|b| String::from_utf8(b).ok()) else {
+        return Ok(Vec::new());
+    };
+    let new = super::join::rules_to_move(rules.base.as_deref(), &here, theirs);
+    if new.is_empty() {
+        return Ok(Vec::new());
+    }
+    let name = project(rel);
+    let ours: Vec<&Mine> = mine.iter().filter(|m| project(&m.rel) == name).collect();
+    let _lock = crate::project::files::WriteLock::take(&projects.join(name).join(".pg"))?;
+    exchange(projects, &ours, &new)?;
+    Ok(new.into_iter().map(|(from, to)| format!("{name}: {from} is now {to}")).collect())
+}
+
+/// Exchanges ids in the text of these notes the others have not seen: a line
+/// both sides had names what it named then.
+fn exchange(projects: &Path, ours: &[&Mine], new: &[(String, String)]) -> Result<()> {
+    for m in ours {
+        let Some(text) = super::fsx::read_optional(projects.join(&m.rel))?.and_then(|b| String::from_utf8(b).ok())
+        else {
+            continue;
+        };
+        let old: HashSet<&str> = m.base.as_deref().map(|b| b.lines().collect()).unwrap_or_default();
+        let now: String = text
+            .split_inclusive('\n')
+            .map(|l| {
+                if old.contains(l.trim_end_matches(['\r', '\n'])) {
+                    return l.to_string();
+                }
+                // (in one step each: a new number may be another's old one)
+                let mark = |i: usize| format!("\u{1}{i}\u{1}");
+                let marked =
+                    new.iter().enumerate().fold(l.to_string(), |l, (i, (from, _))| renamed(&l, from, &mark(i)));
+                new.iter().enumerate().fold(marked, |l, (i, (_, to))| l.replace(&mark(i), to))
+            })
+            .collect();
+        if now != text {
+            write_atomic(&projects.join(&m.rel), now.as_bytes())?;
+        }
+    }
+    Ok(())
 }
 
 /// Numbers a memory has twice from before syncs told them apart: the record

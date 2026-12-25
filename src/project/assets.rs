@@ -55,7 +55,7 @@ pub(crate) fn safe_leaf(s: &str) -> Result<()> {
                 lower.as_str(),
                 "core.md" | "agents.md" | "claude.md" | "gemini.md" | "project.md" | "rules.md" | "preferences.md"
             ),
-        "choose a portable attachment name, not an instruction or settings file"
+        "{s:?} cannot be an attachment's name: no brackets, parentheses or #, and not the name of an instruction or settings file; copy the file under another name"
     );
     let base = lower.split('.').next().unwrap_or_default();
     ensure!(
