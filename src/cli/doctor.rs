@@ -312,6 +312,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         let verb = if without_id == 1 { "is" } else { "are" };
         println!("{} without an id (written outside pg) {verb} found by path", count(without_id, "note"));
     }
+    if crate::advisor::without_a_key(&cx.home).contains(&project.name) {
+        println!("the advisor is on, but this project keeps no key for it: {}", crate::advisor::GIVE_A_KEY);
+    }
     for line in crate::record::secrets::in_notes_lines(project) {
         println!("{line}");
     }

@@ -60,7 +60,7 @@ pub fn run(home: &Home) {
     }
     // 0.7.0's timer (the system's scheduler) is gone
     remove_timer();
-    remove_left_over(home);
+    remove_left_over(home, found_version);
     crate::settings::Settings::drop_unknown(home);
     ask_before_sharing(home, found_version);
     for done in update(home) {
@@ -140,7 +140,7 @@ fn remove_timer() {
 
 /// What pg kept for the features 1.1.0 took out: its own working files go.
 /// The file with the user's model key stays, said once.
-fn remove_left_over(home: &Home) {
+fn remove_left_over(home: &Home, from: &str) {
     for name in ["orders.db", "orders.db-wal", "orders.db-shm", ".decision-gemini.json", ".decision-openrouter.json"] {
         let _ = std::fs::remove_file(home.root.join(name));
     }
@@ -148,7 +148,8 @@ fn remove_left_over(home: &Home) {
     let _ = std::fs::remove_file(lock.join("lock"));
     let _ = std::fs::remove_dir(&lock); // only when nothing else is in it
     let keys = home.root.join("paragma.env");
-    if keys.is_file() {
+    // (said by the update that took the mode out, not by each one since)
+    if keys.is_file() && numbers(from) < numbers("1.1.0") {
         eprintln!(
             "pg: {} held the autonomous mode's API key. That mode is gone and pg no longer reads the file; delete it if you do not need the key",
             keys.display()

@@ -98,7 +98,9 @@ pub struct Hint {
 /// A brief again after compacting is the middle of the work.
 pub fn brief_hints(f: &Facts, tokens: usize) -> Vec<Hint> {
     let mut hints = conversations::cut_short(f);
-    hints.extend(conversations::told(f));
+    let told = conversations::told(f);
+    let tokens = tokens + room_for_messages(&told);
+    hints.extend(told);
     hints.extend(conversations::at_work(f));
     hints.extend(errors::recipes(f));
     hints.extend(code::outdated(f));
@@ -115,10 +117,17 @@ pub fn brief_hints(f: &Facts, tokens: usize) -> Vec<Hint> {
 /// this conversation's own work calls for (a plan), once.
 pub fn news_hints(f: &Facts, tokens: usize) -> Vec<Hint> {
     let mut hints = conversations::told(f);
+    let tokens = tokens + room_for_messages(&hints);
     hints.extend(conversations::unplanned_work(f));
     hints.extend(conversations::keep_file(f));
     hints.extend(conversations::same_files(f));
     decide(f, hints, Phase::Middle, tokens)
+}
+
+/// A message of another conversation has its own room: a long one neither
+/// pushes the hints out nor stays unsaid itself.
+fn room_for_messages(told: &[Hint]) -> usize {
+    told.iter().filter(|h| h.text.len() > 200).map(|h| crate::output::tokens(&h.text)).sum()
 }
 
 /// What `pg finish` adds: what could be tidier, drafts waiting, once.

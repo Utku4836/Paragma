@@ -73,6 +73,16 @@ pub fn set(home: &Home, pairs: &[String]) -> Result<()> {
             println!("ok {} = {}  ({})", s.key, s.value, s.about);
         }
     }
+    if changes.iter().any(|(key, _)| key == "memory.advisor") {
+        let without = crate::advisor::without_a_key(home);
+        if !without.is_empty() {
+            println!(
+                "it works in projects that keep a key for it; without one: {}. Each with: {}",
+                without.join(", "),
+                crate::advisor::GIVE_A_KEY
+            );
+        }
+    }
     Ok(())
 }
 
@@ -131,6 +141,24 @@ pub fn check(cx: &Context, style: &Style, only: Option<&str>, as_json: bool) -> 
             said: match tried {
                 Ok(n) => format!("starts and offers {}", crate::output::count(n as i64, "tool")),
                 Err(e) => format!("{}: pg setup --update", crate::output::error_text(&e)),
+            },
+        });
+    }
+    if only.is_none_or(|o| o == "all")
+        && let Some(project) = cx.project.as_ref().filter(|_| Settings::load(&cx.home).advisor != "off")
+    {
+        let keys = crate::project::env::everywhere(project, &cx.code_dirs(project));
+        let started = std::time::Instant::now();
+        let tried = match crate::advisor::key(&keys) {
+            Some(key) => crate::advisor::weigh(key, "hello", &[]).map_err(|e| crate::output::error_text(&e)),
+            None => Err(format!("project {} keeps no key for it: {}", project.name, crate::advisor::GIVE_A_KEY)),
+        };
+        found.push(Found {
+            what: format!("advisor in {}", project.name),
+            ok: tried.is_ok(),
+            said: match tried {
+                Ok(_) => format!("answered ({} ms)", started.elapsed().as_millis()),
+                Err(e) => format!("{e}; until then the search on this computer decides"),
             },
         });
     }
