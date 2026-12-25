@@ -42,6 +42,7 @@ use crate::project::{Home, Project};
 use crate::state::links::Links;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+pub use ls::without_a_question;
 use std::path::PathBuf;
 use std::process::ExitCode;
 

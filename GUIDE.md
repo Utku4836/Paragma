@@ -34,16 +34,30 @@ With hooks, Claude Code, Codex, Antigravity and OpenCode get from memory what th
 | When | What the agent gets |
 | --- | --- |
 | A conversation starts, or was compacted | The project's brief |
-| You send a message | Up to two notes close to it in meaning, in any language, and the names of up to three more; nothing when none is close |
+| You send a message | Up to two notes close to it in meaning, in any language, and of a long note the part it is about; nothing when none is close |
 | A file is about to change | Rules, decisions and errors recorded about that file or function |
 | A command fails | The recorded fix of that error |
 | A subagent starts | The project's rules |
 
-A note comes once in a conversation, as a short line with the ID to read the rest by. Hooks never block an edit or ask a question, call no model, and stay silent when memory does not answer within 0.75 seconds. Antigravity takes context only before a model call, so notes about a changed file arrive with the next one.
+A note comes once in a conversation, as a short line with the ID to read the rest by. Hooks ask no question, call no outside model unless you turn on the [advisor](#the-right-note-for-a-message), and stay silent when memory does not answer within 0.75 seconds. Antigravity takes context only before a model call, so notes about a changed file arrive with the next one.
 
-How much comes is one setting, `memory.mode`, in `pg setup --set` or on the Settings tab: `normal`, `economical` (a shorter brief, one note at a time, no names) or `manual` (nothing unasked; the agent asks).
+How much comes is one setting, `memory.mode`, in `pg setup --set` or on the Settings tab: `normal`, `economical` (a shorter brief, one note at a time) or `manual` (nothing unasked; the agent asks).
 
 `pg ls --given` lists what the hooks gave lately and why. When a note does not belong, `pg write --mute <id>` stops it from coming unasked on every computer; it stays in memory and `pg find` still finds it. `--unmute` lets it speak again. Claude Code and Codex also show you a line with the IDs that came; `show = "off"` under `[memory]` in `~/.paragma/config.toml` hides it.
+
+### The right note for a message
+
+You write "the disk is full", the rule says "remove target/*/incremental". So each record also keeps how you would bring it up:
+
+```sh
+pg write --rule "Remove target/*/incremental when space runs out" --asked "the disk is full" --asked "builds take too much room"
+pg write d5 --asked "what colour was it"      # for a record that is there
+pg ls --unasked                               # records that still lack it, 25 at a time
+```
+
+Your agent writes these two sentences with every record, in your language. They are searched and never shown. `pg ls --unasked` helps it catch up on older records.
+
+**The advisor** is optional and off. With `pg setup --set memory.advisor=google` and a `GEMINI_API_KEY` in the project, Google's decision model reads your message and the start of up to ten notes near it, and says which of them the agent needs. That means fewer wrong notes, at the price of about half a second and of sending those texts to Google. Personal notes and keys are never sent. Without a network or an answer in time, the search on your computer decides alone.
 
 Choose a folder or global scope in `pg setup`. Use `pg setup hooks` to see the commands for both scopes. In Codex, review the hooks with `/hooks`. If a folder belongs to multiple projects, the hook stays silent rather than guessing; run `pg -p <project> open` for the one you intend. Native hooks also stay silent when the profile has more than 256 linked folder entries; explicit commands still work. `pg doctor --hooks` shows the last observed client event and local timing, not prompt text or file contents. Hooks and the MCP server work independently.
 

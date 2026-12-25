@@ -45,7 +45,7 @@ use std::io::Read;
   pg write --answer 2 \"The registered office\"")]
 pub struct Args {
     /// Keep something about the user in personal memory, the same in every project (or edit a note there by its id)
-    #[arg(long, conflicts_with_all = ["append","attach","secret","rule","group","decision","alternatives","supersedes","from","error","cause","fix","files","confirm","due","check","tell","ask","answer","mute","unmute"])]
+    #[arg(long, conflicts_with_all = ["append","attach","secret","rule","group","decision","alternatives","supersedes","from","error","cause","fix","files","confirm","due","check","tell","ask","answer","mute","unmute","asked"])]
     pub(super) user: bool,
     /// With --user: what you concluded yourself, not the user's own word; asked about later, not followed as a rule
     #[arg(long, requires = "user", conflicts_with = "origin")]
@@ -126,6 +126,11 @@ pub struct Args {
     /// What a note or a stored file is about, for search and lists ("" takes it off)
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true, conflicts_with_all = ["user", "rule", "decision", "error"], help_heading = "Notes and files")]
     description: Option<String>,
+
+    /// How the user would bring it up, in their words and language ("the disk is full"): a message like it brings
+    /// this record. Give two, from two sides. With an id for one that is there; "-" alone reads lines "d4 | ... | ..."
+    #[arg(long, value_name = "SENTENCE", allow_hyphen_values = true, help_heading = "Record details")]
+    asked: Vec<String>,
 
     /// A short title (default: the first sentence)
     #[arg(long, allow_hyphen_values = true, help_heading = "Record details")]
@@ -329,6 +334,12 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     if !a.check.is_empty() {
         return check(cx, &[&a.check[..], &rest[..]].concat());
     }
+    if !a.asked.is_empty() && !a.is_record() && a.text.is_empty() && a.file.is_empty() {
+        return match a.path.as_deref() {
+            Some(id) => asked_one(cx, id, &a.asked),
+            None => asked_many(cx, &a.asked),
+        };
+    }
     if !(a.text.is_empty() && a.file.is_empty()) && a.secret.is_none() && !a.is_record() {
         a.path = a.path.take().map(|p| note_of_id(cx, p)).transpose()?;
     }
@@ -462,6 +473,7 @@ fn one_thing(a: &Args) -> Result<()> {
         ("--check", !a.check.is_empty()),
     ];
     let of_a_note = [
+        ("--asked", !a.asked.is_empty() && !a.is_record()),
         ("--append", a.append),
         ("--file", !a.file.is_empty()),
         ("--attach", a.attach),
@@ -523,9 +535,60 @@ fn note_of_id(cx: &Context, path: String) -> Result<String> {
     ))
 }
 
+fn asked_one(cx: &Context, id: &str, questions: &[String]) -> Result<()> {
+    let (project, row) = super::read::locate(cx, id)?;
+    // a rule by its own id, a note by its id, or its path when it has none
+    let known = match row.kind {
+        Kind::Rule => id.rsplit(':').next().unwrap_or(id),
+        _ if row.id.is_empty() => row.path.trim_end_matches(".md"),
+        _ => &row.id,
+    };
+    match record::keep_asked(&project, known, &masked(questions))? {
+        Some(true) => println!("ok {id}: comes with a message like that"),
+        Some(false) => println!("ok {id}: these were kept already"),
+        None => return Err(fail(NOT_FOUND, format!("{id} is not a record or a note one asks for"))),
+    }
+    Ok(())
+}
+
+fn masked(questions: &[String]) -> Vec<String> {
+    questions.iter().map(|q| record::secrets::mask(q).0).collect()
+}
+
+/// Lines "d4 | the disk is full | builds take too much room" from stdin.
+fn asked_many(cx: &Context, given: &[String]) -> Result<()> {
+    if given != ["-"] {
+        return Err(fail(
+            USAGE,
+            "say for which record: pg write d4 --asked \"...\" (or --asked - with lines \"d4 | ... | ...\")",
+        ));
+    }
+    let project = cx.need_project()?;
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text)?;
+    let (mut kept, mut unknown) = (0, Vec::new());
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let mut parts = line.split('|').map(str::trim);
+        let id = parts.next().unwrap_or_default();
+        let questions: Vec<String> = parts.filter(|q| !q.is_empty()).map(str::to_string).collect();
+        match record::keep_asked(project, id, &masked(&questions))? {
+            Some(_) if !questions.is_empty() => kept += 1,
+            _ => unknown.push(crate::output::one_line(line, 40)),
+        }
+    }
+    println!("ok {} found by how the user asks", crate::output::count(kept, "record"));
+    if !unknown.is_empty() {
+        println!("not kept (no such record, or no sentence): {}", unknown.join("; "));
+    }
+    Ok(())
+}
+
 /// The rest of what was given with a note: its title, source, description
 /// and due date.
 fn note_details(cx: &Context, a: &Args, path: &str) -> Result<()> {
+    if !a.asked.is_empty() {
+        asked_one(cx, path, &a.asked)?;
+    }
     let said = a.from.as_deref().and_then(record::source);
     if a.title.is_some() || said.is_some() {
         let (project, row) = super::read::locate(cx, path)?;
@@ -908,6 +971,9 @@ fn write_record(cx: &Context, a: &Args) -> Result<()> {
             Ok(())
         })?;
     }
+    if !a.asked.is_empty() {
+        record::keep_asked(project, &w.id, &masked(&a.asked))?;
+    }
     let state = State::open(project)?;
     state.record(crate::state::journal::Did::Write {
         kind: kind.to_string(),
@@ -918,6 +984,12 @@ fn write_record(cx: &Context, a: &Args) -> Result<()> {
     println!("ok {} ({kind} {})", w.id, w.what);
     for n in &w.notes {
         println!("{n}");
+    }
+    if a.asked.is_empty() && w.what == "created" {
+        println!(
+            "how would the user bring it up? Two short sentences in their words and language make it come with their message: pg write {} --asked \"...\" --asked \"...\"",
+            w.id
+        );
     }
     if let Some(rule) = &a.rule
         && let Some((id, text)) = record::rule_elsewhere(&cx.home, project, rule)

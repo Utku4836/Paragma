@@ -940,6 +940,8 @@ pub enum SetupRow {
     },
     /// What the hooks give unasked: normal, economical or manual.
     Mode(String),
+    /// Who weighs the notes near a message: off or a provider.
+    Advisor(String),
     Doctor,
 }
 
@@ -951,7 +953,7 @@ impl SetupRow {
 }
 
 /// What is set up for each agent, read from the agents' own files.
-pub fn setup_rows(mode: String) -> Vec<SetupRow> {
+pub fn setup_rows(mode: String, advisor: String) -> Vec<SetupRow> {
     let mut out = vec![SetupRow::UpdateAll, SetupRow::Head("Agents: instructions in every conversation, hooks")];
     for a in crate::agents::known() {
         let hooks = crate::agents::hooks::AGENTS
@@ -968,6 +970,7 @@ pub fn setup_rows(mode: String) -> Vec<SetupRow> {
         });
     }
     out.push(SetupRow::Mode(mode));
+    out.push(SetupRow::Advisor(advisor));
     let apps: Vec<crate::agents::mcp::Client> =
         crate::agents::mcp::clients().into_iter().filter(|c| c.installed).collect();
     if !apps.is_empty() {
@@ -1059,3 +1062,80 @@ pub fn exe() -> PathBuf {
 #[rustfmt::skip]
 #[path = "../../unit/src/ui/data.rs"]
 mod tests;
+
+/// Something memory holds, for a list on Home.
+pub struct Held {
+    pub id: String,
+    pub path: String,
+    pub text: String,
+    pub at: i64,
+}
+
+/// What the ids are, in their order; those gone since are left out.
+fn held(project: &Project, ids: impl Iterator<Item = (String, i64)>, most: usize) -> Vec<Held> {
+    let Ok(index) = crate::index::Index::open(project) else { return Vec::new() };
+    let mut seen = std::collections::HashSet::new();
+    ids.filter(|(id, _)| seen.insert(id.clone()))
+        .filter_map(|(id, at)| {
+            let (path, kind, title, text): (String, String, String, String) = index
+                .db
+                .query_row(
+                    "SELECT c.path, c.kind, c.title, c.text FROM chunks c JOIN notes n ON n.path = c.path
+                     WHERE c.ref = ?1 AND c.asks_for IS NULL AND n.status NOT IN ('superseded', 'archived')
+                     ORDER BY c.rowid LIMIT 1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .ok()?;
+            // a rule or a decision says itself; an error and a note go by their title
+            let text = match kind.as_str() {
+                "rule" | "decision" => crate::record::plain(crate::note::Kind::parse(&kind), &text),
+                _ => title,
+            };
+            Some(Held { id, path, text: crate::output::one_line(&text, 160), at })
+        })
+        .take(most)
+        .collect()
+}
+
+/// The records written lately, the newest first.
+pub fn learned(project: &Project, most: usize) -> Vec<Held> {
+    let month = crate::output::now() - 30 * 86_400;
+    let Ok(all) = crate::state::State::open(project).and_then(|s| s.journal_of("write", month)) else {
+        return Vec::new();
+    };
+    let ids = all.into_iter().rev().filter_map(|e| match e.did {
+        Did::Write { id, .. } if !id.is_empty() => Some((id, e.at)),
+        _ => None,
+    });
+    held(project, ids, most)
+}
+
+/// The notes the hooks gave lately, the newest first.
+pub fn given(project: &Project, most: usize) -> Vec<Held> {
+    let Ok(state) = crate::state::State::open(project) else { return Vec::new() };
+    held(project, state.given_log().into_iter().rev().map(|(at, id, _)| (id, at)), most)
+}
+
+/// What only the user can settle, as lines: how many, and where.
+pub fn to_settle(home: &Home, project: &Project) -> Vec<String> {
+    use crate::output::count;
+    let mut out = Vec::new();
+    let guesses = crate::project::personal::recall::upkeep(home, crate::output::now()).map_or(0, |l| l.len());
+    if guesses > 0 {
+        out.push(format!("{} about you to confirm or forget: Memory", count(guesses as i64, "note")));
+    }
+    let same = crate::index::Index::open(project)
+        .and_then(|i| crate::record::current::one_subject(&i, &crate::state::State::open(project)?))
+        .map_or(0, |l| l.len());
+    if same > 0 {
+        let what = count(same as i64, "subject");
+        out.push(format!("{what} with several decisions in force: ask your agent for pg ls --review"));
+    }
+    let unasked = crate::cli::without_a_question(project).map_or(0, |l| l.len());
+    if unasked > 0 {
+        let what = count(unasked as i64, "record");
+        out.push(format!("{what} your messages do not bring yet: ask your agent for pg ls --unasked"));
+    }
+    out
+}

@@ -1,5 +1,6 @@
 //! pg: Paragma, memory for coding agents.
 
+mod advisor;
 mod agents;
 mod cli;
 mod code;

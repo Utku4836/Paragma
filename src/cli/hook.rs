@@ -276,15 +276,19 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
             // an agent that takes nothing at an edit hears it now
             let files = if again { state.my_edits()? } else { Vec::new() };
             let ask = if new && personal { super::personal::reminder(&cx.home, &state).unwrap_or(None) } else { None };
+            let advisor = (settings.advisor != "off" && new)
+                .then(|| crate::project::env::everywhere(&project, &cx.code_dirs(&project)))
+                .and_then(|keys| crate::advisor::key(&keys).cloned());
+            let wait = if advisor.is_some() { ADVISED } else { std::time::Duration::ZERO };
             let (home, project) = (Home { root: cx.home.root.clone() }, project.clone());
-            let near = in_time(move || {
+            let near = in_time_and(wait, move || {
                 let files: Vec<String> = files.iter().flat_map(|f| as_noted(&project, f)).collect();
                 let edits = if files.is_empty() { None } else { say::for_files(&project, &told, room, &files, "")? };
                 if !new {
                     return Ok(edits);
                 }
                 let own = if personal { say::personal(&home, &told, &message).unwrap_or(None) } else { None };
-                Ok(join(join(own, say::for_message(&home, &project, &told, room, &message)?), edits))
+                Ok(join(join(own, say::for_message(&home, &project, &told, room, &message, advisor.as_ref())?), edits))
             });
             join(near, ask.map(|text| Said { text, ..Said::default() }))
         }
@@ -346,6 +350,9 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
 /// The longest an agent waits for memory: later than this, pg is silent.
 const PATIENCE: std::time::Duration = std::time::Duration::from_millis(750);
 
+/// What an answer of the advisor may take on top.
+const ADVISED: std::time::Duration = std::time::Duration::from_millis(2600);
+
 fn patience() -> std::time::Duration {
     // a busy test machine needs longer
     std::env::var("PARAGMA_PATIENCE_MS")
@@ -357,9 +364,16 @@ fn patience() -> std::time::Duration {
 /// What `look` finds, when it finds it in time. The process ends right
 /// after: a late look ends with it.
 fn in_time(look: impl FnOnce() -> Result<Option<Said>> + Send + 'static) -> Option<Said> {
+    in_time_and(std::time::Duration::ZERO, look)
+}
+
+fn in_time_and(
+    more: std::time::Duration,
+    look: impl FnOnce() -> Result<Option<Said>> + Send + 'static,
+) -> Option<Said> {
     let (send, answer) = std::sync::mpsc::channel();
     std::thread::spawn(move || send.send(look()));
-    answer.recv_timeout(patience()).ok()?.ok()?
+    answer.recv_timeout(patience() + more).ok()?.ok()?
 }
 
 fn join(a: Option<Said>, b: Option<Said>) -> Option<Said> {

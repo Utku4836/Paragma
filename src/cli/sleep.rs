@@ -177,7 +177,7 @@ fn facts_of(project: &Project, index: &Index, id: &str, rel: &str) -> Option<Not
     let mut st = index
         .db
         .prepare_cached(
-            "SELECT c.heading, v.vec FROM chunks c JOIN vectors v ON v.key = c.key WHERE c.path = ?1 ORDER BY c.rowid",
+            "SELECT c.heading, v.vec FROM chunks c JOIN vectors v ON v.key = c.key WHERE c.path = ?1 AND c.asks_for IS NULL ORDER BY c.rowid",
         )
         .ok()?;
     let mut pieces: Vec<(String, Vec<f32>)> = st

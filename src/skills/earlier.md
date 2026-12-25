@@ -108,3 +108,6 @@ How to use a command well: `pg <command> --help`. How things are done in this pr
 - `--before commit` brings it right before such a command; `--must` only when they call it very important.
 - Never keep credentials, health, or what they ask you not to. More: `pg find --user "<topic>"`, `pg read --user <id>`.
 Paragma (`pg`) keeps what one conversation should tell the next: this project's decisions, rules, steps, known fixes, skills and notes, and what the owner wants from every agent. Hooks bring much of it by themselves. Without them, run these commands yourself.
+- Keep what the code does not say with `pg write`, when it happens: `--decision "<one sentence>" --why "..."`, `--rule "..."`, `--error "<line>" --cause "..." --fix "..."`, or a note: `<folder>/<name> "..."`.
+- The moment they state a lasting wish, correct how you work or tell something true beyond this project, keep it, without asking, and say so in one line: `pg write --user "<one sentence>" --why "..."`. For this project alone it is a project rule. What you only conclude: `--guess`.
+- What they want, what is kept about them, their taste before you design or word something: `pg find --user "<topic>"`; all of it: `pg ls --user`; one in full: `pg read p2`.

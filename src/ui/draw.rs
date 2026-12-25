@@ -132,6 +132,13 @@ fn block<'a>(title: &str, focused: bool) -> Block<'a> {
         .title(title)
 }
 
+/// A tab's own title line: no frame around it, so every tab begins at the
+/// same place and has the whole width.
+fn page<'a>(title: &str, focused: bool) -> Block<'a> {
+    let style = if focused { theme::text().add_modifier(Modifier::BOLD) } else { theme::heading() };
+    Block::default().title(Span::styled(format!(" {title}"), style))
+}
+
 /// A pill: a key or a button in the header and footer.
 fn draw_working(f: &mut Frame, app: &App, area: Rect) {
     let Some(j) = app.jobs.first() else { return };
@@ -468,7 +475,7 @@ fn home_line(r: &HomeRow) -> Line<'static> {
         }
         HomeRow::Line(t) => Line::from(Span::styled(format!("  {t}"), theme::faint())),
         HomeRow::Question(_, q) => Line::from(Span::styled(format!("  ! {q}"), theme::text())),
-        HomeRow::Decision(_, title, id) => Line::from(Span::styled(format!("  {id}  {title}"), theme::text())),
+        HomeRow::Record(_, text, id, _) => Line::from(Span::styled(format!("  {id}  {text}"), theme::text())),
         HomeRow::Stats(a, b) => Line::from(Span::styled(format!("  {a} open · {b} waiting"), theme::dim())),
         HomeRow::Jump(_, label) => Line::from(Span::styled(format!("  {label}"), theme::text())),
         HomeRow::Blank => Line::from(""),
@@ -494,11 +501,6 @@ fn home_line(r: &HomeRow) -> Line<'static> {
             Span::styled(format!("  {} ", mark::NOTE), theme::accent()),
             Span::styled(title.clone(), theme::text()),
             Span::styled(format!("   {}", rel.rsplit_once('/').map(|(f, _)| f).unwrap_or("")), theme::faint()),
-        ]),
-        HomeRow::Lately(at, who, what, _) => Line::from(vec![
-            Span::styled(format!("  {:>8}  ", crate::output::ago(*at, crate::output::now())), theme::faint()),
-            Span::styled(what.clone(), theme::text()),
-            Span::styled(format!("   {who}"), theme::faint()),
         ]),
         HomeRow::Agent(who, doing) => Line::from(vec![
             Span::styled(format!("  {} ", mark::AGENTS), theme::ok()),
@@ -551,9 +553,14 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
             HomeRow::Question(_, q) => {
                 Line::from(vec![Span::styled("  ! ", muted), Span::styled(q.clone(), theme::text())])
             }
-            HomeRow::Decision(_, title, id) => {
-                Line::from(vec![Span::styled(format!("  {id}  "), muted), Span::styled(title.clone(), theme::text())])
-            }
+            HomeRow::Record(_, text, id, at) => Line::from(vec![
+                Span::styled(format!("  {id:<5}"), theme::accent()),
+                Span::styled(
+                    if *at > 0 { format!("{:>10}  ", crate::output::ago(*at, now)) } else { String::new() },
+                    theme::faint(),
+                ),
+                Span::styled(text.clone(), theme::text()),
+            ]),
             HomeRow::Stats(open, waiting) => {
                 Line::from(Span::styled(format!(" {open} open  ·  {waiting} waiting"), muted))
             }
@@ -566,10 +573,6 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
                 Span::styled(format!("  {} ", theme::semantic_icon("\u{f15c}", ":")), theme::link()),
                 Span::styled(title.clone(), theme::text()),
             ]),
-            HomeRow::Lately(at, by, what, _) => Line::from(vec![
-                Span::styled(format!("  {}  {by}  ", crate::output::ago(*at, now)), muted),
-                Span::styled(crate::output::one_line(what, 150), theme::text()),
-            ]),
             HomeRow::Agent(who, doing) => Line::from(vec![
                 Span::styled(format!("  {} {who}  ", theme::semantic_icon("\u{f007}", "@")), theme::accent()),
                 Span::styled(doing.clone(), muted),
@@ -577,9 +580,9 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
             HomeRow::Sync(value, alert) => {
                 Line::from(Span::styled(format!("  {value}"), if *alert { theme::warn() } else { muted }))
             }
-            HomeRow::Handoff(title, _) => Line::from(vec![
-                Span::styled("  Latest · ", theme::faint()),
-                Span::styled(title.clone(), theme::text()),
+            HomeRow::Handoff(title, text) => Line::from(vec![
+                Span::styled(format!("  {}  ", crate::output::one_line(title, 40)), muted),
+                Span::styled(crate::output::one_line(text, 200), theme::text()),
             ]),
             HomeRow::Line(value) => Line::from(Span::styled(format!("  {value}"), muted)),
             HomeRow::Projects => Line::from(Span::styled("  Choose a project", theme::accent())),
@@ -789,56 +792,6 @@ fn draw_card(
         app.hits.push((inner, Hit::Row(*row)));
         return;
     }
-    // what was done lately: each in full, on two lines at most
-    if title == "Lately" {
-        let w = inner.width as usize;
-        let mut y = inner.y;
-        let now = crate::output::now();
-        for &row in rows {
-            let Some(HomeRow::Lately(at, who, what, _)) = app.home_list.get(row) else { continue };
-            if y >= inner.y + inner.height {
-                break;
-            }
-            let head = format!("{:>9}  ", crate::output::ago(*at, now));
-            // who did it under when (its agent's first word), the text beside
-            let agent: String = who.split([' ', '·']).next().unwrap_or("").chars().take(9).collect();
-            let body = crate::output::flat(what, 400);
-            let room = w.saturating_sub(head.chars().count() + 1).max(10);
-            let mut parts = wrap_words(&body, room);
-            if parts.len() > 2 {
-                parts.truncate(2);
-                parts[1] = ellipsis(&format!("{} …", parts[1]), room);
-            }
-            let n = (parts.len() as u16).min(inner.y + inner.height - y);
-            let r = Rect { y, height: n, ..inner };
-            let chosen = row == cur;
-            let hovered =
-                app.hover.is_some_and(|(hx, hy)| hy >= r.y && hy < r.y + r.height && hx >= r.x && hx < r.x + r.width);
-            let st = if chosen && focused {
-                theme::chosen()
-            } else if hovered {
-                theme::hovered()
-            } else {
-                theme::text()
-            };
-            let text: Vec<Line> = parts
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let lead = if i == 0 {
-                        Span::styled(format!("{}{head}", if chosen { mark::BAR } else { " " }), theme::faint())
-                    } else {
-                        Span::styled(format!(" {agent:>9}  "), theme::faint())
-                    };
-                    Line::from(vec![lead, Span::styled(p.clone(), st)])
-                })
-                .collect();
-            f.render_widget(Paragraph::new(text), r);
-            app.hits.push((r, Hit::Row(row)));
-            y += n;
-        }
-        return;
-    }
     // more rows than room: the last line says how many are not shown
     let room = inner.height as usize;
     let cut = rows.len() > room && room > 0;
@@ -872,7 +825,7 @@ fn draw_user(f: &mut Frame, app: &mut App, area: Rect) {
     use super::user::Row;
     let title = if app.user.active { format!("{} · private on this device", app.user.name) } else { "User".into() };
     let title = titled(&title, app, Section::User);
-    let b = block(&title, app.focus == Focus::Main);
+    let b = page(&title, app.focus == Focus::Main);
     let inner = b.inner(area);
     f.render_widget(b, area);
     if inner.height == 0 {
@@ -918,7 +871,7 @@ fn draw_user(f: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_projects(f: &mut Frame, app: &mut App, area: Rect) {
     let t = titled("Project library", app, Section::Projects);
-    let b = block(&t, app.focus == Focus::Main);
+    let b = page(&t, app.focus == Focus::Main);
     let inner = b.inner(area);
     f.render_widget(b, area);
     let current = app.project.as_ref().map(|p| p.name.clone()).unwrap_or_default();
@@ -957,7 +910,7 @@ fn draw_plan(f: &mut Frame, app: &mut App, area: Rect) {
         return no_project(f, area, "Plan");
     }
     let t = titled("Plan", app, Section::Plan);
-    let b = block(&t, app.focus == Focus::Main);
+    let b = page(&t, app.focus == Focus::Main);
     let inner = b.inner(area);
     f.render_widget(b, area);
     let claims: std::collections::HashMap<usize, String> =
@@ -1098,7 +1051,7 @@ fn draw_files(f: &mut Frame, app: &mut App, area: Rect) {
         f.render_widget(Paragraph::new(details).wrap(Wrap { trim: false }), body);
     }
     let t = titled("Files kept with notes", app, Section::Files);
-    let b = block(&t, app.focus == Focus::Main);
+    let b = page(&t, app.focus == Focus::Main);
     let inner = b.inner(list);
     f.render_widget(b, list);
     draw_window(
@@ -1150,7 +1103,7 @@ fn draw_agents(f: &mut Frame, app: &mut App, area: Rect) {
         return no_project(f, area, "Agents");
     }
     let t = titled("Agents: the conversations working here", app, Section::Agents);
-    let b = block(&t, app.focus == Focus::Main);
+    let b = page(&t, app.focus == Focus::Main);
     let inner = b.inner(area);
     f.render_widget(b, area);
     let now = crate::output::now();
@@ -1283,7 +1236,7 @@ fn draw_sync(f: &mut Frame, app: &mut App, area: Rect) {
         SyncView::Repos { .. } => "Sync  ›  GitHub: choose a repository",
         SyncView::Main => "Sync and backup",
     };
-    let b = block(title, app.focus == Focus::Main);
+    let b = page(title, app.focus == Focus::Main);
     let inner = b.inner(area);
     f.render_widget(b, area);
     let mut head: Vec<Line<'static>> = Vec::new();
@@ -1416,7 +1369,7 @@ fn data_name(rel: &str) -> String {
 }
 
 fn draw_setup(f: &mut Frame, app: &mut App, area: Rect) {
-    let b = block("Setup: Paragma in your coding agents", app.focus == Focus::Main);
+    let b = page("Setup: Paragma in your coding agents", app.focus == Focus::Main);
     let inner = b.inner(area);
     f.render_widget(b, area);
     let bold = theme::text().add_modifier(Modifier::BOLD);
@@ -1464,6 +1417,17 @@ fn draw_setup(f: &mut Frame, app: &mut App, area: Rect) {
                         "manual" => "nothing unasked: the agent asks",
                         "economical" => "a shorter brief, one note at a time",
                         _ => "the brief, notes a message or file calls for, known fixes",
+                    },
+                    theme::faint(),
+                ),
+            ]),
+            SetupRow::Advisor(who) => Line::from(vec![
+                Span::styled(format!("  {:<28}", "Advisor"), bold),
+                Span::styled(format!("{who:<12}"), theme::accent()),
+                Span::styled(
+                    match who.as_str() {
+                        "off" => "the search on this computer chooses the notes near your message",
+                        _ => "your message and up to ten notes near it go to Google, which says what fits",
                     },
                     theme::faint(),
                 ),
