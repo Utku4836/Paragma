@@ -1427,7 +1427,7 @@ fn draw_setup(f: &mut Frame, app: &mut App, area: Rect) {
                 Span::styled(
                     match who.as_str() {
                         "off" => "the search on this computer chooses the notes near your message",
-                        _ => "your message and up to ten notes near it go to Google, which says what fits",
+                        _ => "your message and up to ten notes near it go to Google: what fits, and what to keep about you",
                     },
                     theme::faint(),
                 ),

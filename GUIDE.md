@@ -57,7 +57,7 @@ pg ls --unasked                               # records that still lack it, 25 a
 
 Your agent writes these two sentences with every record, in your language. They are searched and never shown. `pg ls --unasked` helps it catch up on older records.
 
-**The advisor** is optional and off. With `pg setup --set memory.advisor=google` and a `GEMINI_API_KEY` in the project, Google's decision model reads your message and the start of up to ten notes near it, and says which of them the agent needs. That means fewer wrong notes, at the price of about half a second and of sending those texts to Google. Personal notes and keys are never sent. Without a network or an answer in time, the search on your computer decides alone.
+**The advisor** is optional and off. With `pg setup --set memory.advisor=google` and a `GEMINI_API_KEY` in the project, Google's decision model reads your message and the start of up to ten notes near it, and says which of them the agent needs. It also tells when you state something lasting, such as "from now on, short answers", so that your agent keeps it at once. That means fewer wrong notes, at the price of about half a second and of sending those texts to Google. Personal notes and keys are never sent. Without a network or an answer in time, the search on your computer decides alone.
 
 Choose a folder or global scope in `pg setup`; `pg setup hooks` shows the commands of both. In Codex, review the hooks with `/hooks`. A folder that belongs to several projects gets nothing unasked: run `pg -p <project> open` for the one you mean. `pg doctor --hooks` shows the last event and its timing.
 

@@ -122,20 +122,21 @@ const FAR: f32 = 0.25;
 /// note is, together.
 const SURE: f32 = 1.00;
 
-/// The notes near a message that the advisor keeps, the surest first. None:
+/// How sure the advisor is that the user stated something lasting.
+const STATED: f32 = 0.6;
+
+/// The notes near a message that the advisor keeps, the surest first, and
+/// whether the user stated something to keep about them. None:
 /// it did not answer.
-fn weighed(index: &Index, key: &Secret, message: &str) -> Option<Vec<bearing::Bearing>> {
+fn weighed(index: &Index, key: &Secret, message: &str) -> Option<(Vec<bearing::Bearing>, bool)> {
     let mut near = bearing::pool(index, message, WEIGHED).ok()?;
     near.retain(|b| b.close >= FAR);
-    if near.is_empty() {
-        return Some(near);
-    }
     let texts: Vec<String> = near.iter().map(|b| format!("{}\n{}", b.heading, b.text)).collect();
-    let sure = crate::advisor::weigh(key, message, &texts).ok()?;
+    let advice = crate::advisor::weigh(key, message, &texts).ok()?;
     let mut kept: Vec<(f32, bearing::Bearing)> =
-        near.into_iter().zip(sure).map(|(b, p)| (p + b.close, b)).filter(|(s, _)| *s >= SURE).collect();
+        near.into_iter().zip(advice.notes).map(|(b, p)| (p + b.close, b)).filter(|(s, _)| *s >= SURE).collect();
     kept.sort_by(|a, b| b.0.total_cmp(&a.0));
-    Some(kept.into_iter().map(|(_, b)| b).collect())
+    Some((kept.into_iter().map(|(_, b)| b).collect(), advice.lasting >= STATED))
 }
 
 /// Notes that bear on what the user just wrote: the project's own, and in
@@ -165,8 +166,9 @@ pub fn for_message(
     };
     let index = Index::open(project)?;
     let weighed = advisor.and_then(|key| weighed(&index, key, message));
+    let stated = weighed.as_ref().is_some_and(|w| w.1) && crate::settings::Settings::load(home).personal;
     let found = match weighed {
-        Some(kept) => kept.into_iter().filter(|b| !told.contains(&b.id)).take(room.message).collect(),
+        Some((kept, _)) => kept.into_iter().filter(|b| !told.contains(&b.id)).take(room.message).collect(),
         // no advisor, or no answer from it in time
         None => bearing::on(&index, message, told, room.message)?,
     };
@@ -179,15 +181,27 @@ pub fn for_message(
         let told: HashSet<String> = told.iter().filter_map(|t| t.strip_prefix(&from)).map(str::to_string).collect();
         have = add(bearing::on(&Index::open(&other)?, message, &told, room.message - have)?, &from, &other);
     }
-    Ok(Said::new(
+    let said = Said::new(
         format!(
             "Paragma: from the memory of project {}, close to this message (what the user says now comes first; \
              a whole note: pg read <id>):",
             project.name
         ),
         given,
-    ))
+    );
+    if !stated {
+        return Ok(said);
+    }
+    let mut said = said.unwrap_or_default();
+    if !said.text.is_empty() {
+        said.text.push('\n');
+    }
+    said.text.push_str(KEEP_IT);
+    Ok(Some(said))
 }
+
+/// Said with the very message in which the user stated it.
+const KEEP_IT: &str = "Paragma: this message seems to state something lasting about the user or how they want you to work. If it does and it is not kept yet, keep it before you go on: pg write --user \"<one sentence>\" --why \"...\" (for this project alone: pg write --rule \"...\"), and say so in one line.";
 
 /// Rules, decisions and errors that name these files (each as "folder/path")
 /// or the symbols in the edit's text; what binds the edit first.
