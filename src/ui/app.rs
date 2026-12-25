@@ -361,15 +361,13 @@ pub enum HomeRow {
     Goal(String),
     Step(usize, String, String),
     Question(usize, String),
-    Decision(String, String, String),
+    /// Something memory holds: its file, what it says, its id, when.
+    Record(String, String, String, i64),
     Stats(usize, usize),
     Jump(Section, String),
     Due(String, String, i64),
     /// A note opened lately: its path and its title.
     Recent(String, String),
-    /// Something done lately: when, who, what.
-    // Timestamp, actor, compact label, and index in the same activity snapshot.
-    Lately(i64, String, String, usize),
     Agent(String, String),
     Sync(String, bool),
     Handoff(String, String),
@@ -722,9 +720,9 @@ impl App {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let mode = crate::settings::Settings::load(&self.home).mode;
+        let settings = crate::settings::Settings::load(&self.home);
         std::thread::spawn(move || {
-            let _ = tx.send(data::setup_rows(mode));
+            let _ = tx.send(data::setup_rows(settings.mode, settings.advisor));
         });
         self.setup_rx = Some(rx);
     }

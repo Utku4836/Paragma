@@ -77,10 +77,11 @@ impl App {
             out.push(HomeRow::Title("Waiting for input".into()));
             out.extend(questions.into_iter().map(|(n, q)| HomeRow::Question(n + 1, q.text)));
         }
-        if let Some((path, title, id)) = &self.catalog.latest_decision {
+        let settle = data::to_settle(&self.home, &p);
+        if !settle.is_empty() {
             out.push(HomeRow::Blank);
-            out.push(HomeRow::Title("Latest decision".into()));
-            out.push(HomeRow::Decision(path.clone(), title.clone(), id.clone()));
+            out.push(HomeRow::Title("For you to settle".into()));
+            out.extend(settle.into_iter().map(HomeRow::Line));
         }
         let due: Vec<(String, String, i64)> = self.catalog.due.iter().take_while(|d| d.2 <= 14).cloned().collect();
         if !due.is_empty() {
@@ -102,35 +103,20 @@ impl App {
                 .unwrap_or_else(|| r.trim_end_matches(".md").rsplit('/').next().unwrap_or(r).to_string());
             out.push(HomeRow::Recent(r.clone(), title));
         }
-        // Only recent workflow events and one relevant skill receipt. Full
-        // context receipts remain in Activity, not a separate dashboard.
-        out.push(HomeRow::Blank);
-        out.push(HomeRow::Title("Highlights".into()));
-        let mut included_skill = false;
-        for (event, a) in self
-            .activity
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.what != "opened the project")
-            .filter(|(_, r)| match r.kind {
-                data::ActivityKind::Context => false,
-                data::ActivityKind::Skill => !std::mem::replace(&mut included_skill, true),
-                _ => true,
-            })
-            .take(14)
+        // what memory is for: what the agents kept, and what they got from it;
+        // the commands they ran are in Activity
+        for (title, records) in
+            [("Learned lately", data::learned(&p, 8)), ("Given to your agents lately", data::given(&p, 5))]
         {
-            let text = if a.kind == data::ActivityKind::Skill {
-                match a.what.split_once(": ") {
-                    Some((label, path)) => format!("{label}: {}", path.rsplit('/').next().unwrap_or(path)),
-                    None => a.what.clone(),
-                }
-            } else {
-                a.what.clone()
-            };
-            out.push(HomeRow::Lately(a.at, a.who.clone(), text, event));
+            if !records.is_empty() {
+                out.push(HomeRow::Blank);
+                out.push(HomeRow::Title(title.into()));
+                out.extend(records.into_iter().map(|r| HomeRow::Record(r.path, r.text, r.id, r.at)));
+            }
         }
-        if !out.iter().any(|r| matches!(r, HomeRow::Lately(..))) {
-            out.push(HomeRow::Jump(Section::Activity, "Open Activity to see project work".into()));
+        if !self.activity.is_empty() {
+            out.push(HomeRow::Blank);
+            out.push(HomeRow::Jump(Section::Activity, "Everything your agents did: Activity".into()));
         }
         for a in self.agents.iter().filter(|a| a.state == AgentState::AtWork).take(2) {
             out.push(HomeRow::Agent(a.who.clone(), a.doing.clone()));
@@ -174,7 +160,7 @@ impl App {
                     self.set_cur(i);
                 }
             }
-            Some(HomeRow::Decision(rel, ..)) => {
+            Some(HomeRow::Record(rel, ..)) => {
                 self.go(Section::Notes);
                 self.reveal(&rel);
                 self.open_note(&rel, true);
@@ -191,12 +177,6 @@ impl App {
             Some(HomeRow::Agent(..)) => self.go(Section::Agents),
             Some(HomeRow::Sync(..)) => self.go(Section::Sync),
             Some(HomeRow::Handoff(..)) => self.go(Section::Plan),
-            Some(HomeRow::Lately(_, _, _, event)) => {
-                self.go(Section::Activity);
-                if let Some(i) = self.activity_lines().iter().position(|line| {
-                    matches!(line, super::app::ActLine::Row { first, count } if (*first..(*first + count)).contains(&event))
-                }) { self.set_cur(i); }
-            }
             Some(HomeRow::Jump(section, _)) => self.go(section),
             Some(HomeRow::Projects) => self.go(Section::Projects),
             _ => {}
@@ -774,6 +754,10 @@ impl App {
                 let all = crate::settings::MODES;
                 let next = all[(all.iter().position(|m| *m == now).unwrap_or(0) + 1) % all.len()];
                 self.act(pg(&["setup", "--mode", next], Then::Setup))
+            }
+            (SetupRow::Advisor(now), '\n') => {
+                let next = if now == "off" { "google" } else { "off" };
+                self.act(pg(&["setup", "--set", &format!("memory.advisor={next}")], Then::Setup))
             }
             (SetupRow::Doctor, '\n') => self.act(Act::Pg {
                 args: vec!["doctor".into()],

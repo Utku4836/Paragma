@@ -135,7 +135,7 @@ pub(super) fn unasked_line(project: &Project, state: &crate::state::State) -> Op
     })
 }
 
-pub(super) fn without_a_question(project: &Project) -> Result<Vec<(String, String)>> {
+pub fn without_a_question(project: &Project) -> Result<Vec<(String, String)>> {
     let index = Index::open(project)?;
     let mut st = index.db.prepare(&format!(
         "SELECT c.ref, c.title, c.text, {}, c.kind FROM chunks c JOIN notes n ON n.path = c.path

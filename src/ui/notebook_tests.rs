@@ -578,12 +578,13 @@ fn home_keeps_the_same_navigation_and_feed_order_in_full_screen() {
         HomeRow::Title("Waiting for input".into()),
         HomeRow::Question(1, "Confirm the date".into()),
         HomeRow::Blank,
-        HomeRow::Title("Latest decision".into()),
-        HomeRow::Decision("decisions/map.md".into(), "Use the local map".into(), "d1".into()),
+        HomeRow::Title("Learned lately".into()),
+        HomeRow::Record("decisions/map.md".into(), "Use the local map".into(), "d1".into(), 1),
         HomeRow::Blank,
         HomeRow::Title("Highlights".into()),
     ];
-    app.home_list.extend((1..=14).map(|i| HomeRow::Lately(1, "Fixture".into(), format!("Project event {i:02}"), i)));
+    app.home_list
+        .extend((1..=14).map(|i| HomeRow::Record(String::new(), format!("Project event {i:02}"), format!("n{i}"), 1)));
     app.set_cur(4);
     let narrow = screen(&mut app, 76, 23);
     let full = screen(&mut app, 148, 36);
@@ -593,7 +594,7 @@ fn home_keeps_the_same_navigation_and_feed_order_in_full_screen() {
             assert!(tabs.contains(tab), "{tabs}");
         }
         assert!(output.contains("Home · Atlas") && output.contains("Ctrl+K Open"), "{output}");
-        let y: Vec<_> = ["Next actions", "Waiting for input", "Latest decision", "Highlights"]
+        let y: Vec<_> = ["Next actions", "Waiting for input", "Learned lately", "Highlights"]
             .iter()
             .map(|word| output.lines().position(|line| line.contains(word)).unwrap())
             .collect();

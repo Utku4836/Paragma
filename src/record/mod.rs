@@ -156,6 +156,10 @@ pub fn rule_replacing(project: &Project, text: &str, group: Option<&str>, old: &
     let group = group.unwrap_or(DEFAULT_GROUP);
     let mut gone = String::new();
     let (_, id) = update_note(project, RULES_FILE, |n, _, index| {
+        // another writer may have replaced it since it was looked up
+        if !n.body.lines().filter_map(rule_line).any(|(id, _)| id == old) {
+            bail!("{old} was changed by another conversation meanwhile: look again (pg read rules)");
+        }
         let id = index.next_id(Kind::Rule)?;
         let lines: Vec<String> = n
             .body
@@ -213,9 +217,11 @@ pub fn rule(project: &Project, text: &str, group: Option<&str>) -> Result<Writte
     if let Some((old, _)) = near.filter(|(p, close)| *close >= SAME_RULE && !same_words(&p.text, text)) {
         let body = Note::parse(&crate::project::files::read_text(&project.note_file(RULES_FILE))?).body;
         let of = group_of(&body, &old.id);
-        let mut w = rule_replacing(project, text, group.or(of.as_deref()), &old.id)?;
-        w.notes = vec![replaced_by_itself(&old.id, &old.text)];
-        return Ok(w);
+        // replaced by another writer meanwhile: this one is written beside it
+        if let Ok(mut w) = rule_replacing(project, text, group.or(of.as_deref()), &old.id) {
+            w.notes = vec![replaced_by_itself(&old.id, &old.text)];
+            return Ok(w);
+        }
     }
     write_rule(project, text, group, true)
 }
