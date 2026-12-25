@@ -276,9 +276,10 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
             // an agent that takes nothing at an edit hears it now
             let files = if again { state.my_edits()? } else { Vec::new() };
             let ask = if new && personal { super::personal::reminder(&cx.home, &state).unwrap_or(None) } else { None };
-            let advisor = (settings.advisor != "off" && new)
-                .then(|| crate::project::env::everywhere(&project, &cx.code_dirs(&project)))
-                .and_then(|keys| crate::advisor::key(&keys).cloned());
+            let advisor = crate::advisor::chosen(&settings).filter(|_| new).and_then(|provider| {
+                let keys = crate::project::env::everywhere(&project, &cx.code_dirs(&project));
+                provider.key(&keys).map(|key| (provider, key.clone()))
+            });
             let wait = if advisor.is_some() { ADVISED } else { std::time::Duration::ZERO };
             let (home, project) = (Home { root: cx.home.root.clone() }, project.clone());
             let near = in_time_and(wait, move || {

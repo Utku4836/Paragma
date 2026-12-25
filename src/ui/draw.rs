@@ -1196,11 +1196,11 @@ fn draw_setup(f: &mut Frame, app: &mut App, area: Rect) {
             ]),
             SetupRow::Advisor(who) => Line::from(vec![
                 Span::styled(format!("  {:<28}", "Advisor"), bold),
-                Span::styled(format!("{who:<12}"), theme::accent()),
+                Span::styled(format!("{who:<20}"), theme::accent()),
                 Span::styled(
                     match who.as_str() {
                         "off" => "the search on this computer chooses the notes near your message",
-                        _ => "your message and up to ten notes near it go to Google: what fits, and what to keep about you",
+                        _ => "your message and up to ten notes near it go to its provider: what fits, what to keep about you",
                     },
                     theme::faint(),
                 ),
@@ -1743,6 +1743,22 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
                 &rows,
                 cur,
                 "↑↓ choose · Enter do it · Esc close",
+            );
+        }
+        Modal::Pick { title, text, all, cur } => {
+            let rows: Vec<(String, String, bool)> = super::panels::picked(&all, &text)
+                .into_iter()
+                .map(|(name, about, _)| (name.clone(), about.clone(), false))
+                .collect();
+            finder(
+                f,
+                app,
+                area,
+                &title,
+                &text,
+                &rows,
+                cur,
+                "type a part of the name · ↑↓ choose · Enter take it · Esc close",
             );
         }
         Modal::Search { text, results, cur, note } => {

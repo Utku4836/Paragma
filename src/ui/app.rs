@@ -198,6 +198,8 @@ pub enum Act {
     RestoreGo(String, bool),
     /// A project sent from this computer, or kept here only.
     ToggleProject(String, bool),
+    /// The decision models of a provider, by its id, to choose from.
+    Models(&'static str),
 }
 
 /// What is done with a background pg command's answer.
@@ -280,6 +282,14 @@ pub enum Modal {
     Palette {
         text: String,
         items: Vec<PItem>,
+        cur: usize,
+    },
+    /// One of many, found by typing a part of its name.
+    Pick {
+        title: String,
+        text: String,
+        /// Its name, what is said of it, what it does.
+        all: Vec<(String, String, Act)>,
         cur: usize,
     },
     /// The memory searched as the words are typed.
@@ -476,6 +486,8 @@ pub enum JobDone {
     FileApplied(Batch, Result<usize, String>),
     /// The GitHub account, its repositories, and a memory found in one.
     Account(Result<Option<Accounted>, String>, bool),
+    /// The decision models a provider offers the key.
+    Models(&'static crate::advisor::Provider, Result<Vec<crate::advisor::Model>, String>),
     /// A git repository read for the folder picker (None: empty).
     Opened(Result<Option<(crate::sync::browse::Source, String)>, String>, super::folders::For),
 }
@@ -722,7 +734,11 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let settings = crate::settings::Settings::load(&self.home);
         std::thread::spawn(move || {
-            let _ = tx.send(data::setup_rows(settings.mode, settings.advisor));
+            let advisor = match settings.advisor_model.is_empty() || settings.advisor == "off" {
+                true => settings.advisor,
+                false => settings.advisor_model,
+            };
+            let _ = tx.send(data::setup_rows(settings.mode, advisor));
         });
         self.setup_rx = Some(rx);
     }
@@ -2064,7 +2080,7 @@ impl App {
                 KeyCode::Esc => self.modal = None,
                 _ => {}
             },
-            Modal::Palette { .. } | Modal::Search { .. } => self.finder_key(k),
+            Modal::Palette { .. } | Modal::Pick { .. } | Modal::Search { .. } => self.finder_key(k),
         }
     }
 
@@ -2465,6 +2481,10 @@ impl App {
                     Hit::Row(i) => match self.modal.clone() {
                         Some(Modal::Palette { text, items, .. }) => {
                             self.modal = Some(Modal::Palette { text, items, cur: i });
+                            self.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                        }
+                        Some(Modal::Pick { title, text, all, .. }) => {
+                            self.modal = Some(Modal::Pick { title, text, all, cur: i });
                             self.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                         }
                         Some(Modal::Search { text, results, note, .. }) => {

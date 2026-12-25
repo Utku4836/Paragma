@@ -35,6 +35,8 @@ pub struct Settings {
     /// Who weighs the notes near a message besides the local search: off or
     /// a provider (advisor.rs).
     pub advisor: String,
+    /// The provider's model that does it; empty: not chosen yet.
+    pub advisor_model: String,
     /// Lines of config.toml pg could not read (pg doctor shows them).
     pub problems: Vec<String>,
 }
@@ -50,6 +52,7 @@ impl Default for Settings {
             skill_copies: true,
             personal: true,
             advisor: "off".into(),
+            advisor_model: String::new(),
             problems: Vec::new(),
         }
     }
@@ -127,6 +130,14 @@ impl Settings {
         let skill_copies = one_of("memory.skills", &["on", "off"], "on") == "on";
         let personal = one_of("memory.personal", &["on", "off"], "on") == "on";
         let advisor = one_of("memory.advisor", crate::advisor::CHOICES, "off");
+        let advisor_model = match values.get("memory.advisor_model") {
+            Some(v) if v.is_empty() || crate::advisor::is_a_name(v) => v.clone(),
+            None => String::new(),
+            Some(v) => {
+                problems.push(format!("memory.advisor_model = {v}: not a model's name; the default is used"));
+                String::new()
+            }
+        };
         let split = "screen.notes_split";
         let notes_split = match values.get(split).map(|v| (v, v.parse::<u16>())) {
             None => default.notes_split,
@@ -136,7 +147,18 @@ impl Settings {
                 default.notes_split
             }
         };
-        Settings { theme, icons, notes_split, mode, show_given, skill_copies, personal, advisor, problems }
+        Settings {
+            theme,
+            icons,
+            notes_split,
+            mode,
+            show_given,
+            skill_copies,
+            personal,
+            advisor,
+            advisor_model,
+            problems,
+        }
     }
 
     /// Every setting, in the order config.toml has them.
@@ -181,7 +203,12 @@ impl Settings {
             one(
                 "memory.advisor",
                 self.advisor.clone(),
-                "off | google: a decision model weighs the notes near your message (your message and up to ten notes go to Google; needs GEMINI_API_KEY in the project)",
+                "off | google | openrouter | jev | openai: a decision model weighs the notes near your message (your message and up to ten notes go to that provider; needs its key in the project)",
+            ),
+            one(
+                "memory.advisor_model",
+                self.advisor_model.clone(),
+                "the decision model that does it, one your key offers (Settings tab: Advisor)",
             ),
         ]
     }
@@ -225,7 +252,7 @@ fn text_of(all: &[Setting]) -> String {
             section = of;
         }
         let value = if s.number { s.value.clone() } else { format!("\"{}\"", s.value) };
-        t.push_str(&format!("{:<30}# {}\n", format!("{key} = {value}"), s.about));
+        t.push_str(&format!("{:<29} # {}\n", format!("{key} = {value}"), s.about));
     }
     t
 }

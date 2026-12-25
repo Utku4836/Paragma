@@ -1077,3 +1077,53 @@ fn a_pasted_line_ends_at_a_bare_carriage_return_and_the_key_list_scrolls() {
     press(&mut app, KeyCode::Char('x'));
     assert!(app.modal.is_none());
 }
+
+#[test]
+fn the_advisor_is_chosen_in_a_window() {
+    let (_tmp, home, project) = fixture();
+    let config = home.root.join("config.toml");
+    let env = project.dir.join("Atlas.env");
+    let mut app = App::new(home, Some(project));
+    app.go(Section::Setup);
+    let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+    let mut shown = |app: &mut App| {
+        frame(&mut term, app);
+        term.backend().to_string()
+    };
+    let open = |app: &mut App| {
+        app.modal = None;
+        app.setup = vec![super::data::SetupRow::Advisor("off".into())];
+        app.setup_key('\n', 0);
+    };
+    open(&mut app);
+    let screen = shown(&mut app);
+    for text in ["Google Gemini  · no key yet", "OpenRouter  · no key yet", "Jev", "OpenAI", "decides alone  (now)"] {
+        assert!(screen.contains(text), "{text}\n{screen}");
+    }
+    std::fs::write(&env, "OPENROUTER_API_KEY=key-of-the-test\n").unwrap();
+    std::fs::write(&config, "[memory]\nadvisor = \"openrouter\"\nadvisor_model = \"shop/judge-7\"\n").unwrap();
+    open(&mut app);
+    assert!(shown(&mut app).contains("OpenRouter  (now: shop/judge-7)"));
+    // more models than fit: the one in use is in view, typing narrows them
+    let provider = crate::advisor::PROVIDERS.iter().find(|p| p.id == "openrouter").unwrap();
+    let model = |i: usize| crate::advisor::Model { name: format!("shop/judge-{i}"), price: Some(0.042) };
+    let offered = || Ok((0..60).map(model).collect());
+    app.modal = None;
+    app.models_came(provider, offered());
+    let screen = shown(&mut app);
+    assert!(screen.contains("60 decision models") && screen.contains("$0.042 per million"), "{screen}");
+    assert!(screen.contains("now  $0.042"), "{screen}");
+    for c in "SHOP 59".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    let screen = shown(&mut app);
+    assert!(screen.contains("shop/judge-59") && !screen.contains("shop/judge-7 "), "{screen}");
+    press(&mut app, KeyCode::Esc);
+    app.models_came(provider, Err("the advisor refused: no such key".into()));
+    assert!(shown(&mut app).contains("no such key"));
+    // left meanwhile: no window over another section
+    app.modal = None;
+    app.go(Section::Home);
+    app.models_came(provider, offered());
+    assert!(app.modal.is_none());
+}

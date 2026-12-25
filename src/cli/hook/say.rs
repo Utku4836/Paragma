@@ -114,6 +114,9 @@ pub fn before(home: &Home, told: &HashSet<String>, command: &str) -> Result<Opti
     Ok(Said::new(head.into(), notes).map(|s| (s, must)))
 }
 
+/// The provider chosen, and the project's key for it.
+pub type Advisor = (&'static crate::advisor::Provider, Secret);
+
 /// Notes the advisor is asked about.
 const WEIGHED: usize = 10;
 /// Nothing this near: nothing to ask about.
@@ -128,11 +131,17 @@ const STATED: f32 = 0.6;
 /// The notes near a message that the advisor keeps, the surest first, and
 /// whether the user stated something to keep about them. None:
 /// it did not answer.
-fn weighed(index: &Index, key: &Secret, message: &str) -> Option<(Vec<bearing::Bearing>, bool)> {
+fn weighed(
+    home: &Home,
+    index: &Index,
+    (provider, key): &Advisor,
+    message: &str,
+) -> Option<(Vec<bearing::Bearing>, bool)> {
     let mut near = bearing::pool(index, message, WEIGHED).ok()?;
     near.retain(|b| b.close >= FAR);
     let texts: Vec<String> = near.iter().map(|b| format!("{}\n{}", b.heading, b.text)).collect();
-    let advice = crate::advisor::weigh(key, message, &texts).ok()?;
+    let model = crate::advisor::model(home, provider, key).ok()?;
+    let advice = provider.weigh(key, &model, message, &texts).ok()?;
     let mut kept: Vec<(f32, bearing::Bearing)> =
         near.into_iter().zip(advice.notes).map(|(b, p)| (p + b.close, b)).filter(|(s, _)| *s >= SURE).collect();
     kept.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -147,7 +156,7 @@ pub fn for_message(
     told: &HashSet<String>,
     room: Room,
     message: &str,
-    advisor: Option<&Secret>,
+    advisor: Option<&Advisor>,
 ) -> Result<Option<Said>> {
     let mut given: Vec<Given> = Vec::new();
     let mut add = |found: Vec<bearing::Bearing>, from: &str, project: &Project| {
@@ -165,7 +174,7 @@ pub fn for_message(
         given.len()
     };
     let index = Index::open(project)?;
-    let weighed = advisor.and_then(|key| weighed(&index, key, message));
+    let weighed = advisor.and_then(|key| weighed(home, &index, key, message));
     let stated = weighed.as_ref().is_some_and(|w| w.1) && crate::settings::Settings::load(home).personal;
     let found = match weighed {
         Some((kept, _)) => kept.into_iter().filter(|b| !told.contains(&b.id)).take(room.message).collect(),

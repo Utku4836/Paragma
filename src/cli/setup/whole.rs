@@ -59,6 +59,9 @@ pub fn settings_text(home: &Home, style: &Style) -> String {
     out
 }
 
+const ADVISOR: &str = "memory.advisor";
+const MODEL: &str = "memory.advisor_model";
+
 /// `key=value`, one or several: all of them or none.
 pub fn set(home: &Home, pairs: &[String]) -> Result<()> {
     let mut changes = Vec::new();
@@ -66,20 +69,56 @@ pub fn set(home: &Home, pairs: &[String]) -> Result<()> {
         let (k, v) = p.split_once('=').ok_or_else(|| fail(USAGE, format!("{p:?}: give <key>=<value>")))?;
         changes.push((k.trim().to_string(), v.trim().trim_matches('"').to_string()));
     }
+    let given =
+        |changes: &[(String, String)], key: &str| changes.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    let before = Settings::load(home);
+    let provider = given(&changes, ADVISOR).unwrap_or(before.advisor.clone());
+    let provider = crate::advisor::PROVIDERS.iter().find(|p| p.id == provider);
+    let model = given(&changes, MODEL).filter(|m| !m.is_empty() && m != "default");
+    if let (Some(model), Some(provider)) = (&model, provider)
+        && let Some(key) = provider.a_key(home, None)
+        && let Ok(offered) = provider.models(&key)
+        && !offered.iter().any(|m| m.name == *model)
+    {
+        let offered = crate::advisor::names(&offered);
+        return Err(fail(
+            USAGE,
+            format!("{} offers your key no decision model {model:?} (it offers: {offered})", provider.name),
+        ));
+    }
+    // another provider has other models
+    if model.is_none() && provider.is_some_and(|p| p.id != before.advisor) {
+        changes.push((MODEL.into(), "default".into()));
+    }
     Settings::set(home, &changes).map_err(|e| fail(USAGE, e.to_string()))?;
+    let mut offers = None;
+    if let Some(provider) = provider.filter(|_| given(&changes, ADVISOR).is_some())
+        && let Some(key) = provider.a_key(home, None)
+    {
+        // without a network yet, the first message chooses it
+        match crate::advisor::model(home, provider, &key) {
+            Ok(_) => changes.push((MODEL.into(), String::new())),
+            Err(_) => offers = provider.models(&key).ok(),
+        }
+    }
     let now = Settings::load(home).all();
+    changes.sort();
+    changes.dedup_by(|a, b| a.0 == b.0);
     for (key, _) in &changes {
         if let Some(s) = now.iter().find(|s| s.key == *key) {
             println!("ok {} = {}  ({})", s.key, s.value, s.about);
         }
     }
-    if changes.iter().any(|(key, _)| key == "memory.advisor") {
+    if let Some(offered) = offers.filter(|o| !o.is_empty()) {
+        println!("choose its model: pg setup --set {MODEL}=<name>; it offers {}", crate::advisor::names(&offered));
+    }
+    if let Some(provider) = provider.filter(|_| given(&changes, ADVISOR).is_some()) {
         let without = crate::advisor::without_a_key(home);
         if !without.is_empty() {
             println!(
                 "it works in projects that keep a key for it; without one: {}. Each with: {}",
                 without.join(", "),
-                crate::advisor::GIVE_A_KEY
+                provider.give_a_key()
             );
         }
     }
@@ -145,19 +184,22 @@ pub fn check(cx: &Context, style: &Style, only: Option<&str>, as_json: bool) -> 
         });
     }
     if only.is_none_or(|o| o == "all")
-        && let Some(project) = cx.project.as_ref().filter(|_| Settings::load(&cx.home).advisor != "off")
+        && let Some(project) = cx.project.as_ref()
+        && let Some(provider) = crate::advisor::chosen(&Settings::load(&cx.home))
     {
         let keys = crate::project::env::everywhere(project, &cx.code_dirs(project));
         let started = std::time::Instant::now();
-        let tried = match crate::advisor::key(&keys) {
-            Some(key) => crate::advisor::weigh(key, "hello", &[]).map_err(|e| crate::output::error_text(&e)),
-            None => Err(format!("project {} keeps no key for it: {}", project.name, crate::advisor::GIVE_A_KEY)),
+        let tried = match provider.key(&keys) {
+            Some(key) => crate::advisor::model(&cx.home, provider, key)
+                .and_then(|m| provider.weigh(key, &m, "hello", &[]).map(|_| m))
+                .map_err(|e| crate::output::error_text(&e)),
+            None => Err(format!("project {} keeps no key for it: {}", project.name, provider.give_a_key())),
         };
         found.push(Found {
             what: format!("advisor in {}", project.name),
             ok: tried.is_ok(),
             said: match tried {
-                Ok(_) => format!("answered ({} ms)", started.elapsed().as_millis()),
+                Ok(model) => format!("{model} answered ({} ms)", started.elapsed().as_millis()),
                 Err(e) => format!("{e}; until then the search on this computer decides"),
             },
         });
