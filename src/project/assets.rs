@@ -3,6 +3,7 @@
 //! selectors and metadata never cause a file to execute or leave the device.
 mod intake;
 mod motion;
+pub(super) use intake::payload;
 pub(crate) use intake::{apply_import, import_many, preview_import, revise_text, revise_text_checked};
 pub(crate) use motion::move_plan;
 

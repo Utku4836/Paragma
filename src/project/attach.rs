@@ -16,7 +16,7 @@ use super::Project;
 use crate::index::update_note;
 use crate::note::Note;
 use crate::output::{date, now};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -57,12 +57,47 @@ pub struct Card {
 
 /// FNV-1a over every byte: the same file is known again.
 pub fn hash(bytes: &[u8]) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    format!("{:016x}", hash_next(0xcbf2_9ce4_8422_2325, bytes))
+}
+fn hash_next(mut h: u64, bytes: &[u8]) -> u64 {
     for b in bytes {
         h ^= *b as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    format!("{h:016x}")
+    h
+}
+
+/// A restored original may differ even when its name and length still match.
+/// Stream the current edition rather than holding two large files in memory.
+fn recorded_bytes(path: &Path, recorded: &str) -> Result<()> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0u8; 32 * 1024];
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h = hash_next(h, &buf[..n]);
+    }
+    ensure!(
+        format!("{h:016x}") == recorded,
+        "the kept file changed outside its recorded revision; inspect both copies before replacing it"
+    );
+    Ok(())
+}
+
+/// On filesystems without hard links, a failed read or write must not leave
+/// a partial backup under the next version's final name.
+fn copy_backup(mut source: impl std::io::Read, backup: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let parent = backup.parent().ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::copy(&mut source, &mut staged)?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(backup).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// "34 KB", "2.1 MB".
@@ -265,54 +300,88 @@ pub fn keep(project: &Project, rel: &str, source: &Path) -> Result<Kept> {
     let from = std::path::absolute(source).unwrap_or_else(|_| source.to_path_buf()).display().to_string();
     let today = date(now());
     let title = Path::new(&rel).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let (_, kept) = update_note(project, &rel, |n, exists, _| {
+    let (_, kept) = update_note(project, &rel, |n, exists, index| {
         if !exists {
             n.props.set_text("type", crate::note::Kind::Note.as_str());
             n.props.set_text("title", title.clone());
         }
         let mut all = cards(n);
-        let kept = match all
-            .iter_mut()
-            .find(|c| c.name == name && c.details.as_ref().is_none_or(|d| d.rel.is_none() && d.opaque.is_none()))
-        {
-            Some(c) if c.hash == h => {
-                let kept = super::assets::checked_relative(
-                    &project.dir,
-                    &folder.join(&c.name).to_string_lossy().replace('\\', "/"),
-                )?;
-                ensure!(std::fs::read(kept)? == bytes, "kept file differs from this input; nothing overwritten");
-                Kept::Same { name: name.clone() }
-            }
+        let mut named = all.iter_mut().filter(|c| c.name == name);
+        let existing = named.next();
+        ensure!(
+            named.next().is_none(),
+            "several files on this note have that name; inspect their references or use a distinct name"
+        );
+        let kept = match existing {
             Some(c) => {
-                // the one there becomes a version, named by its number
-                let k = c.versions.len() + 1;
-                let old = match name.rsplit_once('.') {
-                    Some((stem, ext)) => format!("{stem}.v{k}.{ext}"),
-                    None => format!("{name}.v{k}"),
-                };
-                ensure!(!dir.join(&old).exists(), "version destination already exists; not overwriting it");
-                let current = dir.join(&c.name);
-                ensure!(std::fs::symlink_metadata(&current)?.is_file(), "not a regular attachment");
-                std::fs::hard_link(&current, dir.join(&old)).or_else(|_| {
-                    use std::io::Write;
-                    let bytes = std::fs::read(&current)?;
-                    let mut dest = std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&old))?;
-                    dest.write_all(&bytes)?;
-                    dest.sync_all()
-                })?;
-                c.versions.push((old.clone(), c.size, c.date.clone(), c.hash.clone()));
-                super::files::write_atomic(&dir.join(&name), &bytes)?;
-                c.size = bytes.len() as u64;
-                c.date = today.clone();
-                c.source = from.clone();
-                c.hash = h.clone();
-                Kept::Version { name: name.clone(), size: bytes.len() as u64, old }
+                let owner = n.id().context("file owner has no stable identity; inspect its note")?;
+                let asset = super::assets::from_card(owner, &rel, c).context("cannot read the existing file card")?;
+                let current = super::assets::checked_relative(&project.dir, &asset.rel)
+                    .context("the recorded original is unavailable; inspect the note and the saved file")?;
+                if c.hash == h {
+                    ensure!(std::fs::read(current)? == bytes, "kept file differs from this input; nothing overwritten");
+                    Kept::Same { name: name.clone() }
+                } else {
+                    let conflict: bool = index.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1 AND path!=?2)",
+                        (owner, &rel),
+                        |r| r.get(0),
+                    )?;
+                    ensure!(!conflict, "file owner is ambiguous; resolve conflicting owner notes before replacing it");
+                    recorded_bytes(&current, &c.hash)?;
+                    let (old, old_rel) = if asset.rel.starts_with(".pg-files/") {
+                        // Do not materialize a previously private, immutable original in a visible folder.
+                        ensure!(
+                            bytes.len() <= 24 * 1024 * 1024 && c.versions.len() < 24,
+                            "file or history exceeds the managed revision limit; keep a separate output"
+                        );
+                        let d = c.details.as_mut().context("managed file identity is missing")?;
+                        let (next, _) = super::assets::payload(project, &d.key, &name, &bytes)?;
+                        d.rel = Some(next);
+                        (name.clone(), asset.rel.clone())
+                    } else {
+                        // A moved owner can live in a different folder to its original.
+                        // Keep the legacy on-disk layout and pin the actual old path on the card.
+                        let k = c.versions.len() + 1;
+                        let leaf = current.file_name().and_then(|v| v.to_str()).context("invalid recorded filename")?;
+                        let old = match leaf.rsplit_once('.') {
+                            Some((stem, ext)) => format!("{stem}.v{k}.{ext}"),
+                            None => format!("{leaf}.v{k}"),
+                        };
+                        let backup = current.with_file_name(&old);
+                        ensure!(
+                            backup.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                            "version destination already exists; not overwriting it"
+                        );
+                        std::fs::hard_link(&current, &backup)
+                            .or_else(|_| copy_backup(std::fs::File::open(&current)?, &backup))?;
+                        super::files::write_atomic(&current, &bytes)?;
+                        c.source = from.clone();
+                        let old_rel = Path::new(&asset.rel).with_file_name(&old).to_string_lossy().replace('\\', "/");
+                        (old, old_rel)
+                    };
+                    if let Some(d) = &mut c.details
+                        && d.rel.is_some()
+                    {
+                        d.history.insert(c.hash.clone(), old_rel);
+                    }
+                    let old_label = if asset.rel.starts_with(".pg-files/") {
+                        format!("the pinned revision @{}", c.hash)
+                    } else {
+                        old.clone()
+                    };
+                    c.versions.push((old, c.size, c.date.clone(), c.hash.clone()));
+                    c.size = bytes.len() as u64;
+                    c.date = today.clone();
+                    c.hash = h.clone();
+                    Kept::Version { name: name.clone(), size: bytes.len() as u64, old: old_label }
+                }
             }
             None => {
                 // a file of that name beside the note, not one pg kept: another name
                 let mut file = name.clone();
                 let mut k = 2;
-                while dir.join(&file).symlink_metadata().is_ok() {
+                while dir.join(&file).symlink_metadata().is_ok() || all.iter().any(|c| c.name == file) {
                     file = match name.rsplit_once('.') {
                         Some((stem, ext)) => format!("{stem}-{k}.{ext}"),
                         None => format!("{name}-{k}"),
@@ -385,3 +454,27 @@ pub fn all(projects: &Path) -> Vec<(String, u64)> {
 #[rustfmt::skip]
 #[path = "../../unit/src/project/attach.rs"]
 mod tests;
+
+#[cfg(test)]
+mod copy_backup_tests {
+    use super::copy_backup;
+    use std::io::{Error, Read};
+
+    #[test]
+    fn the_copy_fallback_never_publishes_a_partial_or_overwrites_an_existing_version() {
+        struct Fails;
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(Error::other("simulated device read failure"))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("report.v1.txt");
+        assert!(copy_backup(b"partial".as_slice().chain(Fails), &target).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        copy_backup(b"complete".as_slice(), &target).unwrap();
+        assert!(copy_backup(b"another file".as_slice(), &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"complete");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
