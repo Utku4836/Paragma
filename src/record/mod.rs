@@ -52,6 +52,8 @@ const RULES_FOR_A_SKILL: usize = 3;
 const RULES_COMPARED: usize = 6;
 /// An error this close (or with the same signature) is the same error.
 const SAME_ERROR: f32 = 0.90;
+/// Lines of its symptom an error collects.
+const SYMPTOMS: usize = 12;
 /// An error line this close to a record's, with a word of its own shared, is
 /// known: its fix is shown. On 46 real records a line was at least 0.64
 /// alike with its own.
@@ -580,6 +582,7 @@ pub fn error(project: &Project, e: &ErrorInput) -> Result<Written> {
     } else {
         None
     };
+    let by_meaning = exact.is_none();
     let same = match exact {
         Some(path) => Some(path),
         // pg's own drafts are one a thing, by their line: "flaky test: TestA"
@@ -645,6 +648,13 @@ pub fn error(project: &Project, e: &ErrorInput) -> Result<Written> {
             n.props.set_text("last_seen", today.clone());
             merge_files(n);
             fill(n);
+            // taken for the same by its meaning: the words it came in are
+            // kept, the next one may come in them too
+            let kept = n.section("Symptom").unwrap_or_default();
+            let known = kept.lines().any(|l| signature::normalize(l) == signature);
+            if by_meaning && !known && kept.lines().count() < SYMPTOMS {
+                n.set_section("Symptom", &format!("{}\n{}", kept.trim_end(), one_line(e.line.trim(), 400)));
+            }
             let promote = promotion(index, n, &project.name)?;
             if promote.is_some() {
                 n.props.set_text("proposed_as_skill", today.clone());
