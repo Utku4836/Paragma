@@ -4,19 +4,6 @@
 use anyhow::{Context, Result};
 use std::path::Path;
 
-/// A merge may temporarily contain env values. Restrict access before
-/// creating any files; TempDir removes them on both success and error.
-pub fn merge_scratch(parent: &Path) -> Result<tempfile::TempDir> {
-    let mut b = tempfile::Builder::new();
-    b.prefix("paragma-join-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        b.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    b.tempdir_in(parent).context("prepare a private merge folder")
-}
-
 pub fn read(p: impl AsRef<Path>) -> Result<Vec<u8>> {
     let p = p.as_ref();
     std::fs::read(p).with_context(|| format!("read {}", p.display()))

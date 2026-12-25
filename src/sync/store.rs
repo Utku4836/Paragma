@@ -542,7 +542,8 @@ impl<'a> Mirror<'a> {
         };
         let project = |rel: &str| rel.split('/').next().unwrap_or("").to_string();
         // gone from one side since the last sync, still on the other
-        let moved: Vec<String> = base.keys().filter(|r| here.contains(*r) != there.contains_key(*r)).cloned().collect();
+        let moved: Vec<String> =
+            base.keys().filter(|r| !(here.contains(*r) && there.contains_key(*r))).cloned().collect();
         for old in moved {
             let Some(was) = self.base_text(&old).and_then(|b| String::from_utf8(b).ok()) else { continue };
             let Some(id) = super::ids::id_of(&old, &was) else { continue };
@@ -563,8 +564,6 @@ impl<'a> Mirror<'a> {
                 self.keep_base_text(&to, Some(theirs.as_bytes()));
                 base.insert(to, Was { hash: fingerprint(theirs.as_bytes()), stamp });
             } else {
-                // moved here; is it changed there?
-                let Some((_, theirs)) = self.note_there(&old).filter(|(_, t)| *t != was) else { continue };
                 let mut found = None;
                 for r in here.iter().filter(|r| new(r)) {
                     if let Some(text) = read(r)?.filter(|t| super::ids::id_of(r, t).as_ref() == Some(&id)) {
@@ -573,6 +572,26 @@ impl<'a> Mirror<'a> {
                     }
                 }
                 let Some((to, now)) = found else { continue };
+                if !there.contains_key(&old) {
+                    // moved on both sides: one note, in the place it has there
+                    let place = there
+                        .keys()
+                        .filter(|r| new(r))
+                        .find_map(|r| self.note_there(r).filter(|(x, _)| *x == id).map(|(_, text)| (r.clone(), text)));
+                    let Some((place, theirs)) = place.filter(|(p, _)| *p != to && !here.contains(p)) else { continue };
+                    let j = super::join::join(&place, Some(&was), &now, &theirs);
+                    write_atomic(&projects.join(&place), j.text.as_bytes())?;
+                    crate::sync::fsx::remove_gone(projects.join(&to))?;
+                    remove_empty_dirs(&projects, &to);
+                    let stamp = there.get(&place).cloned().unwrap_or_default();
+                    self.keep_base_text(&place, Some(theirs.as_bytes()));
+                    base.insert(place, Was { hash: fingerprint(theirs.as_bytes()), stamp });
+                    base.remove(&old);
+                    self.keep_base_text(&old, None);
+                    continue;
+                }
+                // moved here; is it changed there?
+                let Some((_, theirs)) = self.note_there(&old).filter(|(_, t)| *t != was) else { continue };
                 let j = super::join::join(&to, Some(&was), &now, &theirs);
                 write_atomic(&projects.join(&to), j.text.as_bytes())?;
                 self.store.remove(&old)?;

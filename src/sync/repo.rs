@@ -559,18 +559,38 @@ impl<'a> Mirror<'a> {
         }
         let gone: Vec<String> =
             here.iter().chain(&there).filter(|(how, _)| *how == 'D').map(|(_, p)| p.clone()).collect();
-        let known = self
+        let known: std::collections::HashSet<(String, String)> = self
             .ids_at(base, gone.iter())?
             .into_iter()
             .map(|(rel, id)| (rel.split('/').next().unwrap_or("").to_string(), id))
             .collect();
+        // a note moved on both sides, each to a place of its own: one note,
+        // in the place the others have it
+        let projects = self.home.projects_dir();
+        let mut moved = false;
+        for (rel, id) in self.ids_at(ours, added(&here).iter())? {
+            let project = rel.split('/').next().unwrap_or("");
+            let Some((to, _)) = new.iter().find(|(r, x)| *x == id && *r != rel && r.split('/').next() == Some(project))
+            else {
+                continue;
+            };
+            if !known.contains(&(project.to_string(), id)) || projects.join(to).exists() {
+                continue;
+            }
+            let _lock = WriteLock::take(&projects.join(project).join(".pg"))?;
+            let Some(text) = super::fsx::read_optional(projects.join(&rel))? else { continue };
+            write_atomic(&projects.join(to), &text)?;
+            crate::sync::fsx::remove_gone(projects.join(&rel))?;
+            remove_empty_dirs(&projects, &rel);
+            moved = true;
+        }
         let mut mine = Vec::new();
         for (how, path) in here.iter().filter(|(how, path)| *how != 'D' && path.ends_with(".md")) {
             let base = if *how == 'M' { self.text_at(base, path)? } else { None };
             mine.push(super::ids::Mine { rel: self.of_memory(path), base });
         }
         let said = super::ids::make_room(&self.home.projects_dir(), &mine, &new, &known)?;
-        if !said.is_empty() {
+        if moved || !said.is_empty() {
             self.copy_in()?;
             self.commit(&format!("Paragma: {}", host()))?;
             out.renumbered.extend(said);
@@ -1297,13 +1317,10 @@ mod safe_sync {
 
     #[cfg(unix)]
     #[test]
-    fn private_folder_and_mirror_env_copies() -> Result<()> {
+    fn copies_of_env_files_are_private() -> Result<()> {
         use crate::sync::store::{Folder, Store};
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir()?;
-        let temp = crate::sync::fsx::merge_scratch(d.path())?;
-        assert_eq!(std::fs::metadata(temp.path())?.permissions().mode() & 0o077, 0);
-        drop(temp);
         let folder = Folder::new(d.path().to_owned());
         folder.write("service.env", b"test value")?;
         crate::sync::fsx::write(d.path().join("mirror.env"), b"test value")?;
