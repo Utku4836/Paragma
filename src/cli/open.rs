@@ -406,7 +406,7 @@ fn brief(
     for line in &advice {
         b.add(line);
     }
-    if let Some(line) = super::ls::tidy_line(project, state, &index) {
+    if let Some(line) = super::ls::tidy_line(project, state, &index, &folders) {
         b.add(&line);
     }
     let now = now();

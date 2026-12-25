@@ -76,7 +76,8 @@ fn review(cx: &Context) -> Result<()> {
     let behind = current::left_behind(&index, &state, &note, &cx.code_dirs(project))?;
     let subjects = current::one_subject(&index, &state)?;
     let long = current::long(&index)?;
-    if behind.is_empty() && subjects.is_empty() && long.is_empty() {
+    let planned = current::planned(&index, &state, &cx.code_dirs(project))?;
+    if behind.is_empty() && subjects.is_empty() && long.is_empty() && planned.is_empty() {
         println!("nothing to settle");
         return Ok(());
     }
@@ -86,6 +87,17 @@ fn review(cx: &Context) -> Result<()> {
     if shown < all.len() {
         println!("{}{} more: pg ls --review --budget {}", b.out, all.len() - shown, cx.budget * 2);
         return Ok(());
+    }
+    if !planned.is_empty() {
+        b.add(&format!(
+            "- {} about nothing but versions released since: where they planned those releases they are history now: pg rm <id> (kept in .archive); one that still holds: pg write --confirm <id>",
+            count(planned.len() as i64, "decision")
+        ));
+        let shown = planned.iter().take_while(|i| b.add(&format!("  {}", i.line))).count();
+        if shown < planned.len() {
+            println!("{}{} more: pg ls --review --budget {}", b.out, planned.len() - shown, cx.budget * 2);
+            return Ok(());
+        }
     }
     if !long.is_empty() {
         b.add(&format!(
@@ -124,12 +136,18 @@ fn unasked(cx: &Context) -> Result<()> {
 }
 
 /// Said once a week: what would make this memory easier to find things in.
-pub(super) fn tidy_line(project: &Project, state: &crate::state::State, index: &Index) -> Option<String> {
+pub(super) fn tidy_line(
+    project: &Project,
+    state: &crate::state::State,
+    index: &Index,
+    folders: &[std::path::PathBuf],
+) -> Option<String> {
     use crate::record::current;
     let subjects = current::one_subject(index, state).map_or(0, |l| l.len());
     let long = current::long(index).map_or(0, |l| l.len());
     let unasked = without_a_question(project).map_or(0, |l| l.len());
-    if subjects < SUBJECTS && long < LONG_ONES && unasked < UNASKED / 2 {
+    let planned = current::planned(index, state, folders).map_or(0, |l| l.len());
+    if subjects < SUBJECTS && long < LONG_ONES && planned < LONG_ONES && unasked < UNASKED / 2 {
         return None;
     }
     let week = crate::output::now() / (7 * 86_400);
@@ -139,6 +157,9 @@ pub(super) fn tidy_line(project: &Project, state: &crate::state::State, index: &
     let mut parts = Vec::new();
     if subjects > 0 {
         parts.push(format!("{} with several decisions in force", count(subjects as i64, "subject")));
+    }
+    if planned > 0 {
+        parts.push(format!("{} about releases that are out", count(planned as i64, "decision")));
     }
     if long > 0 {
         parts.push(format!("{} too long to be found well", count(long as i64, "decision")));
