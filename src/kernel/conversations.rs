@@ -265,6 +265,9 @@ pub fn claim_mark(f: &Facts, claims: &std::collections::BTreeMap<usize, Claim>, 
     }
 }
 
+/// Characters of a message shown: it was written to be read.
+const TOLD: usize = 1500;
+
 /// Notes the other conversations left here (pg write --tell) in the last day, each
 /// said once.
 pub fn told(f: &Facts) -> Vec<Hint> {
@@ -289,7 +292,7 @@ pub fn told(f: &Facts) -> Vec<Hint> {
                 Some(Hint {
                     key: format!("told:{}", e.seq),
                     weight: 95,
-                    text: format!("from {who} ({}): {}", ago(e.at, f.now), one_line(text, 200)),
+                    text: format!("from {who} ({}): {}", ago(e.at, f.now), one_line(text, TOLD)),
                     why: "another conversation here left it for the others".into(),
                 })
             }

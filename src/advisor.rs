@@ -27,6 +27,26 @@ pub fn key(secrets: &[Secret]) -> Option<&Secret> {
     KEYS.iter().find_map(|k| secrets.iter().find(|s| s.name == *k)).filter(|s| !s.value.trim().is_empty())
 }
 
+/// The projects the advisor cannot work in: it is on, and they keep no key
+/// for it (each project has keys of its own).
+pub fn without_a_key(home: &crate::project::Home) -> Vec<String> {
+    if crate::settings::Settings::load(home).advisor == "off" {
+        return Vec::new();
+    }
+    let links = crate::state::links::Links::load(home);
+    home.projects()
+        .into_iter()
+        .filter(|p| {
+            let folders: Vec<std::path::PathBuf> = links.folders_of(&p.name).into_iter().map(Into::into).collect();
+            key(&crate::project::env::everywhere(p, &folders)).is_none()
+        })
+        .map(|p| p.name)
+        .collect()
+}
+
+/// How a project gets the advisor's key.
+pub const GIVE_A_KEY: &str = "pg -p <project> write --secret \"Gemini Api Key\"";
+
 /// Whether the user said something to keep about them. Of 36 messages in
 /// three languages it told 15 of 16 such ones, and none of the others.
 const LASTING: &str = "Does the user state something lasting in this message: a wish or rule for how the agent should work, a correction of how it works, or a fact about themselves, that will still hold in later conversations and other projects (not just an instruction for the task at hand)?";
