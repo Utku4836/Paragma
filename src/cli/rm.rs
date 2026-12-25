@@ -58,6 +58,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                     }
                 }
                 n.body = kept.join("\n");
+                crate::record::asked::tidy(n);
                 Ok(())
             })?;
             if !a.hard {

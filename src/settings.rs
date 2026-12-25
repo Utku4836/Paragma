@@ -32,6 +32,9 @@ pub struct Settings {
     pub skill_copies: bool,
     /// Whether agents get what personal memory has for the moment.
     pub personal: bool,
+    /// Who weighs the notes near a message besides the local search: off or
+    /// a provider (advisor.rs).
+    pub advisor: String,
     /// Lines of config.toml pg could not read (pg doctor shows them).
     pub problems: Vec<String>,
 }
@@ -46,6 +49,7 @@ impl Default for Settings {
             show_given: true,
             skill_copies: true,
             personal: true,
+            advisor: "off".into(),
             problems: Vec::new(),
         }
     }
@@ -108,6 +112,7 @@ impl Settings {
         let show_given = one_of("memory.show", &["on", "off"], "on") == "on";
         let skill_copies = one_of("memory.skills", &["on", "off"], "on") == "on";
         let personal = one_of("memory.personal", &["on", "off"], "on") == "on";
+        let advisor = one_of("memory.advisor", crate::advisor::CHOICES, "off");
         let split = "screen.notes_split";
         let notes_split = match values.get(split).map(|v| (v, v.parse::<u16>())) {
             None => default.notes_split,
@@ -117,7 +122,7 @@ impl Settings {
                 default.notes_split
             }
         };
-        Settings { theme, icons, notes_split, mode, show_given, skill_copies, personal, problems }
+        Settings { theme, icons, notes_split, mode, show_given, skill_copies, personal, advisor, problems }
     }
 
     /// Every setting, in the order config.toml has them.
@@ -158,6 +163,11 @@ impl Settings {
                 "memory.personal",
                 on(self.personal),
                 "on | off: agents get your own notes when they matter (Memory tab)",
+            ),
+            one(
+                "memory.advisor",
+                self.advisor.clone(),
+                "off | google: a decision model weighs the notes near your message (your message and up to ten notes go to Google; needs GEMINI_API_KEY in the project)",
             ),
         ]
     }

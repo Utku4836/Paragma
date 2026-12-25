@@ -116,6 +116,8 @@ struct Prepared {
     props: String,
     pieces: Vec<note::Chunk>,
     owned_files: Vec<String>,
+    /// (record, a way the user asks for it)
+    asked: Vec<(String, String)>,
 }
 
 /// Prepares many notes at once, one share of them per core.
@@ -229,6 +231,7 @@ fn prepare_contents(
         size: meta.len(),
         props: serde_json::Value::Object(props).to_string(),
         pieces: found,
+        asked: crate::record::asked::of(&n, rel.trim_end_matches(".md")),
     }
 }
 
@@ -243,6 +246,7 @@ fn store(tx: &Transaction, p: &Prepared) -> Result<()> {
     )?;
     let mut insert_fts =
         tx.prepare_cached("INSERT INTO chunks_fts(rowid, title, heading, text) VALUES (?1, ?2, ?3, ?4)")?;
+    let mut first: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
     for c in &p.pieces {
         let key = store::want(tx, &format!("{}. {}. {}", p.title, c.heading, c.text))?;
         let said = match crate::record::said(c.kind, &c.text) {
@@ -251,7 +255,19 @@ fn store(tx: &Transaction, p: &Prepared) -> Result<()> {
         };
         insert.execute(params![p.rel, c.id, c.kind.as_str(), p.title, c.heading, c.text, key, said])?;
         let [title, heading, text] = [&p.title, &c.heading, &c.text].map(|t| super::one_i(t));
-        insert_fts.execute(params![tx.last_insert_rowid(), title, heading, text])?;
+        let row = tx.last_insert_rowid();
+        insert_fts.execute(params![row, title, heading, text])?;
+        first.entry(&c.id).or_insert(row);
+    }
+    // the ways a user asks for them: found by, never shown
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO chunks(path, ref, kind, title, heading, text, key, asks_for) VALUES (?1, '', 'asked', '', '', ?2, ?3, ?4)",
+    )?;
+    for (id, text) in &p.asked {
+        if let Some(row) = first.get(id.as_str()) {
+            insert.execute(params![p.rel, text, store::want(tx, text)?, row])?;
+            insert_fts.execute(params![tx.last_insert_rowid(), "", "", super::one_i(text)])?;
+        }
     }
     Ok(())
 }

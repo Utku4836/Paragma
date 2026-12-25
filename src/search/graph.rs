@@ -169,7 +169,9 @@ pub fn connected_by(
     }
     crate::output::mark("connected: same work");
     // the closest in meaning
-    let mut st = index.db.prepare_cached("SELECT c.ref, v.vec FROM chunks c JOIN vectors v ON v.key = c.key")?;
+    let mut st = index
+        .db
+        .prepare_cached("SELECT c.ref, v.vec FROM chunks c JOIN vectors v ON v.key = c.key WHERE c.asks_for IS NULL")?;
     let pieces: Vec<(String, Vec<f32>)> = st
         .query_map([], |r| Ok((r.get::<_, String>(0)?, embed::from_bytes(&r.get::<_, Vec<u8>>(1)?))))?
         .flatten()

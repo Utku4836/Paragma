@@ -6,7 +6,7 @@ Paragma keeps what one conversation should tell the next: a project's decisions,
 
 **Working**
 - Builds and tests: `pg_run`. On an error: `pg_find` with the error line. A known fix is a lead: check it against the code, then rerun what failed.
-- Keep what the code does not say with `pg_write`, when it happens: a `decision` in one sentence with its `why`, a `rule`, an `error` with `cause` and `fix`, or a note as `path` and `text`. One that no longer holds is replaced with `supersedes`.
+- Keep what the code does not say with `pg_write`, when it happens: a `decision` in one sentence with its `why`, a `rule`, an `error` with `cause` and `fix`, or a note as `path` and `text`. One that no longer holds is replaced with `supersedes`. With each, `asked`: two short sentences the user would type when it should come up, in their words and language.
 - Work done for the third time, an error that came back, several rules about one piece of work: write it as a skill yourself, without asking, and say so in one line. Its `path` is `<project>-skills/<topic>/<name>`, its `text` "When: ...", "Not when: ...", the steps, the traps, the check. Update the one there is before you open another.
 - What the brief lists as possibly out of date, ask the user about; then change it, or keep it with `confirm`.
 - A key: `pg` with `["write","--secret","<title>"]` opens a window on the user's computer for them to paste it. Use it as `$NAME` in `pg_run`. Keys never go into notes, code or the chat.

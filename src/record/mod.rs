@@ -11,6 +11,7 @@
 //! - an error seen again and again is said to be worth a lesson (a skill in
 //!   the project's skills folder).
 
+pub mod asked;
 pub mod current;
 pub mod related;
 pub mod secrets;
@@ -172,6 +173,10 @@ pub fn rule_replacing(project: &Project, text: &str, group: Option<&str>, old: &
         let section = n.section(group).unwrap_or_default();
         let line = format!("- {id}: {text}");
         n.set_section(group, &if section.is_empty() { line } else { format!("{section}\n{line}") });
+        // asked for in the same words
+        let questions = n.props.list(&format!("asked_{old}"));
+        asked::add(n, &id, &questions);
+        asked::tidy(n);
         Ok(id)
     })?;
     update_note(project, RULES_REPLACED_FILE, |n, exists, _| {
@@ -474,7 +479,13 @@ fn write_decision(
         (rel, stamp)
     });
     for (old, path, archived) in old {
+        let questions = crate::project::files::read_text(&project.dir.join(&path))
+            .map(|t| Note::parse(&t).props.list("asked"))
+            .unwrap_or_default();
         supersede(project, &path, archived, &id)?;
+        if !questions.is_empty() {
+            keep_asked(project, &id, &questions)?;
+        }
         if let Some((_, said)) = by_itself.as_ref().filter(|(o, _)| *o == old) {
             notes.push(replaced_by_itself(&old, said));
             continue;
@@ -487,6 +498,17 @@ fn write_decision(
     }
     let what = if updated.is_some() { "updated: the same decision as before" } else { "created" };
     Ok((Written { id, what: what.into(), notes }, created))
+}
+
+/// Keeps the ways a user asks for a record. Whether any was new; None: no
+/// such record.
+pub fn keep_asked(project: &Project, id: &str, questions: &[String]) -> Result<Option<bool>> {
+    let Some(row) = Index::open(project)?.note_by_ref(id)? else { return Ok(None) };
+    if row.kind == Kind::Project {
+        return Ok(None);
+    }
+    let (_, new) = update_note(project, &row.path, |n, _, _| Ok(asked::add(n, id, questions)))?;
+    Ok(Some(new))
 }
 
 /// A decision marked superseded by another; one in an archive is changed
@@ -803,8 +825,11 @@ fn another_number(index: &Index, path: &str, line: &str, cause: Option<&str>) ->
     if symptom(index, path).is_none_or(|s| numbers(&s) == numbers(line)) {
         return Ok(false);
     }
-    let text: String =
-        index.db.query_row("SELECT group_concat(text, char(10)) FROM chunks WHERE path = ?1", [path], |r| r.get(0))?;
+    let text: String = index.db.query_row(
+        "SELECT group_concat(text, char(10)) FROM chunks WHERE path = ?1 AND asks_for IS NULL",
+        [path],
+        |r| r.get(0),
+    )?;
     let theirs = Note::parse(&text).section("Cause").unwrap_or_default();
     Ok(!theirs.trim().is_empty() && !same_words(&theirs, cause))
 }

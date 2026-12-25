@@ -87,7 +87,7 @@ pub enum RecordStatus {
 }
 
 impl RecordStatus {
-    fn from_props(raw: &str) -> Self {
+    pub(crate) fn from_props(raw: &str) -> Self {
         match raw {
             "active" => Self::Active,
             "superseded" => Self::Superseded,
@@ -116,7 +116,7 @@ impl RecordStatus {
 
 // For the index's notes table (aliased as n). Legacy replacements carry
 // this property even when the ordinary sort status is still "active".
-const INDEX_STATUS: &str = "CASE WHEN n.kind = 'decision' AND
+pub(crate) const INDEX_STATUS: &str = "CASE WHEN n.kind = 'decision' AND
     json_type(CASE WHEN json_valid(n.props) THEN n.props ELSE '{}' END, '$.superseded_by') = 'text'
     THEN 'superseded' ELSE n.status END";
 
@@ -164,7 +164,7 @@ pub(crate) fn find_in_snapshot(index: &Index, query: &str, with_evidence: bool) 
     crate::output::mark("search: meaning");
     // pieces not read for meaning yet can only be found by their words: any
     // of them counts then
-    let read = alike.len() as i64 >= index.count("SELECT COUNT(*) FROM chunks");
+    let read = alike.len() as i64 >= index.count("SELECT COUNT(*) FROM chunks WHERE asks_for IS NULL");
     let words = rank::words_in(index, query, !read)?;
     crate::output::mark("search: words");
     let most_words = words.values().copied().fold(0.0, f64::max);

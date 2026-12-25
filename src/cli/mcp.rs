@@ -402,6 +402,7 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
             v.push("write".into());
             if let Some(r) = s(a, "rule") {
                 flag(&mut v, "--rule", Some(r));
+                flag(&mut v, "--why", s(a, "why"));
                 flag(&mut v, "--supersedes", s(a, "supersedes"));
             } else if let Some(d) = s(a, "decision") {
                 flag(&mut v, "--decision", Some(d));
@@ -426,7 +427,7 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
                 let title = s(a, "title");
                 match s(a, "text") {
                     Some(text) => v.push(text),
-                    None if about.is_some() || title.is_some() => {}
+                    None if about.is_some() || title.is_some() || a["asked"].is_array() => {}
                     None => return None,
                 }
                 flag(&mut v, "--description", about);
@@ -434,6 +435,9 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
                 if a["append"].as_bool() == Some(true) {
                     v.push("--append".into());
                 }
+            }
+            for q in a["asked"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                flag(&mut v, "--asked", Some(q.to_string()));
             }
         }
         "pg_run" => {
@@ -609,7 +613,8 @@ fn tools() -> Value {
             "Keep one thing: a decision (one sentence) with why, a rule, an error with cause and fix, or a note or skill as path and text. supersedes: ids it replaces (d2,d9). confirm: an id, goal or step:4 that still holds. tell: a line for the other conversations. ask, or question with answer: what waits on the user. description: what a note or file is about. title with path (an id, d5): a short title for a record that has a long one.",
             json!({"rule":text,"decision":text,"why":text,"supersedes":text,"error":text,"cause":text,"fix":text,
                 "path":text,"text":text,"append":flag,"confirm":text,"tell":text,"ask":text,
-                "question":text,"answer":text,"description":text,"title":text}),
+                "question":text,"answer":text,"description":text,"title":text,
+                "asked":{"type":"array","items":{"type":"string"},"maxItems":4,"description":"How the user would bring it up, in their words and language: two short sentences. With path (an id, d5) for a record that is there."}}),
             &[]
         ),
         tool(

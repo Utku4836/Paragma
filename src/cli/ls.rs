@@ -44,6 +44,9 @@ pub struct Args {
     /// What changed in the code since the last commit and what it reaches: callers not updated, the tests to run
     #[arg(long, conflicts_with_all = ["code", "todo", "due"])]
     changed: bool,
+    /// Records a message of the user would not bring yet, the newest first: how they would ask is missing
+    #[arg(long, conflicts_with_all = ["code", "todo", "due", "changed", "user", "files", "path", "given", "review"])]
+    unasked: bool,
     /// The notes the hooks gave lately and why (a wrong one: pg write --mute <id>)
     #[arg(long, conflicts_with_all = ["code", "todo", "due", "changed", "user", "files", "path"])]
     given: bool,
@@ -95,6 +98,64 @@ fn review(cx: &Context) -> Result<()> {
     Ok(())
 }
 
+/// Records written down at a time.
+const UNASKED: usize = 25;
+
+/// The records in force without a way the user asks for them.
+fn unasked(cx: &Context) -> Result<()> {
+    let project = cx.need_project()?;
+    let all = without_a_question(project)?;
+    if all.is_empty() {
+        println!("every record has a way the user asks for it");
+        return Ok(());
+    }
+    let mut b = Budget::new(cx.budget.max(2500));
+    b.add(&format!(
+        "{} without a way the user asks for them. For each of these write two short sentences the user would type when it should come up: in their words and language, not the record's, from two sides (a wish, a symptom). All at once, to: pg write --asked - as lines \"d4 | first | second\"",
+        count(all.len() as i64, "record")
+    ));
+    for (id, text) in all.iter().take(UNASKED) {
+        if !b.add(&format!("{id}: {}", one_line(text, 220))) {
+            break;
+        }
+    }
+    print!("{}", b.out);
+    Ok(())
+}
+
+/// Said once a week, while a good part of the records waits for it.
+pub(super) fn unasked_line(project: &Project, state: &crate::state::State) -> Option<String> {
+    let week = crate::output::now() / (7 * 86_400);
+    let n = without_a_question(project).ok()?.len();
+    (n >= UNASKED / 2 && state.claim(&format!("unasked:{week}"), "said").ok()?).then(|| {
+        format!(
+            "{} here do not come with the user's messages yet, only when searched for: pg ls --unasked gives {UNASKED} at a time to write two sentences for (a few minutes; tell the user in one line)",
+            count(n as i64, "record")
+        )
+    })
+}
+
+pub(super) fn without_a_question(project: &Project) -> Result<Vec<(String, String)>> {
+    let index = Index::open(project)?;
+    let mut st = index.db.prepare(&format!(
+        "SELECT c.ref, c.title, c.text, {}, c.kind FROM chunks c JOIN notes n ON n.path = c.path
+         WHERE c.asks_for IS NULL AND c.kind IN ('rule', 'decision', 'error', 'note') AND c.ref <> ''
+           AND NOT EXISTS (SELECT 1 FROM chunks q WHERE q.path = c.path AND q.asks_for IN
+               (SELECT rowid FROM chunks o WHERE o.path = c.path AND o.ref = c.ref))
+         GROUP BY c.path, c.ref ORDER BY n.mtime DESC, c.rowid DESC",
+        crate::search::INDEX_STATUS
+    ))?;
+    let rows = st.query_map([], |r| {
+        let kind: String = r.get(4)?;
+        let (title, text): (String, String) = (r.get(1)?, r.get(2)?);
+        let status: Option<String> = r.get(3)?;
+        Ok((r.get::<_, String>(0)?, if kind == "note" { format!("{title}: {text}") } else { text }, status))
+    })?;
+    let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let holds = |s: &Option<String>| crate::search::RecordStatus::from_props(s.as_deref().unwrap_or("")).is_current();
+    Ok(rows.into_iter().filter(|r| holds(&r.2)).map(|(id, text, _)| (id, text)).collect())
+}
+
 /// What the hooks gave, newest first, each with why.
 fn given(cx: &Context) -> Result<()> {
     let project = cx.need_project()?;
@@ -138,6 +199,9 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
     if a.review {
         return review(cx);
+    }
+    if a.unasked {
+        return unasked(cx);
     }
     if a.todo {
         return todos(cx, a.all);

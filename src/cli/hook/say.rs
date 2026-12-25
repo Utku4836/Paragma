@@ -7,6 +7,7 @@ use crate::code::notes::CodeNotes;
 use crate::index::Index;
 use crate::note::Kind;
 use crate::output::one_line;
+use crate::project::env::Secret;
 use crate::project::personal::recall;
 use crate::project::{Home, Project, bridges, skills};
 use crate::search::bearing;
@@ -37,8 +38,6 @@ struct Given {
 #[derive(Clone, Copy)]
 pub struct Room {
     message: usize,
-    /// More notes near a message, by name only.
-    named: usize,
     files: usize,
     rules: usize,
     /// Tokens of the brief at a conversation's start.
@@ -50,8 +49,8 @@ impl Room {
     pub fn of(mode: &str) -> Option<Room> {
         match mode {
             "manual" => None,
-            "economical" => Some(Room { message: 1, named: 0, files: 1, rules: 8, brief: 450 }),
-            _ => Some(Room { message: 2, named: 3, files: 3, rules: 20, brief: 1200 }),
+            "economical" => Some(Room { message: 1, files: 1, rules: 8, brief: 450 }),
+            _ => Some(Room { message: 2, files: 3, rules: 20, brief: 1200 }),
         }
     }
 }
@@ -71,12 +70,6 @@ impl Said {
     pub fn shown(&self) -> String {
         format!("Paragma: {}", self.ids.join(", "))
     }
-}
-
-/// A few words that tell which record it is.
-fn name(b: &bearing::Bearing) -> String {
-    let title = if b.kind == Kind::Rule || b.heading.trim().is_empty() { &b.text } else { &b.heading };
-    one_line(title.trim(), 60)
 }
 
 fn line(id: &str, kind: Kind, title: &str, text: &str) -> String {
@@ -121,6 +114,30 @@ pub fn before(home: &Home, told: &HashSet<String>, command: &str) -> Result<Opti
     Ok(Said::new(head.into(), notes).map(|s| (s, must)))
 }
 
+/// Notes the advisor is asked about.
+const WEIGHED: usize = 10;
+/// Nothing this near: nothing to ask about.
+const FAR: f32 = 0.25;
+/// What a note needs to be given: how sure the advisor is and how close the
+/// note is, together.
+const SURE: f32 = 1.00;
+
+/// The notes near a message that the advisor keeps, the surest first. None:
+/// it did not answer.
+fn weighed(index: &Index, key: &Secret, message: &str) -> Option<Vec<bearing::Bearing>> {
+    let mut near = bearing::pool(index, message, WEIGHED).ok()?;
+    near.retain(|b| b.close >= FAR);
+    if near.is_empty() {
+        return Some(near);
+    }
+    let texts: Vec<String> = near.iter().map(|b| format!("{}\n{}", b.heading, b.text)).collect();
+    let sure = crate::advisor::weigh(key, message, &texts).ok()?;
+    let mut kept: Vec<(f32, bearing::Bearing)> =
+        near.into_iter().zip(sure).map(|(b, p)| (p + b.close, b)).filter(|(s, _)| *s >= SURE).collect();
+    kept.sort_by(|a, b| b.0.total_cmp(&a.0));
+    Some(kept.into_iter().map(|(_, b)| b).collect())
+}
+
 /// Notes that bear on what the user just wrote: the project's own, and in
 /// the room left those of the projects it hears over a bridge.
 pub fn for_message(
@@ -129,6 +146,7 @@ pub fn for_message(
     told: &HashSet<String>,
     room: Room,
     message: &str,
+    advisor: Option<&Secret>,
 ) -> Result<Option<Said>> {
     let mut given: Vec<Given> = Vec::new();
     let mut add = |found: Vec<bearing::Bearing>, from: &str, project: &Project| {
@@ -137,7 +155,7 @@ pub fn for_message(
             given.push(Given {
                 line: match skills::is_skill(project, &b.path) {
                     true => skill_line(project, &id, &b.path),
-                    false => line(&id, b.kind, &b.heading, &b.text),
+                    false => line(&id, b.kind, &b.heading, &bearing::part_about(&b.text, message)),
                 },
                 why: format!("close to a message in meaning ({:.2})", b.close),
                 id,
@@ -145,7 +163,13 @@ pub fn for_message(
         }
         given.len()
     };
-    let (found, others) = bearing::on(&Index::open(project)?, message, told, room.message, room.named)?;
+    let index = Index::open(project)?;
+    let weighed = advisor.and_then(|key| weighed(&index, key, message));
+    let found = match weighed {
+        Some(kept) => kept.into_iter().filter(|b| !told.contains(&b.id)).take(room.message).collect(),
+        // no advisor, or no answer from it in time
+        None => bearing::on(&index, message, told, room.message)?,
+    };
     let mut have = add(found, "", project);
     for other in bridges::heard(home, project) {
         if have >= room.message {
@@ -153,21 +177,16 @@ pub fn for_message(
         }
         let from = format!("{}:", other.name);
         let told: HashSet<String> = told.iter().filter_map(|t| t.strip_prefix(&from)).map(str::to_string).collect();
-        have = add(bearing::on(&Index::open(&other)?, message, &told, room.message - have, 0)?.0, &from, &other);
+        have = add(bearing::on(&Index::open(&other)?, message, &told, room.message - have)?, &from, &other);
     }
-    let mut said = Said::new(
+    Ok(Said::new(
         format!(
             "Paragma: from the memory of project {}, close to this message (what the user says now comes first; \
              a whole note: pg read <id>):",
             project.name
         ),
         given,
-    );
-    if let Some(said) = said.as_mut().filter(|_| !others.is_empty()) {
-        let names: Vec<String> = others.iter().map(|b| format!("{} {}", b.id, name(b))).collect();
-        said.text.push_str(&format!("\nNear it too, by name only: {}", names.join("; ")));
-    }
-    Ok(said)
+    ))
 }
 
 /// Rules, decisions and errors that name these files (each as "folder/path")

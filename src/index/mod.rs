@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 
 /// Bumped whenever the tables change; an index of another version is rebuilt.
-const SCHEMA_VERSION: &str = "4";
+const SCHEMA_VERSION: &str = "5";
 
 const SCHEMA: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
@@ -42,7 +42,9 @@ CREATE TABLE chunks(
     text TEXT,
     -- its vector (embed/store.rs), and the one of what a record says, bare
     key INTEGER,
-    said INTEGER
+    said INTEGER,
+    -- a way the user asks for a record: the piece it stands for
+    asks_for INTEGER
 );
 CREATE INDEX chunks_path ON chunks(path);
 CREATE INDEX chunks_ref ON chunks(ref);

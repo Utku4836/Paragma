@@ -404,6 +404,9 @@ fn brief(
     for line in &advice {
         b.add(line);
     }
+    if let Some(line) = super::ls::unasked_line(project, state) {
+        b.add(&line);
+    }
     let now = now();
     crate::output::mark("brief: before since_last");
     if let Some(line) = arrived(project, state)? {

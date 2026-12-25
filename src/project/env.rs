@@ -338,29 +338,58 @@ pub fn for_shell(command: &str, secrets: &[Secret]) -> String {
         secrets.iter().map(|s| Secret { value: s.value.replace('\'', r"'\''"), ..s.clone() }).collect();
     let mut out = String::with_capacity(command.len());
     let mut single = String::new();
-    let (mut in_single, mut in_double, mut escaped) = (false, false, false);
-    for c in command.chars() {
+    let (mut in_single, mut in_double, mut escaped, mut nested) = (false, false, false, false);
+    let named = |rest: &str| {
+        let rest = rest.strip_prefix('{').unwrap_or(rest);
+        secrets.iter().any(|s| {
+            rest.strip_prefix(s.name.as_str())
+                .is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+        })
+    };
+    for (i, c) in command.char_indices() {
         if in_single {
             if c == '\'' {
                 in_single = false;
-                out.push_str(&substitute(&std::mem::take(&mut single), &quoted));
+                let part = std::mem::take(&mut single);
+                out.push_str(&if nested { part } else { substitute(&part, &quoted) });
                 out.push(c);
             } else {
                 single.push(c);
             }
             continue;
         }
+        // a key in "..." that is another shell's script: for that shell to read
+        if c == '$' && in_double && nested && !escaped && named(&command[i + 1..]) {
+            out.push('\\');
+        }
         out.push(c);
         match c {
             _ if escaped => escaped = false,
             '\\' => escaped = true,
-            '"' => in_double = !in_double,
-            '\'' if !in_double => in_single = true,
+            '"' if in_double => in_double = false,
+            '"' => {
+                in_double = true;
+                nested = takes_a_script(&out);
+            }
+            '\'' if !in_double => {
+                in_single = true;
+                nested = takes_a_script(&out);
+            }
             _ => {}
         }
     }
     out.push_str(&single); // never closed: sh says so
     out
+}
+
+/// Whether what comes next is a script of a shell's own (`sh -c '`): it has
+/// the variables too and reads them itself. A value put in there would be
+/// readable by every program that lists the processes.
+fn takes_a_script(before: &str) -> bool {
+    let line = before.trim_end_matches(['\'', '"']).rsplit([';', '&', '|', '(', '\n']).next().unwrap_or("");
+    let mut words = line.split_whitespace().rev();
+    words.next().is_some_and(|w| w.starts_with('-') && !w.starts_with("--") && w.ends_with('c'))
+        && words.find(|w| !w.starts_with('-')).is_some_and(|w| w.rsplit('/').next().unwrap_or(w).ends_with("sh"))
 }
 
 /// Output with every secret's value replaced by its $NAME.
