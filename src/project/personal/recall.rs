@@ -124,10 +124,13 @@ fn spoken(command: &str) -> String {
                 Some((q, _)) if c == q && before != '\\' => quote = None,
                 Some((_, run)) => out.extend(run.then_some(c)),
                 None if matches!(c, '\'' | '"') && before != '\\' => {
-                    let run = out
+                    let script = out
                         .split_whitespace()
                         .last()
                         .is_some_and(|w| w.starts_with('-') && !w.starts_with("--") && w.ends_with('c'));
+                    // these run what they are given as a command
+                    let first = out.rsplit([';', '&', '|', '\n', '(']).next().and_then(|s| s.split_whitespace().next());
+                    let run = script || first.is_some_and(|w| ["eval", "ssh", "watch"].contains(&w));
                     quote = Some((c, run));
                     out.push(' ');
                 }

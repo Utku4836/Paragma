@@ -52,7 +52,9 @@ pub fn install(path: &std::path::Path) -> Result<Written> {
 fn with_section(old: &str) -> Option<(String, usize)> {
     let section = section();
     let Some((i, end)) = place(old) else {
-        let text = if old.trim().is_empty() { section } else { format!("{}\n\n{section}", old.trim_end()) };
+        // what is there stays as it is, a blank line between
+        let gap = if old.ends_with('\n') { "\n" } else { "\n\n" };
+        let text = if old.trim().is_empty() { section } else { format!("{old}{gap}{section}") };
         return Some((text, 0));
     };
     if old[i..end] == section {
@@ -133,14 +135,19 @@ fn without_section(old: &str) -> String {
     let Some((i, end)) = place(old) else { return old.to_string() };
     let theirs: String =
         old[i..end].lines().filter(|l| !l.trim().is_empty() && !ours(l)).map(|l| format!("{l}\n")).collect();
-    let before = old[..i].trim_end_matches(['\n', '\r']);
-    let after = old[end..].trim_start_matches(['\n', '\r']);
-    let parts: Vec<&str> = [before, theirs.trim_end(), after].into_iter().filter(|p| !p.is_empty()).collect();
-    let mut text = parts.join("\n\n");
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text
+    let (before, after) = (&old[..i], &old[end..]);
+    // the blank line pg put before its section goes with it
+    let before = match before.strip_suffix('\n') {
+        Some(b) if b.ends_with('\n') => b,
+        _ => before,
+    };
+    let after = if before.is_empty() && theirs.is_empty() { after.trim_start_matches(['\n', '\r']) } else { after };
+    let gap = |a: &str, b: &str| {
+        if a.is_empty() || b.is_empty() || a.ends_with("\n\n") || b.starts_with(['\n', '\r']) { "" } else { "\n" }
+    };
+    let head = format!("{before}{}{theirs}", gap(before, &theirs));
+    let between = gap(&head, after);
+    format!("{head}{between}{after}")
 }
 
 /// pg before 1.1 kept copies of its general skills in

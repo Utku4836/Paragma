@@ -419,6 +419,11 @@ pub fn locate(cx: &Context, target: &str) -> Result<(Project, NoteRow)> {
             return Ok((p, row));
         }
     }
+    // `--help` names the pages of a PDF: a file, not a note
+    let file = target.split('#').next().unwrap_or(target);
+    if std::path::Path::new(file).extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+        return Err(fail(NOT_FOUND, format!("no note {target:?}; a PDF's pages: pg read --attachment '{target}'")));
+    }
     let hint = own.and_then(|(p, r)| super::archive::elsewhere(&p, &r));
     let hint = hint.unwrap_or_else(|| "pg ls lists notes, pg find searches them".into());
     Err(fail(NOT_FOUND, format!("no note {target:?} ({hint})")))

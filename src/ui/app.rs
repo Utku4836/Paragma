@@ -1146,6 +1146,13 @@ impl App {
     }
 
     pub fn ask(&mut self, ask: Ask, title: &str, text: &str) {
+        let of_a_project = matches!(
+            ask,
+            Ask::NewNote | Ask::NewFolder | Ask::AddStep | Ask::Question | Ask::Goal | Ask::Tell | Ask::Attach
+        );
+        if of_a_project && self.project.is_none() {
+            return self.say("choose a project first (Projects, on Home: 1)", true);
+        }
         self.modal = Some(Modal::Input { ask, title: title.into(), text: text.into() });
     }
 

@@ -414,8 +414,18 @@ pub const NOTHING_FOUND: u8 = 1;
 pub const USAGE: u8 = 2;
 pub const NOT_FOUND: u8 = 3;
 
+/// Set by pg for a pg it starts with arguments too long for a command line.
+const ARGS_ON_STDIN: &str = "PARAGMA_ARGS_ON_STDIN";
+
 pub fn run() -> ExitCode {
-    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let mut args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    if args.is_empty() && std::env::var_os(ARGS_ON_STDIN).is_some() {
+        // SAFETY: nothing else runs yet; what this pg starts is not to read
+        // its own arguments there
+        unsafe { std::env::remove_var(ARGS_ON_STDIN) };
+        let read = std::io::read_to_string(std::io::stdin()).ok();
+        args = read.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    }
     let cli = parse_args(&args).unwrap_or_else(|e| e.exit());
     match dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,

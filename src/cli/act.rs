@@ -298,6 +298,9 @@ pub fn outcome_lines(
 pub fn keep_recipes(project: &Project, state: &State, facts: &Facts) -> Result<()> {
     use crate::kernel::errors::{RECIPE_SECTION, recipe_section};
     let Some(text) = recipe_section(facts) else { return Ok(()) };
+    if state.get("recipe:off").is_some() {
+        return Ok(());
+    }
     if !crate::kernel::gate::may_write(facts, "recipe") {
         return Ok(()); // the brief says them from the runs
     }

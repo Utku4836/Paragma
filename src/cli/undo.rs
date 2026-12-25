@@ -190,6 +190,8 @@ fn take_back(project: &Project, state: &State, e: &Entry) -> Result<String> {
                 ));
             }
             state.set("recipe:written", &before)?;
+            // taken back once: not written again by itself
+            state.set("recipe:off", "1")?;
             Ok("the project note's commands are as they were".into())
         }
         "model" => Err(fail(
