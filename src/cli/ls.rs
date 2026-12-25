@@ -123,17 +123,45 @@ fn unasked(cx: &Context) -> Result<()> {
     Ok(())
 }
 
-/// Said once a week, while a good part of the records waits for it.
-pub(super) fn unasked_line(project: &Project, state: &crate::state::State) -> Option<String> {
+/// Said once a week: what would make this memory easier to find things in.
+pub(super) fn tidy_line(project: &Project, state: &crate::state::State, index: &Index) -> Option<String> {
+    use crate::record::current;
+    let subjects = current::one_subject(index, state).map_or(0, |l| l.len());
+    let long = current::long(index).map_or(0, |l| l.len());
+    let unasked = without_a_question(project).map_or(0, |l| l.len());
+    if subjects < SUBJECTS && long < LONG_ONES && unasked < UNASKED / 2 {
+        return None;
+    }
     let week = crate::output::now() / (7 * 86_400);
-    let n = without_a_question(project).ok()?.len();
-    (n >= UNASKED / 2 && state.claim(&format!("unasked:{week}"), "said").ok()?).then(|| {
-        format!(
-            "{} here do not come with the user's messages yet, only when searched for: pg ls --unasked gives {UNASKED} at a time to write two sentences for (a few minutes; tell the user in one line)",
-            count(n as i64, "record")
-        )
-    })
+    if !state.claim(&format!("tidy:{week}"), "said").ok()? {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if subjects > 0 {
+        parts.push(format!("{} with several decisions in force", count(subjects as i64, "subject")));
+    }
+    if long > 0 {
+        parts.push(format!("{} too long to be found well", count(long as i64, "decision")));
+    }
+    let mut line = String::from("this memory would be easier to use after some tidying: ");
+    line.push_str(&parts.join(", "));
+    if !parts.is_empty() {
+        line.push_str(" (pg ls --review)");
+    }
+    if unasked > 0 {
+        line.push_str(&format!(
+            "{}{} that do not come with the user's messages yet (pg ls --unasked)",
+            if parts.is_empty() { "" } else { "; " },
+            count(unasked as i64, "record")
+        ));
+    }
+    line.push_str(". Offer it to the user once the work at hand is done");
+    Some(line)
 }
+
+/// Fewer than these are not worth a word.
+const SUBJECTS: usize = 3;
+const LONG_ONES: usize = 5;
 
 pub fn without_a_question(project: &Project) -> Result<Vec<(String, String)>> {
     let index = Index::open(project)?;

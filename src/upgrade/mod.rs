@@ -61,6 +61,7 @@ pub fn run(home: &Home) {
     // 0.7.0's timer (the system's scheduler) is gone
     remove_timer();
     remove_left_over(home);
+    crate::settings::Settings::drop_unknown(home);
     ask_before_sharing(home, found_version);
     for done in update(home) {
         match &done.outcome {
