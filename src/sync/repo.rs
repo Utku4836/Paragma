@@ -19,6 +19,9 @@ pub struct Outcome {
     /// Files brought in: changed on other computers.
     pub got: usize,
     pub conflicts: Vec<String>,
+    /// Records of this computer that got another number, as the other one
+    /// had given theirs to a record of its own: "shop: d4 is now d6".
+    pub renumbered: Vec<String>,
     /// The memory moved: the marker's `moved_to` (JSON).
     pub moved_to: Option<String>,
     /// The newest pg that keeps this memory, on any computer.
@@ -27,12 +30,16 @@ pub struct Outcome {
 
 impl Outcome {
     pub fn said(&self) -> String {
-        match (self.sent, self.got) {
+        let did = match (self.sent, self.got) {
             (0, 0) => "nothing new".to_string(),
             (s, 0) => format!("sent {}", changes(s)),
             (0, g) => format!("brought in {}", changes(g)),
             (s, g) => format!("sent {}, brought in {}", changes(s), changes(g)),
+        };
+        if self.renumbered.is_empty() {
+            return did;
         }
+        format!("{did}; another computer had used the same numbers, so in {}", self.renumbered.join(", "))
     }
 }
 
@@ -141,16 +148,25 @@ impl<'a> Mirror<'a> {
             }
             self.git(&["sparse-checkout", "set", "--no-cone", &format!("/{}/", c.prefix)])?;
         }
-        // both sides' lines are kept when two computers changed one note
-        let info = self.dir.join(".git/info");
-        crate::sync::fsx::create_dir_all(&info)?;
-        crate::sync::fsx::write(info.join("attributes"), "*.md merge=union\n*.env merge=union\n")?;
+        self.attributes()?;
         if self.fetch()? {
             self.git(&["checkout", "-q", "-B", &c.branch, &format!("origin/{}", c.branch)])?;
         } else {
             self.git(&["checkout", "-q", "--orphan", &c.branch])?;
         }
         std::fs::rename(self.pending(SETUP), self.pending(JOIN)).context("finish pg's clone")?;
+        Ok(())
+    }
+
+    /// What two computers changed in one file, pg joins (join.rs), not git.
+    fn attributes(&self) -> Result<()> {
+        const OURS: &str = "*.md -merge\n*.txt -merge\n*.env -merge\n";
+        let info = self.dir.join(".git/info");
+        crate::sync::fsx::create_dir_all(&info)?;
+        let file = info.join("attributes");
+        if super::fsx::read_optional(&file)?.as_deref() != Some(OURS.as_bytes()) {
+            crate::sync::fsx::write(file, OURS)?;
+        }
         Ok(())
     }
 
@@ -421,6 +437,7 @@ impl<'a> Mirror<'a> {
     /// One sync: send, bring in, push.
     pub fn sync(&self) -> Result<Outcome> {
         self.recover()?;
+        self.attributes()?;
         // a clone just made (the memory moved, or the clone was lost), or no
         // projects folder at all: a file missing here was not removed here
         if self.has_memory() && (self.pending(JOIN).exists() || !self.home.projects_dir().is_dir()) {
@@ -461,14 +478,16 @@ impl<'a> Mirror<'a> {
     fn take_in(&self, out: &mut Outcome) -> Result<()> {
         self.check_fetched()?;
         let theirs = format!("origin/{}", self.config.branch);
-        let before = self.head();
-        match &before {
+        let mut before = self.head();
+        match before.clone() {
             Some(h) => {
                 if self.git(&["rev-list", "--count", &format!("{h}..{theirs}")])?.trim() == "0" {
                     return Ok(());
                 }
-                self.git(&["update-ref", BEFORE, h])?;
-                out.conflicts.extend(self.merge(&theirs)?);
+                self.make_room(&h, &theirs, out)?;
+                before = self.head();
+                self.git(&["update-ref", BEFORE, before.as_deref().unwrap_or(&h)])?;
+                self.merge(&theirs, out)?;
             }
             None => {
                 self.git(&["reset", "-q", "--hard", &theirs])?;
@@ -486,6 +505,95 @@ impl<'a> Mirror<'a> {
         out.got += self.copy_out(before.as_deref(), self.env.get() && !had)?;
         if before.is_some() {
             self.git(&["update-ref", "-d", BEFORE])?;
+        }
+        Ok(())
+    }
+
+    /// What changed between two commits: how (A, M, D) and which file.
+    fn changes(&self, from: &str, to: &str) -> Result<Vec<(char, String)>> {
+        let list = self.git(&["diff", "--name-status", "--no-renames", "-z", from, to])?;
+        let mut parts = list.split('\0').filter(|s| !s.is_empty());
+        let mut out = Vec::new();
+        while let (Some(how), Some(path)) = (parts.next(), parts.next()) {
+            out.push((how.chars().next().unwrap_or('M'), path.to_string()));
+        }
+        Ok(out)
+    }
+
+    /// A file's text as git holds it.
+    fn text_at(&self, commit: &str, path: &str) -> Result<Option<String>> {
+        Ok(self.held_at(&format!("{commit}:{path}"))?.and_then(|b| String::from_utf8(b).ok()))
+    }
+
+    /// The notes among these, each with its id.
+    fn ids_at<'p>(&self, commit: &str, paths: impl Iterator<Item = &'p String>) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for path in paths.filter(|p| p.ends_with(".md")) {
+            if let Some(id) = self.text_at(commit, path)?.and_then(|t| super::ids::id_of(path, &t)) {
+                out.push((self.of_memory(path), id));
+            }
+        }
+        Ok(out)
+    }
+
+    /// A path of the clone as the memory's.
+    fn of_memory(&self, path: &str) -> String {
+        match self.config.prefix.as_str() {
+            "" => path.to_string(),
+            p => path.strip_prefix(&format!("{p}/")).unwrap_or(path).to_string(),
+        }
+    }
+
+    /// Before the others' commits come in: this computer's new records
+    /// leave the numbers the others gave meanwhile (ids.rs).
+    fn make_room(&self, ours: &str, theirs: &str, out: &mut Outcome) -> Result<()> {
+        let Ok(base) = self.git(&["merge-base", ours, theirs]) else { return Ok(()) };
+        let base = base.trim();
+        let (here, there) = (self.changes(base, ours)?, self.changes(base, theirs)?);
+        let added = |all: &[(char, String)]| -> Vec<String> {
+            all.iter().filter(|(how, _)| *how == 'A').map(|(_, p)| p.clone()).collect()
+        };
+        let new = self.ids_at(theirs, added(&there).iter())?;
+        if new.is_empty() {
+            return Ok(());
+        }
+        let gone: Vec<String> =
+            here.iter().chain(&there).filter(|(how, _)| *how == 'D').map(|(_, p)| p.clone()).collect();
+        let known: std::collections::HashSet<(String, String)> = self
+            .ids_at(base, gone.iter())?
+            .into_iter()
+            .map(|(rel, id)| (rel.split('/').next().unwrap_or("").to_string(), id))
+            .collect();
+        // a note moved on both sides, each to a place of its own: one note,
+        // in the place the others have it
+        let projects = self.home.projects_dir();
+        let mut moved = false;
+        for (rel, id) in self.ids_at(ours, added(&here).iter())? {
+            let project = rel.split('/').next().unwrap_or("");
+            let Some((to, _)) = new.iter().find(|(r, x)| *x == id && *r != rel && r.split('/').next() == Some(project))
+            else {
+                continue;
+            };
+            if !known.contains(&(project.to_string(), id)) || projects.join(to).exists() {
+                continue;
+            }
+            let _lock = WriteLock::take(&projects.join(project).join(".pg"))?;
+            let Some(text) = super::fsx::read_optional(projects.join(&rel))? else { continue };
+            write_atomic(&projects.join(to), &text)?;
+            crate::sync::fsx::remove_gone(projects.join(&rel))?;
+            remove_empty_dirs(&projects, &rel);
+            moved = true;
+        }
+        let mut mine = Vec::new();
+        for (how, path) in here.iter().filter(|(how, path)| *how != 'D' && path.ends_with(".md")) {
+            let base = if *how == 'M' { self.text_at(base, path)? } else { None };
+            mine.push(super::ids::Mine { rel: self.of_memory(path), base });
+        }
+        let said = super::ids::make_room(&self.home.projects_dir(), &mine, &new, &known)?;
+        if moved || !said.is_empty() {
+            self.copy_in()?;
+            self.commit(&format!("Paragma: {}", host()))?;
+            out.renumbered.extend(said);
         }
         Ok(())
     }
@@ -508,11 +616,7 @@ impl<'a> Mirror<'a> {
             let there = super::fsx::read_optional(root.join(&rel))?;
             let joined = match (&here, &there) {
                 (Some(h), Some(t)) if h != t => {
-                    if lines(Path::new(&rel), &[h, t]) {
-                        union(h, t, &self.dir)?
-                    } else {
-                        h.clone()
-                    }
+                    joined(&rel, None, h, t).map_or_else(|| h.clone(), |j| j.text.into_bytes())
                 }
                 (None, Some(t)) => t.clone(),
                 _ => continue,
@@ -526,22 +630,28 @@ impl<'a> Mirror<'a> {
         Ok(())
     }
 
-    /// Merges the other computers' commits; the files both sides changed
-    /// that git could not join are kept as they are here, theirs beside.
-    fn merge(&self, theirs: &str) -> Result<Vec<String>> {
-        let out = self.git_output(&["merge", "-q", "--no-edit", "-m", "Paragma: merge", theirs])?;
-        if out.status.success() {
-            return Ok(Vec::new());
+    /// Merges the other computers' commits. A file both sides changed is
+    /// joined by what it holds; one that cannot be is kept as it is here,
+    /// theirs beside.
+    fn merge(&self, theirs: &str, out: &mut Outcome) -> Result<()> {
+        let ours = self.head().unwrap_or_default();
+        let base = self.git(&["merge-base", &ours, theirs]).unwrap_or_default().trim().to_string();
+        let run = self.git_output(&["merge", "-q", "--no-edit", "-m", "Paragma: merge", theirs])?;
+        if !run.status.success() {
+            self.settle_merge(&String::from_utf8_lossy(&run.stderr), out)?;
         }
+        if base.is_empty() { Ok(()) } else { self.keep_changed(&base, &ours, theirs) }
+    }
+
+    fn settle_merge(&self, err: &str, out: &mut Outcome) -> Result<()> {
         let unmerged = self.git(&["diff", "--name-only", "--diff-filter=U", "-z"])?;
         if unmerged.is_empty() {
-            bail!("git merge: {}", String::from_utf8_lossy(&out.stderr).trim());
+            bail!("git merge: {}", err.trim());
         }
         if unmerged.split('\0').any(super::managed_area) {
             let _ = self.git(&["merge", "--abort"]);
             bail!("an older peer has conflicting managed-file data; ordinary sync left it unchanged");
         }
-        let mut kept = Vec::new();
         for path in unmerged.split('\0').filter(|l| !l.is_empty()) {
             let (ours, theirs) = (self.held_at(&format!(":2:{path}"))?, self.held_at(&format!(":3:{path}"))?);
             match (ours, theirs) {
@@ -549,15 +659,23 @@ impl<'a> Mirror<'a> {
                     crate::sync::fsx::write(self.dir.join(path), format::join_markers(&ours, &theirs)?)?;
                     self.git(&["add", "-f", "--", path])?;
                 }
-                (Some(_), theirs) => {
+                (Some(ours), Some(theirs)) => {
+                    let was = self.held_at(&format!(":1:{path}"))?;
+                    let j = joined(path, was.as_deref(), &ours, &theirs);
+                    let text = j.as_ref().map_or(ours.as_slice(), |j| j.text.as_bytes());
+                    crate::sync::fsx::write(self.dir.join(path), text)?;
+                    self.git(&["add", "-f", "--", path])?;
+                    if j.as_ref().is_none_or(|j| j.lost) {
+                        let side = self.beside(path, &theirs)?;
+                        self.git(&["add", "-f", "--", &side])?;
+                        out.conflicts.push(side);
+                    }
+                    out.renumbered.extend(j.map(|j| said(&self.of_memory(path), &j.renumbered)).unwrap_or_default());
+                }
+                // removed there, changed here: the change stays
+                (Some(_), None) => {
                     self.git(&["checkout", "-q", "--ours", "--", path])?;
                     self.git(&["add", "-f", "--", path])?;
-                    // (removed there, changed here: the change stays)
-                    if let Some(bytes) = theirs {
-                        let side = self.beside(path, &bytes)?;
-                        self.git(&["add", "-f", "--", &side])?;
-                        kept.push(side);
-                    }
                 }
                 // removed here, changed there: the change stays
                 (None, Some(_)) => {
@@ -572,7 +690,48 @@ impl<'a> Mirror<'a> {
             }
         }
         self.git(&["commit", "-q", "--no-edit", "-m", "Paragma: merge"])?;
-        Ok(kept)
+        Ok(())
+    }
+
+    /// A note one side archived while the other changed it: git takes the
+    /// archive for its new name and puts the change there. The changed note
+    /// stays where it was, the archive holds what was archived.
+    fn keep_changed(&self, base: &str, ours: &str, theirs: &str) -> Result<()> {
+        let (here, there) = (self.changes(base, ours)?, self.changes(base, theirs)?);
+        let mut any = false;
+        for ((changer, changed), (remover, removed)) in
+            [((ours, &here), (theirs, &there)), ((theirs, &there), (ours, &here))]
+        {
+            for (_, path) in changed.iter().filter(|(how, p)| *how == 'M' && p.ends_with(".md")) {
+                if !removed.iter().any(|(how, p)| *how == 'D' && p == path) || self.dir.join(path).exists() {
+                    continue;
+                }
+                let name = path.rsplit('/').next().unwrap_or(path);
+                let archived: Vec<&String> = removed
+                    .iter()
+                    .filter(|(how, p)| *how == 'A' && p.contains("/.archive/") && p.rsplit('/').next() == Some(name))
+                    .map(|(_, p)| p)
+                    .collect();
+                let (Some(text), false) = (self.held_at(&format!("{changer}:{path}"))?, archived.is_empty()) else {
+                    continue; // moved, not archived: the change went with it
+                };
+                let to = self.dir.join(path);
+                if let Some(d) = to.parent() {
+                    crate::sync::fsx::create_dir_all(d)?;
+                }
+                crate::sync::fsx::write(&to, text)?;
+                for a in archived {
+                    if let Some(was) = self.held_at(&format!("{remover}:{a}"))? {
+                        crate::sync::fsx::write(self.dir.join(a), was)?;
+                    }
+                }
+                any = true;
+            }
+        }
+        if any {
+            self.commit("Paragma: merge")?;
+        }
+        Ok(())
     }
 
     /// A file's bytes as git holds them ("HEAD:shop/a.md", ":3:shop/a.md"),
@@ -682,8 +841,11 @@ impl<'a> Mirror<'a> {
     /// kept, any other file as it is here with theirs beside it. It goes
     /// with the next sync.
     fn join_here(&self, here: &Path, was: Option<&[u8]>, now: &[u8], theirs: &[u8]) -> Result<()> {
-        if lines(here, &[now, theirs, was.unwrap_or_default()]) {
-            return write_atomic(here, &union_from(was.unwrap_or_default(), now, theirs, &self.dir)?);
+        if let Some(j) = joined(&here.to_string_lossy().replace('\\', "/"), was, now, theirs) {
+            write_atomic(here, j.text.as_bytes())?;
+            if !j.lost {
+                return Ok(());
+            }
         }
         let dir = here.parent().context("a file's folder")?;
         let name = here.file_name().context("a file's name")?.to_string_lossy();
@@ -737,25 +899,35 @@ impl<'a> Mirror<'a> {
         self.settle_env()?;
         let projects = self.home.projects_dir();
         let root = self.root();
-        let mut joined = 0;
+        let mut sent = 0;
         let mut seen: HashMap<String, u64> = HashMap::new();
+        // two memories made apart: the numbers of this one's records first
+        let mut there = Vec::new();
+        for rel in self.clone_files()?.into_iter().filter(|r| r.ends_with(".md")) {
+            let text = String::from_utf8_lossy(&super::fsx::read(root.join(&rel))?).into_owned();
+            there.extend(super::ids::id_of(&rel, &text).map(|id| (rel, id)));
+        }
+        let mine: Vec<_> = self.local_files()?.into_iter().map(|rel| super::ids::Mine { rel, base: None }).collect();
+        out.renumbered = super::ids::make_room(&projects, &mine, &there, &Default::default())?;
         for rel in self.local_files()? {
             let Some(here) = super::fsx::read_optional(projects.join(&rel))? else { continue };
             seen.insert(rel.clone(), fingerprint(&here));
             let there_path = root.join(&rel);
             match super::fsx::read_optional(&there_path)? {
                 Some(there) if there == here => continue,
-                Some(there) if lines(&there_path, &[&here, &there]) => {
-                    crate::sync::fsx::write(&there_path, union(&here, &there, &self.dir)?)?;
-                }
-                // no lines to join: this computer's, theirs beside it
                 Some(there) => {
-                    let path = match self.config.prefix.as_str() {
-                        "" => rel.clone(),
-                        p => format!("{p}/{rel}"),
-                    };
-                    out.conflicts.push(self.beside(&path, &there)?);
-                    crate::sync::fsx::write(&there_path, &here)?;
+                    let j = joined(&rel, None, &here, &there);
+                    let text = j.as_ref().map_or(here.as_slice(), |j| j.text.as_bytes());
+                    crate::sync::fsx::write(&there_path, text)?;
+                    out.renumbered.extend(j.iter().flat_map(|j| said(&rel, &j.renumbered)));
+                    // not all of it in one text: theirs beside it
+                    if j.is_none_or(|j| j.lost) {
+                        let path = match self.config.prefix.as_str() {
+                            "" => rel.clone(),
+                            p => format!("{p}/{rel}"),
+                        };
+                        out.conflicts.push(self.beside(&path, &there)?);
+                    }
                 }
                 None => {
                     if let Some(d) = there_path.parent() {
@@ -764,10 +936,10 @@ impl<'a> Mirror<'a> {
                     crate::sync::fsx::write(&there_path, &here)?;
                 }
             }
-            joined += 1;
+            sent += 1;
         }
         // connected to on purpose: a note that the memory left is taken out
-        if joined > 0 || self.moved_to().is_some() {
+        if sent > 0 || self.moved_to().is_some() {
             self.mark(None)?;
             out.sent = self.commit(&format!("Paragma: {} joined its memory", host()))?;
         }
@@ -919,7 +1091,7 @@ impl<'a> Mirror<'a> {
         let _ = self.fetch().and_then(|found| {
             if found && self.head().is_some() {
                 self.check_fetched()?;
-                self.merge(&format!("origin/{}", self.config.branch)).map(|_| ())
+                self.merge(&format!("origin/{}", self.config.branch), &mut Outcome::default())
             } else {
                 Ok(())
             }
@@ -939,7 +1111,7 @@ impl<'a> Mirror<'a> {
             // what another computer sent meanwhile comes along to the new place
             if self.fetch()? {
                 let before = self.head();
-                self.merge(&format!("origin/{}", self.config.branch))?;
+                self.merge(&format!("origin/{}", self.config.branch), &mut Outcome::default())?;
                 self.copy_out(before.as_deref(), false)?;
             }
         }
@@ -947,42 +1119,17 @@ impl<'a> Mirror<'a> {
     }
 }
 
-/// Both versions of a note, lines of each kept (git's union merge, from an
-/// empty base).
-pub(crate) fn union(here: &[u8], there: &[u8], scratch: &Path) -> Result<Vec<u8>> {
-    union_from(b"", here, there, scratch)
+/// Two versions of a file joined, when it is one of text.
+pub(crate) fn joined(rel: &str, was: Option<&[u8]>, here: &[u8], there: &[u8]) -> Option<super::join::Joined> {
+    let text = |b: &'_ [u8]| String::from_utf8_lossy(b).into_owned();
+    super::join::is_text(rel, &[here, there, was.unwrap_or_default()])
+        .then(|| super::join::join(rel, was.map(text).as_deref(), &text(here), &text(there)))
 }
 
-/// Both sides' changes to `was` joined, lines of each kept where they clash.
-fn union_from(was: &[u8], here: &[u8], there: &[u8], scratch: &Path) -> Result<Vec<u8>> {
-    let git = scratch.join(".git");
-    crate::sync::fsx::create_dir_all(&git)?;
-    // Independent merges must not overwrite or clean up one another's inputs.
-    let work = super::fsx::merge_scratch(&git)?;
-    let dir = work.path();
-    let (a, base, b) = (dir.join("here"), dir.join("base"), dir.join("there"));
-    crate::sync::fsx::write(&a, here)?;
-    crate::sync::fsx::write(&base, was)?;
-    crate::sync::fsx::write(&b, there)?;
-    let out = Command::new("git")
-        .args(["merge-file", "-p", "--union"])
-        .args([&a, &base, &b])
-        .output()
-        .context("run git merge-file")?;
-    // In --union mode even competing lines merge successfully. An I/O
-    // error or a non-text file is not permission to save an empty note.
-    if !out.status.success() {
-        bail!("git merge-file --union failed ({}); no merged copy was written", out.status);
-    }
-    Ok(out.stdout)
-}
-
-/// Whether a file's versions are text whose lines can be joined: a note,
-/// a .env, plain text (never bytes that only carry such a name).
-fn lines(path: &Path, versions: &[&[u8]]) -> bool {
-    let name = path.to_string_lossy();
-    (name.ends_with(".md") || name.ends_with(".txt") || is_env(&name.replace('\\', "/")))
-        && versions.iter().all(|v| !v.contains(&0) && std::str::from_utf8(v).is_ok())
+/// "shop: r3 is now r5" for a file's rules.
+pub(crate) fn said(rel: &str, renumbered: &[(String, String)]) -> Vec<String> {
+    let project = rel.split('/').next().unwrap_or("");
+    renumbered.iter().map(|(from, to)| format!("{project}: {from} is now {to}")).collect()
 }
 
 /// The name a file's other version is kept under: notes.conflict.md.
@@ -1168,25 +1315,12 @@ mod safe_sync {
         Ok(())
     }
 
-    #[test]
-    fn reject_failed_union_without_leaking_scratch_files() -> Result<()> {
-        let d = tempfile::tempdir()?;
-        let text = union(b"local\n", b"remote\n", d.path())?;
-        assert_eq!(text, b"local\nremote\n");
-        assert!(union(b"first\0binary", b"second\0binary", d.path()).is_err());
-        assert_eq!(std::fs::read_dir(d.path().join(".git"))?.count(), 0);
-        Ok(())
-    }
-
     #[cfg(unix)]
     #[test]
-    fn private_folder_and_mirror_env_copies() -> Result<()> {
+    fn copies_of_env_files_are_private() -> Result<()> {
         use crate::sync::store::{Folder, Store};
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir()?;
-        let temp = crate::sync::fsx::merge_scratch(d.path())?;
-        assert_eq!(std::fs::metadata(temp.path())?.permissions().mode() & 0o077, 0);
-        drop(temp);
         let folder = Folder::new(d.path().to_owned());
         folder.write("service.env", b"test value")?;
         crate::sync::fsx::write(d.path().join("mirror.env"), b"test value")?;

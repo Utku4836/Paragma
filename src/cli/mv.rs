@@ -142,6 +142,9 @@ fn rename_project(cx: &Context, p: &Project, to: &str) -> Result<()> {
     if cx.home.project(to).is_some() {
         return Err(fail(USAGE, format!("project {to} already exists")));
     }
+    let folders = cx.code_dirs(p);
+    let hearing = crate::project::bridges::hearing(&cx.home, p);
+    crate::project::publish::withdraw(p, &folders);
     // not under the project's lock: Windows does not move a folder with an
     // open file in it (rename retries while another pg holds one)
     rename(&p.dir, &cx.home.projects_dir().join(to))?;
@@ -157,6 +160,31 @@ fn rename_project(cx: &Context, p: &Project, to: &str) -> Result<()> {
             n.props.set_text("title", to);
             Ok(())
         })?;
+    }
+    // its skills are in a folder named after it, and so is what it archived
+    for kind in ["skills", "archive"] {
+        let (old, new) = (format!("{}-{kind}", p.name), format!("{to}-{kind}"));
+        if !renamed.dir.join(&old).is_dir() || renamed.dir.join(&new).exists() {
+            continue;
+        }
+        let _lock = files::WriteLock::take(&renamed.meta_dir())?;
+        let before: Vec<String> = scan::notes(&renamed.dir).into_iter().map(|f| f.rel).collect();
+        let moved: Vec<(String, String)> = before
+            .iter()
+            .filter_map(|r| r.strip_prefix(&format!("{old}/")).map(|rest| (r.clone(), format!("{new}/{rest}"))))
+            .collect();
+        rename(&renamed.dir.join(&old), &renamed.dir.join(&new))?;
+        follow_links(&renamed, &before, &moved)?;
+    }
+    // the projects that heard it still do
+    for name in hearing {
+        if let Some(other) = cx.home.project(&name) {
+            crate::project::bridges::set(&other, &p.name, false)?;
+            crate::project::bridges::set(&other, to, true)?;
+        }
+    }
+    if crate::settings::Settings::load(&cx.home).skill_copies {
+        crate::project::publish::publish(&renamed, &folders);
     }
     println!("ok project {} -> {to}", p.name);
     Ok(())

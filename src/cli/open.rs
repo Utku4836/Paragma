@@ -61,6 +61,8 @@ enum How {
 }
 
 /// Open steps listed in full.
+/// Steps whose subject the brief looks up in memory.
+const STEPS_ASKED: usize = 3;
 const BEHIND_SHOWN: usize = 3;
 const STEPS_SHOWN: usize = 10;
 /// Characters of a step shown in the brief.
@@ -433,8 +435,12 @@ fn brief(
     }
     state.say(&hints.iter().map(|h| h.key.clone()).collect::<Vec<_>>())?;
 
-    let query: String =
-        std::iter::once(goal.as_str()).chain(open.iter().map(|s| s.text.as_str())).collect::<Vec<_>>().join(". ");
+    // the goal and the work that comes next: a whole plan would match a bit of
+    // everything, and take the longer to read for meaning
+    let query: String = std::iter::once(goal.as_str())
+        .chain(open.iter().take(STEPS_ASKED).map(|s| s.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(". ");
     if !query.trim().is_empty() {
         crate::output::mark("brief: search");
         // only what holds now: a replaced decision or rule is history

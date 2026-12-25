@@ -29,6 +29,8 @@ pub mod format;
 pub mod fsx;
 pub mod github;
 pub mod history;
+pub mod ids;
+pub mod join;
 pub mod preflight;
 pub mod progress;
 pub mod repo;

@@ -101,6 +101,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             vec![key]
         };
         let out = Links::unlink(&cx.home, name, Some(&only))?;
+        if let Some(p) = cx.home.project(name) {
+            let folders: Vec<std::path::PathBuf> = out.iter().map(std::path::PathBuf::from).collect();
+            crate::project::publish::withdraw(&p, &folders);
+        }
         if out.is_empty() {
             println!("ok nothing to take out: every folder of {name} is there");
         }

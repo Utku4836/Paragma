@@ -6,7 +6,8 @@
 //! ```
 //!
 //! and a rule in its text: "- r3: Refunds only within 30 days. (applies:
-//! payments/)". When a symbol is renamed or moved, the notes naming it
+//! payments/)". A rule, a decision or an error without these is about the
+//! files its text names by their path. When a symbol is renamed or moved, the notes naming it
 //! follow.
 
 use super::{CodeIndex, Rename};
@@ -14,6 +15,7 @@ use crate::index::{Index, update_note};
 use crate::note::{Kind, Value};
 use crate::project::{Home, Project};
 use anyhow::Result;
+use std::collections::{HashMap, HashSet};
 
 /// A note (or rule) about some code.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,14 +37,27 @@ pub fn open(home: &Home, project: &Project) -> Result<Option<CodeIndex>> {
 
 /// Every note and rule that names code, read once.
 pub struct CodeNotes {
-    entries: Vec<(Linked, Vec<String>, Vec<String>)>, // note, files, symbols
+    entries: Vec<Entry>,
+}
+
+struct Entry {
+    note: Linked,
+    files: Vec<String>,
+    symbols: Vec<String>,
 }
 
 impl CodeNotes {
+    /// The code a record is about is in its properties. A rule, a decision or
+    /// an error without them is about the files its own text names.
     pub fn load(index: &Index) -> Result<CodeNotes> {
-        let mut entries = Vec::new();
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut titles = HashMap::new();
         for kind in [Kind::Rule, Kind::Decision, Kind::Error, Kind::Note] {
             for n in index.notes_of(kind)? {
+                // one that was replaced says what no longer holds
+                if n.props["status"].as_str() == Some("superseded") {
+                    continue;
+                }
                 let list = |key: &str| -> Vec<String> {
                     n.props[key]
                         .as_array()
@@ -52,16 +67,38 @@ impl CodeNotes {
                         .collect()
                 };
                 let (files, symbols) = (list("files"), list("symbols"));
-                if files.is_empty() && symbols.is_empty() {
-                    continue;
-                }
                 let text = n.props["title"].as_str().unwrap_or("").to_string();
-                entries.push((Linked { id: n.id.clone(), kind, text }, files, symbols));
+                if files.is_empty() && symbols.is_empty() {
+                    titles.insert(n.id, text);
+                } else {
+                    entries.push(Entry { note: Linked { id: n.id, kind, text }, files, symbols });
+                }
             }
         }
-        for p in index.pieces_of(Kind::Rule)? {
-            if let Some(files) = applies(&p.text) {
-                entries.push((Linked { id: p.id, kind: Kind::Rule, text: p.text }, files, Vec::new()));
+        let tied: HashSet<String> = entries.iter().map(|e| e.note.id.clone()).collect();
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for kind in [Kind::Rule, Kind::Decision, Kind::Error] {
+            for p in index.pieces_of(kind)? {
+                let (files, symbols) = match applies(&p.text) {
+                    Some(files) if kind == Kind::Rule => (files, Vec::new()),
+                    _ if tied.contains(&p.id) => continue,
+                    _ => named_in(&p.text),
+                };
+                if files.is_empty() {
+                    continue;
+                }
+                // a record in several pieces is one record
+                let i = *at.entry(p.id.clone()).or_insert_with(|| {
+                    let text = titles.remove(&p.id).unwrap_or(p.text);
+                    entries.push(Entry {
+                        note: Linked { id: p.id, kind, text },
+                        files: Vec::new(),
+                        symbols: Vec::new(),
+                    });
+                    entries.len() - 1
+                });
+                entries[i].files.extend(files);
+                entries[i].symbols.extend(symbols);
             }
         }
         Ok(CodeNotes { entries })
@@ -78,14 +115,14 @@ impl CodeNotes {
     pub fn touched(&self, path: &str, text: &str) -> Vec<&Linked> {
         self.entries
             .iter()
-            .filter(|(_, files, symbols)| {
+            .filter(|Entry { files, symbols, .. }| {
                 let here = files.iter().any(|f| covers(f, path));
                 let named = symbols
                     .iter()
                     .any(|s| s.split_once('#').is_none_or(|(f, _)| covers(f, path)) && stands_in(s, text));
                 here || (named && files.is_empty())
             })
-            .map(|(l, _, _)| l)
+            .map(|e| &e.note)
             .collect()
     }
 
@@ -93,11 +130,11 @@ impl CodeNotes {
     pub fn about(&self, path: &str, symbol: Option<&str>) -> Vec<&Linked> {
         self.entries
             .iter()
-            .filter(|(_, files, symbols)| {
+            .filter(|Entry { files, symbols, .. }| {
                 files.iter().any(|f| covers(f, path))
                     || symbol.is_some_and(|s| symbols.iter().any(|x| names(x, path, s)))
             })
-            .map(|(l, _, _)| l)
+            .map(|e| &e.note)
             .collect()
     }
 }
@@ -147,6 +184,34 @@ fn names(entry: &str, path: &str, symbol: &str) -> bool {
     }
 }
 
+/// The files a text names by their path (`src/pay.rs`, src/pay.rs#refund,
+/// src/pay.rs:12), and the symbols it names in them. A bare file name is not
+/// enough: many folders have a mod.rs.
+fn named_in(text: &str) -> (Vec<String>, Vec<String>) {
+    let (mut files, mut symbols) = (Vec::new(), Vec::new());
+    for word in text.split(|c: char| c.is_whitespace() || "`'\"()[]<>,;|*".contains(c)) {
+        let word = word.trim_matches(|c: char| ".:!?".contains(c)).replace('\\', "/");
+        if word.contains("://") {
+            continue;
+        }
+        let (path, symbol) = word.split_once('#').map_or((word.as_str(), None), |(p, s)| (p, Some(s)));
+        let path = path.split(':').next().unwrap_or(path).trim_start_matches("./");
+        let Some((folder, name)) = path.rsplit_once('/') else { continue };
+        let is_file = name.rsplit_once('.').is_some_and(|(stem, kind)| {
+            !stem.is_empty() && !kind.is_empty() && kind.chars().all(|c| c.is_ascii_alphanumeric())
+        });
+        if folder.is_empty() || !is_file {
+            continue;
+        }
+        files.push(path.to_string());
+        let symbol = symbol.and_then(|s| s.split(':').next()).filter(|s| !s.is_empty());
+        if let Some(s) = symbol {
+            symbols.push(format!("{path}#{s}"));
+        }
+    }
+    (files, symbols)
+}
+
 /// The paths of "(applies: a/, b.go)" at the end of a rule.
 fn applies(text: &str) -> Option<Vec<String>> {
     let (_, rest) = text.rsplit_once("(applies:")?;
@@ -166,21 +231,33 @@ fn applies(text: &str) -> Option<Vec<String>> {
 fn follow(project: &Project, renames: &[Rename]) -> Result<()> {
     let index = Index::open(project)?;
     for kind in [Kind::Rule, Kind::Decision, Kind::Error, Kind::Note] {
+        // what a record's own text names: from now on it is in its
+        // properties, as the text stays the way it was written
+        let mut named: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
+        if matches!(kind, Kind::Decision | Kind::Error) {
+            for p in index.pieces_of(kind)? {
+                let (files, symbols) = named_in(&p.text);
+                let all = named.entry(p.path).or_default();
+                all.0.extend(files);
+                all.1.extend(symbols);
+            }
+        }
         for n in index.notes_of(kind)? {
-            let symbols: Vec<String> = n.props["symbols"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect();
+            let list = |key: &str| -> Vec<String> {
+                n.props[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
+            };
+            let (mut files, mut symbols) = (list("files"), list("symbols"));
+            if files.is_empty() && symbols.is_empty() {
+                (files, symbols) = named.remove(&n.path).unwrap_or_default();
+                files.dedup();
+                symbols.dedup();
+            }
             let hits: Vec<&Rename> =
                 renames.iter().filter(|r| symbols.iter().any(|s| names(s, &r.old_path, &r.old))).collect();
             if hits.is_empty() {
                 continue;
             }
             update_note(project, &n.path, |note, _, _| {
-                let mut symbols = note.props.list("symbols");
-                let mut files = note.props.list("files");
                 for r in &hits {
                     for s in symbols.iter_mut() {
                         if names(s, &r.old_path, &r.old) {
@@ -193,9 +270,9 @@ fn follow(project: &Project, renames: &[Rename]) -> Result<()> {
                         }
                     }
                 }
-                note.props.set("symbols", Value::List(symbols));
+                note.props.set("symbols", Value::List(std::mem::take(&mut symbols)));
                 if !files.is_empty() {
-                    note.props.set("files", Value::List(files));
+                    note.props.set("files", Value::List(std::mem::take(&mut files)));
                 }
                 Ok(())
             })?;

@@ -336,8 +336,14 @@ fn s(v: &Value, key: &str) -> Option<String> {
     }
 }
 
+/// Some clients write a switch as text.
+fn yes(v: &Value, key: &str) -> bool {
+    v[key].as_bool() == Some(true) || v[key].as_str().is_some_and(|x| x.eq_ignore_ascii_case("true"))
+}
+
 fn list(v: &Value, key: &str) -> Vec<String> {
     match &v[key] {
+        Value::Number(n) => vec![n.to_string()],
         Value::Array(a) => a
             .iter()
             .filter_map(|x| match x {
@@ -381,16 +387,16 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
         "pg_find" => {
             v.push("find".into());
             v.push(s(a, "query")?);
-            if a["all"].as_bool() == Some(true) {
+            if yes(a, "all") {
                 v.push("--all".into());
             }
             flag(&mut v, "--in", s(a, "in"));
-            if a["summary"].as_bool() == Some(true) {
+            if yes(a, "summary") {
                 v.push("--summary".into());
             }
         }
         "pg_read" => {
-            if a["graph"].as_bool() == Some(true) {
+            if yes(a, "graph") {
                 let target = a["target"].as_str()?;
                 v.extend(["link".into(), "--records-only".into(), format!("--graph={target}")]);
             } else {
@@ -400,44 +406,40 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
         }
         "pg_write" => {
             v.push("write".into());
-            if let Some(r) = s(a, "rule") {
-                flag(&mut v, "--rule", Some(r));
-                flag(&mut v, "--why", s(a, "why"));
-                flag(&mut v, "--supersedes", s(a, "supersedes"));
-            } else if let Some(d) = s(a, "decision") {
-                flag(&mut v, "--decision", Some(d));
-                flag(&mut v, "--why", s(a, "why"));
-                flag(&mut v, "--supersedes", s(a, "supersedes"));
-            } else if let Some(e) = s(a, "error") {
-                flag(&mut v, "--error", Some(e));
-                flag(&mut v, "--cause", s(a, "cause"));
-                flag(&mut v, "--fix", s(a, "fix"));
-            } else if let Some(c) = s(a, "confirm") {
-                flag(&mut v, "--confirm", Some(c));
-            } else if let Some(x) = s(a, "tell") {
-                flag(&mut v, "--tell", Some(x));
-            } else if let Some(q) = s(a, "ask") {
-                flag(&mut v, "--ask", Some(q));
-            } else if let Some(q) = s(a, "question") {
-                flag(&mut v, "--answer", Some(q));
-                v.push(s(a, "answer")?);
-            } else {
-                v.push(s(a, "path")?);
-                let about = s(a, "description");
-                let title = s(a, "title");
-                match s(a, "text") {
-                    Some(text) => v.push(text),
-                    None if about.is_some() || title.is_some() || a["asked"].is_array() => {}
-                    None => return None,
-                }
-                flag(&mut v, "--description", about);
-                flag(&mut v, "--title", title);
-                if a["append"].as_bool() == Some(true) {
-                    v.push("--append".into());
-                }
+            // what does not go together is refused by the command itself, as
+            // on the command line: nothing given here is left out in silence
+            match s(a, "path") {
+                Some(path) => v.push(path),
+                None if s(a, "text").is_some() => return None,
+                None => {}
             }
-            for q in a["asked"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                flag(&mut v, "--asked", Some(q.to_string()));
+            v.extend(s(a, "text"));
+            for (key, f) in [
+                ("rule", "--rule"),
+                ("decision", "--decision"),
+                ("error", "--error"),
+                ("confirm", "--confirm"),
+                ("tell", "--tell"),
+                ("ask", "--ask"),
+                ("question", "--answer"),
+                ("why", "--why"),
+                ("supersedes", "--supersedes"),
+                ("cause", "--cause"),
+                ("fix", "--fix"),
+                ("description", "--description"),
+                ("title", "--title"),
+            ] {
+                flag(&mut v, f, s(a, key));
+            }
+            if yes(a, "append") {
+                v.push("--append".into());
+            }
+            v.extend(s(a, "answer"));
+            for q in list(a, "asked") {
+                flag(&mut v, "--asked", Some(q));
+            }
+            if v.len() == 1 {
+                return None;
             }
         }
         "pg_run" => {
@@ -468,7 +470,7 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
                 flag(&mut v, "--edit", Some(n));
                 v.push(s(a, "text")?);
             }
-            if a["all"].as_bool() == Some(true) {
+            if yes(a, "all") {
                 v.push("--all".into());
             }
         }
@@ -476,7 +478,7 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
             v.push("finish".into());
             v.push(s(a, "summary")?);
             flag(&mut v, "--done", numbers("done"));
-            if a["check"].as_bool() == Some(true) {
+            if yes(a, "check") {
                 v.push("--check".into());
             }
             for l in list(a, "left") {
@@ -493,7 +495,7 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
                 ("due", "--due"),
                 ("review", "--review"),
             ] {
-                if a[key].as_bool() == Some(true) {
+                if yes(a, key) {
                     v.push(f.into());
                 }
             }

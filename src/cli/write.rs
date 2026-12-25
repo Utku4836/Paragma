@@ -265,8 +265,18 @@ impl Args {
 
 fn mute(cx: &Context, id: &str, on: bool) -> Result<()> {
     let project = cx.need_project()?;
-    let index = crate::index::Index::open(project)?;
-    let known = index.note_by_ref(id)?.is_some() || index.pieces_of(Kind::Rule)?.iter().any(|p| p.id == id);
+    // "api:n1" came over a bridge: looked up there, muted here
+    let (from, own) = match id.split_once(':') {
+        Some((name, rest)) => {
+            match crate::project::bridges::heard(&cx.home, project).into_iter().find(|p| p.name == name) {
+                Some(p) => (p, rest),
+                None => (project.clone(), id),
+            }
+        }
+        None => (project.clone(), id),
+    };
+    let index = crate::index::Index::open(&from)?;
+    let known = index.note_by_ref(own)?.is_some() || index.pieces_of(Kind::Rule)?.iter().any(|p| p.id == own);
     if !known {
         return Err(fail(NOT_FOUND, format!("no note or rule {id} here (pg ls --given lists what was given)")));
     }

@@ -59,7 +59,7 @@ Your agent writes these two sentences with every record, in your language. They 
 
 **The advisor** is optional and off. With `pg setup --set memory.advisor=google` and a `GEMINI_API_KEY` in the project, Google's decision model reads your message and the start of up to ten notes near it, and says which of them the agent needs. That means fewer wrong notes, at the price of about half a second and of sending those texts to Google. Personal notes and keys are never sent. Without a network or an answer in time, the search on your computer decides alone.
 
-Choose a folder or global scope in `pg setup`. Use `pg setup hooks` to see the commands for both scopes. In Codex, review the hooks with `/hooks`. If a folder belongs to multiple projects, the hook stays silent rather than guessing; run `pg -p <project> open` for the one you intend. Native hooks also stay silent when the profile has more than 256 linked folder entries; explicit commands still work. `pg doctor --hooks` shows the last observed client event and local timing, not prompt text or file contents. Hooks and the MCP server work independently.
+Choose a folder or global scope in `pg setup`; `pg setup hooks` shows the commands of both. In Codex, review the hooks with `/hooks`. A folder that belongs to several projects gets nothing unasked: run `pg -p <project> open` for the one you mean. `pg doctor --hooks` shows the last event and its timing.
 
 ## MCP
 
@@ -82,19 +82,17 @@ Run `pg` on its own. You and your agents share the same project files. Changes f
 
 | Tab | What to do |
 | --- | --- |
-| Home (**1**) | Review the goal, version progress, upcoming notes, active agents, sync state and handoff. Its pages: **Projects** to switch, **Agents** to see who took a step and leave a message, **Activity** for the full entry of a change. In Activity, **w** summarizes agent writes from the past 14 days, **r** drafts release notes from completed steps and **c** copies the text; neither publishes anything. |
+| Home (**1**) | The goal and the next steps, what waits for you to settle, what your agents learned lately and what they got from memory. Its pages: **Projects** to switch, **Agents** to see who took a step and leave a message, **Activity** for the full entry of a change. In Activity, **w** summarizes agent writes from the past 14 days, **r** drafts release notes from completed steps and **c** copies the text; neither publishes anything. |
 | Notes (**2**) | Follow backlinks, drag a note to another folder or drop a file into the window to attach it. Drag the divider to resize the panes. If a file has changed, keep the draft and merge the edits or choose a version. Its page **Files** lists every attachment: **Enter** opens it, **d** says what it is, **g** goes to its note. |
 | Plan (**3**) | Track open, deferred and completed steps. Prefix a step with a version such as `0.8.0` to group it under that version. |
 | Memory (**4**) | Your own notes, in every project: read, correct, confirm or forget them. |
 | Settings (**5**) | Agent connections, hooks and servers. Its page **Sync** manages the destination, backups and conflicts. |
 
-Press a tab's number again, or click a page's name, to go through its pages.
-**←** and **→** go along all of them. The page header shows actions for the
-current view, all available without an icon font.
+Press a tab's number again, or click a page's name, to go through its pages. The page header shows the actions of the current view.
 
 **Ctrl+K** opens the command and note picker. **/** searches memory. In the editor use **Ctrl+D** for today's date, **Ctrl+T** for a table, **Tab** to move between cells, **Ctrl+Enter** for a to-do and `[[` for note links. The editor supports tabs, clipboard operations, selection, undo and find.
 
-Set `theme` in `~/.paragma/config.toml` for a light or dark terminal. Use `icons = "nerd"` if your font supports Nerd Font glyphs and the terminal shows fallback shapes.
+`pg setup --set screen.theme=light` (or `dark`) sets the colours, `screen.icons=nerd` the icons for a Nerd Font.
 
 ### Notes and files across projects
 
@@ -102,18 +100,11 @@ Each project has its own notes, plan, attachments and skills. Switch projects in
 
 In **Notes** (**2**), press **n** to write a new note or **N** to create a folder. **Enter** edits a note and **→** reads it. **Ctrl+P** switches between writing and reading. Use **Ctrl+G** to browse without losing the current draft, **Ctrl+PgUp/PgDn** to change tabs, and **Ctrl+S** to save. The library stays beside the editor on wide terminals; **Ctrl+B** hides or shows it. On smaller screens, opening a note uses the whole width.
 
-Press **l** on a note to follow outgoing links or backlinks. Markdown remains on disk: Obsidian-style `[[path#heading|label]]` displays the label and opens the linked note. The picker recognizes YAML `aliases` too. Attach PDFs, images and Office files to keep the originals alongside the note. Paragma can read a Word section, an Excel range or a PowerPoint slide individually. [File and task commands](#write-and-maintain-memory)
+Press **l** on a note to follow its links and backlinks. Obsidian-style `[[path#heading|label]]` links and YAML `aliases` work. PDFs, images and Office files are kept as they are beside the note; one Word section, Excel range or slide can be read by itself. [File commands](#write-and-maintain-memory)
 
 ### Local attachment previews
 
-Use `pg read --attachment <file>` for an explicitly selected file in the
-current working directory or the current project's notes. `#8-20` selects
-lines of UTF-8 source text; Paragma displays it without executing it. PDF text
-uses an installed local `pdftotext` executable (`#2-4` selects pages).
-PNG and JPEG previews give the dimensions, audio previews the length; to see
-or hear one, open the file itself, whose path the preview shows. Paragma does
-not download tools or upload the attachment. Inputs and tool output are
-bounded. A preview leaves the original unchanged.
+`pg read --attachment <file>` previews a file of the working directory or the project's notes: lines of a text file (`#8-20`), pages of a PDF when `pdftotext` is installed (`#2-4`), the size of a PNG or JPEG, the length of a sound. To see or hear it, open the file, whose path is shown. Nothing is run, downloaded, uploaded or changed.
 
 ### Personal memory
 
@@ -213,19 +204,9 @@ pg run -- go test ./...
 
 `pg run` tells new failures from old ones, names flaky tests and brings recorded fixes. It counts the tests of Cargo, pytest, unittest, Node, Jest, Vitest, Mocha and .NET. For scripts: `pg run --json -- go test ./...`. After following a project skill, `pg run --used-skill <skill path> -- <check>` links the skill to a passing check; it records what the caller says, not a proof.
 
-`pg finish` writes a handoff in the agent's own words. When a conversation
-changed the project and went quiet without one, the next `pg open` writes it
-from what is on record: the notes, files and runs of that conversation and
-the commits made meanwhile, marked "(written by pg)". It says which step the
-work was at, which check failed last and which files were left uncommitted, and
-names the agent's own log of the conversation. It never replaces one an
-agent wrote, gives way when that conversation writes its own, and `pg undo`
-takes it back. In `manual` mode pg writes none.
+`pg finish` writes a handoff in the agent's own words. When a conversation went quiet without one, the next `pg open` writes it from what is on record, marked "(written by pg)": the notes, files, runs and commits, the step the work was at, the check that failed last and the files left uncommitted. It never replaces an agent's own, and `pg undo` takes it back.
 
-Hooks read the message you send only to compare it with your notes, on your
-computer; it is neither kept nor sent anywhere. They do not read raw
-conversation files. For a transcript or memory export you intentionally
-choose, use the explicit `pg doctor --facts-from <file>` preview.
+Hooks read your message only to compare it with your notes, on your computer. It is not kept, and not sent anywhere unless the advisor is on.
 
 **A checked handoff.** `pg finish "verified" --done 2 --check` closes a step only when tests passed in this conversation, after the last handoff, on the code as it is now. Run them with `pg run` in the same Git worktree; files Git ignores are not compared, so keep generated reports among them. A step tagged `[branch:feature/refund]` belongs to that branch: `pg steps --branch` lists its steps and the untagged ones.
 
@@ -252,6 +233,7 @@ pg ls --todo
 - **Titles.** `pg write d5 --title "Refund window"` gives a record a short title later. Its text and number stay.
 - **Where a topic stands.** `pg find "refunds" --summary` puts what holds on one page: decisions, rules, open steps and questions, known errors and notes. What was replaced is left out.
 - **Files and dates.** `pg write money/budget --file budget.xlsx --attach` keeps the file. Read a range with `pg read 'budget.xlsx#Sheet1!A1:D9'`. Set a reminder with `pg write money/budget --due +7d` or clear it with `--due none`.
+- **Code.** A rule, a decision or an error is about the files its text names by path (`src/pay.rs`, `src/pay.rs#refund`). Your agent hears of it before it changes them.
 - **Descriptions.** `pg write money/budget --description "Yearly plan, approved in May"` says what a note is about. The same works for a stored file by its reference from `pg ls --files`. Search and lists show it.
 - **Tasks and questions.** Check a task with `pg write --check n4.2`. `pg write --ask "Which address goes on invoices?"` keeps the question in the brief until `pg write --answer 1 "The registered office"`.
 - **Housekeeping.** `pg ls` lists projects or notes. `pg mv` moves and renames. `pg rm` archives by default in `.archive/`; `pg read .archive/<note>` still opens it, and a search says when an archived note fits better. `pg undo` lists actions Paragma took on its own. Use the listed action number to reverse one.
@@ -298,15 +280,9 @@ pg batch '[["write","plan/check","Verified"],["read","plan/check"]]'
 
 **Import.** `pg setup --import` lists what instruction files such as `CLAUDE.md` say and the project does not, for you or your agent to sort. Nothing is sent or changed. `pg doctor` reports invalid settings in `~/.paragma/config.toml`.
 
-**Recovery suggestions.** Recent results and repeated failures may suggest checking a flaky test or saving a fix. These hints do not create notes. Use `pg write` to save a chosen fix. `pg doctor --experts` shows local evidence and the actions agents actually reported.
+**Local maintenance.** `pg doctor --maintenance` lists failed runs, repeated errors, unread notes, code drift, likely doubles and conflicts of the last 30 days; `--checkpoint` starts a new interval. It edits nothing. `pg doctor --experts` shows what its hints rest on.
 
-**Local maintenance.** Run `pg doctor --maintenance` to review failed and recovered runs, repeated error signatures, unread notes, code drift, likely duplicates and conflicts. The scores prioritise review; they do not change retrieval. The first interval covers 30 days. After reviewing, add `--checkpoint` to start a new interval and track folder growth. Neither command edits notes.
-
-Optional: in `pg setup` select **Local facts**, or run `pg setup --local-facts on` in a linked project. This permits `pg doctor --maintenance --facts-from FILE` (repeat for more files) to count Codex command exits and Claude Code tool results in selected JSONL exports, or checkboxes in Markdown memory exports, up to 16 MiB each. No automatic collection, model calls or transcript storage. It is off by default per project and computer. Check or revoke with `pg setup --local-facts status` or `pg setup --local-facts off`.
-
-Paragma coordinates its own configuration writes. If you use a separate
-editor, reload `config.toml` before saving changes made alongside setup or
-the terminal interface.
+**Numbers from conversation files.** After `pg setup --local-facts on` in a linked project, `pg doctor --maintenance --facts-from FILE` counts command results in Codex and Claude Code exports or checkboxes in Markdown exports that you name. Off by default; `--local-facts off` revokes it.
 
 ## Sync and backups
 
@@ -325,7 +301,7 @@ The first command connects to GitHub. Use `--new` for a new private memory repos
 | Situation | What to check |
 | --- | --- |
 | Keep work local | `pg sync projects --skip <names>` excludes projects. `pg sync files on --limit <MB>` controls attachments. Project env files require `pg sync env on` and are excluded from public repositories. Local `.pg/` indexes stay on the machine. |
-| Two machines edit the same lines | Folder and WebDAV sync preserve conflicting text in `name.conflict.md`. Resolve it under Settings, Sync. Git sync keeps both sets of lines in the note. |
+| Two computers change one note | Both changes are in it: properties, sections and list lines are joined one by one. Where both rewrote the same line, folder and WebDAV sync keep the other version in `name.conflict.md` (resolve it under Settings, Sync) and Git sync keeps both lines. A property or a key both changed is kept beside in the same way. New records with the same number get separate ones. |
 | A cloud file has only partly arrived | Sync waits for the next pass. A suddenly empty folder does not trigger mass deletion. |
 | Change destination | `pg sync move onedrive` or `pg sync move git <address>` copies memory, tests the connection and verifies file contents before leaving a pointer for the other computers. |
 | Memory already exists there | Check which copy is current. `--there join` combines them, `--there update` refreshes an older copy, `--there replace` overwrites the destination and `--there take` adopts the remote copy locally. Review the backup first. |

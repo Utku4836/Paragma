@@ -15,7 +15,7 @@ mod chunk;
 mod props;
 
 pub use chunk::{Chunk, chunks, rule_line};
-pub use props::{Props, Value};
+pub use props::{Props, Value, split as split_props};
 
 /// What a note is; the `type` property says it (not the folder it is in).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +76,11 @@ impl Note {
 
     pub fn render(&self) -> String {
         let mut out = self.props.render();
+        // text that begins as a properties block does is not one: an empty
+        // block before it says so
+        if out.is_empty() && props::split(&self.body).1.len() < self.body.len() {
+            out.push_str("---\n---\n");
+        }
         out.push_str(&self.body);
         if !out.ends_with('\n') {
             out.push('\n');
