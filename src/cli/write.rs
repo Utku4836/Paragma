@@ -819,14 +819,20 @@ fn note_items_at(cx: &Context, a: &Args, path: &str) -> Result<()> {
     use crate::project::items;
     let (project, row) = super::read::locate(cx, path)?;
     let shown = row.path.trim_end_matches(".md").to_string();
+    let due = a
+        .due
+        .as_deref()
+        .map(|given| {
+            items::due_of(given).ok_or_else(|| {
+                fail(USAGE, format!("give the date as 2026-12-01, +7d or +2w (none takes it off), not {given:?}"))
+            })
+        })
+        .transpose()?;
     if let Some(d) = &a.description {
         describe(&project, &row.path, d)?;
         println!("ok {shown} {}", if d.trim().is_empty() { "has no description now" } else { "described" });
     }
-    if let Some(given) = &a.due {
-        let due = items::due_of(given).ok_or_else(|| {
-            fail(USAGE, format!("give the date as 2026-12-01, +7d or +2w (none takes it off), not {given:?}"))
-        })?;
+    if let Some(due) = due {
         update_note(&project, &row.path, |n, _, _| {
             if due.is_empty() {
                 n.props.remove("due");
