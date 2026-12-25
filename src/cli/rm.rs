@@ -73,14 +73,14 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         }
         Target::Note { project, rel } => {
             let what = rel.trim_end_matches(".md").to_string();
-            take_out(&project, &rel, a.hard)?;
+            let kept = take_out(&project, &rel, a.hard)?;
             State::open(&project)?.record(Did::Rm { what: rel.to_string() })?;
-            println!("ok removed {}/{what}{}", project.name, kept_note(&project, &what, a.hard));
+            println!("ok removed {}/{what}{}", project.name, kept_note(&project, &what, kept));
         }
         Target::Folder { project, rel } => {
-            take_out(&project, &rel, a.hard)?;
+            let kept = take_out(&project, &rel, a.hard)?;
             State::open(&project)?.record(Did::Rm { what: format!("{rel}/") })?;
-            println!("ok removed {}/{rel}/{}", project.name, kept_note(&project, &rel, a.hard));
+            println!("ok removed {}/{rel}/{}", project.name, kept_note(&project, &rel, kept));
         }
         Target::Project(project) => {
             let dir = cx.home.projects_dir();
@@ -157,12 +157,12 @@ pub(crate) fn prune_empty(project_dir: &std::path::Path, rel: &str) {
     }
 }
 
-fn kept_note(project: &Project, rel: &str, hard: bool) -> String {
-    if hard {
-        String::new()
-    } else {
-        format!(" (kept in .archive: pg mv {}/{ARCHIVE}/{rel} {rel} brings it back)", project.name)
-    }
+/// Where what was taken out is, as the archive named it, and how it comes back.
+fn kept_note(project: &Project, rel: &str, archived: Option<String>) -> String {
+    let Some(at) = archived else { return String::new() };
+    let word = |p: String| if p.contains(char::is_whitespace) { format!("\"{p}\"") } else { p };
+    let from = word(format!("{}/{}", project.name, at.trim_end_matches(".md").trim_end_matches('/')));
+    format!(" (kept in .archive: pg mv {from} {} brings it back)", word(rel.trim_end_matches('/').to_string()))
 }
 
 fn name_of(p: &Path) -> String {

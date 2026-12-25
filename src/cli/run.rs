@@ -433,8 +433,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             b.add(&format!("library: {h}"));
         }
     }
-    // a change that left callers as they were, passing or not
-    if let Some(c) = &code {
+    // a change that left callers as they were; a build that fails names them itself
+    if exit == 0
+        && let Some(c) = &code
+    {
         for w in super::ripple::warnings(project, c, None, false) {
             b.add(&format!("ripple: {w}"));
         }

@@ -1003,7 +1003,8 @@ pub fn warning(code: &CodeIndex, r: &Ripple) -> Option<String> {
             ));
         }
     };
-    // the sure ones; the guesses apart, so a guess does not read as a break
+    // only the sure ones: a call that shares no more than the name is
+    // another's often enough (pg ls --changed lists those too)
     let left = r.not_updated();
     let mut sure: Vec<String> = left
         .iter()
@@ -1011,26 +1012,13 @@ pub fn warning(code: &CodeIndex, r: &Ripple) -> Option<String> {
         .map(|c| format!("{}:{}", code.display(&c.sym.folder, &c.sym.path), c.sym.start))
         .collect();
     sure.extend(r.named.iter().filter(|n| n.3).map(|(f, p, l, _)| format!("{}:{l}", code.display(f, p))));
-    let mut guess: Vec<String> = left
-        .iter()
-        .filter(|c| !c.sure)
-        .map(|c| format!("{}:{}", code.display(&c.sym.folder, &c.sym.path), c.sym.start))
-        .collect();
-    guess.extend(r.named.iter().filter(|n| !n.3).map(|(f, p, l, _)| format!("{}:{l}", code.display(f, p))));
-    let few = |v: &[String]| {
-        let more = v.len().saturating_sub(3);
-        format!(
-            "{}{}",
-            v.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
-            if more > 0 { format!(" +{more}") } else { String::new() }
-        )
-    };
-    let said = match (sure.is_empty(), guess.is_empty()) {
-        (false, true) => format!("not updated: {}", few(&sure)),
-        (false, false) => format!("not updated: {}; by name only: {}", few(&sure), few(&guess)),
-        (true, _) => format!("maybe not updated (by name only, maybe another's): {}", few(&guess)),
-    };
-    Some(format!("{}: {what}; {said} (pg read {})", r.qualified, r.name))
+    if sure.is_empty() {
+        return None;
+    }
+    let more = sure.len().saturating_sub(3);
+    let more = if more > 0 { format!(" +{more}") } else { String::new() };
+    sure.truncate(3);
+    Some(format!("{}: {what}; not updated: {}{more} (pg read {})", r.qualified, sure.join(", "), r.name))
 }
 
 #[cfg(test)]

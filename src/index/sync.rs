@@ -250,7 +250,8 @@ fn store(tx: &Transaction, p: &Prepared) -> Result<()> {
             None => None,
         };
         insert.execute(params![p.rel, c.id, c.kind.as_str(), p.title, c.heading, c.text, key, said])?;
-        insert_fts.execute(params![tx.last_insert_rowid(), p.title, c.heading, c.text])?;
+        let [title, heading, text] = [&p.title, &c.heading, &c.text].map(|t| super::one_i(t));
+        insert_fts.execute(params![tx.last_insert_rowid(), title, heading, text])?;
     }
     Ok(())
 }

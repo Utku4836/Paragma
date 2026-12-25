@@ -9,7 +9,6 @@ mod embed;
 mod index;
 mod kernel;
 mod libs;
-mod limits;
 mod note;
 mod output;
 mod project;

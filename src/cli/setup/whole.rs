@@ -191,7 +191,6 @@ impl Trial {
             .current_dir(self.folder())
             .env("PARAGMA_HOME", self.dir.join("memory"))
             .env("PARAGMA_NO_SYNC", "1")
-            .env("PARAGMA_LOOK", "off")
             .env("PARAGMA_VECTORS", "now")
             .env("PARAGMA_PATIENCE_MS", "20000")
             .env_remove("PARAGMA_PROJECT")

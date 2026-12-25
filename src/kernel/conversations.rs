@@ -500,48 +500,6 @@ pub fn thin_handoff(summary: &str, open_steps: usize) -> Option<Hint> {
     })
 }
 
-/// How much of a usage limit is gone when it is time to keep the work, and
-/// when it is time to stop.
-const KEEP_AT: f64 = 90.0;
-const STOP_AT: f64 = 95.0;
-
-/// The agent is about to run out: what is not kept by then waits in a
-/// conversation nobody can go on with. Said at each of the two marks, once
-/// for a window of the limit.
-pub fn near_limit(f: &Facts) -> Vec<Hint> {
-    let Some(w) = f.limits.iter().filter(|w| w.used >= KEEP_AT).max_by(|a, b| a.used.total_cmp(&b.used)) else {
-        return Vec::new();
-    };
-    let stop = w.used >= STOP_AT;
-    let what = if stop {
-        "stop at a safe place now and keep where it stands"
-    } else {
-        "keep the work before it is cut: tested code committed or noted, what is next with pg write"
-    };
-    vec![Hint {
-        key: format!("limit:{}:{}:{}", w.name, w.resets_at, if stop { "stop" } else { "keep" }),
-        weight: 95,
-        text: format!(
-            "{} usage limit at {:.0}% (starts anew in {}): {what}",
-            w.name,
-            w.used,
-            until(w.resets_at - f.now)
-        ),
-        why: "the agent's own numbers, on this computer".into(),
-    }]
-}
-
-/// "40 min", "3 h 10 min", "2 days": how long a wait is.
-fn until(secs: i64) -> String {
-    let min = (secs.max(0) + 59) / 60;
-    match min {
-        0..60 => format!("{min} min"),
-        60..2880 if min % 60 == 0 => format!("{} h", min / 60),
-        60..2880 => format!("{} h {} min", min / 60, min % 60),
-        _ => format!("{} days", min / 1440),
-    }
-}
-
 /// Days before a due date it is said.
 pub const DUE_AHEAD: i64 = 2;
 

@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 
 /// Bumped whenever the tables change; an index of another version is rebuilt.
-const SCHEMA_VERSION: &str = "3";
+const SCHEMA_VERSION: &str = "4";
 
 const SCHEMA: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
@@ -49,6 +49,12 @@ CREATE INDEX chunks_ref ON chunks(ref);
 CREATE VIRTUAL TABLE chunks_fts USING fts5(title, heading, text, tokenize = 'unicode61 remove_diacritics 2');
 CREATE TABLE IF NOT EXISTS arrived(path TEXT PRIMARY KEY, at INTEGER NOT NULL, gone INTEGER NOT NULL DEFAULT 0);
 ";
+
+/// A text for the word index: SQLite knows I and i as one letter, and not
+/// the dotless ı with either, so "IŞIK" would never meet "ışık".
+pub fn one_i(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('ı') { text.replace('ı', "i").into() } else { text.into() }
+}
 
 pub struct Index {
     pub db: Connection,

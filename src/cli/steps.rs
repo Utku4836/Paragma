@@ -45,7 +45,7 @@ pub struct Args {
     #[arg(long, value_name = "NUMBER", requires = "text")]
     edit: Option<usize>,
     /// The step's new text (with --edit)
-    #[arg(allow_hyphen_values = true)]
+    #[arg(value_parser = super::text_value)]
     text: Vec<String>,
     /// Take a step, by number: the other conversations here see it taken until this one hands off or goes quiet
     #[arg(long, value_name = "NUMBER")]

@@ -107,11 +107,13 @@ What is true of you holds in every project: how you like to work, your rules, wh
 
 | When | What the agent gets |
 | --- | --- |
-| A conversation starts, in any folder | A card with your rules, what you prefer, who you are and what is open: about forty short notes, the rest named by category |
+| A conversation starts, in any folder | A card with your rules, what you prefer, who you are and what is open: about forty short notes, the rest named by category. While nothing is kept yet, a line that says there is a place for it |
 | You send a message | The one note of yours closest to it, if any is close |
 | Right before a command | Your rule for that command, such as one about commits |
+| It searches a project | Your notes on the same subject, under the results |
+| Many messages went by and nothing was kept, or the conversation was just summed up | A short question whether you said something worth keeping |
 
-**The agent keeps it.** When you say "from now on, short answers" or correct how it works, it saves one sentence and tells you so. What it only concludes is kept as a guess: never followed as a rule, and shown to you to confirm. The same thing said again is kept once. "Don't keep that" is enough to keep something out. Keys and passwords are refused.
+**The agent keeps it.** When you say "from now on, short answers" or correct how it works, it saves one sentence and tells you so. What it only concludes is kept as a guess: never followed as a rule, and shown to you to confirm. The same thing said again is kept once. A rule that another project has too is pointed out: it is probably yours, not the project's. "Don't keep that" is enough to keep something out. Keys and passwords are refused.
 
 **You decide.** The Memory tab (**4**) lists everything: **e** edits a note, **c** confirms a guess, **d** forgets one, **n** adds one, **/** finds. `pg ls --user --review` lists guesses and doubles to settle. Notes under the category `Private` are never given unasked, and `pg setup --personal off` stops all of it.
 
@@ -123,8 +125,8 @@ pg write --user "Prefers dark themes" --guess
 pg write --confirm p4
 pg write --user p1 "Short answers, with the reason"
 pg write --user --file feedback.md --title "Writing notes"
-pg find --user "headings"
-pg read --user p1
+pg find --user "how long should answers be"   # by words and meaning; nothing close: all of them
+pg read p1
 pg ls --user
 pg mv --user p1 "Preferences/Writing"
 pg rm --user p1
@@ -132,7 +134,7 @@ pg rm --user p1
 
 A rule with `--before` comes once in a conversation, right before a command that holds that word. With `--must` the command stops the first time, so the agent reads the rule and runs it again.
 
-Your agent sends what it gets to its own provider, like anything it reads. Personal notes are not in project sync, backups, search, bridges or the MCP server. For a private backup, copy the whole `user/` folder. If you kept personal notes before 1.6, agents do not get them unasked until you run `pg setup --personal on`.
+Your agent sends what it gets to its own provider, like anything it reads. Personal notes are not in project sync, backups, bridges or the MCP server. For a private backup, copy the whole `user/` folder. If you kept personal notes before 1.6, agents do not get them unasked until you run `pg setup --personal on`.
 
 `pg personal` has the same commands under one name, with categories and tags to rename or merge. An older `preferences.md` is read into this store at the first change and left as it was.
 
@@ -214,8 +216,6 @@ choose, use the explicit `pg doctor --facts-from <file>` preview.
 **A checked handoff.** `pg finish "verified" --done 2 --check` closes a step only when tests passed in this conversation, after the last handoff, on the code as it is now. Run them with `pg run` in the same Git worktree; files Git ignores are not compared, so keep generated reports among them. A step tagged `[branch:feature/refund]` belongs to that branch: `pg steps --branch` lists its steps and the untagged ones.
 
 **Measurements.** `pg run --measure "frame time" -- ./bench` keeps the numbers a command prints, such as `12.3 ms` or `frames: 60`, in the note `measurements/frame-time` and tells what changed since the last run.
-
-**Usage limits.** When the agent's 5-hour or weekly limit passes 90%, pg tells it to keep its work, and at 95% to stop at a safe place. Codex keeps these numbers itself. Claude Code gives them only to its status line: have yours write them to `~/.claude/limit.json` as `{"five_hour":{"used_percentage":40,"resets_at":1798086600},"seven_day":{"used_percentage":20,"resets_at":1798282800},"written_at":1798071850}`.
 
 **Reports.** `pg run --report results.xml -- pytest --junitxml=results.xml` reads a JUnit XML or SARIF 2.1.0 file the command has just written (up to 16 MiB). A missing or old report, a failed case or a SARIF error makes the run fail.
 

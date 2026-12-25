@@ -81,7 +81,6 @@ impl Fixture {
             .env("TMP", &tmp)
             .env("PARAGMA_NO_USAGE", "1")
             .env("PARAGMA_NO_SYNC", "1")
-            .env("PARAGMA_LOOK", "off")
             .env("PARAGMA_SLEEP", "off")
             .env("PARAGMA_VECTORS", "now")
             .env("PARAGMA_PATIENCE_MS", "20000")
@@ -379,7 +378,7 @@ fn an_ambiguous_worktree_does_not_pick_a_project_by_recent_activity() {
     let cwd = f.0.path().join("invoice");
     f.pg("other", "link-setup", &["link", cwd.to_str().unwrap()], true);
     let open = json!({"hook_event_name":"SessionStart","session_id":"shared","cwd":cwd});
-    assert!(f.raw_hook("invoice", "claude", &open.to_string()).is_empty());
+    assert!(!f.raw_hook("invoice", "claude", &open.to_string()).contains("belongs to project"));
     assert!(f.hook("invoice", "codex", "shared", ERROR).is_empty());
     for project in ["invoice", "other"] {
         let db = rusqlite::Connection::open(f.home().join("projects").join(project).join(".pg/state.db")).unwrap();
@@ -397,7 +396,7 @@ fn native_hooks_do_not_guess_when_link_identity_lookup_exceeds_its_budget() {
     }
     fs::write(file, rows.to_string()).unwrap();
     let open = json!({"hook_event_name":"SessionStart","session_id":"over-budget","cwd":f.0.path().join("invoice")});
-    assert!(f.raw_hook("invoice", "codex", &open.to_string()).is_empty());
+    assert!(!f.raw_hook("invoice", "codex", &open.to_string()).contains("belongs to project"));
     let explicit = f.pg("invoice", "explicit", &["-p", "invoice", "open"], true);
     assert!(explicit.contains("invoice"));
 }
@@ -430,7 +429,7 @@ fn aliases_of_the_same_worktree_are_resolved_before_observing_or_giving_context(
     };
     assert_eq!(count("invoice"), 1);
     f.pg("other", "separate-link", &["link", b.to_str().unwrap()], true);
-    assert!(native("claude", start("ambiguous")).is_empty());
+    assert!(!native("claude", start("ambiguous")).contains("belongs to project"));
     assert!(native("codex", run("ambiguous")).is_empty());
     assert_eq!(count("invoice"), 1);
     assert_eq!(count("other"), 0);
@@ -514,7 +513,8 @@ fn hooks_answer_valid_events_only_and_never_record_payloads() {
         assert!(raw(start.clone()).is_empty(), "duplicate launch");
         start["session_id"] = json!("bad\nidentifier");
         assert!(raw(start).is_empty());
-        assert!(raw(json!({"hook_event_name":"SessionStart","cwd":f.0.path(),"prompt":PRIVATE})).is_empty());
+        let outside = raw(json!({"hook_event_name":"SessionStart","cwd":f.0.path(),"prompt":PRIVATE}));
+        assert!(!outside.contains(PRIVATE) && !outside.contains("belongs to project"));
         for kind in ["UserPromptSubmit", "Stop", "PreToolUse", "PostToolUseFailure", "PreCompact", "unknown-event"] {
             assert!(
                 raw(json!({"hook_event_name":kind,"session_id":"quiet","cwd":cwd,"prompt":PRIVATE,

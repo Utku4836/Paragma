@@ -69,8 +69,6 @@ pub struct Facts {
     /// Where the files kept with notes came from (their cards), as paths
     /// compared without case and with '/'.
     pub kept: Vec<String>,
-    /// The agent's own usage limits, when it keeps them (limits.rs).
-    pub limits: Vec<crate::limits::Window>,
 }
 
 /// Where a conversation is: what is worth its attention changes with it.
@@ -101,7 +99,6 @@ pub struct Hint {
 pub fn brief_hints(f: &Facts, tokens: usize) -> Vec<Hint> {
     let mut hints = conversations::cut_short(f);
     hints.extend(conversations::told(f));
-    hints.extend(conversations::near_limit(f));
     hints.extend(conversations::at_work(f));
     hints.extend(errors::recipes(f));
     hints.extend(code::outdated(f));
@@ -118,7 +115,6 @@ pub fn brief_hints(f: &Facts, tokens: usize) -> Vec<Hint> {
 /// this conversation's own work calls for (a plan), once.
 pub fn news_hints(f: &Facts, tokens: usize) -> Vec<Hint> {
     let mut hints = conversations::told(f);
-    hints.extend(conversations::near_limit(f));
     hints.extend(conversations::unplanned_work(f));
     hints.extend(conversations::keep_file(f));
     hints.extend(conversations::same_files(f));

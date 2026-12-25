@@ -50,7 +50,6 @@ impl Fixture {
             .env("PARAGMA_SESSION", format!("test-{code}"))
             .env("PARAGMA_NO_USAGE", "1")
             .env("PARAGMA_NO_SYNC", "1")
-            .env("PARAGMA_LOOK", "off")
             .env("PARAGMA_SLEEP", "off")
             .env("PARAGMA_VECTORS", "now")
             .env("PARAGMA_AUTONOMY", "off")
@@ -96,8 +95,8 @@ fn personal_scope_works_across_projects_without_indexing_project_facts_or_prefer
         let found = f.pg(code, &["personal", "find", "emerald"], true);
         assert!(found.contains(ORIGINAL) && found.contains("stated by the user"), "{found}");
         assert!(f.pg(code, &["open"], true).contains(ORIGINAL), "the card holds in every project");
-        assert!(!f.pg(code, &["find", "emerald calendar"], false).contains(ORIGINAL));
-        assert!(!f.pg(code, &["personal", "find", "lattice"], false).contains(PROJECT_FACT));
+        assert!(f.pg(code, &["find", "emerald calendar"], false).contains("from personal memory"));
+        assert!(!f.pg(code, &["personal", "find", "lattice"], true).contains(PROJECT_FACT));
     }
 }
 
@@ -108,12 +107,12 @@ fn corrections_keep_identity_and_rejections_remove_the_old_text_from_lookup() {
     let old = f.pg("orchard", &["personal", "show", "p1"], true);
     assert!(old.contains("agent inference") && old.contains("Draft example"));
     f.pg("orchard", &["personal", "edit", "p1", CORRECTED, "--origin", "stated", "--source", "User correction"], true);
-    assert!(!f.pg("harbor", &["personal", "find", "emerald"], false).contains(ORIGINAL));
+    assert!(!f.pg("harbor", &["personal", "find", "emerald"], true).contains(ORIGINAL));
     let new = f.pg("harbor", &["personal", "show", "p1"], true);
     assert!(new.contains(CORRECTED) && new.contains("stated by the user") && new.contains("User correction"));
     assert!(new.contains("created:") && new.contains("updated:"));
     f.pg("orchard", &["personal", "remove", "p1"], true);
-    f.pg("harbor", &["personal", "find", "cobalt"], false);
+    assert!(!f.pg("harbor", &["personal", "find", "cobalt"], true).contains(CORRECTED));
     assert!(f.add("Prefer postcards").contains("p2"));
 }
 
@@ -259,7 +258,8 @@ fn scoped_verbs_use_one_multifile_store_without_stealing_project_names() {
     assert!(f.pg("orchard", &["find", "--user", "audio reviews"], true).contains("Audio reviews"));
     assert!(f.pg("orchard", &["ls", "--user", "Media/Audio"], true).contains("p1"));
     let project_only = f.pg("harbor", &["find", "Audio reviews"], false);
-    assert!(!project_only.contains("clear transcript labels") && !project_only.contains("Selected fixture"));
+    let of_the_project = project_only.split("from personal memory").next().unwrap();
+    assert!(!of_the_project.contains("clear transcript labels") && !project_only.contains("Selected fixture"));
     f.pg("harbor", &["mv", "--user", "p1", "Writing/Scripts"], true);
     f.pg("orchard", &["write", "--user", "p1", "Use clear script headings", "--title", "Script notes"], true);
     let updated = f.pg("harbor", &["personal", "show", "p1"], true);
@@ -293,7 +293,7 @@ fn workspace_documents_keep_their_normal_name_and_local_personal_commands_stay_e
 fn core_uses_scoped_explicit_personal_commands() {
     let f = Fixture::new();
     let core = f.pg("harbor", &["skill", "--core"], true);
-    assert!(core.contains("pg find --user") && core.contains("pg read --user"));
+    assert!(core.contains("pg find --user") && core.contains("pg read p2"));
     // it keeps what the owner says, at once and openly, and never a key
     assert!(core.contains("say so in one line") && core.contains("--guess") && core.contains("Never keep credentials"));
 }
@@ -462,4 +462,126 @@ fn notes_kept_before_agents_got_them_wait_for_their_owners_word() {
     assert!(!f.pg("harbor", &["open"], true).contains(ORIGINAL));
     f.pg("harbor", &["setup", "--personal", "on"], true);
     assert!(f.pg("harbor", &["open"], true).contains(ORIGINAL));
+}
+
+/// Twenty ways to ask for five notes, in other words and languages.
+#[test]
+fn a_personal_note_is_found_however_it_is_asked_for() {
+    let f = Fixture::new();
+    for text in [
+        "Ask the user before a big piece of work starts; no code before they agree to the plan.",
+        "Answers are short: the result first, no filler.",
+        "Interfaces must not look generated: one theme, aligned text, no stock icons.",
+        "Commit messages carry no name of a tool or a model.",
+        "The user is new to Linux and wants each command explained in a few words.",
+    ] {
+        f.pg("harbor", &["write", "--user", text], true);
+    }
+    for (query, id) in [
+        ("may I start right away", "p1"),
+        ("planı onaylamadan başlayayım mı", "p1"),
+        ("should I write the code now", "p1"),
+        ("büyük işlere nasıl başlıyoruz", "p1"),
+        ("how long should my reply be", "p2"),
+        ("cevap uzunluğu", "p2"),
+        ("uzun mu anlatayım", "p2"),
+        ("yazım tarzı kısa mı", "p2"),
+        ("what design does he like", "p3"),
+        ("arayüz nasıl olsun", "p3"),
+        ("icons in the menu", "p3"),
+        ("tasarım zevki", "p3"),
+        ("commit message style", "p4"),
+        ("commit kuralı", "p4"),
+        ("may I sign the commit", "p4"),
+        ("commit'e model adı yazılır mı", "p4"),
+        ("how well does the user know Linux", "p5"),
+        ("terminal komutlarını açıklayayım mı", "p5"),
+        ("is the user a beginner", "p5"),
+        ("linux bilgisi", "p5"),
+    ] {
+        let found = f.pg("orchard", &["find", "--user", query], true);
+        assert!(found.contains(&format!("{id} [")), "{query}: {found}");
+    }
+    // a word for the place itself, or nothing at all: everything there is
+    for args in [&["find", "--user", "zzyzx qwfp"][..], &["find", "--user"], &["read", "--user"], &["ls", "--user"]] {
+        let all = f.pg("orchard", args, true);
+        assert!((1..=5).all(|n| all.contains(&format!("p{n} ["))), "{args:?}: {all}");
+    }
+    // the number an agent was given, not the project note that has it too
+    assert!(f.pg("orchard", &["read", "p1"], true).contains("before a big piece of work"));
+    assert!(f.pg("orchard", &["read", "project"], true).contains("[p1 project]"));
+    // a search and the list of a project say that it is there
+    let beside = f.pg("orchard", &["find", "commit message style"], false);
+    assert!(beside.contains("from personal memory") && beside.contains("p4 (Preferences)"), "{beside}");
+    assert!(f.pg("orchard", &["ls"], true).contains("personal memory (about the user, in every project): 5 notes"));
+    f.pg("harbor", &["setup", "--personal", "off"], true);
+    assert!(!f.pg("orchard", &["find", "commit message style"], false).contains("personal memory"));
+}
+
+#[test]
+fn an_empty_personal_memory_is_named_and_asked_about_now_and_then() {
+    let f = Fixture::new();
+    let context = |v: &Value| v["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("").to_string();
+    let start = |source: &str| context(&f.hook("harbor", json!({"hook_event_name":"SessionStart","source":source})));
+    assert!(start("startup").contains("nothing kept yet") && start("startup").contains("pg write --user"));
+    assert!(f.pg("harbor", &["ls"], true).contains("(about the user, in every project): empty"));
+    let say = |n: usize| {
+        context(&f.hook("harbor", json!({"hook_event_name":"UserPromptSubmit","prompt":format!("go on, part {n}")})))
+    };
+    let asked = |range: std::ops::Range<usize>| range.filter(|n| say(*n).contains("nothing about the user")).count();
+    assert_eq!(asked(0..9), 0);
+    assert_eq!(asked(9..10), 1);
+    // rarer each time, and from the start again once something was kept
+    assert_eq!(asked(10..29), 0);
+    assert_eq!(asked(29..30), 1);
+    f.pg("harbor", &["write", "--user", "Answers are short."], true);
+    assert_eq!(asked(30..39), 0);
+    assert_eq!(asked(39..40), 1);
+    // after a summary the user's words are in it
+    assert!(start("compact").contains("the summary above holds what the user said"));
+    assert!(!start("startup").contains("the summary above"));
+}
+
+#[test]
+fn a_rule_two_projects_have_is_the_users_own() {
+    let f = Fixture::new();
+    f.pg("harbor", &["write", "--rule", "Nothing is hardcoded: every value comes from the settings"], true);
+    let second = f.pg("orchard", &["write", "--rule", "Never hardcode a value, it always comes from settings"], true);
+    assert!(second.contains("harbor:r1 says much the same") && second.contains("pg write --user"), "{second}");
+    let other = f.pg("orchard", &["write", "--rule", "Photos stay under two megabytes"], true);
+    assert!(!other.contains("says much the same"), "{other}");
+}
+
+/// The newer word of the user holds; a guess never writes over it.
+#[test]
+fn a_correction_of_what_the_user_said_takes_its_place() {
+    let f = Fixture::new();
+    let keep = |args: &[&str]| f.pg("harbor", &[&["write", "--user"], args].concat(), true);
+    keep(&["Always squash commits before merging a pull request"]);
+    let said = keep(&["Never squash commits before merging a pull request"]);
+    assert!(said.contains("Always squash commits"), "{said}");
+    let all = f.pg("orchard", &["ls", "--user"], true);
+    assert!(all.contains("Never squash") && !all.contains("Always squash"), "{all}");
+    keep(&["Always squash commits before merging a pull request", "--guess"]);
+    assert!(f.pg("orchard", &["read", "p1"], true).contains("Never squash"));
+    // what is given with an id, or with a note that is there, is kept too
+    keep(&["p1", "--why", "history stays readable", "--before", "git merge", "--must"]);
+    let one = f.pg("orchard", &["read", "p1"], true);
+    assert!(
+        one.contains("history stays readable") && one.contains("before git merge") && one.contains("must"),
+        "{one}"
+    );
+    assert!(!f.pg("orchard", &["ls", "--user"], true).contains("p1 [Preferences · stated by the user] p1"));
+    f.pg("harbor", &["write", "--user", "p1"], false);
+    // several words: a command that holds them in their order
+    let run = |id: &str, command: &str| {
+        f.hook(
+            "orchard",
+            json!({"hook_event_name":"PreToolUse","session_id":id,"tool_name":"Bash","tool_input":{"command":command}}),
+        )
+        .to_string()
+    };
+    assert!(run("c1", "git -C ../x merge main").contains("Never squash"));
+    assert!(!run("c2", "git log && ./merge").contains("Never squash"));
+    assert!(!run("c3", "cat > note.md <<'E'\ngit merge\nE").contains("Never squash"));
 }

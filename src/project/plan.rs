@@ -197,7 +197,8 @@ pub struct Question {
 }
 
 /// "1. Products" as a step's text: its own number would show twice next
-/// to the one pg gives it.
+/// to the one pg gives it. "2. sürüm" is another thing: a number with a
+/// small letter after it is an ordinal, part of the text.
 fn without_number(text: &str) -> &str {
     let t = text.trim();
     let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
@@ -206,7 +207,7 @@ fn without_number(text: &str) -> &str {
     }
     let rest = &t[digits..];
     match rest.strip_prefix(['.', ')']) {
-        Some(r) if r.starts_with(' ') => r.trim_start(),
+        Some(r) if r.starts_with(' ') && !r.trim_start().starts_with(char::is_lowercase) => r.trim_start(),
         _ => t,
     }
 }
@@ -251,11 +252,21 @@ fn step_line(line: &str) -> Option<Step> {
     } else {
         (true, false, false, l.strip_prefix("- [x] ").or_else(|| l.strip_prefix("- [X] "))?)
     };
-    Some(Step { done, deferred, dropped, text: without_number(text).to_string() })
+    Some(Step { done, deferred, dropped, text: text.trim().to_string() })
 }
 
 pub fn steps(note: &Note) -> Vec<Step> {
-    note.section("Steps").unwrap_or_default().lines().filter_map(step_line).collect()
+    let mut steps: Vec<Step> = note.section("Steps").unwrap_or_default().lines().filter_map(step_line).collect();
+    let several = |texts: &mut dyn Iterator<Item = &str>| texts.collect::<std::collections::HashSet<_>>().len();
+    // numbers that tell steps apart ("1. Phase", "2. Phase") stay
+    if several(&mut steps.iter().map(|s| without_number(&s.text)))
+        == several(&mut steps.iter().map(|s| s.text.as_str()))
+    {
+        for s in &mut steps {
+            s.text = without_number(&s.text).to_string();
+        }
+    }
+    steps
 }
 
 /// A section's list with its items made `items`: a line whose item did not
@@ -384,8 +395,12 @@ pub fn answer(note: &mut Note, which: &str, answer: &str) -> Result<String, usiz
 /// Adds an open step; false when the same step is already open.
 pub fn add_step(note: &mut Note, text: &str) -> bool {
     let line = one_line(text);
-    let text = without_number(&line);
     let mut steps = steps(note);
+    let there = |t: &str| steps.iter().any(|s| s.pending() && s.text == t);
+    // the next of a numbered list whose items read the same without it
+    let next = line.trim_start().starts_with(&format!("{}", steps.len() + 1));
+    let text = without_number(&line);
+    let text = if there(text) && next { line.trim() } else { text };
     if text.is_empty() || steps.iter().any(|s| s.pending() && s.text == text) {
         return false;
     }

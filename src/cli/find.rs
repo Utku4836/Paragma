@@ -18,11 +18,11 @@ pub struct Args {
     /// Search managed file metadata in the active project
     #[arg(long, conflicts_with_all = ["user","all","contains","in_project","why","mcp_result"])]
     files: bool,
-    /// Search owner-local User notes, not any project
+    /// Search personal memory (about the user, in every project) instead of a project; without a query all of it
     #[arg(long, conflicts_with_all = ["in_project", "all", "contains", "mcp_result", "why"])]
     pub(super) user: bool,
     /// What to look for: a topic, a question, an error line, a file or a code name
-    #[arg(required = true, value_parser = super::text_value)]
+    #[arg(required_unless_present = "user", value_parser = super::text_value)]
     query: Vec<String>,
 
     /// Search another project
@@ -57,6 +57,7 @@ const ONE_LINERS: usize = 5;
 /// A result shown in full to the conversation this recently is not shown
 /// in full again.
 const STILL_IN_CONTEXT: i64 = 90 * 60;
+const ABOUT_THE_USER: &str = "from personal memory, about the user:";
 
 impl Args {
     pub(super) fn owner_file_operation(&self) -> bool {
@@ -142,6 +143,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             Some(l) if !several => format!("; {l}"),
             _ => String::new(),
         };
+        let own = super::personal::beside(&cx.home, &query);
+        if !own.is_empty() {
+            println!("{ABOUT_THE_USER}\n{}", own.join("\n"));
+        }
         return Err(fail(NOTHING_FOUND, format!("no results for {query:?}{later}{old}")));
     }
     if a.summary && !several {
@@ -291,6 +296,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     if !several && let Some(l) = super::archive::better(&projects[0], &query, hits.iter().map(|(_, h)| h.text.as_str()))
     {
         b.add(&l);
+    }
+    let own = super::personal::beside(&cx.home, &query);
+    if !own.is_empty() {
+        b.add(&format!("{ABOUT_THE_USER}\n{}", own.join("\n")));
     }
     if !replaced.is_empty() {
         b.add(&format!("replaced, not in force: {} (pg read <id> for its history)", replaced.join(", ")));

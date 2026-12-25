@@ -15,8 +15,7 @@ pub mod hook;
 mod import;
 mod key_window;
 mod link;
-pub(crate) mod look;
-mod ls;
+pub(crate) mod ls;
 mod mcp;
 pub(crate) mod mv;
 mod open;
@@ -53,7 +52,7 @@ const HELP: &str = "{about}
 {usage-heading} {usage}
 
 Work:
-  Add --user to write, find, read, ls, mv or rm for owner-local notes.
+  Personal memory (what the user wants from every agent, in every project): add --user to write, find, read, ls, mv or rm.
   open    Start or continue a project's work here and get its brief: goal, steps, last handoff, skills, matching rules
   finish  End this conversation's work: tick off its steps, save its handoff for the next one
   steps   The project's steps with their numbers, and the questions waiting on the user; --take, --defer, --drop, --edit one
@@ -183,9 +182,6 @@ enum Command {
     /// The work done after pg finish, in the background (what may be outdated, what could be tidier)
     #[command(hide = true)]
     Sleep(sleep::Args),
-    /// After a command, in the background: what the code's changes left behind, said at the next command
-    #[command(hide = true)]
-    Look(look::Args),
     /// Looks up npm's newest pg, in the background once a day, for the brief
     #[command(hide = true)]
     Latest,
@@ -590,20 +586,7 @@ fn dispatch(cli: Cli) -> Result<()> {
     }
     // the commands agents call as they work: the code expert looks in the
     // background at what their changes left behind (said at the next one)
-    let looks = matches!(
-        cli.command,
-        Command::Open(_)
-            | Command::Write(_)
-            | Command::Find(_)
-            | Command::Read(_)
-            | Command::Steps(_)
-            | Command::Run(_)
-            | Command::Ls(_)
-    );
     let result = run_command(&cx, cli.command, cli.project.is_some());
-    if looks && let Some(p) = &cx.project {
-        look::start(&cx, p);
-    }
     // the skills an agent finds by itself follow the ones in memory
     if syncs && let Some(p) = &cx.project {
         copy_skills(&cx, p);
@@ -644,7 +627,6 @@ fn usage_of(c: &Command, project: Option<&Project>) -> Option<String> {
         Command::Mcp(_)
         | Command::Hook(_)
         | Command::Sleep(_)
-        | Command::Look(_)
         | Command::Latest
         | Command::Vectors
         | Command::KeyWindow(_) => return None,
@@ -671,7 +653,6 @@ fn run_command(cx: &Context, command: Command, explicit_project: bool) -> Result
         Command::Mv(a) => mv::run(cx, a),
         Command::Rm(a) => rm::run(cx, a),
         Command::Sleep(a) => sleep::run(cx, a),
-        Command::Look(a) => look::run(cx, a),
         Command::Vectors => crate::embed::store::run(&cx.home, cx.project.as_ref()),
         Command::KeyWindow(_) => Ok(()), // answered before
         Command::Latest => {

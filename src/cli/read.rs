@@ -20,10 +20,11 @@ use anyhow::Result;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Open a note ID from the local User scope
+    /// Personal memory (about the user, in every project): the note with this id, or without one the list
     #[arg(long)]
     pub(super) user: bool,
-    /// A note id (e45), a rule id (r3), a note path, or code: file#Function, file:10-20, file
+    /// A note id (e45), a rule id (r3), a personal note (p2), a note path, or code: file#Function, file:10-20, file
+    #[arg(required_unless_present = "user", default_value = "", hide_default_value = true)]
     target: String,
     /// Explicit local inspection of a PDF, image, audio file or pasted source.
     #[arg(long, conflicts_with = "user")]
@@ -36,6 +37,10 @@ impl Args {
             || self.target.split(['/', '\\']).any(|part| part.eq_ignore_ascii_case(".pg-files"))
     }
     pub(super) fn run_user(self, home: &crate::project::Home, budget: usize) -> Result<()> {
+        // no id: the list of what there is to read
+        if self.target.is_empty() {
+            return super::personal::scoped_list(home, budget, None);
+        }
         super::personal::scoped_read(home, budget, self.target)
     }
 
@@ -49,6 +54,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     if let Some(done) = read_document(cx, &a.target)? {
         print!("{done}");
         return Ok(());
+    }
+    // p3 is given to agents as a personal note: that one, not the note of
+    // the project that has the same number (pg read project)
+    if super::personal::has(&cx.home, &a.target) {
+        return super::personal::scoped_read(&cx.home, cx.budget, a.target);
     }
     // a note taken out of the memory, by its path in the archive
     if let Some(p) = &cx.project

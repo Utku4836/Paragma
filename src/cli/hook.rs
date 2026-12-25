@@ -262,7 +262,10 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
             }
             cx.budget = room.brief;
             super::copy_skills(&cx, &project);
-            let text = session_start(&cx, &project, source == "compact")?;
+            let mut text = session_start(&cx, &project, source == "compact")?;
+            if source == "compact" && personal {
+                text.push_str(&format!("\n{}", super::personal::AFTER_SUMMARY));
+            }
             Some(Said { text, ..Said::default() })
         }
         (Event::Message, Some(room)) => {
@@ -272,8 +275,9 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
             let told = told()?;
             // an agent that takes nothing at an edit hears it now
             let files = if again { state.my_edits()? } else { Vec::new() };
+            let ask = if new && personal { super::personal::reminder(&cx.home, &state).unwrap_or(None) } else { None };
             let (home, project) = (Home { root: cx.home.root.clone() }, project.clone());
-            in_time(move || {
+            let near = in_time(move || {
                 let files: Vec<String> = files.iter().flat_map(|f| as_noted(&project, f)).collect();
                 let edits = if files.is_empty() { None } else { say::for_files(&project, &told, room, &files, "")? };
                 if !new {
@@ -281,7 +285,8 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
                 }
                 let own = if personal { say::personal(&home, &told, &message).unwrap_or(None) } else { None };
                 Ok(join(join(own, say::for_message(&home, &project, &told, room, &message)?), edits))
-            })
+            });
+            join(near, ask.map(|text| Said { text, ..Said::default() }))
         }
         (Event::Subagent, Some(room)) => {
             let project = project.clone();
@@ -592,9 +597,7 @@ fn observe_tool(
     })
 }
 
-/// What a tool call that went well is told of: another conversation at work
-/// on a file this one just changed, and the agent's usage limit running out.
-/// Each said once.
+/// Another conversation at work on a file this one just changed, said once.
 fn others_there(state: &State) -> Result<Option<Said>> {
     let now = now();
     let facts = crate::kernel::Facts {
@@ -603,11 +606,9 @@ fn others_there(state: &State) -> Result<Option<Said>> {
         journal: state.journal(now - crate::kernel::conversations::HOLD)?,
         folders: state.folders(now - crate::kernel::conversations::HOLD)?,
         said: state.said()?,
-        limits: crate::limits::of(conversation::key(), now),
         ..Default::default()
     };
-    let mut hints = crate::kernel::conversations::near_limit(&facts);
-    hints.extend(crate::kernel::conversations::same_files(&facts));
+    let hints = crate::kernel::conversations::same_files(&facts);
     let new: Vec<_> = hints.into_iter().filter(|h| !facts.said.contains(&h.key)).collect();
     state.say(&new.iter().map(|h| h.key.clone()).collect::<Vec<_>>())?;
     let lines: Vec<String> = new.into_iter().map(|h| h.text).collect();

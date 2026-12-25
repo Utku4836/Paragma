@@ -41,7 +41,6 @@ impl Case {
             .env("PARAGMA_SLEEP", "off")
             .env("PARAGMA_VECTORS", "now")
             .env("PARAGMA_AUTONOMY", "off")
-            .env("PARAGMA_LOOK", "off")
             .current_dir(self.tmp.path().join(cwd));
         c
     }

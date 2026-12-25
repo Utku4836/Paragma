@@ -28,6 +28,7 @@ pub fn words_in(index: &Index, query: &str, every: bool) -> Result<HashMap<i64, 
     let mut out: HashMap<i64, f64> = HashMap::new();
     let mut all = 0.0;
     for word in query::words(query) {
+        let word = crate::index::one_i(&word);
         let found = with(format!("\"{word}\"*"))?;
         if !every && found.len() >= COMMON_MIN && found.len() as f64 / total > COMMON_WORD {
             continue;

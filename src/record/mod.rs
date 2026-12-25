@@ -36,12 +36,13 @@ const SAME_RULE: f32 = 0.90;
 const SAME_DECISION: f32 = 0.92;
 /// A decision with the same title is the same one from this close.
 const SAME_TITLED_DECISION: f32 = 0.80;
-/// Decisions this close are about the same subject: worth checking for a
-/// contradiction.
+/// Rules or decisions this close are about the same subject: said, so the
+/// one that no longer holds is replaced and none is kept twice.
 const SAME_SUBJECT: f32 = 0.60;
-/// A rule or decision this close, not the same, is nearly the same: said,
-/// so the agent updates that one instead of keeping two.
-const NEARLY_SAME: f32 = 0.78;
+/// ... or this close and by so much closer than any other. "Leave the PRs
+/// alone" and "review the PRs, merge the good ones" are 0.54 alike, and the
+/// next one is 0.47; of 400 real decisions half have some other at 0.55.
+const STANDS_OUT: (f32, f32) = (0.50, 0.06);
 /// Rules this close are about the same work: of 29 real ones, those on the
 /// test suite and those on releases come together, others do not.
 const SAME_WORK: f32 = 0.50;
@@ -187,8 +188,97 @@ pub fn rule_replacing(project: &Project, text: &str, group: Option<&str>, old: &
     Ok(Written { id: id.clone(), what: "created".into(), notes: vec![format!("{old} is now replaced by {id}")] })
 }
 
+/// A rule of another project that says the same as this one ("r5 of
+/// engine"): what the user wants everywhere, written down project by project.
+pub fn rule_elsewhere(home: &crate::project::Home, project: &Project, text: &str) -> Option<(String, String)> {
+    home.projects()
+        .iter()
+        .filter(|p| p.name != project.name && p.note_file(RULES_FILE).exists())
+        .filter_map(|p| Some((p.name.clone(), near(&Index::open(p).ok()?, Kind::Rule, text, 1).ok()?.pop()?)))
+        .filter(|(_, (_, close))| *close >= SAME_SUBJECT)
+        .max_by(|a, b| a.1.1.total_cmp(&b.1.1))
+        .map(|(name, (piece, _))| (format!("{name}:{}", piece.id), one_line(&piece.text, 90)))
+}
+
+/// Writes a rule. One that is all but the same as a rule in force takes its
+/// place, as the newer word; the older stays readable and can come back.
 pub fn rule(project: &Project, text: &str, group: Option<&str>) -> Result<Written> {
+    read_before(project, Kind::Rule, text);
+    let near = nearest(&Index::open(project)?, Kind::Rule, text)?;
+    if let Some((old, _)) = near.filter(|(p, close)| *close >= SAME_RULE && !same_words(&p.text, text)) {
+        let body = Note::parse(&crate::project::files::read_text(&project.note_file(RULES_FILE))?).body;
+        let of = group_of(&body, &old.id);
+        let mut w = rule_replacing(project, text, group.or(of.as_deref()), &old.id)?;
+        w.notes = vec![replaced_by_itself(&old.id, &old.text)];
+        return Ok(w);
+    }
     write_rule(project, text, group, true)
+}
+
+/// The heading a rule stands under.
+fn group_of(body: &str, id: &str) -> Option<String> {
+    let mut group = None;
+    for l in body.lines() {
+        if let Some(h) = l.strip_prefix("## ") {
+            group = Some(h.trim().to_string());
+        } else if rule_line(l).is_some_and(|(r, _)| r == id) {
+            return group;
+        }
+    }
+    None
+}
+
+/// What a record that took another's place unasked tells about it.
+fn replaced_by_itself(old: &str, said: &str) -> String {
+    format!(
+        "it takes the place of {old}, which is all but the same: {} (both hold? pg write --confirm {old})",
+        one_line(said, 160)
+    )
+}
+
+/// A rule or a decision another one replaced, in force again.
+pub fn back_in_force(project: &Project, id: &str) -> Result<bool> {
+    if let Some(row) = Index::open(project)?.note_by_ref(id)?
+        && row.kind == Kind::Decision
+    {
+        let (_, back) = update_note(project, &row.path, |n, _, _| {
+            if n.props.text("status") != Some("superseded") {
+                return Ok(false);
+            }
+            n.props.set_text("status", "active");
+            n.props.remove("superseded_by");
+            n.props.remove("until");
+            Ok(true)
+        })?;
+        return Ok(back);
+    }
+    if !project.note_file(RULES_REPLACED_FILE).exists() {
+        return Ok(false);
+    }
+    let mut text = None;
+    update_note(project, RULES_REPLACED_FILE, |n, _, _| {
+        let lines: Vec<&str> = n
+            .body
+            .lines()
+            .filter(|l| match rule_line(l) {
+                Some((rid, t)) if rid == id => {
+                    text = Some(t.rsplit_once(" (until ").map_or(t, |(t, _)| t).to_string());
+                    false
+                }
+                _ => true,
+            })
+            .collect();
+        n.body = lines.join("\n");
+        Ok(())
+    })?;
+    let Some(text) = text else { return Ok(false) };
+    update_note(project, RULES_FILE, |n, _, _| {
+        let section = n.section(DEFAULT_GROUP).unwrap_or_default();
+        let line = format!("- {id}: {text}");
+        n.set_section(DEFAULT_GROUP, &if section.is_empty() { line } else { format!("{section}\n{line}") });
+        Ok(())
+    })?;
+    Ok(true)
 }
 
 fn write_rule(project: &Project, text: &str, group: Option<&str>, update: bool) -> Result<Written> {
@@ -201,7 +291,10 @@ fn write_rule(project: &Project, text: &str, group: Option<&str>, update: bool) 
             let near = close.first().cloned();
             // An explicit writer that started before an automatic writer
             // may still lose the lock race. Use only this fresh match.
-            let same = near.as_ref().is_some_and(|p| p.1 >= SAME_RULE && !contradicts(&p.0.text, &text));
+            let close_enough = |p: &(Piece, f32)| {
+                same_words(&p.0.text, &text) || !update && p.1 >= SAME_RULE && !contradicts(&p.0.text, &text)
+            };
+            let same = near.as_ref().is_some_and(close_enough);
             if let Some((piece, _)) = near.as_ref().filter(|_| same) {
                 if !update {
                     bail!("already a rule: {}", piece.id);
@@ -213,23 +306,8 @@ fn write_rule(project: &Project, text: &str, group: Option<&str>, update: bool) 
         },
         |n, exists, index, (near, same, close)| {
             let mut notes = Vec::new();
-            if let Some((piece, _)) = near.as_ref().filter(|p| p.1 >= SAME_SUBJECT && contradicts(&p.0.text, &text)) {
-                notes.push(format!(
-                    "may contradict {} ({}); if this one replaces it: pg rm {}",
-                    piece.id,
-                    one_line(&piece.text, 70),
-                    piece.id
-                ));
-            }
-            if !same
-                && let Some((piece, _)) = near.as_ref().filter(|p| p.1 >= NEARLY_SAME && !contradicts(&p.0.text, &text))
-            {
-                notes.push(format!(
-                    "nearly the same as {} ({}): if it is that rule, keep one (pg rm {} or this one)",
-                    piece.id,
-                    one_line(&piece.text, 70),
-                    piece.id
-                ));
+            if !same && let Some(piece) = on_its_subject(index, Kind::Rule, &text)? {
+                notes.push(on_the_subject(&piece, "--rule"));
             }
             if let Some((piece, _)) = near.filter(|_| same) {
                 replace_rule_line(n, exists, &piece, &text)?;
@@ -256,6 +334,18 @@ fn write_rule(project: &Project, text: &str, group: Option<&str>, update: bool) 
         },
     )?;
     Ok(written)
+}
+
+/// The record in force a new one is closest to. Whether the two agree is for
+/// the agent to see: words and numbers do not tell ("çekme" and "çek" differ
+/// by an ending, two release numbers contradict nothing).
+fn on_the_subject(piece: &Piece, option: &str) -> String {
+    format!(
+        "on the same subject: {} ({}). If this one takes its place: pg write {option} \"...\" --supersedes {}",
+        piece.id,
+        one_line(&what_it_says(if option == "--rule" { Kind::Rule } else { Kind::Decision }, &piece.text), 90),
+        piece.id
+    )
 }
 
 fn replace_rule_line(n: &mut Note, exists: bool, piece: &Piece, text: &str) -> Result<()> {
@@ -289,11 +379,12 @@ fn write_decision(
     auto_rejected: Option<bool>,
 ) -> Result<(Written, Option<CreatedDecision>)> {
     let title = d.title.map(str::to_string).unwrap_or_else(|| title_of(d.text));
-    let same_decision = |piece: &Piece, score: f32, current_title: Option<&str>| {
-        (score >= SAME_DECISION && !contradicts(&piece.text, d.text))
+    let same_decision = |score: f32, current_title: Option<&str>| {
+        score >= SAME_DECISION
             || (score >= SAME_TITLED_DECISION && current_title.is_some_and(|t| t.eq_ignore_ascii_case(&title)))
     };
     read_before(project, Kind::Decision, d.text);
+    let mut by_itself: Option<(String, String)> = None;
     let (rel, saved_id, (updated, old, mut notes), rendered) = update_note_selected(
         project,
         |index| {
@@ -318,7 +409,7 @@ fn write_decision(
             {
                 let selected = crate::project::files::read_text(&project.note_file(&piece.path))?;
                 let n = Note::parse(&selected);
-                if same_decision(piece, *score, n.props.text("title")) {
+                if same_decision(*score, n.props.text("title")) {
                     let fallback = piece.path.trim_end_matches(".md");
                     if n.kind() != Kind::Decision
                         || n.props.text("status") == Some("superseded")
@@ -329,35 +420,24 @@ fn write_decision(
                     if auto_rejected.is_some() {
                         bail!("already a decision: {}", piece.id);
                     }
-                    return Ok((piece.path.clone(), NoteGuard::Text(selected), (old, Some(piece.id.clone()), near)));
+                    let said = n.section("Decision").unwrap_or_default();
+                    if same_words(&said, d.text) {
+                        return Ok((piece.path.clone(), NoteGuard::Text(selected), (old, Some(piece.id.clone()))));
+                    }
+                    // all but the same: the newer word holds, the older stays readable
+                    by_itself = Some((piece.id.clone(), said));
+                    old.push((piece.id.clone(), piece.path.clone(), false));
                 }
             }
-            Ok((free_path(project, "decisions", &title), NoteGuard::Missing, (old, None, near)))
+            Ok((free_path(project, "decisions", &title), NoteGuard::Missing, (old, None)))
         },
-        |n, _exists, _index, (old, updated, near)| {
+        |n, _exists, index, (old, updated)| {
             let mut notes = Vec::new();
             if updated.is_none() {
                 if old.is_empty()
-                    && let Some((piece, _)) =
-                        near.as_ref().filter(|p| p.1 >= NEARLY_SAME && !contradicts(&p.0.text, d.text))
+                    && let Some(piece) = on_its_subject(index, Kind::Decision, d.text)?
                 {
-                    notes.push(format!(
-                        "nearly the same as {} ({}): if this one replaces it: pg write --decision \"...\" --supersedes {}",
-                        piece.id,
-                        one_line(&piece.text, 70),
-                        piece.id
-                    ));
-                }
-                if old.is_empty()
-                    && let Some((piece, _)) =
-                        near.as_ref().filter(|p| p.1 >= SAME_SUBJECT && contradicts(&p.0.text, d.text))
-                {
-                    notes.push(format!(
-                        "may contradict {} ({}); if this one replaces it: pg write --decision \"...\" --supersedes {}",
-                        piece.id,
-                        one_line(&piece.text, 70),
-                        piece.id
-                    ));
+                    notes.push(on_the_subject(&piece, "--decision"));
                 }
                 if let Some(rejected) = auto_rejected {
                     n.props.set_text("from", "the user");
@@ -395,6 +475,10 @@ fn write_decision(
     });
     for (old, path, archived) in old {
         supersede(project, &path, archived, &id)?;
+        if let Some((_, said)) = by_itself.as_ref().filter(|(o, _)| *o == old) {
+            notes.push(replaced_by_itself(&old, said));
+            continue;
+        }
         notes.push(if archived && updated.is_none() {
             format!("{old} (in {path}) is now superseded by {id}")
         } else {
@@ -459,7 +543,8 @@ pub fn error(project: &Project, e: &ErrorInput) -> Result<Written> {
         bail!("give the error line: pg write --error \"<the error as printed>\" --cause \"...\" --fix \"...\"");
     }
     let index = Index::open(project)?;
-    let exact = same_signature(&index, &signature)?;
+    let exact = same_signature(&index, &signature, e.line)?
+        .filter(|path| e.draft || !another_number(&index, path, e.line, e.cause).unwrap_or(false));
     // Exact repeats already have their target. Avoid re-encoding every
     // error unless the user explicitly asked for the nearest explanation.
     let near = if exact.is_none() || std::env::var_os("PG_EXPLAIN").is_some() {
@@ -472,7 +557,10 @@ pub fn error(project: &Project, e: &ErrorInput) -> Result<Written> {
         // pg's own drafts are one a thing, by their line: "flaky test: TestA"
         // and "... TestB" are close in words, not the same
         None if e.draft => None,
-        None => near.as_ref().filter(|p| p.1 >= SAME_ERROR).map(|p| p.0.path.clone()),
+        None => near
+            .as_ref()
+            .filter(|p| p.1 >= SAME_ERROR && !another_number(&index, &p.0.path, e.line, e.cause).unwrap_or(false))
+            .map(|p| p.0.path.clone()),
     };
     let today = date(now());
     let merge_files = |n: &mut Note| {
@@ -581,7 +669,7 @@ pub fn error(project: &Project, e: &ErrorInput) -> Result<Written> {
 /// closest error at least as close as `write --error` links them. Its path.
 pub fn known_error(index: &Index, line: &str) -> Result<Option<String>> {
     let signature = signature::normalize(line);
-    if let Some(path) = same_signature(index, &signature)? {
+    if let Some(path) = same_signature(index, &signature, line)? {
         return Ok(Some(path));
     }
     // a line that is only a frame ("thread 'x' panicked at a.rs:9:5:",
@@ -672,9 +760,14 @@ const FRAME: &[&str] = &[
 /// The error note with this signature, or with the same message (the
 /// signature without where it happened: the same error in another file or
 /// written as "catalog_test.go:8: ..." once and "'...'" another time).
-fn same_signature(index: &Index, signature: &str) -> Result<Option<String>> {
+/// `line`: as it was printed; of several errors that differ in a number
+/// only ("HTTP 401", "HTTP 500"), the one with its numbers.
+fn same_signature(index: &Index, signature: &str, line: &str) -> Result<Option<String>> {
     if let Some(row) = index.error_with_signature(signature)? {
-        return Ok(Some(row.path));
+        let of = |n: &crate::index::NoteProps| n.props["signature"].as_str() == Some(signature);
+        let mut all = index.notes_of(Kind::Error)?.into_iter().filter(of).map(|n| n.path);
+        let same = all.find(|p| symptom(index, p).is_some_and(|s| numbers(&s) == numbers(line)));
+        return Ok(Some(same.unwrap_or(row.path)));
     }
     let message = signature::message(signature);
     if message.split_whitespace().count() < 2 {
@@ -688,6 +781,32 @@ fn same_signature(index: &Index, signature: &str) -> Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+fn numbers(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).collect()
+}
+
+/// The line an error was kept with.
+fn symptom(index: &Index, path: &str) -> Option<String> {
+    let text: String = index
+        .db
+        .query_row("SELECT text FROM chunks WHERE path = ?1 AND kind = 'error' LIMIT 1", [path], |r| r.get(0))
+        .ok()?;
+    Note::parse(&text).section("Symptom")
+}
+
+/// Whether a line is another error than the one kept at `path`, though it
+/// reads the same but for a number: each has a cause of its own.
+fn another_number(index: &Index, path: &str, line: &str, cause: Option<&str>) -> Result<bool> {
+    let Some(cause) = cause else { return Ok(false) };
+    if symptom(index, path).is_none_or(|s| numbers(&s) == numbers(line)) {
+        return Ok(false);
+    }
+    let text: String =
+        index.db.query_row("SELECT group_concat(text, char(10)) FROM chunks WHERE path = ?1", [path], |r| r.get(0))?;
+    let theirs = Note::parse(&text).section("Cause").unwrap_or_default();
+    Ok(!theirs.trim().is_empty() && !same_words(&theirs, cause))
 }
 
 /// "e45 and the errors linked to it were seen 3 times: a lesson worth a
@@ -764,6 +883,17 @@ fn read_before(project: &Project, kind: Kind, text: &str) {
     let _ = Index::open(project).and_then(|index| near(&index, kind, text, 1));
 }
 
+/// The record in force on the same subject as `text`, if there is one.
+fn on_its_subject(index: &Index, kind: Kind, text: &str) -> Result<Option<Piece>> {
+    let two = near(index, kind, text, 2)?;
+    let next = two.get(1).map_or(0.0, |p| p.1);
+    Ok(two
+        .into_iter()
+        .next()
+        .filter(|(_, close)| *close >= SAME_SUBJECT || *close >= STANDS_OUT.0 && close - next >= STANDS_OUT.1)
+        .map(|p| p.0))
+}
+
 /// The piece of a kind closest to `text`, with its similarity.
 fn nearest(index: &Index, kind: Kind, text: &str) -> Result<Option<(Piece, f32)>> {
     let best = near(index, kind, text, 1)?.pop();
@@ -787,20 +917,32 @@ fn what_it_says(kind: Kind, text: &str) -> String {
     section.unwrap_or_else(|| text.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join(" "))
 }
 
-/// A text's words: lower case, accents off (kuruş = kurus).
-pub(crate) fn words(text: &str) -> Vec<String> {
+fn folded(text: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    let folded: String = text
-        .to_lowercase()
+    text.to_lowercase()
         .replace('ı', "i")
         .nfd()
         .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
-        .collect();
+        .collect()
+}
+
+/// A text's words: lower case, accents off (kuruş = kurus).
+pub(crate) fn words(text: &str) -> Vec<String> {
     let mut w: Vec<String> =
-        folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+        folded(text).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
     w.sort();
     w.dedup();
     w
+}
+
+/// Whether two texts are the same words in the same order: one statement,
+/// whatever its capitals, accents and marks. Anything else that is close may
+/// say the opposite.
+pub(crate) fn same_words(a: &str, b: &str) -> bool {
+    folded(a)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .eq(folded(b).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()))
 }
 
 /// Shared words over all words of the two (Jaccard).
