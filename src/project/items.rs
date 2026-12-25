@@ -85,13 +85,28 @@ pub fn due_of(given: &str) -> Option<String> {
         }
         return Some(crate::output::date(now() + days * 86_400));
     }
-    parse_date(g)?;
-    Some(g[..10].to_string())
+    due_day(g)?;
+    Some(g.to_owned())
+}
+
+/// A due property is a whole calendar date, not a timestamp prefix.
+/// Round-trip the civil day so e.g. February 30 does not become March.
+pub(crate) fn due_day(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if value.len() != 10 {
+        return None;
+    }
+    let day = parse_date(value)?;
+    // date() prints the year as a number. In the ten-byte input only
+    // leading year zeroes may precede that spelling (e.g. 0004-02-29).
+    let civil = crate::output::date(day);
+    let padding = value.strip_suffix(civil.as_str())?;
+    padding.bytes().all(|b| b == b'0').then_some(day)
 }
 
 /// Days from today to a due date (negative: past).
 pub fn days_left(due: &str) -> Option<i64> {
-    let at = parse_date(due)?;
+    let at = due_day(due)?;
     let today = parse_date(&crate::output::date(now()))?;
     Some((at - today) / 86_400)
 }

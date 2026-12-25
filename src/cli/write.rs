@@ -302,6 +302,9 @@ fn mute(cx: &Context, id: &str, on: bool) -> Result<()> {
 
 pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     if let Some(reference) = a.path.as_deref().filter(|s| s.starts_with("file:")) {
+        if a.due.is_some() {
+            return Err(fail(USAGE, "due dates belong to the owning note, not the file reference"));
+        }
         if a.description.is_none() && a.title.is_none() {
             return Err(fail(USAGE, "say what the file is: --description \"...\" or --title \"...\""));
         }
@@ -320,6 +323,46 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
         return Err(fail(USAGE, "User memory is local; use the explicit --user scope"));
     }
     one_thing(&a)?;
+    // Validate all due dates before writing a body, keeping a file, or
+    // changing any other metadata. The rest of this command receives only
+    // the normalized date (empty means clear), including relative dates.
+    if let Some(given) = a.due.as_deref() {
+        let due = crate::project::items::due_of(given).ok_or_else(|| {
+            fail(USAGE, format!("give the date as 2026-12-01, +7d or +2w (none takes it off), not {given:?}"))
+        })?;
+        let path = a
+            .path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .ok_or_else(|| fail(USAGE, "a due date belongs to a note: pg write <note> --due 2026-12-01"))?;
+        if !(a.text.is_empty() && a.file.is_empty()) && (path.ends_with('/') || target(cx, path)?.1.is_empty()) {
+            return Err(fail(USAGE, "a due date belongs to a note, not a project or folder"));
+        }
+        a.due = Some(due);
+        if a.text.is_empty() && a.file.is_empty() {
+            // Do not let the title-only or asked-only shortcut consume
+            // a mixed metadata command and silently drop its due date.
+            // Keep the existing title checks and acknowledgement.
+            if let Some(title) = a.title.take() {
+                let (project, row) = retitle(cx, path, &title)?;
+                // Use the resolved row for the remaining metadata, not a
+                // second unqualified lookup. A rule's asked cue still
+                // belongs to its original rule id, rather than rules.md.
+                let selected = format!("{}:{}", project.name, row.path);
+                if !a.asked.is_empty() {
+                    let subject = if row.kind == Kind::Rule {
+                        format!("{}:{}", project.name, path.rsplit(':').next().unwrap_or(path))
+                    } else {
+                        selected.clone()
+                    };
+                    asked_one(cx, &subject, &a.asked)?;
+                    a.asked.clear();
+                }
+                a.path = Some(selected);
+            }
+            return note_items(cx, &a);
+        }
+    }
     // words after it are the rest of what is said, or more of the same
     let rest = a.path.iter().chain(&a.text).cloned().collect::<Vec<_>>();
     if let Some(text) = &a.tell {
@@ -361,7 +404,7 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
         && a.error.is_none()
         && !a.attach
     {
-        return retitle(cx, path, title);
+        return retitle(cx, path, title).map(|_| ());
     }
     let items = a.secret.is_none() && (a.due.is_some() || a.description.is_some());
     if items && a.text.is_empty() && a.file.is_empty() {
@@ -767,7 +810,7 @@ fn check(cx: &Context, done: &[String]) -> Result<()> {
 }
 
 /// A record or note called something else; its id, path and text stay.
-fn retitle(cx: &Context, id: &str, title: &str) -> Result<()> {
+fn retitle(cx: &Context, id: &str, title: &str) -> Result<(Project, crate::index::NoteRow)> {
     let title = crate::output::one_line(title.trim(), 80);
     if title.is_empty() {
         return Err(fail(USAGE, "give the title: pg write d5 --title \"Refund window\""));
@@ -784,7 +827,7 @@ fn retitle(cx: &Context, id: &str, title: &str) -> Result<()> {
         Ok(())
     })?;
     println!("ok {id} is now called: {title}");
-    Ok(())
+    Ok((project, row))
 }
 
 /// What a note is about, in its properties; empty takes it off.
@@ -823,10 +866,7 @@ fn note_items_at(cx: &Context, a: &Args, path: &str) -> Result<()> {
         describe(&project, &row.path, d)?;
         println!("ok {shown} {}", if d.trim().is_empty() { "has no description now" } else { "described" });
     }
-    if let Some(given) = &a.due {
-        let due = items::due_of(given).ok_or_else(|| {
-            fail(USAGE, format!("give the date as 2026-12-01, +7d or +2w (none takes it off), not {given:?}"))
-        })?;
+    if let Some(due) = &a.due {
         update_note(&project, &row.path, |n, _, _| {
             if due.is_empty() {
                 n.props.remove("due");
@@ -835,7 +875,7 @@ fn note_items_at(cx: &Context, a: &Args, path: &str) -> Result<()> {
             }
             Ok(())
         })?;
-        match items::days_left(&due) {
+        match items::days_left(due) {
             Some(d) => println!("ok {shown} is due {due} ({})", items::when(d)),
             None => println!("ok {shown} has no due date now"),
         }
