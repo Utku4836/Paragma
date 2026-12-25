@@ -231,3 +231,42 @@ fn legacy_markdown_remains_owned_by_its_note_after_logical_relocation() {
     );
     assert!(f.pg(&["read", "--attachment", &id]).contains("Attachment only"));
 }
+
+#[test]
+fn rekeeping_a_file_after_a_local_mcp_revision_preserves_the_private_edition_and_pins() {
+    let f = Fixture::new();
+    let id = f.reference("evidence.txt");
+    let other = f.reference("appendix.txt");
+    let read = |ref_: &str| f.pg(&["read", "--attachment", ref_]);
+    let pin = |output: &str| output.lines().find_map(|l| l.strip_prefix("Source: ")).unwrap().to_owned();
+    let initial = pin(&read(&id));
+    let side = read(&other);
+    // The existing fixture starts with a visible original. A scoped MCP text
+    // revision keeps the original there and stores the new edition privately.
+    let mut edit = StdioMcp::new(&f, &["--file-mutation", &format!("revise={id}")]);
+    let s = edit.call("pg_file_edit_state", select(&id));
+    assert!(!failed(&s), "{s}");
+    let msg = edit.call(
+        "pg_file_edit",
+        change(
+            &id,
+            &s["result"]["structuredContent"]["expected"],
+            json!({"operation":"revise","text":"private middle edition\n"}),
+        ),
+    );
+    assert!(!failed(&msg), "{msg}");
+    drop(edit);
+    let middle = pin(&read(&id));
+    let root = f.0.path().join("memory/projects/atlas");
+    let source = f.0.path().join("code/evidence.txt");
+    fs::write(&source, "current edition\n").unwrap();
+    let kept = f.pg(&["write", "sources", "--file", "evidence.txt", "--attach"]);
+    assert!(kept.contains(&id) && kept.contains("new version"), "{kept}");
+    assert!(read(&id).contains("current edition"));
+    assert!(read(&middle).contains("private middle edition"));
+    assert!(read(&initial).contains("initial bytes"));
+    assert_eq!(read(&other), side);
+    assert_eq!(f.pg(&["ls", "--files"]).lines().count(), 2);
+    assert_eq!(fs::read(root.join("evidence.txt")).unwrap(), b"initial bytes\n");
+    assert!(!root.join("evidence-2.txt").exists());
+}

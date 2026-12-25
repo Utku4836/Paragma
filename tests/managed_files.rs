@@ -258,3 +258,76 @@ fn duplicate_owner_from_a_preserved_conflict_is_not_an_edit_target() {
     s.pg(&["rm", "scope.conflict.md"], None, true);
     assert!(s.pg(&["read", "--attachment", &id], None, true).contains("same original"));
 }
+
+#[test]
+fn rekeeping_after_an_owner_move_updates_the_original_reference_and_its_pins() {
+    let s = Sandbox::new();
+    let source = s.work.join("brief.txt");
+    fs::write(&source, "first evidence\n").unwrap();
+    let keep = |note: &str, ok| s.pg(&["write", note, "--file", "brief.txt", "--attach"], None, ok);
+    let read = |id: &str| s.pg(&["read", "--attachment", id], None, true);
+    let id = handle(&keep("notes/source", true));
+    let first = pinned(&read(&id));
+    s.pg(&["mv", "notes/source", "other/moved"], None, true);
+    assert!(keep("other/moved", true).contains("the same (nothing copied)"));
+    fs::write(&source, "second evidence\n").unwrap();
+    assert_eq!(handle(&keep("other/moved", true)), id);
+    let next = read(&id);
+    assert!(next.contains("second evidence"));
+    assert_ne!(pinned(&next), first);
+    assert!(read(&first).contains("first evidence"));
+    assert_eq!(s.pg(&["ls", "--files"], None, true).lines().count(), 1);
+    assert_eq!(fs::read(s.project().join("notes/brief.txt")).unwrap(), b"second evidence\n");
+    assert_eq!(fs::read(s.project().join("notes/brief.v1.txt")).unwrap(), b"first evidence\n");
+    assert!(!s.project().join("other/brief.txt").exists());
+}
+
+#[test]
+fn a_differently_restored_original_never_becomes_a_false_historical_revision() {
+    let s = Sandbox::new();
+    let source = s.work.join("evidence.txt");
+    fs::write(&source, "authored evidence\n").unwrap();
+    let keep = |ok| s.pg(&["write", "sources", "--file", "evidence.txt", "--attach"], None, ok);
+    let id = handle(&keep(true));
+    let first = pinned(&s.pg(&["read", "--attachment", &id], None, true));
+    let note = s.project().join("sources.md");
+    let before = fs::read(&note).unwrap();
+    let physical = s.project().join("evidence.txt");
+    // Ordinary restore with the right length but the wrong edition.
+    fs::write(&physical, "restored evidence\n").unwrap();
+    fs::write(&source, "candidate edition\n").unwrap();
+    assert!(keep(false).contains("outside its recorded revision"));
+    assert_eq!(fs::read(&note).unwrap(), before);
+    assert_eq!(fs::read(&physical).unwrap(), b"restored evidence\n");
+    assert_eq!(fs::read(&source).unwrap(), b"candidate edition\n");
+    assert!(!s.project().join("evidence.v1.txt").exists());
+    s.pg(&["read", "--attachment", &first], None, false);
+    fs::remove_file(&physical).unwrap();
+    assert!(keep(false).contains("unavailable"));
+    assert_eq!(fs::read(&note).unwrap(), before);
+    assert!(!physical.exists() && !s.project().join("evidence.v1.txt").exists());
+    // Bringing the right original back makes the normal write valid again.
+    fs::write(&physical, "authored evidence\n").unwrap();
+    assert_eq!(handle(&keep(true)), id);
+    assert!(s.pg(&["read", "--attachment", &first], None, true).contains("authored evidence"));
+    assert!(s.pg(&["read", "--attachment", &id], None, true).contains("candidate edition"));
+}
+
+#[test]
+fn same_named_files_in_distinct_logical_folders_do_not_guess_a_revision_target() {
+    let s = Sandbox::new();
+    fs::write(s.work.join("brief.txt"), "first file\n").unwrap();
+    fs::write(s.work.join("other.txt"), "second file\n").unwrap();
+    s.pg(&["write", "notes", "--file", "brief.txt", "--file", "other.txt", "--attach"], None, true);
+    let find = |q: &str| handle(&s.pg(&["find", "--files", q], None, true));
+    let first = find("brief.txt");
+    let other = find("other.txt");
+    s.pg(&["mv", &other, "archive/brief.txt"], None, true);
+    let owner = s.project().join("notes.md");
+    let before = fs::read(&owner).unwrap();
+    fs::write(s.work.join("brief.txt"), "unselected edit\n").unwrap();
+    assert!(s.pg(&["write", "notes", "--file", "brief.txt", "--attach"], None, false).contains("several files"));
+    assert_eq!(fs::read(&owner).unwrap(), before);
+    assert!(s.pg(&["read", "--attachment", &first], None, true).contains("first file"));
+    assert!(s.pg(&["read", "--attachment", &other], None, true).contains("second file"));
+}
