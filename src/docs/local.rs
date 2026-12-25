@@ -84,6 +84,19 @@ pub(crate) fn selector_example(path: &Path) -> Option<&'static str> {
 }
 
 pub(crate) fn inspect(path: &Path, selector: &str) -> Result<Preview> {
+    inspect_format(path, selector).map_err(|e| {
+        let ended = e.chain().any(|c| {
+            c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof)
+        });
+        if ended {
+            anyhow::anyhow!("the file ends too early: it is empty, cut short or not what its name says")
+        } else {
+            e
+        }
+    })
+}
+
+fn inspect_format(path: &Path, selector: &str) -> Result<Preview> {
     let (mut file, meta) = open_regular(path)?;
     match Format::of(path) {
         Format::Pdf => {

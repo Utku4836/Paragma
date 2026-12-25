@@ -131,6 +131,12 @@ pub fn remove(path: &Path) -> Result<Change> {
     write_if_changed(path, &before, &doc)
 }
 
+/// Whether hooks can be written into this file: known before anything else
+/// is set up, so that a set-up is not left half done.
+pub fn check(path: &Path) -> Result<()> {
+    if is_plugin(path) { Ok(()) } else { read(path).map(drop) }
+}
+
 /// Whether the file cannot be read as JSON and yet names pg's hook: whether
 /// they are set up cannot be told, nor can they be taken out.
 pub fn unreadable(path: &Path) -> bool {

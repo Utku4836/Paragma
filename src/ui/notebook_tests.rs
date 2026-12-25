@@ -989,3 +989,91 @@ fn a_merge_git_refuses_keeps_the_draft() {
     assert_eq!(app.open.as_ref().unwrap().ed.text(), draft);
     assert!(app.status.as_ref().is_some_and(|(said, bad, _)| *bad && said.starts_with("could not merge")));
 }
+
+/// Types a line into the box that is open, and gives it.
+fn give(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c));
+    }
+    press(app, KeyCode::Enter);
+}
+
+#[test]
+fn a_new_project_is_a_project_also_while_another_is_shown() {
+    use super::app::Ask;
+    let (_tmp, mut app, atlas) = library();
+    app.ask(Ask::NewProject, "New project", "");
+    give(&mut app, "Web Shop");
+    assert_eq!(app.project_name().as_deref(), Some("Web Shop"));
+    assert!(!atlas.dir.join("Web Shop").exists());
+    app.ask(Ask::NewProject, "New project", "");
+    give(&mut app, "../out");
+    assert_eq!(app.project_name().as_deref(), Some("Web Shop"));
+    assert!(!app.home.root.join("out").exists());
+}
+
+#[test]
+fn new_notes_and_folders_stay_inside_the_project() {
+    use super::app::Ask;
+    let (_tmp, mut app, atlas) = library();
+    for (ask, name) in [(Ask::NewNote, "../../escaped"), (Ask::NewNote, ".archive/hidden"), (Ask::NewFolder, "../side")]
+    {
+        app.ask(ask, "New", "");
+        give(&mut app, name);
+    }
+    assert!(!app.home.root.join("escaped.md").exists() && !atlas.dir.join(".archive/hidden.md").exists());
+    assert!(!app.home.projects_dir().join("side").exists());
+    app.ask(Ask::NewFolder, "New", "");
+    give(&mut app, "Design Ideas");
+    assert!(atlas.dir.join("Design Ideas").is_dir());
+    app.ask(Ask::NewNote, "New", "");
+    give(&mut app, "Design Ideas/first");
+    assert!(atlas.dir.join("Design Ideas/first.md").is_file());
+}
+
+#[test]
+fn without_a_project_a_new_note_says_what_is_missing() {
+    use super::app::Ask;
+    let (_tmp, home, _project) = fixture();
+    let mut app = App::new(home, None);
+    app.ask(Ask::NewNote, "New note", "");
+    assert!(app.modal.is_none() && screen(&mut app, 100, 20).contains("choose a project first"));
+}
+
+#[test]
+fn a_draft_outlives_the_removal_of_its_note() {
+    let (_tmp, mut app, atlas) = library();
+    app.open_note("first.md", false);
+    press(&mut app, KeyCode::Char('Z'));
+    let draft = app.open.as_ref().unwrap().ed.text();
+    std::fs::remove_file(atlas.dir.join("first.md")).unwrap();
+    for key in ['r', 'm'] {
+        ctrl(&mut app, 's');
+        assert!(app.modal.is_some(), "said that it changed outside");
+        press(&mut app, KeyCode::Char(key));
+        assert_eq!(app.open.as_ref().unwrap().ed.text(), draft, "{key}");
+    }
+    ctrl(&mut app, 's');
+    press(&mut app, KeyCode::Char('k'));
+    assert!(std::fs::read_to_string(atlas.dir.join("first.md")).unwrap().contains('Z'));
+}
+
+#[test]
+fn a_pasted_line_ends_at_a_bare_carriage_return_and_the_key_list_scrolls() {
+    use super::app::{Ask, Modal};
+    let (_tmp, mut app, _atlas) = library();
+    app.ask(Ask::AddStep, "New step", "");
+    app.paste("first line\rsecond line");
+    assert!(matches!(&app.modal, Some(Modal::Input { text, .. }) if text == "first line"));
+    app.modal = Some(Modal::Help);
+    let top = screen(&mut app, 90, 16);
+    assert!(top.contains("commands and notes: type"));
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Down);
+        screen(&mut app, 90, 16);
+    }
+    let below = screen(&mut app, 90, 16);
+    assert!(!below.contains("commands and notes: type") && below.contains("Keys"), "{below}");
+    press(&mut app, KeyCode::Char('x'));
+    assert!(app.modal.is_none());
+}

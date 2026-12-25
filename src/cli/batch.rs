@@ -289,13 +289,38 @@ pub(super) fn pg_for_project_mcp(cwd: &Path, argv: &[String]) -> (i32, String) {
     pg_child(cwd, argv, true)
 }
 
+/// Bytes of arguments every system takes on a command line (Windows: 32 K
+/// characters in all).
+const MOST_ON_A_LINE: usize = 24 * 1024;
+
 fn pg_child(cwd: &Path, argv: &[String], project_mcp: bool) -> (i32, String) {
     let Ok(exe) = std::env::current_exe() else { return (7, "pg not found".into()) };
     let mut child = std::process::Command::new(exe);
     if project_mcp {
         child.env(super::personal::PROJECT_MCP, "1");
     }
-    match child.args(argv).current_dir(cwd).stdin(std::process::Stdio::null()).output() {
+    // a long text does not fit on a command line: it goes in on stdin
+    let long = argv.iter().map(String::len).sum::<usize>() > MOST_ON_A_LINE;
+    let run = || -> std::io::Result<std::process::Output> {
+        use std::process::Stdio;
+        child.current_dir(cwd);
+        if !long {
+            return child.args(argv).stdin(Stdio::null()).output();
+        }
+        let mut c = child
+            .env(super::ARGS_ON_STDIN, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut input) = c.stdin.take() {
+            use std::io::Write;
+            input.write_all(serde_json::json!(argv).to_string().as_bytes())?;
+        }
+        c.wait_with_output()
+    };
+    let mut run = run;
+    match run() {
         Ok(o) => (
             o.status.code().unwrap_or(7),
             format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))

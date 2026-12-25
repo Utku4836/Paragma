@@ -345,6 +345,9 @@ pub(super) fn connect(
     path: &Path,
     hooks_file: Option<&Path>,
 ) -> Result<Vec<String>> {
+    if let Some(file) = hooks_file {
+        hooks::check(file)?;
+    }
     let what = match skills::install(path)? {
         skills::Written::Unchanged => "already up to date".to_string(),
         skills::Written::Written { kept: 0 } => "written".to_string(),
