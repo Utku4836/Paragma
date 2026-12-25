@@ -99,7 +99,7 @@ pub fn spread(pieces: &[(String, Vec<f32>)]) -> Option<f32> {
             pairs += 1;
         }
     }
-    (pairs > 0).then(|| sum / pairs as f32)
+    (pairs > 0).then_some(sum / pairs as f32)
 }
 
 /// Compute the same upper triangle, but score several notes at once.
