@@ -15,7 +15,7 @@
 //! become such a `.conflict.md` too. Every file written there is read back
 //! and compared.
 
-use super::repo::{conflict_name, device_dir, fingerprint, kept, remove_empty_dirs, union, walk};
+use super::repo::{conflict_name, device_dir, fingerprint, kept, remove_empty_dirs, walk};
 use super::{Config, MARKER, format};
 use crate::project::Home;
 use crate::project::files::{WriteLock, write_atomic};
@@ -427,9 +427,13 @@ impl<'a> Mirror<'a> {
         let projects = self.home.projects_dir();
         let here: BTreeSet<String> = self.local_files()?.into_iter().collect();
         let held = self.held();
-        // most of the files gone from one side at once: said, not followed
+        // most of the files gone from one side at once: said, not followed.
+        // Moved or archived ones are not gone, they have come up elsewhere
+        let new_there = there.keys().filter(|r| !base.contains_key(*r)).count();
+        let new_here = here.iter().filter(|r| !base.contains_key(*r)).count();
         let gone_there = base.keys().filter(|r| !there.contains_key(*r) && !busy.contains(*r)).count();
         let gone_here = base.keys().filter(|r| !here.contains(*r) && !held.contains(*r)).count();
+        let (gone_there, gone_here) = (gone_there.saturating_sub(new_there), gone_here.saturating_sub(new_here));
         for (gone, side) in [(gone_there, self.store.place()), (gone_here, "this computer".to_string())] {
             if base.len() > MASS && gone as f64 > base.len() as f64 * MASS_SHARE {
                 bail!(
@@ -448,7 +452,33 @@ impl<'a> Mirror<'a> {
             there.insert(side.clone(), s);
             out.conflicts.push(side);
         }
-        let mut all: BTreeSet<String> = here.clone();
+        // what this sync will take from the place: read all at once
+        let wanted: Vec<String> = there
+            .iter()
+            .filter(|(rel, stamp)| {
+                let was = base.get(*rel).map(|w| w.stamp.as_str()).filter(|s| !s.is_empty());
+                was != Some(stamp.as_str())
+                    && !busy.contains(*rel)
+                    && !held.contains(*rel)
+                    && kept(rel, false, self.env.get())
+            })
+            .map(|(rel, _)| rel.clone())
+            .collect();
+        if !wanted.is_empty() {
+            let got = self.store.read_many(&wanted)?;
+            {
+                let mut f = self.fetched.borrow_mut();
+                for (rel, bytes) in wanted.into_iter().zip(got) {
+                    if let Some(b) = bytes {
+                        f.insert(rel, b);
+                    }
+                }
+            }
+            self.moved_and_changed(&here, base, &mut there)?;
+            self.make_room(&here, base, out)?;
+        }
+        let here: BTreeSet<String> = self.local_files()?.into_iter().collect();
+        let mut all: BTreeSet<String> = here;
         all.extend(there.keys().cloned());
         all.extend(base.keys().cloned());
         all.retain(|r| !busy.contains(r));
@@ -459,25 +489,6 @@ impl<'a> Mirror<'a> {
                 continue;
             }
             by_project.entry(rel.split('/').next().unwrap_or("").to_string()).or_default().push(rel);
-        }
-        // what this sync will take from the place: read all at once
-        let wanted: Vec<String> = by_project
-            .values()
-            .flatten()
-            .filter(|rel| {
-                let was = base.get(*rel).map(|w| w.stamp.as_str()).filter(|s| !s.is_empty());
-                there.get(*rel).is_some_and(|s| Some(s.as_str()) != was)
-            })
-            .cloned()
-            .collect();
-        if wanted.len() > 1 {
-            let got = self.store.read_many(&wanted)?;
-            let mut f = self.fetched.borrow_mut();
-            for (rel, bytes) in wanted.into_iter().zip(got) {
-                if let Some(b) = bytes {
-                    f.insert(rel, b);
-                }
-            }
         }
         let total: usize = by_project.values().map(Vec::len).sum();
         let mut done = 0;
@@ -508,6 +519,103 @@ impl<'a> Mirror<'a> {
                 self.keep_base_text(rel, Some(bytes));
             }
         }
+        Ok(())
+    }
+
+    /// A note's text among the files read ahead, and its id.
+    fn note_there(&self, rel: &str) -> Option<(String, String)> {
+        let text = String::from_utf8(self.fetched.borrow().get(rel)?.clone()).ok()?;
+        super::ids::id_of(rel, &text).map(|id| (id, text))
+    }
+
+    /// Notes moved on one side and changed on the other: the change goes to
+    /// the note's new place, the old one is gone.
+    fn moved_and_changed(
+        &self,
+        here: &BTreeSet<String>,
+        base: &mut BTreeMap<String, Was>,
+        there: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        let projects = self.home.projects_dir();
+        let read = |rel: &str| -> Result<Option<String>> {
+            Ok(super::fsx::read_optional(projects.join(rel))?.and_then(|b| String::from_utf8(b).ok()))
+        };
+        let project = |rel: &str| rel.split('/').next().unwrap_or("").to_string();
+        // gone from one side since the last sync, still on the other
+        let moved: Vec<String> = base.keys().filter(|r| here.contains(*r) != there.contains_key(*r)).cloned().collect();
+        for old in moved {
+            let Some(was) = self.base_text(&old).and_then(|b| String::from_utf8(b).ok()) else { continue };
+            let Some(id) = super::ids::id_of(&old, &was) else { continue };
+            let new = |rel: &String| !base.contains_key(rel) && project(rel) == project(&old);
+            if here.contains(&old) {
+                // moved there; is it changed here?
+                let Some(now) = read(&old)?.filter(|now| *now != was) else { continue };
+                let found = there
+                    .keys()
+                    .filter(|r| new(r))
+                    .find_map(|r| self.note_there(r).filter(|(x, _)| *x == id).map(|(_, text)| (r.clone(), text)));
+                let Some((to, theirs)) = found.filter(|(to, _)| !here.contains(to)) else { continue };
+                let j = super::join::join(&to, Some(&was), &now, &theirs);
+                write_atomic(&projects.join(&to), j.text.as_bytes())?;
+                crate::sync::fsx::remove_gone(projects.join(&old))?;
+                remove_empty_dirs(&projects, &old);
+                let stamp = there.get(&to).cloned().unwrap_or_default();
+                self.keep_base_text(&to, Some(theirs.as_bytes()));
+                base.insert(to, Was { hash: fingerprint(theirs.as_bytes()), stamp });
+            } else {
+                // moved here; is it changed there?
+                let Some((_, theirs)) = self.note_there(&old).filter(|(_, t)| *t != was) else { continue };
+                let mut found = None;
+                for r in here.iter().filter(|r| new(r)) {
+                    if let Some(text) = read(r)?.filter(|t| super::ids::id_of(r, t).as_ref() == Some(&id)) {
+                        found = Some((r.clone(), text));
+                        break;
+                    }
+                }
+                let Some((to, now)) = found else { continue };
+                let j = super::join::join(&to, Some(&was), &now, &theirs);
+                write_atomic(&projects.join(&to), j.text.as_bytes())?;
+                self.store.remove(&old)?;
+                there.remove(&old);
+            }
+            base.remove(&old);
+            self.keep_base_text(&old, None);
+        }
+        Ok(())
+    }
+
+    /// This computer's new records leave the numbers the others gave
+    /// meanwhile (ids.rs).
+    fn make_room(&self, here: &BTreeSet<String>, base: &BTreeMap<String, Was>, out: &mut Outcome) -> Result<()> {
+        let new: Vec<String> =
+            self.fetched.borrow().keys().filter(|r| r.ends_with(".md") && !base.contains_key(*r)).cloned().collect();
+        let theirs: Vec<(String, String)> =
+            new.into_iter().filter_map(|r| self.note_there(&r).map(|(id, _)| (r, id))).collect();
+        if theirs.is_empty() {
+            return Ok(());
+        }
+        let projects = self.home.projects_dir();
+        let mut mine = Vec::new();
+        for rel in here.iter().filter(|r| r.ends_with(".md")) {
+            let Some(bytes) = super::fsx::read_optional(projects.join(rel))? else { continue };
+            let was = base.get(rel);
+            if was.is_some_and(|w| w.hash == fingerprint(&bytes)) {
+                continue;
+            }
+            // (what it was is not known: nothing in it is taken for new)
+            let had = self.base_text(rel).and_then(|b| String::from_utf8(b).ok());
+            let had = was.map(|_| had.unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()));
+            mine.push(super::ids::Mine { rel: rel.clone(), base: had });
+        }
+        // a note both sides had that is elsewhere now keeps its number
+        let known = base
+            .keys()
+            .filter_map(|r| {
+                let text = String::from_utf8(self.base_text(r)?).ok()?;
+                Some((r.split('/').next().unwrap_or("").to_string(), super::ids::id_of(r, &text)?))
+            })
+            .collect();
+        out.renumbered.extend(super::ids::make_room(&projects, &mine, &theirs, &known)?);
         Ok(())
     }
 
@@ -665,7 +773,14 @@ impl<'a> Mirror<'a> {
                         self.keep_base_text(rel, None);
                     }
                     (Some(a), Some(b)) => {
-                        let joined = if is_text(rel) { self.join(rel, a, b)? } else { None };
+                        let was = self.base_text(rel);
+                        let j = super::repo::joined(rel, was.as_deref(), a, b);
+                        // (without a base, two memories put together, both
+                        // sides' lines are what there is)
+                        let joined = j.filter(|j| !j.lost && !(j.clash && was.is_some())).map(|j| {
+                            out.renumbered.extend(super::repo::said(rel, &j.renumbered));
+                            j.text.into_bytes()
+                        });
                         match joined {
                             Some(j) => {
                                 write_atomic(&projects.join(rel), &j)?;
@@ -724,31 +839,6 @@ impl<'a> Mirror<'a> {
             name = format!("{stem}-{i}.{ext}");
         }
         Ok(None)
-    }
-
-    /// Both sides' changes to a note joined: with the base, git merge-file
-    /// (None when both changed the same lines); without one (two memories
-    /// joined for the first time), both sides' lines kept.
-    fn join(&self, rel: &str, here: &[u8], there: &[u8]) -> Result<Option<Vec<u8>>> {
-        let scratch = super::dir(self.home);
-        let Some(base) = self.base_text(rel) else { return union(here, there, &scratch).map(Some) };
-        crate::sync::fsx::create_dir_all(&scratch)?;
-        let temp = super::fsx::merge_scratch(&scratch)?;
-        let dir = temp.path();
-        let (a, o, b) = (dir.join("here"), dir.join("base"), dir.join("there"));
-        crate::sync::fsx::write(&a, here)?;
-        crate::sync::fsx::write(&o, &base)?;
-        crate::sync::fsx::write(&b, there)?;
-        let run = std::process::Command::new("git")
-            .args(["merge-file", "-p"])
-            .args([&a, &o, &b])
-            .output()
-            .context("run git merge-file (is git installed?)")?;
-        match run.status.code() {
-            Some(0) => Ok(Some(run.stdout)),
-            Some(1..=127) => Ok(None), // positive conflict count
-            _ => bail!("git merge-file failed ({}); not a content conflict", run.status),
-        }
     }
 
     /// Joining a place that already holds a memory: the first sync with

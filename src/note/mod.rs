@@ -15,7 +15,7 @@ mod chunk;
 mod props;
 
 pub use chunk::{Chunk, chunks, rule_line};
-pub use props::{Props, Value};
+pub use props::{Props, Value, split as split_props};
 
 /// What a note is; the `type` property says it (not the folder it is in).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
