@@ -544,17 +544,48 @@ impl<'a> Mirror<'a> {
         }
     }
 
+    /// Projects another computer renamed take their new name here too, with
+    /// what was written under the old one meanwhile.
+    fn follow_renames(&self, theirs: &str, there: &[(char, String)]) -> Result<bool> {
+        let mut any = false;
+        for (_, path) in there.iter().filter(|(how, p)| *how == 'A' && p.ends_with("/project.md")) {
+            let rel = self.of_memory(path);
+            let Some((name, "project.md")) = rel.split_once('/') else { continue };
+            let text = self.text_at(theirs, path)?.unwrap_or_default();
+            let gone = |old: &str| {
+                let note = path.replacen(&rel, &format!("{old}/project.md"), 1);
+                there.iter().any(|(how, p)| *how == 'D' && *p == note)
+            };
+            any |= super::ids::follow_rename(self.home, name, &text, gone)?.is_some();
+        }
+        if any {
+            self.copy_in()?;
+            self.commit(&format!("Paragma: {}", host()))?;
+        }
+        Ok(any)
+    }
+
     /// Before the others' commits come in: this computer's new records
     /// leave the numbers the others gave meanwhile (ids.rs).
     fn make_room(&self, ours: &str, theirs: &str, out: &mut Outcome) -> Result<()> {
         let Ok(base) = self.git(&["merge-base", ours, theirs]) else { return Ok(()) };
         let base = base.trim();
-        let (here, there) = (self.changes(base, ours)?, self.changes(base, theirs)?);
+        let there = self.changes(base, theirs)?;
+        let renamed = self.follow_renames(theirs, &there)?;
+        let now = self.head();
+        let ours = now.as_deref().filter(|_| renamed).unwrap_or(ours);
+        let here = self.changes(base, ours)?;
         let added = |all: &[(char, String)]| -> Vec<String> {
             all.iter().filter(|(how, _)| *how == 'A').map(|(_, p)| p.clone()).collect()
         };
         let new = self.ids_at(theirs, added(&there).iter())?;
-        if new.is_empty() {
+        let both = |rel: &String| here.iter().any(|(how, p)| *how != 'D' && p == rel);
+        let rules: Vec<String> = there
+            .iter()
+            .filter(|(how, p)| *how != 'D' && super::ids::is_rules(&self.of_memory(p)) && both(p))
+            .map(|(_, p)| p.clone())
+            .collect();
+        if new.is_empty() && rules.is_empty() {
             return Ok(());
         }
         let gone: Vec<String> =
@@ -589,7 +620,12 @@ impl<'a> Mirror<'a> {
             let base = if *how == 'M' { self.text_at(base, path)? } else { None };
             mine.push(super::ids::Mine { rel: self.of_memory(path), base });
         }
-        let said = super::ids::make_room(&self.home.projects_dir(), &mine, &new, &known)?;
+        let mut said = super::ids::make_room(&self.home.projects_dir(), &mine, &new, &known)?;
+        for path in rules {
+            if let Some(text) = self.text_at(theirs, &path)? {
+                said.extend(super::ids::make_room_for_rules(&projects, &mine, &self.of_memory(&path), &text)?);
+            }
+        }
         if moved || !said.is_empty() {
             self.copy_in()?;
             self.commit(&format!("Paragma: {}", host()))?;

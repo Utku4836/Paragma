@@ -46,6 +46,7 @@ fn leave() {
 }
 
 pub fn run(home: crate::project::Home, project: Option<crate::project::Project>) -> Result<()> {
+    crate::output::SCREEN.store(true, std::sync::atomic::Ordering::Relaxed);
     // the terminal comes back as it was, also after a crash
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

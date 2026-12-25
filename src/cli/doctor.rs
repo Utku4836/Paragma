@@ -252,7 +252,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     let code = crate::code::notes::open(&cx.home, project)?;
     let notes = index.count("SELECT COUNT(*) FROM notes");
     let chunks = index.count("SELECT COUNT(*) FROM chunks");
-    let without_id = index.count("SELECT COUNT(*) FROM notes WHERE id IS NULL OR id = ''");
+    let without_id = index.count("SELECT COUNT(*) FROM notes WHERE (id IS NULL OR id = '') AND kind != 'rule'");
     println!(
         "ok {}: {}, {} indexed ({} ms)",
         project.name,

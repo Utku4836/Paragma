@@ -266,6 +266,7 @@ fn command(home: &Home, budget: usize, action: Command) -> Result<()> {
         Command::Remove { id } => {
             let id = parse_id(&id)?;
             Personal::change(home, |p| p.remove(id))?;
+            crate::project::personal::store::forget_replaced(home, id)?;
             println!("Removed p{id} from User.");
             Ok(())
         }
@@ -435,6 +436,9 @@ pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
         // all but the same words may say the opposite: the newer ones hold
         let said = same.is_none().then(|| old.text.clone());
         let details = before.is_some() || must || why.is_some() || title.is_some() || category.is_some();
+        if let Some(before) = &said {
+            crate::project::personal::store::keep_replaced(home, old.id, before)?;
+        }
         if word || details || said.is_some() {
             change_note(
                 home,
@@ -454,9 +458,9 @@ pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
         }
         match said {
             Some(said) => println!(
-                "Saved in p{}, which said much the same: {} (two different things? pg write --user p{} \"<its old text>\", and this one in other words). Tell the user in one line what you kept.",
+                "Saved in p{}, which said much the same: {} (kept in user/replaced.md; two different things? pg write --user p{} \"<its old text>\", and this one in other words). Tell the user in one line what you kept.",
                 old.id,
-                crate::output::one_line(&said, 160),
+                crate::output::one_line(&said, 600),
                 old.id
             ),
             None if word => println!("ok p{}: the user's word now, no longer a guess", old.id),

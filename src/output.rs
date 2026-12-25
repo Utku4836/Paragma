@@ -129,6 +129,16 @@ pub fn flat(s: &str, max: usize) -> String {
     one_line(&words.join(" "), max)
 }
 
+/// Whether the screen is open: a line on stderr would be drawn over it.
+pub static SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Something the user should know, on stderr.
+pub fn warn(what: &str) {
+    if !SCREEN.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("pg: {what}");
+    }
+}
+
 /// With $PG_PROFILE set, how long pg has been running at a point of its
 /// work, on stderr: to see where the time goes.
 pub fn mark(what: &str) {

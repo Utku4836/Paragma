@@ -59,6 +59,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         open.iter().find(|e| e.seq == n)
     };
     let Some(entry) = entry else {
+        if open.is_empty() {
+            return Err(fail(NOT_FOUND, "pg did nothing by itself lately that could be taken back"));
+        }
         return Err(fail(NOT_FOUND, format!("nothing pg did by itself is numbered {which} (pg undo lists them)")));
     };
     let said = take_back(project, &state, entry)?;

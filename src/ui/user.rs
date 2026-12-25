@@ -30,7 +30,7 @@ impl App {
             return;
         };
         self.user.name = memory.display_name;
-        let words = fold(&self.user.query);
+        let words = plain(&self.user.query);
         let words: Vec<_> = words.split_whitespace().take(32).collect();
         if words.is_empty() && self.user.category.is_none() {
             for category in &memory.categories {
@@ -47,7 +47,7 @@ impl App {
                 return None;
             }
             if !words.is_empty() {
-                let body = fold(&format!(
+                let body = plain(&format!(
                     "{} {} {} {}",
                     r.title.as_deref().unwrap_or(""),
                     r.category,
@@ -208,4 +208,9 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// As typed on any keyboard: İ and ı are i.
+fn plain(text: &str) -> String {
+    crate::index::one_i(&fold(text)).replace('\u{307}', "")
 }

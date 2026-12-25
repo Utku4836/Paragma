@@ -474,6 +474,9 @@ impl<'a> Mirror<'a> {
                     }
                 }
             }
+            self.renamed_there(base, &there)?;
+            self.renamed_here(base, &mut there)?;
+            let here: BTreeSet<String> = self.local_files()?.into_iter().collect();
             self.moved_and_changed(&here, base, &mut there)?;
             self.make_room(&here, base, out)?;
         }
@@ -526,6 +529,82 @@ impl<'a> Mirror<'a> {
     fn note_there(&self, rel: &str) -> Option<(String, String)> {
         let text = String::from_utf8(self.fetched.borrow().get(rel)?.clone()).ok()?;
         super::ids::id_of(rel, &text).map(|id| (id, text))
+    }
+
+    /// Projects another computer renamed take their new name here too, with
+    /// what was written under the old one meanwhile.
+    fn renamed_there(&self, base: &mut BTreeMap<String, Was>, there: &BTreeMap<String, String>) -> Result<()> {
+        let new: Vec<(String, String)> = self
+            .fetched
+            .borrow()
+            .iter()
+            .filter_map(|(rel, bytes)| {
+                let (name, "project.md") = rel.split_once('/')? else { return None };
+                (!base.contains_key(rel)).then(|| (name.to_string(), String::from_utf8_lossy(bytes).into_owned()))
+            })
+            .collect();
+        for (name, note) in new {
+            let gone = |old: &str| {
+                let note = format!("{old}/project.md");
+                base.contains_key(&note) && !there.contains_key(&note)
+            };
+            let Some(old) = super::ids::follow_rename(self.home, &name, &note, gone)? else { continue };
+            let prefix = format!("{old}/");
+            let known: Vec<String> = base.keys().filter(|r| r.starts_with(&prefix)).cloned().collect();
+            for rel in known {
+                let Some(was) = base.remove(&rel) else { continue };
+                let to = crate::cli::mv::renamed_path(&rel, &old, &name);
+                let text = self.base_text(&rel);
+                self.keep_base_text(&rel, None);
+                self.keep_base_text(&to, text.as_deref());
+                base.insert(to, was);
+            }
+        }
+        Ok(())
+    }
+
+    /// What other computers wrote in a project under the name it had before
+    /// it was renamed here goes to it.
+    fn renamed_here(&self, base: &mut BTreeMap<String, Was>, there: &mut BTreeMap<String, String>) -> Result<()> {
+        let projects = self.home.projects_dir();
+        for p in self.home.projects() {
+            let note = std::fs::read_to_string(p.dir.join("project.md")).unwrap_or_default();
+            for old in super::ids::names_before(&note) {
+                let known = base.keys().any(|r| r.starts_with(&format!("{old}/")));
+                if self.home.project(&old).is_some() || !known || there.contains_key(&format!("{}/project.md", p.name))
+                {
+                    continue;
+                }
+                let came: Vec<(String, Vec<u8>)> = self
+                    .fetched
+                    .borrow()
+                    .iter()
+                    .filter(|(r, _)| r.starts_with(&format!("{old}/")))
+                    .map(|(r, b)| (r.clone(), b.clone()))
+                    .collect();
+                for (rel, theirs) in came {
+                    let to = crate::cli::mv::renamed_path(&rel, &old, &p.name);
+                    let _lock = WriteLock::take(&p.dir.join(".pg"))?;
+                    let was = self.base_text(&rel);
+                    let text = match super::fsx::read_optional(projects.join(&to))? {
+                        None => theirs,
+                        Some(now) => match super::repo::joined(&to, was.as_deref(), &now, &theirs) {
+                            Some(j) if !j.lost => j.text.into_bytes(),
+                            // not to be put into one text: both stay, as two files
+                            _ if now != theirs => continue,
+                            _ => now,
+                        },
+                    };
+                    write_atomic(&projects.join(&to), &text)?;
+                    self.store.remove(&rel)?;
+                    there.remove(&rel);
+                    base.remove(&rel);
+                    self.keep_base_text(&rel, None);
+                    self.fetched.borrow_mut().remove(&rel);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Notes moved on one side and changed on the other: the change goes to
@@ -610,7 +689,14 @@ impl<'a> Mirror<'a> {
             self.fetched.borrow().keys().filter(|r| r.ends_with(".md") && !base.contains_key(*r)).cloned().collect();
         let theirs: Vec<(String, String)> =
             new.into_iter().filter_map(|r| self.note_there(&r).map(|(id, _)| (r, id))).collect();
-        if theirs.is_empty() {
+        let rules: Vec<(String, String)> = self
+            .fetched
+            .borrow()
+            .iter()
+            .filter(|(r, _)| super::ids::is_rules(r))
+            .map(|(r, b)| (r.clone(), String::from_utf8_lossy(b).into_owned()))
+            .collect();
+        if theirs.is_empty() && rules.is_empty() {
             return Ok(());
         }
         let projects = self.home.projects_dir();
@@ -635,6 +721,9 @@ impl<'a> Mirror<'a> {
             })
             .collect();
         out.renumbered.extend(super::ids::make_room(&projects, &mine, &theirs, &known)?);
+        for (rel, text) in rules {
+            out.renumbered.extend(super::ids::make_room_for_rules(&projects, &mine, &rel, &text)?);
+        }
         Ok(())
     }
 

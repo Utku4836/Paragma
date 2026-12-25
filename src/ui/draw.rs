@@ -902,7 +902,10 @@ fn no_project(f: &mut Frame, area: Rect, title: &str) {
     let b = block(title, true);
     let inner = b.inner(area);
     f.render_widget(b, area);
-    f.render_widget(Paragraph::new(Span::styled("Choose a project first (2: Projects).", theme::dim())), inner);
+    f.render_widget(
+        Paragraph::new(Span::styled("Choose a project first (Projects, on Home: 1).", theme::dim())),
+        inner,
+    );
 }
 
 fn draw_plan(f: &mut Frame, app: &mut App, area: Rect) {
@@ -2064,7 +2067,8 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
             let b = block("Keys", true);
             let inner = b.inner(r);
             f.render_widget(b, r);
-            f.render_widget(Paragraph::new(lines), inner);
+            app.message_scroll = app.message_scroll.min(lines.len().saturating_sub(inner.height as usize));
+            f.render_widget(Paragraph::new(lines).scroll((app.message_scroll as u16, 0)), inner);
         }
     }
 }

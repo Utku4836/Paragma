@@ -131,6 +131,14 @@ pub fn remove(path: &Path) -> Result<Change> {
     write_if_changed(path, &before, &doc)
 }
 
+/// Whether the file cannot be read as JSON and yet names pg's hook: whether
+/// they are set up cannot be told, nor can they be taken out.
+pub fn unreadable(path: &Path) -> bool {
+    !is_plugin(path)
+        && read(path).is_err()
+        && std::fs::read_to_string(path).is_ok_and(|t| t.contains("pg") && t.contains("hook"))
+}
+
 /// Whether the file holds Paragma's hooks.
 pub fn installed(path: &Path) -> bool {
     if is_plugin(path) {
