@@ -254,6 +254,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             fail(USAGE, format!("unknown agent {id:?} (agents: {}, all). See pg setup guide", names.join(", ")))
         })?]
     };
+    if let Some(dir) = a.dir.as_ref().filter(|d| !cx.cwd.join(d).is_dir()) {
+        return Err(fail(USAGE, format!("no folder {}: nothing was written", dir.display())));
+    }
     let folder = match (&a.dir, a.global) {
         (Some(d), false) => Some(std::path::absolute(d)?),
         (None, true) => None,
