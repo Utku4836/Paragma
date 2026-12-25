@@ -23,7 +23,7 @@ const SPIN: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"]
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
-    if !matches!(app.modal, Some(Modal::Message { .. })) {
+    if !matches!(app.modal, Some(Modal::Message { .. } | Modal::Help)) {
         app.message_scroll = 0;
     }
     let area = f.area();
