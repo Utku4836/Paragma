@@ -103,7 +103,7 @@ fn sources(cx: &Context, from: &str) -> Result<Vec<(String, String)>> {
         // Claude Code's own memory of this folder
         let enc: String =
             cx.cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-        let mem = std::env::home_dir().unwrap_or_default().join(".claude").join("projects").join(enc).join("memory");
+        let mem = crate::agents::claude_home().join("projects").join(enc).join("memory");
         files.extend(md_files(&mem));
         if files.is_empty() {
             return Err(fail(

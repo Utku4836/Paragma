@@ -48,12 +48,12 @@ impl Args {
 pub fn run(cx: &Context, a: Args) -> Result<()> {
     match resolve(cx, &a.target)? {
         Target::Rule { project, rel, id } => {
-            let mut removed = String::new();
+            let mut removed: Vec<String> = Vec::new();
             update_note(&project, &rel, |n, _, _| {
                 let mut kept = Vec::new();
                 for l in n.body.lines() {
                     match rule_line(l) {
-                        Some((rid, text)) if rid == id => removed = text.to_string(),
+                        Some((rid, text)) if rid == id => removed.push(text.to_string()),
                         _ => kept.push(l),
                     }
                 }
@@ -66,7 +66,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 let _lock = files::WriteLock::take(&project.meta_dir())?;
                 let file = project.dir.join(ARCHIVE).join(&rel);
                 let old = if file.exists() { files::read_text(&file)? } else { "# Removed rules\n".to_string() };
-                let line = format!("- {id}: {removed} (removed {})", date(now()));
+                let lines: Vec<String> =
+                    removed.iter().map(|text| format!("- {id}: {text} (removed {})", date(now()))).collect();
+                let line = lines.join("\n");
                 files::write_atomic(&file, format!("{}\n{line}\n", old.trim_end()).as_bytes())?;
             }
             State::open(&project)?.record(Did::Rm { what: id.to_string() })?;
@@ -85,6 +87,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         }
         Target::Project(project) => {
             let dir = cx.home.projects_dir();
+            crate::project::publish::withdraw(&project, &cx.code_dirs(&project));
             if a.hard {
                 std::fs::remove_dir_all(&project.dir).context("delete the project")?;
                 println!("ok deleted project {}", project.name);

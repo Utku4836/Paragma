@@ -238,6 +238,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         }
     }
     let cleared = leftovers(&project.dir);
+    let twice = {
+        let _lock = crate::project::files::WriteLock::take(&project.meta_dir())?;
+        crate::sync::ids::repair(&project.dir)?
+    };
     let mut index = Index::open(project)?;
     if a.rebuild {
         index.rebuild(project)?;
@@ -256,6 +260,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         count(chunks, "piece"),
         t.elapsed().as_millis()
     );
+    for line in twice {
+        println!("repaired: {line}");
+    }
     let waiting =
         crate::embed::store::waiting(&index.db) + code.as_ref().map_or(0, |c| crate::embed::store::waiting(&c.db));
     if waiting > 0 {

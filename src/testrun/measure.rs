@@ -30,7 +30,7 @@ pub struct Value {
 pub fn read(output: &str) -> Vec<Value> {
     static NUMBER: OnceLock<Regex> = OnceLock::new();
     let number = NUMBER.get_or_init(|| {
-        Regex::new(r"(-?\d+(?:\.\d+)?)(\s?(?:ns|µs|us|ms|s|KiB|MiB|GiB|kB|KB|MB|GB|fps|Hz|%)(?:/s)?)?").unwrap()
+        Regex::new(r"(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:[.,]\d+)?)(\s?(?:ns|µs|us|ms|s|KiB|MiB|GiB|kB|KB|MB|GB|fps|Hz|%)(?:/s)?)?").unwrap()
     });
     let mut out: Vec<Value> = Vec::new();
     for line in output.lines().filter(|l| l.len() < 1000) {
@@ -42,7 +42,7 @@ pub fn read(output: &str) -> Vec<Value> {
             // part of a word, a version, a date, a time or a path
             if before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '/' | '-' | '#'))
                 || after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | '-'))
-                || after.strip_prefix([':', '.']).is_some_and(|a| a.starts_with(|c: char| c.is_ascii_digit()))
+                || after.strip_prefix([':', '.', ',']).is_some_and(|a| a.starts_with(|c: char| c.is_ascii_digit()))
                 || (before.ends_with(':') && before[..before.len() - 1].ends_with(|c: char| c.is_ascii_digit()))
             {
                 continue;
@@ -54,7 +54,7 @@ pub fn read(output: &str) -> Vec<Value> {
             if (unit.is_empty() && !named) || !label.chars().any(char::is_alphabetic) {
                 continue;
             }
-            let Ok(number) = digits.as_str().parse::<f64>() else { continue };
+            let Ok(number) = plain(digits.as_str()).parse::<f64>() else { continue };
             let mut name = label.clone();
             let mut n = 2;
             while out.iter().any(|v| v.name == name) {
@@ -68,6 +68,13 @@ pub fn read(output: &str) -> Vec<Value> {
         }
     }
     out
+}
+
+/// "1,250" is a thousand and more, "1,9" is not quite two.
+fn plain(digits: &str) -> String {
+    let groups =
+        digits.split_once(',').is_some_and(|(_, rest)| rest.split(['.', ',']).next().is_some_and(|g| g.len() == 3));
+    if groups { digits.replace(',', "") } else { digits.replace(',', ".") }
 }
 
 /// A name without the marks round it, its end kept when it is long: that is

@@ -1010,8 +1010,18 @@ fn execute(
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let out = kept.lock().expect("output lock").text();
-    let code = if timed_out { TIMED_OUT } else { status.and_then(|s| s.code()).unwrap_or(1) };
+    let code = if timed_out { TIMED_OUT } else { status.map_or(1, exit_code) };
     Ok((code, out, timed_out))
+}
+
+/// A program's exit code; one ended by a signal has 128 and its number, as
+/// a shell says it.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return 128 + signal;
+    }
+    status.code().unwrap_or(1)
 }
 
 /// The output kept: the first lines, then the last ones, with how many were

@@ -29,7 +29,20 @@ struct Copy {
 
 /// Brings the copies in these folders up to date; how many changed.
 pub fn publish(project: &Project, folders: &[PathBuf]) -> usize {
-    let copies: Vec<Copy> = skills::local(project).iter().filter_map(|s| copy(project, s)).collect();
+    let mut copies: Vec<Copy> = Vec::new();
+    for skill in skills::local(project) {
+        let Some(mut c) = copy(project, &skill) else { continue };
+        // release/publish and release-publish are two skills
+        let (first, mut n) = (c.name.clone(), 2);
+        while copies.iter().any(|x| x.name == c.name) {
+            let short: String = first.chars().take(60).collect();
+            let name = format!("{short}-{n}");
+            c.text = c.text.replacen(&format!("name: {}\n", c.name), &format!("name: {name}\n"), 1);
+            c.name = name;
+            n += 1;
+        }
+        copies.push(c);
+    }
     folders.iter().filter(|f| f.is_dir()).map(|f| into(project, f, &copies)).sum()
 }
 
@@ -83,7 +96,7 @@ fn into(project: &Project, folder: &Path, copies: &[Copy]) -> usize {
         }
     }
     if !copies.is_empty() {
-        keep_out_of_git(folder, copies);
+        keep_out_of_git(project, folder, copies);
     }
     changed
 }
@@ -94,13 +107,18 @@ fn is_copy(file: &Path, project: &Project) -> bool {
 
 /// The copies named in the folder's own ignore list, which git shares with
 /// nobody.
-fn keep_out_of_git(folder: &Path, copies: &[Copy]) {
+fn keep_out_of_git(project: &Project, folder: &Path, copies: &[Copy]) {
     let Some(exclude) = crate::code::git::exclude_file(folder) else { return };
     let old = std::fs::read_to_string(&exclude).unwrap_or_default();
     let mut new = old.clone();
     for c in copies {
         for (place, _) in PLACES {
             let line = format!("**/{place}/{}/", c.name);
+            // a skill of the user's own under this name is theirs to commit
+            let file = folder.join(place).join(&c.name).join("SKILL.md");
+            if file.is_file() && !is_copy(&file, project) {
+                continue;
+            }
             if !old.lines().any(|l| l.trim() == line) {
                 if !new.contains(EXCLUDE) {
                     if !new.is_empty() && !new.ends_with('\n') {

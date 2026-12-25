@@ -34,6 +34,8 @@ fn words(line: &str) -> Vec<String> {
             (Some(q), c) if c == q => quote = None,
             (Some('"'), '\\') if chars.peek() == Some(&'"') => cur.push(chars.next().unwrap_or('"')),
             (Some(_), c) => cur.push(c),
+            // an apostrophe inside a word is one: don't, Utku'nun
+            (None, '\'') if cur.ends_with(char::is_alphanumeric) => cur.push(c),
             (None, '"' | '\'') => {
                 quote = Some(c);
                 any = true;

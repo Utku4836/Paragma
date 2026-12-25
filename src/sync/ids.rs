@@ -121,3 +121,69 @@ pub fn make_room(
     }
     Ok(said)
 }
+
+/// Numbers a memory has twice from before syncs told them apart: the record
+/// written first keeps its number, the other gets the next free one. What
+/// was exchanged, with the note it is in.
+pub fn repair(dir: &Path) -> Result<Vec<String>> {
+    let mut held: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new(); // id: (date, file)
+    let mut last: BTreeMap<char, u64> = BTreeMap::new();
+    let mut see = |id: &str| {
+        if let Some((kind, n)) = number(id) {
+            let l = last.entry(kind).or_default();
+            *l = n.max(*l);
+        }
+    };
+    for file in crate::project::scan::notes(&dir.join(".archive")) {
+        if let Ok(text) = std::fs::read_to_string(dir.join(".archive").join(&file.rel)) {
+            split_props(&text).0.text("id").into_iter().for_each(&mut see);
+        }
+    }
+    for file in crate::project::scan::notes(dir) {
+        let Ok(text) = std::fs::read_to_string(dir.join(&file.rel)) else { continue };
+        if let Some(id) = id_of(&file.rel, &text) {
+            see(&id);
+            let date = split_props(&text).0.text("date").unwrap_or("9").to_string();
+            held.entry(id).or_default().push((date, file.rel));
+        }
+    }
+    let rules = dir.join(crate::record::RULES_FILE);
+    let text = std::fs::read_to_string(&rules).unwrap_or_default();
+    text.lines().filter_map(crate::note::rule_line).for_each(|(id, _)| see(id));
+    let mut next = |id: &str| -> Option<String> {
+        let (kind, _) = number(id)?;
+        let l = last.entry(kind).or_default();
+        *l += 1;
+        Some(format!("{kind}{l}"))
+    };
+    let mut said = Vec::new();
+    for (id, mut files) in held.into_iter().filter(|(_, f)| f.len() > 1) {
+        files.sort();
+        for (_, rel) in files.into_iter().skip(1) {
+            let Some(new) = next(&id) else { continue };
+            let path = dir.join(&rel);
+            let text = std::fs::read_to_string(&path)?;
+            write_atomic(&path, text.replacen(&format!("\nid: {id}\n"), &format!("\nid: {new}\n"), 1).as_bytes())?;
+            said.push(format!("{id} was given twice: {} is now {new}", rel.trim_end_matches(".md")));
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = String::new();
+    let mut changed = false;
+    for line in text.lines() {
+        match crate::note::rule_line(line) {
+            Some((id, rule)) if !seen.insert(id.to_string()) => {
+                let Some(new) = next(id) else { continue };
+                out.push_str(&line.replacen(id, &new, 1));
+                said.push(format!("{id} was given twice: \"{}\" is now {new}", crate::output::one_line(rule, 60)));
+                changed = true;
+            }
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    if changed {
+        write_atomic(&rules, out.as_bytes())?;
+    }
+    Ok(said)
+}

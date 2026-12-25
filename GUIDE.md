@@ -233,6 +233,7 @@ pg ls --todo
 - **Titles.** `pg write d5 --title "Refund window"` gives a record a short title later. Its text and number stay.
 - **Where a topic stands.** `pg find "refunds" --summary` puts what holds on one page: decisions, rules, open steps and questions, known errors and notes. What was replaced is left out.
 - **Files and dates.** `pg write money/budget --file budget.xlsx --attach` keeps the file. Read a range with `pg read 'budget.xlsx#Sheet1!A1:D9'`. Set a reminder with `pg write money/budget --due +7d` or clear it with `--due none`.
+- **Code.** A rule, a decision or an error is about the files its text names by path (`src/pay.rs`, `src/pay.rs#refund`). Your agent hears of it before it changes them.
 - **Descriptions.** `pg write money/budget --description "Yearly plan, approved in May"` says what a note is about. The same works for a stored file by its reference from `pg ls --files`. Search and lists show it.
 - **Tasks and questions.** Check a task with `pg write --check n4.2`. `pg write --ask "Which address goes on invoices?"` keeps the question in the brief until `pg write --answer 1 "The registered office"`.
 - **Housekeeping.** `pg ls` lists projects or notes. `pg mv` moves and renames. `pg rm` archives by default in `.archive/`; `pg read .archive/<note>` still opens it, and a search says when an archived note fits better. `pg undo` lists actions Paragma took on its own. Use the listed action number to reverse one.
@@ -300,7 +301,7 @@ The first command connects to GitHub. Use `--new` for a new private memory repos
 | Situation | What to check |
 | --- | --- |
 | Keep work local | `pg sync projects --skip <names>` excludes projects. `pg sync files on --limit <MB>` controls attachments. Project env files require `pg sync env on` and are excluded from public repositories. Local `.pg/` indexes stay on the machine. |
-| Two machines edit the same lines | Folder and WebDAV sync preserve conflicting text in `name.conflict.md`. Resolve it under Settings, Sync. Git sync keeps both sets of lines in the note. |
+| Two computers change one note | Both changes are in it: properties, sections and list lines are joined one by one. Where both rewrote the same line, folder and WebDAV sync keep the other version in `name.conflict.md` (resolve it under Settings, Sync) and Git sync keeps both lines. A property or a key both changed is kept beside in the same way. New records with the same number get separate ones. |
 | A cloud file has only partly arrived | Sync waits for the next pass. A suddenly empty folder does not trigger mass deletion. |
 | Change destination | `pg sync move onedrive` or `pg sync move git <address>` copies memory, tests the connection and verifies file contents before leaving a pointer for the other computers. |
 | Memory already exists there | Check which copy is current. `--there join` combines them, `--there update` refreshes an older copy, `--there replace` overwrites the destination and `--there take` adopts the remote copy locally. Review the backup first. |
