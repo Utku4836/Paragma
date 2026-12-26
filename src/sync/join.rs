@@ -129,6 +129,7 @@ fn lines<'a>(base: Option<&[&'a str]>, here: &[&'a str], there: &[&'a str]) -> (
     if here == there {
         return (here.to_vec(), false);
     }
+    let known_base = base.is_some();
     let common: Vec<&str>;
     let base = match base {
         Some(b) => b,
@@ -149,14 +150,47 @@ fn lines<'a>(base: Option<&[&'a str]>, here: &[&'a str], there: &[&'a str]) -> (
         }
         let put = |s: &Side<'a>| -> Vec<&'a str> { s.put[i..=j].concat() };
         let (x, y) = (put(&a), put(&b));
-        // a line one side changed and the other took out: the change stays
-        out.extend_from_slice(&x);
-        if x != y {
-            // the same step or rule added on both sides is there once
-            out.extend(y.iter().filter(|l| !(l.starts_with("- ") && x.contains(l))));
-        }
+        let same_stretch = x == y;
         let both_rewrote = (i..j).any(|k| !a.kept[k] && !b.kept[k]);
-        clash |= both_rewrote && !x.is_empty() && !y.is_empty() && x != y;
+        // A stretch can contain adjacent, independent replacements: each
+        // side kept the lines the other replaced, but neither kept all of
+        // them. Its replacements are anchored before its next kept base
+        // line. Preserve that order instead of putting this side's whole
+        // stretch before the other side's (or losing equal replacement
+        // text at different anchors). A true overlap, a single side's
+        // replacement, or a join without a known base uses the old policy.
+        if known_base
+            && !both_rewrote
+            && !x.is_empty()
+            && !y.is_empty()
+            && a.kept[i..j].contains(&false)
+            && b.kept[i..j].contains(&false)
+            // If the whole stretches agree but divide that text
+            // differently at a shared anchor, do not infer distinct
+            // replacement lines from that ambiguous alignment.
+            && (!same_stretch
+                || (i..=j).all(|k| a.put[k].is_empty() || b.put[k].is_empty() || a.put[k] == b.put[k]))
+        {
+            for k in i..=j {
+                let (mine, theirs) = (&a.put[k], &b.put[k]);
+                out.extend_from_slice(mine);
+                if !same_stretch || mine != theirs {
+                    // Keep the existing duplicate step/rule rule and this
+                    // side first for insertions at the same anchor. Equal
+                    // stretches still collapse equal text at one anchor,
+                    // not equal replacements at distinct anchors.
+                    out.extend(theirs.iter().filter(|l| !(l.starts_with("- ") && x.contains(l))));
+                }
+            }
+        } else {
+            // a line one side changed and the other took out: the change stays
+            out.extend_from_slice(&x);
+            if !same_stretch {
+                // the same step or rule added on both sides is there once
+                out.extend(y.iter().filter(|l| !(l.starts_with("- ") && x.contains(l))));
+            }
+        }
+        clash |= both_rewrote && !x.is_empty() && !y.is_empty() && !same_stretch;
         if j < base.len() {
             out.push(base[j]);
         }
@@ -414,6 +448,150 @@ fn env(base: Option<&str>, here: &str, there: &str) -> Joined {
     }
     out.text = ended(&lines);
     out
+}
+
+#[cfg(test)]
+mod ordered_join_tests {
+    use super::*;
+
+    fn both_ways(base: &[&str], a: &[&str], b: &[&str], expected: &[&str]) {
+        assert_eq!(lines(Some(base), a, b), (expected.to_vec(), false));
+        assert_eq!(lines(Some(base), b, a), (expected.to_vec(), false));
+    }
+
+    #[test]
+    fn disjoint_replacements_follow_the_base_anchors() {
+        both_ways(
+            &["prepare", "verify", "remember"],
+            &["prepare", "new verify", "remember"],
+            &["new prepare", "verify", "remember"],
+            &["new prepare", "new verify", "remember"],
+        );
+        both_ways(
+            &["one", "two", "three", "four"],
+            &["one", "new two", "three", "new four"],
+            &["new one", "two", "new three", "four"],
+            &["new one", "new two", "new three", "new four"],
+        );
+        both_ways(
+            &["prepare", "verify", "remember"],
+            &["ready", "verify", "remember"],
+            &["prepare", "ready", "remember"],
+            &["ready", "ready", "remember"],
+        );
+        both_ways(
+            &["repeat", "old first", "repeat", "old second", "end"],
+            &["repeat", "old first", "repeat", "new second", "end"],
+            &["repeat", "new first", "repeat", "old second", "end"],
+            &["repeat", "new first", "repeat", "new second", "end"],
+        );
+        both_ways(
+            &["repeat", "repeat", "end"],
+            &["first", "repeat", "end"],
+            &["repeat", "second", "end"],
+            &["first", "second", "end"],
+        );
+        both_ways(
+            &["one", "two", "three", "four", "five", "end"],
+            &["one", "draft", "review", "save", "five", "end"],
+            &["new one", "two", "three", "four", "new five", "end"],
+            &["new one", "draft", "review", "save", "new five", "end"],
+        );
+    }
+
+    #[test]
+    fn overlap_insert_delete_and_duplicate_policies_remain() {
+        let base = ["base first", "base second", "end"];
+        let a = ["A first", "base second", "end"];
+        let b = ["B first", "base second", "end"];
+        assert_eq!(lines(Some(&base), &a, &b), (vec!["A first", "B first", "base second", "end"], true));
+        assert_eq!(lines(Some(&base), &b, &a), (vec!["B first", "A first", "base second", "end"], true));
+        both_ways(
+            &["keep", "remove", "end"],
+            &["keep", "end"],
+            &["keep", "remove", "addition", "end"],
+            &["keep", "addition", "end"],
+        );
+        both_ways(
+            &["keep", "remove", "end"],
+            &["keep", "end"],
+            &["keep", "revised", "end"],
+            &["keep", "revised", "end"],
+        );
+        both_ways(
+            &["keep", "end"],
+            &["keep", "- common task", "end"],
+            &["keep", "- common task", "end"],
+            &["keep", "- common task", "end"],
+        );
+        assert_eq!(lines(None, &["a", "common"], &["b", "common"]), (vec!["a", "b", "common"], false));
+        // Preserve ordinary local-first tie/duplicate policy at a shared
+        // insertion anchor, while independent earlier replacements now
+        // follow their original source order.
+        let base = ["old A", "old B", "end"];
+        let a = ["old A", "new B", "shared", "end"];
+        let b = ["new A", "old B", "shared", "end"];
+        assert_eq!(lines(Some(&base), &a, &b), (vec!["new A", "new B", "shared", "shared", "end"], false));
+        // At the final shared anchor, the other side's replacement and
+        // insertion are one group. Local-first intentionally need not be
+        // commutative for such ambiguous insertions.
+        assert_eq!(lines(Some(&base), &b, &a), (vec!["new A", "shared", "new B", "shared", "end"], false));
+        // Equal full stretches split unequally at a shared anchor are
+        // ambiguous; do not invent separate replacements there.
+        both_ways(
+            &["old A", "old B", "end"],
+            &["old A", "ready", "shared", "end"],
+            &["ready", "old B", "shared", "end"],
+            &["ready", "shared", "end"],
+        );
+        both_ways(&["a", "b"], &[], &["a", "b"], &[]);
+        both_ways(&["a", "b"], &["a", "b"], &["a", "b"], &["a", "b"]);
+        // The previous policy coalesces the same list item, even when each
+        // side adds it in its own replacement stretch.
+        both_ways(
+            &["old A", "old B", "end"],
+            &["- same task", "old B", "end"],
+            &["old A", "- same task", "end"],
+            &["- same task", "end"],
+        );
+    }
+
+    #[test]
+    fn longer_alternating_and_equal_prefix_replacements_keep_every_position() {
+        let originals: Vec<String> = (0..256).map(|i| format!("base-{i}")).collect();
+        let base: Vec<&str> = originals.iter().map(String::as_str).collect();
+        let a: Vec<&str> = base.iter().enumerate().map(|(i, old)| if i % 2 == 0 { "ready" } else { old }).collect();
+        let mut b: Vec<&str> = base.iter().enumerate().map(|(i, old)| if i % 2 == 1 { "ready" } else { old }).collect();
+        let mut expected = vec!["ready"; base.len()];
+        both_ways(&base, &a, &b, &expected);
+        // Very long common prefix between the two replacement stretches.
+        *b.last_mut().unwrap() = "final";
+        *expected.last_mut().unwrap() = "final";
+        both_ways(&base, &a, &b, &expected);
+
+        // A true overlap within a long stretch still takes the established
+        // conflict path instead of assuming all neighboring changes agree.
+        let mut c = b.clone();
+        c[0] = "overlapping";
+        assert!(lines(Some(&base), &a, &c).1);
+        assert!(lines(Some(&base), &c, &a).1);
+    }
+
+    #[test]
+    fn notes_keep_properties_sections_and_checklist_order() {
+        let base = "---\nid: n7\ntitle: old\nstatus: active\n---\n## Run\n- [ ] First\n- [ ] Second\n";
+        let a = "---\nid: n7\ntitle: new\nstatus: active\n---\n## Run\n- [ ] First\n- [x] Second\n";
+        let b = "---\nid: n7\ntitle: old\nstatus: verified\n---\n## Run\n- [x] First\n- [ ] Second\n";
+        for (a, b) in [(a, b), (b, a)] {
+            let j = join("orchard/run.md", Some(base), a, b);
+            let (props, body) = parts(&j.text);
+            assert_eq!(props.text("id"), Some("n7"));
+            assert_eq!(props.text("title"), Some("new"));
+            assert_eq!(props.text("status"), Some("verified"));
+            assert_eq!(body.trim(), "## Run\n- [x] First\n- [x] Second");
+            assert!(!j.clash && !j.lost);
+        }
+    }
 }
 
 #[cfg(all(test, paragma_local))]
