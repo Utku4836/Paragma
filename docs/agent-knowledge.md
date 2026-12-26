@@ -5,7 +5,12 @@ its Decision and Why sections, the next open plan step, and any question waiting
 for input, subject to the output budget. A missing reason stays missing.
 A possible conflict asks the reader to inspect the two records rather than
 picking the newer one. A new conversation uses the project records, not an
-old chat transcript. A brief does not create a handoff.
+old chat transcript. In normal or economical mode, `pg open` may write a
+handoff for another conversation that recorded changes, then went quiet
+without `pg finish`. It uses local recorded work and commits, marks the
+handoff as "written by pg" and offers `pg undo`. This is not a transcript or
+proof that the work is complete. Manual mode does not write these automatic
+handoffs.
 
 ## Inspect one hop
 
@@ -25,39 +30,47 @@ is readable in both directions: `pg link --graph step:1` shows its records.
 A missing target remains unresolved.
 Local stdio clients can inspect the same record relationships with
 `pg_read({"target":"n1","graph":true})`. This read-only view omits managed file
-cards; it cannot grant, revoke or alter links. Passing `--suggestions` also shows inferred candidates. Similar wording or
-an appearance in the same session is not proof of a dependency.
+cards; it cannot grant, revoke or alter links. The owner can pass
+`--suggestions` to `pg link --graph` to show inferred candidates. Similar
+wording or an appearance in the same session is not proof of a dependency.
 
-## Share one record with another local project
+## Let one local project hear another
 
-In the **source** project:
-
-```sh
-pg link --share d2 --with-project design --views graph,find,brief
-```
-
-In **design**:
+In the project that should hear another one, for example `design`:
 
 ```sh
-pg link --graph bridges
-pg find --bridges "color policy"
+pg link --with api
+pg link
+pg find "color policy"
 pg open
 ```
 
-In the source project, revoke all three views for that record with:
+This is a one-way bridge to another project's searchable notes, fixes and
+skills, including indexed attachment excerpts and metadata where present.
+It is not a single-record or revision-specific grant. Search results name the
+source project and record (for example `api:n3`) and give the receiving
+project's own notes more weight. Nothing is copied; the bridge hears the
+source as it is now, not as it was when the bridge was created. Add `--both`
+to `pg link --with api` if both projects should hear each other.
+
+To stop hearing that project, in `design`:
 
 ```sh
-pg link --unshare d2 --with-project design
+pg link --without api
 ```
 
-Without `--views`, only graph inspection is granted. Each result names its
-source project and record. Existing source text is read on demand. After
-the source changes, the bridge no longer returns it until explicitly re-shared.
-Revocation prevents future results; it cannot erase text already returned
-to a client. Grants are device-local and one-way. They cannot traverse another
-grant or share User memory, skills, setup instructions, attachments, or recognized credential material.
-The owner can still select
-another local project directly using existing CLI commands.
+Use `--both` with `--without` to remove both directions. A bridge does not
+follow the other project's bridges. The receiving project's selection is
+kept in its project note, so it travels with that note when project sync is
+configured. Up to eight other projects are heard at a time. User memory and
+`.env` files do not cross a bridge. The bridge itself does not grant the
+separately configured file-original or edit tools.
+
+A bridge is not an access-control boundary. Removing it stops future bridge
+results; it cannot retract text a client has already seen, and an owner can
+still explicitly select another local project with existing CLI commands.
+Single-record `--share` and `--unshare` are no longer supported; old grants
+are not used by the current bridge system. See the [bridge guide](../GUIDE.md#bridges-between-projects).
 
 The brief distinguishes a suggestion shown from a source actually opened or
 an outcome an agent reported. A ranking or reported use does not verify the
