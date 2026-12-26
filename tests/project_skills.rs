@@ -1,5 +1,8 @@
 //! Exercise real hook and CLI entry points on synthetic project memory.
 //! No agent credentials or model requests are needed by these fixtures.
+
+#![allow(clippy::disallowed_methods, reason = "tests make their own throwaway files")]
+
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -589,6 +592,77 @@ fn skills_are_copied_where_the_agents_look_and_follow_the_ones_in_memory() {
     fs::write(f.home().join("config.toml"), "[memory]\nskills = \"off\"\n").unwrap();
     f.pg("invoice", "a", &["open"], true);
     assert!(!code.join(".claude/skills/invoice-ok").exists());
+}
+
+#[test]
+fn a_correction_made_in_a_copy_is_taken_into_its_skill() {
+    let f = Fixture::new();
+    let code = f.0.path().join("invoice");
+    for dir in [".claude", ".codex"] {
+        fs::create_dir_all(f.0.path().join("profile").join(dir)).unwrap();
+    }
+    let skill = "invoice-skills/send";
+    f.pg("invoice", "a", &["write", skill, "When: an invoice is sent again.\n\n1. Void the old one."], true);
+    let copy = code.join(".claude/skills/invoice-send/SKILL.md");
+    let other = code.join(".agents/skills/invoice-send/SKILL.md");
+    let edit = |file: &PathBuf, from: &str, to: &str| {
+        let t = fs::read_to_string(file).unwrap();
+        assert!(t.contains(from), "{t}");
+        fs::write(file, t.replacen(from, to, 1)).unwrap();
+    };
+    let open = |session: &str| f.pg("invoice", session, &["open"], true);
+    let read = || f.pg("invoice", "a", &["read", skill], true);
+
+    // only the copy changed: taken, said once, and both copies follow
+    edit(&copy, "1. Void the old one.", "1. Void the old one, then tell the customer.");
+    let brief = open("b");
+    assert!(brief.contains("was corrected in its copy") && brief.contains("pg undo"), "{brief}");
+    assert!(read().contains("then tell the customer"), "{}", read());
+    assert!(fs::read_to_string(&other).unwrap().contains("then tell the customer"));
+    assert!(!open("c").contains("corrected"));
+    // and can be taken back
+    f.pg("invoice", "a", &["undo"], true);
+    assert!(!read().contains("then tell the customer"), "{}", read());
+    assert!(!fs::read_to_string(&copy).unwrap().contains("then tell the customer"));
+
+    // the description an agent sharpened
+    edit(
+        &other,
+        "description: \"Use when an invoice is sent again.\"",
+        "description: Use when a customer lost an invoice.",
+    );
+    assert!(open("d").contains("was corrected in its copy"));
+    assert!(read().contains("Use when a customer lost an invoice."), "{}", read());
+    assert!(fs::read_to_string(&copy).unwrap().contains("Use when a customer lost an invoice."));
+
+    // both changed: neither is touched, said while it lasts
+    edit(&copy, "1. Void the old one.", "1. Call the customer.");
+    // (changed in memory without a command here, as a sync does)
+    let note = f.home().join("projects/invoice/invoice-skills/send.md");
+    let changed = fs::read_to_string(&note).unwrap() + "2. Keep the number.\n";
+    fs::write(&note, changed).unwrap();
+    for session in ["e", "f"] {
+        let brief = open(session);
+        assert!(brief.contains("not taken into it") && brief.contains("SKILL.md"), "{brief}");
+    }
+    assert!(read().contains("Keep the number") && !read().contains("Call the customer"), "{}", read());
+    let kept = fs::read_to_string(&copy).unwrap();
+    assert!(kept.contains("Call the customer") && !kept.contains("Keep the number"), "{kept}");
+    assert!(fs::read_to_string(&other).unwrap().contains("Keep the number"));
+    // the skill goes: the changed copy stays
+    f.pg("invoice", "a", &["rm", skill], true);
+    assert!(copy.exists() && !other.exists());
+    assert!(open("g").contains("which has none now"));
+    fs::remove_file(&copy).unwrap();
+    assert!(!open("h").contains("which has none now"));
+
+    // a copy an earlier pg wrote carries no fingerprint
+    f.pg("invoice", "a", &["write", skill, "When: an invoice is sent again.\n\n1. Void the old one."], true);
+    let t = fs::read_to_string(&copy).unwrap();
+    let at = t.find(".md #").unwrap() + 3;
+    fs::write(&copy, format!("{}{}", &t[..at], &t[at + 18..]).replace("1. Void", "1. Cancel")).unwrap();
+    assert!(open("i").contains("was corrected in its copy"));
+    assert!(read().contains("1. Cancel the old one."), "{}", read());
 }
 
 #[test]

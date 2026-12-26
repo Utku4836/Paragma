@@ -1,5 +1,8 @@
 //! Prove selectors and trust boundaries through the actual public CLI. No
 //! plugins, models, network, real accounts or real Paragma profiles.
+
+#![allow(clippy::disallowed_methods, reason = "tests make their own throwaway files")]
+
 use std::{fs, path::Path, process::Command};
 
 fn read(dir: &Path, target: &str, success: bool) -> String {

@@ -133,7 +133,7 @@ impl MovePlan {
                     from.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
                     "previous location now occupied; inspect both paths"
                 );
-                fs::rename(to, from).context("could not roll back the file move; inspect both locations")?;
+                crate::safe::rename(to, from).context("could not roll back the file move; inspect both locations")?;
                 return Err(e.context("file move rolled back"));
             }
         }

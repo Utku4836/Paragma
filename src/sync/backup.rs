@@ -129,6 +129,7 @@ pub fn write_files(path: &Path, id: &str, files: Vec<(String, Vec<u8>)>) -> Resu
     zip_files(path, id, true, files.into_iter().map(Ok))
 }
 
+#[allow(clippy::disallowed_methods, reason = "a backup zip, written aside and put in place; not memory")]
 fn zip_files(
     path: &Path,
     id: &str,
@@ -137,7 +138,7 @@ fn zip_files(
 ) -> Result<Manifest> {
     let mut list = Vec::new();
     let dir = path.parent().context("a folder for the backup")?;
-    std::fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+    crate::safe::create_dir(dir)?;
     let tmp = dir.join(format!(".~pg-{}.zip", std::process::id()));
     let result = (|| -> Result<Manifest> {
         // it may hold .env files: for this user only
@@ -290,7 +291,7 @@ pub fn restore(home: &Home, path: &Path, mode: Mode) -> Result<Restored> {
     });
     match result {
         Ok(r) => {
-            let _ = std::fs::remove_file(&safety);
+            let _ = crate::safe::remove(&safety);
             drop(_lock);
             super::trigger(home);
             Ok(r)
@@ -300,7 +301,7 @@ pub fn restore(home: &Home, path: &Path, mode: Mode) -> Result<Restored> {
             let back = read_checked(&safety).and_then(|(_, b)| apply(home, &b, Mode::Replace, true));
             match back {
                 Ok(_) => {
-                    let _ = std::fs::remove_file(&safety);
+                    let _ = crate::safe::remove(&safety);
                     Err(e.context("the restore failed; the memory is as it was before"))
                 }
                 Err(_) => {
@@ -519,7 +520,7 @@ pub fn daily_check(home: &Home) {
 /// oldest daily ones beyond `keep` removed.
 pub fn daily_now(home: &Home) -> Result<Option<PathBuf>> {
     crate::sync::fsx::create_dir_all(&home.root)?;
-    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(home.root.join("backup.lock"))?;
+    let f = crate::safe::lock_file(&home.root.join("backup.lock"))?;
     if f.try_lock().is_err() {
         return Ok(None);
     }
@@ -545,7 +546,7 @@ pub fn daily_now(home: &Home) -> Result<Option<PathBuf>> {
         .collect();
     old.sort();
     while old.len() > d.keep {
-        let _ = std::fs::remove_file(old.remove(0));
+        let _ = crate::safe::remove(&old.remove(0));
     }
     Ok(Some(path))
 }

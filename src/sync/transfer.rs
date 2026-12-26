@@ -13,7 +13,7 @@
 //!    deleted. Anything fails: the memory and the settings are taken back
 //!    from the copy, the old place untouched, and what failed is said.
 
-use super::{Config, Status, backup, dir, forget_place, repo, store, store_of};
+use super::{Config, Status, backup, dir, forget_place, guard, repo, store, store_of};
 use crate::project::Home;
 use anyhow::{Context, Result, bail};
 
@@ -79,7 +79,11 @@ fn zips() -> std::path::PathBuf {
 pub fn connect(home: &Home, c: &Config, there: There) -> Result<Vec<String>> {
     let _done = super::progress::Done(home);
     let _lock = super::SyncLock::take(home, std::time::Duration::from_secs(120))?;
+    // what it brings in, takes out or writes over is one change: pg undo
+    let _change = crate::safe::change(crate::safe::By::Sync, "sync");
     let had = Config::load(home);
+    // a memory copied here connects afresh: joined, nothing taken out
+    let copied = guard::copied(home).is_some();
     // this memory's id, before anything is connected (`c` may carry the
     // id of the memory at the place, to find its folder)
     let ours = super::memory_id(home);
@@ -88,7 +92,7 @@ pub fn connect(home: &Home, c: &Config, there: There) -> Result<Vec<String>> {
     if c.id.is_empty() {
         c.id = mine.clone();
     }
-    if had.as_ref().is_none_or(|h| h.remote != c.remote || h.kind != c.kind) {
+    if copied || had.as_ref().is_none_or(|h| h.remote != c.remote || h.kind != c.kind) {
         forget_place(home)?;
     }
     c.save(home)?;
@@ -161,6 +165,7 @@ pub fn connect(home: &Home, c: &Config, there: There) -> Result<Vec<String>> {
             out.push("files kept with notes: not sent (pg sync files on)".into());
         }
         out.push("from now on every change here goes there by itself, and what other computers send comes here".into());
+        guard::bind(home)?;
         super::history::add(home, &format!("connected to {}", c.place()), true);
         Ok(out)
     })();
@@ -169,13 +174,13 @@ pub fn connect(home: &Home, c: &Config, there: There) -> Result<Vec<String>> {
         match &had {
             Some(h) => h.save(home)?,
             None => {
-                let _ = std::fs::remove_file(dir(home).join("config.json"));
+                let _ = crate::safe::remove(&dir(home).join("config.json"));
             }
         }
         // and the memory's id as it was
         let _ = match ours.is_empty() {
-            true => std::fs::remove_file(dir(home).join("id")),
-            false => std::fs::write(dir(home).join("id"), &ours),
+            true => crate::safe::remove(&dir(home).join("id")),
+            false => crate::safe::write_plain(dir(home).join("id"), &ours).map_err(anyhow::Error::from),
         };
         let _ = forget_place(home);
     }
@@ -313,9 +318,17 @@ pub fn transfer(home: &Home, old: &Config, new: &Config, remove_old: bool, there
     }
     let _done = super::progress::Done(home);
     let mut out = Vec::new();
+    if let Some(line) = guard::copied(home) {
+        bail!(line);
+    }
     // 1. what is new to the old place and from it; then the copy, so that
     // going back to it takes out nothing that sync just brought in
-    let _ = super::sync_now(home);
+    // (stopped for the owner: not moved, the old place holds what is gone)
+    if let Err(e) = super::sync_now(home)
+        && e.is::<guard::Stopped>()
+    {
+        return Err(e.context("the memory was not moved"));
+    }
     super::progress::set(home, "copying the memory first", 0, 0);
     let safety = dir(home).join(backup::name("before-transfer-", crate::output::now()));
     backup::write(home, &safety, true).context("copy the memory before moving it")?;
@@ -352,7 +365,7 @@ pub fn transfer(home: &Home, old: &Config, new: &Config, remove_old: bool, there
             );
             return match back {
                 Ok(()) => {
-                    let _ = std::fs::remove_file(&safety);
+                    let _ = crate::safe::remove(&safety);
                     Err(e.context(format!("the memory was not moved; it stays in {} as before", old.place())))
                 }
                 Err(_) => {
@@ -367,7 +380,7 @@ pub fn transfer(home: &Home, old: &Config, new: &Config, remove_old: bool, there
     super::history::add(home, &format!("moved from {} to {}, checked", old.place(), now.place()), true);
     // 4. the note in the old place, the copy deleted
     let noted = leave_note(home, old, &now, remove_old);
-    let _ = std::fs::remove_file(&safety);
+    let _ = crate::safe::remove(&safety);
     match noted {
         Ok(()) => out.push(format!(
             "{} says where the memory went: other computers follow by themselves{}",
@@ -392,11 +405,11 @@ pub fn transfer(home: &Home, old: &Config, new: &Config, remove_old: bool, there
 fn keep_base(home: &Home) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
     let d = dir(home);
     let mut kept = Vec::new();
-    for name in ["base.json", "base"] {
+    for name in ["base.json", "base", "keys.json"] {
         let (from, to) = (d.join(name), d.join(format!("{name}.before-transfer")));
-        let _ = std::fs::remove_file(&to);
-        let _ = std::fs::remove_dir_all(&to);
-        if from.exists() && std::fs::rename(&from, &to).is_ok() {
+        let _ = crate::safe::remove(&to);
+        let _ = crate::safe::remove_tree(&to);
+        if from.exists() && crate::safe::rename(&from, &to).is_ok() {
             kept.push((from, to));
         }
     }
@@ -405,14 +418,14 @@ fn keep_base(home: &Home) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
 
 fn put_base_back(_home: &Home, kept: &[(std::path::PathBuf, std::path::PathBuf)]) {
     for (from, to) in kept {
-        let _ = std::fs::rename(to, from);
+        let _ = crate::safe::rename(to, from);
     }
 }
 
 fn drop_kept(kept: &[(std::path::PathBuf, std::path::PathBuf)]) {
     for (_, to) in kept {
-        let _ = std::fs::remove_file(to);
-        let _ = std::fs::remove_dir_all(to);
+        let _ = crate::safe::remove(to);
+        let _ = crate::safe::remove_tree(to);
     }
 }
 

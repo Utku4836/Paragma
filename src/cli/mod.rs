@@ -34,11 +34,13 @@ mod steps;
 mod summary;
 mod target;
 mod tell;
+mod trash;
 mod tree;
 mod undo;
 pub(crate) mod write;
 
 use crate::project::{Home, Project};
+use crate::safe;
 use crate::state::links::Links;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -69,7 +71,8 @@ Change memory:
           for the others: --tell; for the user: --ask, --answer
   mv      Rename or move a note, a folder or a project
   rm      Take a note, a rule, a folder or a project out of memory (kept in .archive/ unless --hard)
-  undo    What pg did by itself, listed, or one taken back
+  undo    Take back the last change to memory, or a numbered one (--list)
+  trash   What changes overwrote or removed, kept 30 days for undo; empty deletes it for good
 
 Set up and keep:
   setup   Connect Paragma to your coding agents
@@ -148,9 +151,11 @@ enum Command {
     Tell(Gone),
     /// Several pg commands in one call, as JSON: those that only look run side by side, each answers on its own
     Batch(batch::Args),
-    /// What pg did by itself (a handoff, a draft record, steps closed): listed, or one taken back
+    /// Take back the last change to memory, or a numbered one
     #[command(after_help = help::UNDO)]
     Undo(undo::Args),
+    /// What changes overwrote or removed, kept for pg undo
+    Trash(trash::Args),
     /// Projects, a project's folders and notes, its code (a code folder or file, --code), to-dos (--todo), due dates (--due)
     #[command(after_help = help::LS)]
     Ls(ls::Args),
@@ -159,7 +164,7 @@ enum Command {
     /// Rename or move a note, a folder or a project
     #[command(alias = "rename", after_help = help::MV)]
     Mv(mv::Args),
-    /// Take a note, a rule, a folder or a project out of memory (kept in .archive/ unless --hard)
+    /// Take a note, a rule, a folder or a project out of memory (kept in .archive/ unless --hard; pg undo brings it back)
     Rm(rm::Args),
     /// Check the project's notes, code and indexes
     #[command(after_help = help::DOCTOR)]
@@ -473,6 +478,14 @@ fn not_let_in(home: &Home) -> String {
     )
 }
 
+/// Takes the corrections made in the copies of the project's skills into
+/// them (project/publish.rs), before a command looks at them.
+pub(crate) fn take_in_skills(cx: &Context, project: &Project) {
+    if crate::settings::Settings::load(&cx.home).skill_copies {
+        crate::project::publish::take_in(project, &cx.code_dirs(project));
+    }
+}
+
 /// Brings the copies of the project's skills in its code folders up to date
 /// (project/publish.rs), or takes them out when the setting is off.
 pub(crate) fn copy_skills(cx: &Context, project: &Project) {
@@ -523,6 +536,10 @@ fn dispatch(cli: Cli) -> Result<()> {
             "managed-file access requires separately granted typed MCP tools; the local owner can import files",
         ));
     }
+    // what the command changes in memory is one change, which pg undo takes
+    // back (the MCP server makes one of each call)
+    let change = (!matches!(command, Command::Mcp(_)))
+        .then(|| safe::change(made_by(&command), &usage_of(&command, None).unwrap_or_default()));
     if matches!(&command,Command::Mcp(a) if a.local_file_edits()) {
         let Command::Mcp(a) = command else { unreachable!() };
         return mcp::run(&context(cli.project.as_deref(), cli.budget)?, a, cli.project.is_some());
@@ -579,6 +596,9 @@ fn dispatch(cli: Cli) -> Result<()> {
     crate::code::files::keep_listings_in(home.projects_dir().join(".pg").join("listings"));
     crate::output::mark("upgrade checked");
     let cx = context(cli.project.as_deref(), cli.budget)?;
+    if let (Some(change), Some(project)) = (&change, &cx.project) {
+        change.from(&project.name);
+    }
     crate::output::mark("context");
     if let Some(what) = usage_of(&cli.command, cx.project.as_ref()) {
         crate::state::usage::add(&cx.home, &what);
@@ -595,6 +615,13 @@ fn dispatch(cli: Cli) -> Result<()> {
     if syncs {
         crate::sync::trigger(&cx.home);
     }
+    // (before the command, so bare pg undo still takes back the command)
+    if syncs
+        && !matches!(cli.command, Command::Undo(_))
+        && let Some(p) = &cx.project
+    {
+        take_in_skills(&cx, p);
+    }
     // the commands agents call as they work: the code expert looks in the
     // background at what their changes left behind (said at the next one)
     let result = run_command(&cx, cli.command, cli.project.is_some());
@@ -606,6 +633,30 @@ fn dispatch(cli: Cli) -> Result<()> {
         crate::sync::trigger(&cx.home);
     }
     result
+}
+
+/// Whose change what a command does in memory is.
+fn made_by(c: &Command) -> safe::By {
+    match c {
+        Command::Sync(a) | Command::Git(a) if !a.restores() => safe::By::Sync,
+        Command::Open(_)
+        | Command::Finish(_)
+        | Command::Steps(_)
+        | Command::Write(_)
+        | Command::Mv(_)
+        | Command::Rm(_)
+        | Command::Link(_)
+        | Command::Personal(_)
+        | Command::Setup(_)
+        | Command::Skill(_)
+        | Command::Doctor(_)
+        | Command::Sync(_)
+        | Command::Git(_)
+        | Command::Undo(_)
+        | Command::Trash(_)
+        | Command::KeyWindow(_) => safe::By::User,
+        _ => safe::By::Pg,
+    }
 }
 
 /// The command as the usage count has it ("write decision", "find"); none
@@ -627,6 +678,7 @@ fn usage_of(c: &Command, project: Option<&Project>) -> Option<String> {
         Command::Tell(_) => "tell (gone)",
         Command::Batch(_) => "batch",
         Command::Undo(_) => "undo",
+        Command::Trash(_) => "trash",
         Command::Ls(_) => "ls",
         Command::Link(_) => "link",
         Command::Mv(_) => "mv",
@@ -673,6 +725,7 @@ fn run_command(cx: &Context, command: Command, explicit_project: bool) -> Result
         Command::Tell(_) => Err(gone("tell")),
         Command::Batch(a) => batch::run(cx, a),
         Command::Undo(a) => undo::run(cx, a),
+        Command::Trash(a) => trash::run(&cx.home, a),
         Command::Mcp(a) => mcp::run(cx, a, explicit_project),
         Command::Doctor(a) => doctor::run(cx, a),
         Command::Setup(a) => setup::run(cx, a),
@@ -698,9 +751,13 @@ fn context(flag: Option<&str>, budget: usize) -> Result<Context> {
             .or_else(|| memory_folder_project(&home, &cwd)),
     };
     let project = match name {
-        Some(n) => {
-            Some(home.project(&n).ok_or_else(|| fail(NOT_FOUND, format!("no project {n:?} (projects: pg ls)")))?)
-        }
+        Some(n) => Some(match home.project(&n) {
+            Some(p) => p,
+            None => {
+                let said = undo::removed(&home, &n)?.unwrap_or_else(|| format!("no project {n:?} (projects: pg ls)"));
+                return Err(fail(NOT_FOUND, said));
+            }
+        }),
         None => None,
     };
     Ok(Context { home, project, budget, cwd })
@@ -727,6 +784,21 @@ fn memory_folder_project(home: &Home, cwd: &std::path::Path) -> Option<String> {
     };
     let name = rest.components().next()?.as_os_str().to_str()?.to_string();
     home.project(&name).map(|p| p.name)
+}
+
+/// What takes out more than an agent or a script should is the owner's own
+/// act: at their terminal, with no agent session around. `what` says what it
+/// does.
+pub(crate) fn owner_only(what: &str) -> Result<()> {
+    use std::io::IsTerminal;
+    let agent = crate::state::conversation::agent_session();
+    if agent || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(fail(
+            USAGE,
+            format!("{what}: only you do that, in your own terminal (not an agent, a script or MCP)"),
+        ));
+    }
+    Ok(())
 }
 
 /// Masks the secrets in text an agent hands over (record/secrets.rs),

@@ -4,7 +4,6 @@
 
 use anyhow::{Context, Result, bail};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -18,8 +17,9 @@ pub struct WriteLock {
 
 impl WriteLock {
     pub fn take(meta_dir: &Path) -> Result<WriteLock> {
-        std::fs::create_dir_all(meta_dir).with_context(|| format!("make the folder {}", meta_dir.display()))?;
+        crate::safe::create_dir(meta_dir)?;
         let path = meta_dir.join("lock");
+        #[allow(clippy::disallowed_methods, reason = "a lock file, not memory")]
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -95,124 +95,7 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-/// Replaces `path` with `data` in one step, creating missing folders.
-pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    write_atomic_with_access(path, data, false)
-}
-
-/// Replaces a settings file of another program: behind a link (settings
-/// kept in a dotfiles folder) the file it points to, the link stays.
-pub fn write_settings(path: &Path, data: &[u8]) -> Result<()> {
-    let linked = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
-    if !linked {
-        return write_atomic(path, data);
-    }
-    let real = path.canonicalize().with_context(|| format!("follow the link {}", path.display()))?;
-    write_atomic(&real, data)
-}
-
-/// Replaces a private text file without first creating a world-readable copy.
-pub(crate) fn write_private_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    write_atomic_with_access(path, data, true)
-}
-
-fn write_atomic_with_access(path: &Path, data: &[u8], _private: bool) -> Result<()> {
-    let dir = path.parent().context("file has no folder")?;
-    std::fs::create_dir_all(dir).with_context(|| format!("make the folder {}", dir.display()))?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("note");
-    // Threads of one process can write the same file concurrently, and a
-    // stale temp file can outlive its owner. Never truncate someone else's
-    // temp. Keep the trailing PID so clear_leftovers still recognises it.
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    // a file only its owner may read stays so: the replacement is made with
-    // the permissions of the file it replaces
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let was = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.permissions().mode() & 0o777);
-        // Restrict at creation, including copies arriving through sync.
-        let private = _private || name.to_ascii_lowercase().ends_with(".env");
-        let mode = if private { Some(0o600) } else { was };
-        if let Some(m) = mode {
-            options.mode(m);
-        }
-        mode
-    };
-    let (tmp, mut file) = loop {
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let p = dir.join(format!(".{name}.{seq}.{}.tmp", std::process::id()));
-        match options.open(&p) {
-            Ok(file) => break (p, file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).with_context(|| format!("write {}", path.display())),
-        }
-    };
-    let written = file.write_all(data);
-    #[cfg(unix)]
-    let written = written.and_then(|_| match mode {
-        // (the umask may have taken some away at creation)
-        Some(m) => file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(m)),
-        None => Ok(()),
-    });
-    let written = written.and_then(|_| file.sync_all());
-    drop(file);
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("write {}", path.display()));
-    }
-    // Windows refuses the rename while another process reads the old file
-    // for an instant (antivirus, indexers, a parallel pg): try again briefly
-    let mut tries = 0;
-    loop {
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(_) if tries < 50 => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e).with_context(|| format!("write {}", path.display()));
-            }
-        }
-    }
-}
-
-/// The temporary file `write_atomic` writes before it replaces `path`:
-/// `.<name>.<sequence>.<pid>.tmp` (older: `.<name>.<pid>.tmp`), beside it.
-fn temporary(name: &str) -> Option<u32> {
-    let rest = name.strip_prefix('.')?.strip_suffix(".tmp")?;
-    rest.rsplit_once('.')?.1.parse().ok()
-}
-
-/// Leftovers of a write whose process was killed before it ended: its
-/// temporary file, still in the folder. Removed once that process is gone
-/// (or after an hour, its number perhaps taken by another); how many.
-pub fn clear_leftovers(dir: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
-    let found: Vec<(std::path::PathBuf, u32)> =
-        entries.flatten().filter_map(|e| Some((e.path(), temporary(&e.file_name().to_string_lossy())?))).collect();
-    if found.is_empty() {
-        return 0;
-    }
-    let running = crate::state::conversation::Running::now();
-    let hour = Duration::from_secs(3600);
-    let mut cleared = 0;
-    for (path, pid) in found {
-        let old = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > hour);
-        let dead = pid != std::process::id() && !running.has(pid);
-        if (dead || old) && std::fs::remove_file(&path).is_ok() {
-            cleared += 1;
-        }
-    }
-    cleared
-}
+pub use crate::safe::{clear_leftovers, write as write_atomic, write_private as write_private_atomic, write_settings};
 
 /// Reads a text file, tolerating the brief moment a rename holds it on
 /// Windows.
@@ -240,6 +123,7 @@ mod tests;
 #[cfg(test)]
 mod concurrent_io {
     use super::*;
+    use crate::safe::temporary;
 
     #[test]
     fn simultaneous_replacements_are_whole_and_leave_no_temps() {

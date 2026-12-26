@@ -1,5 +1,8 @@
 //! CLI acceptance using only a temporary home and checkout. No real user
 //! profile, external provider, or tools running the fixture contents.
+
+#![allow(clippy::disallowed_methods, reason = "tests make their own throwaway files")]
+
 use std::{
     fs,
     io::Write,

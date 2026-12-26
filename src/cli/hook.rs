@@ -787,9 +787,9 @@ pub(super) fn seen_lines(state: &State) -> Vec<String> {
 fn log(line: &str) {
     let path: PathBuf = crate::project::Home::locate().root.join("hook.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_SIZE) {
-        let _ = std::fs::remove_file(&path);
+        let _ = crate::safe::remove(&path);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut f) = crate::safe::log_file(&path) {
         use std::io::Write;
         let _ = writeln!(f, "{} {line}", now());
     }

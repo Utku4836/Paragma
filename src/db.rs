@@ -10,7 +10,7 @@ const WAIT: Duration = Duration::from_secs(60);
 
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("make the folder {}", dir.display()))?;
+        crate::safe::create_dir(dir)?;
     }
     let db = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
     db.busy_timeout(WAIT)?;
@@ -102,7 +102,7 @@ fn wait_aside(path: &Path) -> Result<()> {
     let start = Instant::now();
     let mut lock_path = path.as_os_str().to_os_string();
     lock_path.push(".aside-lock");
-    let Ok(lock) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path) else {
+    let Ok(lock) = crate::safe::lock_file(lock_path.as_ref()) else {
         return Ok(());
     };
     while lock.try_lock().is_err() && start.elapsed() < WAIT {
@@ -126,7 +126,7 @@ fn aside(path: &Path) -> Result<std::fs::File> {
     // must not have the second move the new file the first one's made
     let mut lock_path = path.as_os_str().to_os_string();
     lock_path.push(".aside-lock");
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
+    let lock = crate::safe::lock_file(lock_path.as_ref())?;
     while lock.try_lock().is_err() {
         if start.elapsed() > WAIT {
             anyhow::bail!("{} is damaged and another pg is setting it aside", path.display());
@@ -143,13 +143,13 @@ fn aside(path: &Path) -> Result<std::fs::File> {
             path.with_file_name(name)
         };
         // the journal belongs to the damaged file: it goes with it
-        let mut moved = std::fs::rename(path, aside("")).is_ok();
+        let mut moved = crate::safe::rename(path, &aside("")).is_ok();
         for side in ["-wal", "-shm"] {
             let mut p = path.as_os_str().to_os_string();
             p.push(side);
             let p = std::path::PathBuf::from(p);
             if p.exists() {
-                moved &= std::fs::rename(&p, aside(side)).is_ok() || !p.exists();
+                moved &= crate::safe::rename(&p, &aside(side)).is_ok() || !p.exists();
             }
         }
         if moved {

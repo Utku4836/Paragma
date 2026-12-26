@@ -12,12 +12,12 @@
 //! Ids stay (a note moved into a project that already uses its id gets a
 //! new one, and says so), and [[links]] to a renamed note follow it.
 
-use super::rm::rename;
 use super::target::{Target, resolve};
 use super::{Context, USAGE, fail};
 use crate::index::{Index, update_note};
 use crate::note::Note;
 use crate::project::{Project, check_name, files, scan};
+use crate::safe::{self, Inside, rename};
 use crate::state::State;
 use crate::state::links::Links;
 use anyhow::Result;
@@ -52,7 +52,14 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         println!("ok {} moved to {}", a.from, a.to);
         return Ok(());
     }
-    let (project, rel, folder) = match resolve(cx, &a.from)? {
+    // a removed project's archive is not brought back by its path
+    if let Some(name) = a.from.trim_matches('/').strip_prefix(".archive/")
+        && cx.project.as_ref().is_none_or(|p| !p.dir.join(".archive").join(name).exists())
+        && let Some(said) = super::undo::removed(&cx.home, name.split('-').next().unwrap_or(name))?
+    {
+        return Err(fail(USAGE, said));
+    }
+    let (project, rel, folder) = match resolve(cx, &a.from, "mv")? {
         Target::Project(p) => return rename_project(cx, &p, a.to.trim_matches('/')),
         Target::Rule { id, .. } => {
             return Err(fail(
@@ -75,6 +82,15 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     for part in to.split('/').filter(|p| *p != super::rm::ARCHIVE) {
         check_name(part.trim_end_matches(".md")).map_err(|e| fail(USAGE, e.to_string()))?;
     }
+    let from = rel.trim_end_matches('/');
+    if folder && dest.name == project.name && to.strip_prefix(from).is_some_and(|rest| rest.starts_with('/')) {
+        return Err(fail(USAGE, format!("{from}/ cannot move into itself")));
+    }
+    Inside::new(&dest, &to).map_err(|e| fail(USAGE, e.to_string()))?;
+    // (a new name in another case only is the same file to some systems)
+    if dest.name != project.name || to.to_lowercase() != rel.to_lowercase() {
+        safe::check_new(&dest.dir, &to).map_err(|e| fail(USAGE, e.to_string()))?;
+    }
     if dest.dir.join(&to).exists() {
         return Err(fail(USAGE, format!("{}/{} already exists", dest.name, to.trim_end_matches(".md"))));
     }
@@ -88,7 +104,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         // the notes as they are before the move: what each link names
         let before: Vec<String> = scan::notes(&project.dir).into_iter().map(|f| f.rel).collect();
         let file_plan = crate::project::assets::move_plan(&project, &rel, &to, folder, project.name != dest.name)?;
-        std::fs::create_dir_all(dest.dir.join(&to).parent().unwrap_or(&dest.dir))?;
+        safe::create_dir(dest.dir.join(&to).parent().unwrap_or(&dest.dir))?;
         rename(&project.dir.join(&rel), &dest.dir.join(&to))?;
         file_plan.commit(&dest, &project.dir.join(&rel), &dest.dir.join(&to))?;
         if dest.name == project.name {
@@ -145,6 +161,10 @@ fn rename_project(cx: &Context, p: &Project, to: &str) -> Result<()> {
     check_name(to).map_err(|e| fail(USAGE, e.to_string()))?;
     if cx.home.project(to).is_some() {
         return Err(fail(USAGE, format!("project {to} already exists")));
+    }
+    safe::check_new_name(to).map_err(|e| fail(USAGE, e.to_string()))?;
+    if to.to_lowercase() != p.name.to_lowercase() {
+        safe::check_twin(&cx.home.projects_dir(), to).map_err(|e| fail(USAGE, e.to_string()))?;
     }
     rename_everywhere(&cx.home, p, to)?;
     println!("ok project {} -> {to}", p.name);

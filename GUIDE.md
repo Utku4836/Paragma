@@ -176,7 +176,7 @@ Searches and hooks in `shop` then also bring what `api` knows, named `api:n3`, a
 
 A skill says how a recurring task is done in this project, such as publishing a release. Each project keeps its own in `<project>-skills/`, one procedure per file, grouped by topic. Start it with the lines `When:` and `Not when:`, then the steps, the pitfalls and how to check the result.
 
-**Agents find them by themselves.** The skills live in Paragma. Agents only look in folders of their own, so Paragma also puts a copy there, in the project's code folders: `.claude/skills/` for Claude Code, `.agents/skills/` for Codex, Antigravity and OpenCode. The copies follow the skills in memory, stay out of Git through `.git/info/exclude` and never touch a skill you put there yourself. Edit the one in memory. `skills = "off"` under `[memory]` in `~/.paragma/config.toml` takes the copies out.
+**Agents find them by themselves.** The skills live in Paragma. Agents only look in folders of their own, so Paragma also puts a copy there, in the project's code folders: `.claude/skills/` for Claude Code, `.agents/skills/` for Codex, Antigravity and OpenCode. The copies follow the skills in memory, stay out of Git through `.git/info/exclude` and never touch a skill you put there yourself. Edit the one in memory. A copy corrected in place is taken into its skill by the next `pg` command there and the next `pg open` says so; when the skill changed too, neither is touched. `skills = "off"` under `[memory]` in `~/.paragma/config.toml` takes the copies out.
 
 **The right one comes with your message.** With hooks, "let's publish the new version" names the release skill before the agent starts. A failed test or build in `pg run` names the skill for that error.
 
@@ -215,7 +215,7 @@ pg run -- go test ./...
 
 `pg run` tells new failures from old ones, names flaky tests and brings recorded fixes. It counts the tests of Cargo, pytest, unittest, Node, Jest, Vitest, Mocha and .NET. For scripts: `pg run --json -- go test ./...`. After following a project skill, `pg run --used-skill <skill path> -- <check>` links the skill to a passing check; it records what the caller says, not a proof.
 
-`pg finish` writes a handoff in the agent's own words. When a conversation went quiet without one, the next `pg open` writes it from what is on record, marked "(written by pg)": the notes, files, runs and commits, the step the work was at, the check that failed last and the files left uncommitted. It never replaces an agent's own, and `pg undo` takes it back.
+`pg finish` writes a handoff in the agent's own words. When a conversation went quiet without one, the next `pg open` writes it from what is on record, marked "(written by pg)": the notes, files, runs and commits, the step the work was at, the check that failed last and the files left uncommitted. It never replaces an agent's own, and `pg undo <number>` takes it back.
 
 Hooks read your message only to compare it with your notes, on your computer. It is not kept, and not sent anywhere unless the advisor is on.
 
@@ -247,7 +247,7 @@ pg ls --todo
 - **Code.** A rule, a decision or an error is about the files its text names by path (`src/pay.rs`, `src/pay.rs#refund`). Your agent hears of it before it changes them.
 - **Descriptions.** `pg write money/budget --description "Yearly plan, approved in May"` says what a note is about. The same works for a stored file by its reference from `pg ls --files`. Search and lists show it.
 - **Tasks and questions.** Check a task with `pg write --check n4.2`. `pg write --ask "Which address goes on invoices?"` keeps the question in the brief until `pg write --answer 1 "The registered office"`.
-- **Housekeeping.** `pg ls` lists projects or notes. `pg mv` moves and renames. `pg rm` archives by default in `.archive/`; `pg read .archive/<note>` still opens it, and a search says when an archived note fits better. `pg undo` lists actions Paragma took on its own. Use the listed action number to reverse one.
+- **Housekeeping.** `pg ls` lists projects or notes. `pg mv` moves and renames. `pg rm` archives by default in `.archive/`; `pg read .archive/<note>` still opens it, and a search says when an archived note fits better. Nothing is lost: what a command overwrote, removed or moved is kept for 30 days (200 MB at most; `memory.trash_days`, `memory.trash_mb`). `pg undo` takes back the last change, `pg undo --list` shows them with their numbers, what Paragma did by itself among them, and `pg undo <number>` takes one back. `pg trash empty` deletes the kept copies for good; it, and removing a whole project, only work from your own terminal.
 
 ### What is out of date
 
@@ -308,6 +308,10 @@ pg sync connect webdav https://cloud.example.com/remote.php/dav/files/me/Paragma
 ```
 
 The first command connects to GitHub. Use `--new` for a new private memory repository. Cloud shortcuts include `onedrive`, `gdrive`, `dropbox` and `icloud`. Background sync transfers changes in both directions. Use `pg sync now`, `pg sync pause`, `pg sync resume` or `pg sync disconnect` to control it. `pg sync history` lists earlier activity.
+
+**A sync does not take much out by itself.** When more than half of a memory of over ten files is gone from one side at once, it stops, names them and changes nothing. You go on from your own terminal with `pg sync now --remove` (they are gone on purpose: out on the other side too) or `pg sync now --bring-back` (copied back). A project env file that was deleted or left without keys is never taken from the other side, not even one: it stays there and pg says so once. What a sync brings in over your notes is kept like any change: `pg undo --list`, then `pg undo <number>`.
+
+The sync belongs to the folder it was set up in. A copy of the memory does not sync until you connect it (`pg sync connect`), and a memory you moved on purpose goes on after `pg sync here` in your own terminal.
 
 | Situation | What to check |
 | --- | --- |

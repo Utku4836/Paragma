@@ -94,6 +94,11 @@ fn parse(text: &str) -> Vec<Secret> {
     out
 }
 
+/// The names and values a key file's text sets, the empty ones left out.
+pub(crate) fn values(text: &str) -> Vec<(String, String)> {
+    parse(text).into_iter().filter(|s| !s.value.is_empty()).map(|s| (s.name, s.value)).collect()
+}
+
 /// The env files a project's own code reads, in its folders.
 const IN_CODE: &[&str] = &[".env", ".env.local"];
 

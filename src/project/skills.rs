@@ -23,7 +23,7 @@ pub fn dir(project: &Project) -> PathBuf {
 pub fn ensure(project: &Project) {
     let d = dir(project);
     if !d.is_dir() {
-        let _ = std::fs::create_dir_all(d);
+        let _ = crate::safe::create_dir(&d);
     }
 }
 

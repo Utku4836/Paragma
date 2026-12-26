@@ -1626,7 +1626,7 @@ impl App {
             last.retain(|x| *x != u);
             last.insert(0, u);
             last.truncate(8);
-            let _ = std::fs::write(used_file(&self.home), last.join("\n"));
+            let _ = crate::safe::write_plain(used_file(&self.home), last.join("\n"));
         }
         let pg = |args: &[&str], project: bool, then: Then| Act::Pg {
             args: args.iter().map(|s| s.to_string()).collect(),

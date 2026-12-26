@@ -7,6 +7,7 @@ use crate::kernel::Facts;
 use crate::note::Note;
 use crate::output::now;
 use crate::project::{Project, plan};
+use crate::safe::{self, By};
 use crate::state::State;
 use crate::state::journal::Did;
 use anyhow::Result;
@@ -64,6 +65,7 @@ pub fn handoffs_for_stopped(
         let left = left_off(state, facts, &s, folders);
         let text = format!("Stopped without a handoff; from what it did: {}.{commits}{left}", s.what);
         let (text, _) = crate::record::secrets::mask(&text);
+        let change = safe::change(By::Auto, "handoff");
         update_note(project, plan::FILE, |n, exists, _| {
             if !exists {
                 n.props.set_text("type", crate::note::Kind::Project.as_str());
@@ -81,6 +83,7 @@ pub fn handoffs_for_stopped(
             target: s.conversation.clone(),
             detail: heading.clone(),
         })?;
+        let seq = done_by_pg(&change, project, seq);
         // the brief says it here, not again as a hint
         state.say(&[format!("cut:{}:{}", s.conversation, s.last_seq)])?;
         let who = if s.folder.is_empty() { "a conversation" } else { &s.folder };
@@ -278,16 +281,18 @@ pub fn outcome_lines(
     for (id, command, tests) in missed {
         let Some(row) = index.note_by_ref(id)? else { continue };
         let line = crate::kernel::errors::outcome_line(&crate::output::date(now()), command, tests);
+        let change = safe::change(By::Auto, "outcome");
         update_note(project, &row.path, |n, _, _| {
             let section = n.section("Outcomes").unwrap_or_default();
             n.set_section("Outcomes", &if section.is_empty() { line.clone() } else { format!("{section}\n{line}") });
             Ok(())
         })?;
-        state.record_numbered(Did::Auto {
+        let seq = state.record_numbered(Did::Auto {
             what: "outcome".into(),
             target: id.clone(),
             detail: format!("{}\t{line}", row.path),
         })?;
+        done_by_pg(&change, project, seq);
     }
     Ok(())
 }
@@ -314,6 +319,7 @@ pub fn keep_recipes(project: &Project, state: &State, facts: &Facts) -> Result<(
         Some(t) if mine.as_deref().map(str::trim) != Some(t.trim()) => return Ok(()),
         _ => {}
     }
+    let change = safe::change(By::Auto, "recipe");
     update_note(project, plan::FILE, |n, exists, _| {
         if !exists {
             n.props.set_text("type", crate::note::Kind::Project.as_str());
@@ -323,12 +329,19 @@ pub fn keep_recipes(project: &Project, state: &State, facts: &Facts) -> Result<(
         Ok(())
     })?;
     state.set("recipe:written", &text)?;
-    state.record_numbered(Did::Auto {
+    let seq = state.record_numbered(Did::Auto {
         what: "recipe".into(),
         target: plan::FILE.into(),
         detail: now_there.unwrap_or_default().replace('\n', "\u{1f}"),
     })?;
+    done_by_pg(&change, project, seq);
     Ok(())
+}
+
+/// The number pg undo takes an action of pg's own back by: its change's.
+fn done_by_pg(change: &safe::trash::Change, project: &Project, seq: i64) -> i64 {
+    change.event(&project.name, seq);
+    change.number().and_then(|n| i64::try_from(n).ok()).unwrap_or(seq)
 }
 
 /// Whether a record is a draft, and still offered (younger than

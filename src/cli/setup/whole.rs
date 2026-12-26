@@ -231,7 +231,7 @@ struct Trial {
 
 impl Drop for Trial {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = crate::safe::remove_tree(&self.dir);
     }
 }
 
@@ -239,7 +239,7 @@ impl Trial {
     fn new() -> Result<Trial> {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let t = Trial { dir: std::env::temp_dir().join(format!("paragma-trial-{}-{nanos}", std::process::id())) };
-        std::fs::create_dir_all(t.folder())?;
+        crate::safe::create_dir(&t.folder())?;
         let exe = std::env::current_exe()?;
         for args in [&["open", "trial", "--goal", "Try the setup"][..], &["write", "garden/water", NOTE][..]] {
             let mut c = Command::new(&exe);

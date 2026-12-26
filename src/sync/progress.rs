@@ -21,11 +21,11 @@ pub fn set(home: &crate::project::Home, what: &str, done: usize, all: usize) {
     }
     *last = Some(Instant::now());
     let v = json!({ "what": what, "done": done, "all": all, "at": crate::output::now() });
-    let _ = std::fs::write(path(home), v.to_string());
+    let _ = crate::safe::write_plain(path(home), v.to_string());
 }
 
 pub fn clear(home: &crate::project::Home) {
-    let _ = std::fs::remove_file(path(home));
+    let _ = crate::safe::remove(&path(home));
 }
 
 /// What is going on now, for people ("sending 312 of 1230 files"); None

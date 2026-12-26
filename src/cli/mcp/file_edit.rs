@@ -142,6 +142,9 @@ pub(super) fn call(project: &Project, grants: &Grants, name: &str, args: &Value)
     let asset =
         assets::resolve_registered(project, &a.reference).context("file is not registered in the pinned Project")?;
     ensure!(a.expected == stamp(project, &asset)?, "file changed; review its current state before retrying");
+    // one change, which pg undo takes back
+    let change = crate::safe::change(crate::safe::By::User, "mcp file edit");
+    change.from(&project.name);
     let applied = match a.change {
         Change::Annotate { title, description, tags } => {
             assets::annotate_registered(project, &asset, title.as_deref(), description.as_deref(), tags.as_deref())

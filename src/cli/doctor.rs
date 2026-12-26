@@ -184,7 +184,7 @@ fn experts(cx: &Context, project: &crate::project::Project) -> Result<()> {
             .count()
     };
     println!(
-        "what pg did by itself (30 days): {} for conversations that stopped, {}, {}, {}, recipes kept {}; {} undone (pg undo lists them)",
+        "what pg did by itself (30 days): {} for conversations that stopped, {}, {}, {}, recipes kept {}; {} undone (pg undo --list)",
         count(count_of("handoff") as i64, "handoff"),
         count(count_of("draft") as i64, "draft record"),
         count(count_of("flaky") as i64, "flaky test record"),
@@ -246,7 +246,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     if a.rebuild {
         index.rebuild(project)?;
         for f in ["code.db", "code.db-wal", "code.db-shm"] {
-            let _ = std::fs::remove_file(project.meta_dir().join(f));
+            let _ = crate::safe::remove(&project.meta_dir().join(f));
         }
     }
     let code = crate::code::notes::open(&cx.home, project)?;

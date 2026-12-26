@@ -15,6 +15,9 @@
 //! What never goes: the indexes and `state.db` in `.pg/` (rebuilt, or
 //! short-lived) and the folder links (`.links`, paths of this computer).
 //!
+//! What a sync does not do by itself, and the folder it syncs from, are in
+//! sync/guard.rs.
+//!
 //! How: pg keeps its own clone in `<home>/git/checkout/` and never touches
 //! the user's code folders. A sync copies the projects into the clone,
 //! commits, fetches and merges what other computers sent, copies their
@@ -28,6 +31,7 @@ pub mod cloud;
 pub mod format;
 pub mod fsx;
 pub mod github;
+pub mod guard;
 pub mod history;
 pub mod ids;
 pub mod join;
@@ -128,6 +132,8 @@ pub struct Status {
     pub pg: String,
     /// The format of a memory this pg does not know, and so does not sync.
     pub format: i64,
+    /// The last sync stopped for the owner (sync/guard.rs).
+    pub stopped: bool,
 }
 
 pub fn dir(home: &crate::project::Home) -> PathBuf {
@@ -329,20 +335,21 @@ pub fn store_of(home: &crate::project::Home, c: &Config) -> Result<Box<dyn store
 }
 
 /// One sync with whatever place the config names.
-fn sync_with(home: &crate::project::Home, c: &Config) -> Result<repo::Outcome> {
+fn sync_with(home: &crate::project::Home, c: &Config, removals: guard::Removals) -> Result<repo::Outcome> {
     if c.files() {
         let s = store_of(home, c)?;
-        store::Mirror::new(home, c, s.as_ref()).sync()
+        store::Mirror::new(home, c, s.as_ref()).removing(removals).sync()
     } else {
-        repo::Mirror::new(home, c)?.sync()
+        repo::Mirror::new(home, c)?.removing(removals).sync()
     }
 }
 
 /// Forgets what this computer knew of the last place (its clone, the base
 /// of the files): the next sync with a new place starts afresh.
 pub fn forget_place(home: &crate::project::Home) -> Result<()> {
-    let _ = std::fs::remove_file(dir(home).join("base.json"));
-    let _ = std::fs::remove_dir_all(dir(home).join("base"));
+    let _ = crate::safe::remove(&dir(home).join("base.json"));
+    let _ = crate::safe::remove(&dir(home).join("keys.json"));
+    let _ = crate::safe::remove_tree(&dir(home).join("base"));
     remove_clone(&checkout(home))
 }
 
@@ -365,13 +372,14 @@ impl Status {
                 .unwrap_or_default(),
             pg: v["pg"].as_str().unwrap_or("").to_string(),
             format: v["format"].as_i64().unwrap_or(0),
+            stopped: v["stopped"].as_bool().unwrap_or(false),
         }
     }
 
     pub fn save(&self, home: &crate::project::Home) -> Result<()> {
         let v = json!({
             "synced": self.synced, "tried": self.tried, "error": self.error, "did": self.did,
-            "conflicts": self.conflicts, "pg": self.pg, "format": self.format,
+            "conflicts": self.conflicts, "pg": self.pg, "format": self.format, "stopped": self.stopped,
         });
         crate::project::files::write_atomic(
             &dir(home).join("status.json"),
@@ -389,7 +397,7 @@ impl SyncLock {
     /// None when another sync holds it.
     pub fn try_take(home: &crate::project::Home) -> Result<Option<SyncLock>> {
         crate::sync::fsx::create_dir_all(dir(home))?;
-        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir(home).join("lock"))?;
+        let f = crate::safe::lock_file(&dir(home).join("lock"))?;
         match f.try_lock() {
             Ok(()) => Ok(Some(SyncLock { _file: f })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -429,8 +437,9 @@ pub fn trigger(home: &crate::project::Home) {
     if std::env::var_os("PARAGMA_NO_SYNC").is_some() || !dir(home).join("config.json").exists() {
         return;
     }
-    let _ = std::fs::write(dir(home).join("dirty"), now_ms().to_string());
-    if Config::load(home).is_some_and(|c| c.paused) {
+    let _ = crate::safe::write_plain(dir(home).join("dirty"), now_ms().to_string());
+    guard::adopt(home);
+    if Config::load(home).is_some_and(|c| c.paused) || guard::copied(home).is_some() {
         return;
     }
     // when one is running, it sees the new moment before it ends
@@ -489,7 +498,7 @@ pub(crate) fn detach(c: &mut std::process::Command) -> Result<()> {
 /// The sync started by `trigger`: waits for a quiet moment, syncs, and
 /// again while memory changed meanwhile. Exits when another one runs.
 pub fn background(home: &crate::project::Home) -> Result<()> {
-    if Config::load(home).is_some_and(|c| c.paused) {
+    if Config::load(home).is_some_and(|c| c.paused) || guard::copied(home).is_some() {
         return Ok(());
     }
     let Some(_lock) = SyncLock::try_take(home)? else { return Ok(()) };
@@ -504,7 +513,7 @@ pub fn background(home: &crate::project::Home) -> Result<()> {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         let seen = dirty_at(home);
-        let _ = sync_locked(home);
+        let _ = sync_locked(home, guard::Removals::Ask);
         if dirty_at(home) == seen {
             return Ok(());
         }
@@ -513,17 +522,29 @@ pub fn background(home: &crate::project::Home) -> Result<()> {
 
 /// A sync now, waiting for one already running (`pg git sync`).
 pub fn sync_now(home: &crate::project::Home) -> Result<Status> {
+    sync_removing(home, guard::Removals::Ask)
+}
+
+/// `sync_now`, with what the owner said about files gone from one side.
+pub fn sync_removing(home: &crate::project::Home, removals: guard::Removals) -> Result<Status> {
     let _lock = SyncLock::take(home, std::time::Duration::from_secs(120))?;
-    sync_locked(home)
+    sync_locked(home, removals)
 }
 
 /// One sync, the lock held; its outcome is kept in status.json.
-fn sync_locked(home: &crate::project::Home) -> Result<Status> {
+fn sync_locked(home: &crate::project::Home, removals: guard::Removals) -> Result<Status> {
     let _done = progress::Done(home);
     let Some(config) = Config::load(home) else { anyhow::bail!("not connected: pg git connect") };
+    guard::adopt(home);
+    if let Some(line) = guard::copied(home) {
+        anyhow::bail!(line);
+    }
+    // what it brings in, takes out or writes over is one change: pg undo
+    let _change = crate::safe::change(crate::safe::By::Sync, "sync");
     let mut status = Status::load(home);
     status.tried = crate::output::now();
-    let result = sync_with(home, &config);
+    let result = sync_with(home, &config, removals);
+    status.stopped = result.as_ref().is_err_and(|e| e.is::<guard::Stopped>());
     match &result {
         Ok(outcome) => {
             // the projects sent again are joined now
@@ -613,8 +634,8 @@ pub fn disconnect(home: &crate::project::Home) -> Result<()> {
     if let Some(c) = Config::load(home) {
         history::add(home, &format!("disconnected from {}", c.place()), true);
     }
-    for f in ["config.json", "status.json", "dirty"] {
-        let _ = std::fs::remove_file(dir(home).join(f));
+    for f in ["config.json", "status.json", "dirty", "folder", "notices"] {
+        let _ = crate::safe::remove(&dir(home).join(f));
     }
     forget_place(home)
 }
@@ -625,7 +646,7 @@ pub fn remove_clone(path: &Path) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    if std::fs::remove_dir_all(path).is_ok() {
+    if crate::safe::remove_tree(path).is_ok() {
         return Ok(());
     }
     fn writable(p: &Path) {
@@ -644,5 +665,5 @@ pub fn remove_clone(path: &Path) -> Result<()> {
         }
     }
     writable(path);
-    std::fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))
+    crate::safe::remove_tree(path)
 }

@@ -16,7 +16,7 @@ fn payload(project: &Project, key: &str, name: &str, bytes: &[u8]) -> Result<(St
         parent.push(part);
         match parent.symlink_metadata() {
             Ok(m) => ensure!(m.is_dir() && !m.is_symlink(), "not an ordinary file-store directory"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&parent)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::safe::create_dir(&parent)?,
             Err(e) => return Err(e.into()),
         }
         ensure!(parent.canonicalize()?.starts_with(&root), "file-store directory moved");
@@ -31,7 +31,7 @@ fn payload(project: &Project, key: &str, name: &str, bytes: &[u8]) -> Result<(St
         let mut tmp = tempfile::NamedTempFile::new_in(&parent)?;
         tmp.write_all(bytes)?;
         tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(&dest).map_err(|e| e.error)?;
+        crate::safe::persist(tmp, &dest)?;
     }
     Ok((rel, hash))
 }

@@ -9,6 +9,8 @@
 //!
 //! What it wrote is opened again and compared with reference vectors.
 
+#![allow(clippy::disallowed_methods, reason = "builds model files; memory is not touched")]
+
 use anyhow::{Context, Result, ensure};
 use paragma_embed::{DIM, INNER, LAYERS, Model, VOCAB};
 use safetensors::{Dtype, SafeTensors};

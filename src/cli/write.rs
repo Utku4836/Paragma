@@ -24,9 +24,10 @@
 
 use super::{Context, NOT_FOUND, USAGE, fail};
 use crate::index::update_note;
-use crate::note::Kind;
-use crate::project::{Project, check_name};
+use crate::note::{Kind, Note, rule_line};
+use crate::project::{Project, check_name, plan};
 use crate::record::{self, DecisionInput, ErrorInput, Written};
+use crate::safe::{self, Inside};
 use crate::state::State;
 use anyhow::Result;
 use std::io::Read;
@@ -75,6 +76,10 @@ pub struct Args {
     /// Add the text at the end instead of replacing the body
     #[arg(long, help_heading = "Notes and files")]
     append: bool,
+
+    /// Replace the text even where that drops rules, steps or handoffs
+    #[arg(long, conflicts_with = "append", help_heading = "Notes and files")]
+    replace: bool,
 
     /// The text of a file as the note, or a file (picture, PDF, workbook...) kept with it; give it again for more files
     #[arg(long, value_name = "FILE", help_heading = "Notes and files")]
@@ -422,14 +427,21 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
     let project = match cx.home.project(&project) {
         Some(p) => p,
-        None => cx.home.create_project(&project).map_err(|e| fail(USAGE, e.to_string()))?,
+        None => {
+            super::undo::refuse_removed(&cx.home, &project)?;
+            cx.home.create_project(&project).map_err(|e| fail(USAGE, e.to_string()))?
+        }
     };
     if rel.is_empty() {
         println!("ok {} (project)", project.name);
         return Ok(());
     }
+    let at = Inside::new(&project, &rel).map_err(|e| fail(USAGE, e.to_string()))?;
+    let new = if folder_only { at.rel.clone() } else { project.rel(&project.note_file(&at.rel)) };
+    safe::check_new(&project.dir, &new).map_err(|e| fail(USAGE, e.to_string()))?;
+    let rel = at.rel;
     if folder_only {
-        std::fs::create_dir_all(project.dir.join(&rel))?;
+        safe::create_dir(&at.path)?;
         println!("ok {}/{rel}/ (folder)", project.name);
         return Ok(());
     }
@@ -439,10 +451,14 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
             format!("no text given: {rel} stays as it is (pg write {path} \"text\", or pg rm {path} to take it out)"),
         ));
     }
+    if !a.append && !a.replace {
+        refuse_drop(&project, &rel, &text)?;
+    }
     let (id, what) = write_note(&project, &rel, &text, a.append)?;
+    let replaced = safe::trash::replaced(&project.note_file(&rel)).map(|r| format!(", {r}")).unwrap_or_default();
     note_details(cx, &a, &format!("{}/{}", project.name, rel.trim_end_matches(".md")))?;
     State::open(&project)?.touch_session(&cx.cwd.to_string_lossy())?;
-    println!("ok {}/{} ({id}, {what})", project.name, rel.trim_end_matches(".md"));
+    println!("ok {}/{} ({id}, {what}{replaced})", project.name, rel.trim_end_matches(".md"));
     // "notes/x" in shop, when a project is called notes: said aloud, so a
     // note meant for this project is not lost in the other one unseen
     if let Some(here) = &cx.project
@@ -468,6 +484,64 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     Ok(())
 }
 
+/// A plain write that would drop rules, or the plan's goal, steps or
+/// handoffs: refused, with the command that adds to it instead.
+fn refuse_drop(project: &Project, rel: &str, text: &str) -> Result<()> {
+    let file = project.note_file(rel);
+    let Ok(was) = crate::project::files::read_text(&file) else { return Ok(()) };
+    let was = Note::parse(&was);
+    let mut next = was.clone();
+    // (what cannot be written at all, the write itself says)
+    if crate::project::attach::write_prose(&mut next, text, false).is_err() {
+        return Ok(());
+    }
+    let rel = project.rel(&file);
+    let (mut gone, mut add) = (Vec::new(), Vec::new());
+    if rel == record::RULES_FILE || was.props.text("type").is_some_and(|t| Kind::parse(t) == Kind::Rule) {
+        let kept: Vec<(&str, &str)> = next.body.lines().filter_map(rule_line).collect();
+        let lost: Vec<String> = was
+            .body
+            .lines()
+            .filter_map(rule_line)
+            .filter(|(id, text)| !kept.iter().any(|(i, t)| i == id || t == text))
+            .map(|(id, _)| id.to_string())
+            .collect();
+        if !lost.is_empty() {
+            gone.extend(lost);
+            add.push("pg write --rule \"...\"");
+        }
+    } else if rel == plan::FILE {
+        if !plan::goal(&was).trim().is_empty() && plan::goal(&next).trim().is_empty() {
+            gone.push("the goal".to_string());
+            add.push("pg open --goal \"...\"");
+        }
+        let kept: Vec<String> = plan::steps(&next).into_iter().map(|s| s.text).collect();
+        let lost: Vec<String> = plan::steps(&was)
+            .into_iter()
+            .enumerate()
+            .filter(|(_, s)| !s.dropped && !kept.contains(&s.text))
+            .map(|(i, _)| (i + 1).to_string())
+            .collect();
+        if !lost.is_empty() {
+            gone.push(format!("step{} {}", if lost.len() == 1 { "" } else { "s" }, lost.join(", ")));
+            add.push("pg open --step \"...\"");
+        }
+        let kept: Vec<String> = plan::handoffs(&next).into_iter().map(|h| h.heading).collect();
+        let lost = plan::handoffs(&was).iter().filter(|h| !kept.contains(&h.heading)).count();
+        if lost > 0 {
+            gone.push(format!("{lost} handoff{}", if lost == 1 { "" } else { "s" }));
+            add.push("pg finish \"...\"");
+        }
+    }
+    if gone.is_empty() {
+        return Ok(());
+    }
+    Err(fail(
+        USAGE,
+        format!("this would drop {}. Add one: {}. Replace on purpose: --replace", gone.join(", "), add.join(", ")),
+    ))
+}
+
 /// One command does one thing: what does not go together is refused by
 /// name, so nothing given is left out without a word.
 fn one_thing(a: &Args) -> Result<()> {
@@ -485,6 +559,7 @@ fn one_thing(a: &Args) -> Result<()> {
     let of_a_note = [
         ("--asked", !a.asked.is_empty() && !a.is_record()),
         ("--append", a.append),
+        ("--replace", a.replace),
         ("--file", !a.file.is_empty()),
         ("--attach", a.attach),
         ("--due", a.due.is_some()),
@@ -991,7 +1066,13 @@ fn write_record(cx: &Context, a: &Args) -> Result<()> {
         what: w.what.clone(),
     })?;
     state.touch_session(&cx.cwd.to_string_lossy())?;
-    println!("ok {} ({kind} {})", w.id, w.what);
+    // a record written again takes the place of its old reason or fix
+    let replaced = match crate::index::Index::open(project)?.note_by_ref(&w.id)? {
+        Some(row) if kind != "rule" => safe::trash::replaced(&project.note_file(&row.path)),
+        _ => None,
+    };
+    let replaced = replaced.map(|r| format!(", {r}")).unwrap_or_default();
+    println!("ok {} ({kind} {}{replaced})", w.id, w.what);
     for n in &w.notes {
         println!("{n}");
     }

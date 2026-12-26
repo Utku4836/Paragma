@@ -151,6 +151,7 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
 
     let others: Vec<String> = linked.into_iter().filter(|p| *p != project.name).collect();
+    super::take_in_skills(cx, &project);
     print!("{}", brief(cx, &project, &state, &first_line(&project.name, &how), &how, &others, false)?);
     if !recorded.is_empty() {
         println!("decisions recorded: {}", recorded.join(", "));
@@ -204,12 +205,16 @@ fn choose(
         }
         return Ok((slug, How::New { similar: Vec::new() }));
     }
-    match names::match_name(given, names) {
+    let found = names::match_name(given, names);
+    let of_this_folder = (names::GENERIC.contains(&slug.as_str()) || folders.contains(&slug)) && !linked.is_empty();
+    if !matches!(found, Match::Same(_)) && !of_this_folder {
+        // a removed project is not silently started again
+        super::undo::refuse_removed(&cx.home, &slug)?;
+    }
+    match found {
         Match::Same(e) if e == given => Ok((e, How::Continued)),
         Match::Same(e) => Ok((e, How::SameName(given.to_string()))),
-        _ if (names::GENERIC.contains(&slug.as_str()) || folders.contains(&slug)) && !linked.is_empty() => {
-            Ok((linked[0].clone(), How::OfThisFolder))
-        }
+        _ if of_this_folder => Ok((linked[0].clone(), How::OfThisFolder)),
         Match::Close(e) => Ok((e, How::Close(given.to_string()))),
         // a new name in a folder that already has its project: most likely
         // a name made up for the task, which would start an empty project
@@ -287,6 +292,14 @@ fn brief(
         b.add(&line);
     }
     crate::upgrade::latest::check_latest_later(&cx.home);
+    // a sync that stopped, or did not spread something (said once)
+    for line in crate::sync::guard::brief_lines(&cx.home) {
+        b.add(&line);
+    }
+    // corrections made in the copies of its skills
+    for line in crate::project::publish::said(project, state, &folders) {
+        b.add(&line);
+    }
     if let How::New { similar } = how {
         for s in similar.iter().take(3) {
             let open = open_steps(cx.home.project(s).as_ref());

@@ -104,7 +104,7 @@ impl Log {
         let path = self.path.as_ref()?;
         if !self.written {
             let dir = path.parent()?;
-            std::fs::create_dir_all(dir).ok()?;
+            crate::safe::create_dir(dir).ok()?;
             let mut old: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
                 .ok()?
                 .flatten()
@@ -115,9 +115,9 @@ impl Log {
                 .collect();
             old.sort();
             while old.len() >= RUN_LOGS {
-                let _ = std::fs::remove_file(old.remove(0));
+                let _ = crate::safe::remove(&old.remove(0));
             }
-            std::fs::write(path, output).ok()?;
+            crate::safe::write_plain(path, output).ok()?;
             self.written = true;
         }
         Some(path)

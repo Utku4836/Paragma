@@ -46,6 +46,8 @@ pub fn run(home: &Home) {
     if found.trim() == stamp {
         return;
     }
+    // a sync set up by an earlier pg: it is this folder's
+    crate::sync::guard::adopt(home);
     if bundle_root().is_some() {
         return;
     }
@@ -142,11 +144,11 @@ fn remove_timer() {
 /// The file with the user's model key stays, said once.
 fn remove_left_over(home: &Home, from: &str) {
     for name in ["orders.db", "orders.db-wal", "orders.db-shm", ".decision-gemini.json", ".decision-openrouter.json"] {
-        let _ = std::fs::remove_file(home.root.join(name));
+        let _ = crate::safe::remove(&home.root.join(name));
     }
     let lock = home.root.join(".provider-keys");
-    let _ = std::fs::remove_file(lock.join("lock"));
-    let _ = std::fs::remove_dir(&lock); // only when nothing else is in it
+    let _ = crate::safe::remove(&lock.join("lock"));
+    crate::safe::remove_empty_dir(&lock); // only when nothing else is in it
     let keys = home.root.join("paragma.env");
     // (said by the update that took the mode out, not by each one since)
     if keys.is_file() && numbers(from) < numbers("1.1.0") {
@@ -202,7 +204,7 @@ pub fn places(home: &Home) -> Places {
 /// Nothing is set up any more: the lists of where it was go too.
 pub fn forget(home: &Home) {
     for list in [SETUP_LIST, HOOKS_LIST, MCP_LIST] {
-        let _ = std::fs::remove_file(home.root.join(list));
+        let _ = crate::safe::remove(&home.root.join(list));
     }
 }
 

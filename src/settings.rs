@@ -37,6 +37,10 @@ pub struct Settings {
     pub advisor: String,
     /// The provider's model that does it; empty: not chosen yet.
     pub advisor_model: String,
+    /// Days the trash keeps what a change overwrote or removed.
+    pub trash_days: u32,
+    /// MB the trash keeps at most.
+    pub trash_mb: u32,
     /// Lines of config.toml pg could not read (pg doctor shows them).
     pub problems: Vec<String>,
 }
@@ -53,6 +57,8 @@ impl Default for Settings {
             personal: true,
             advisor: "off".into(),
             advisor_model: String::new(),
+            trash_days: 30,
+            trash_mb: 200,
             problems: Vec::new(),
         }
     }
@@ -88,9 +94,8 @@ impl Settings {
     /// Changes the settings as they are on disk now. Other pg wait
     /// meanwhile, so two changes at once are both kept.
     pub fn edit(home: &Home, change: impl FnOnce(&mut Settings)) -> Result<Settings> {
-        std::fs::create_dir_all(&home.root)?;
-        let lock =
-            std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(home.root.join("config.lock"))?;
+        crate::safe::create_dir(&home.root)?;
+        let lock = crate::safe::lock_file(&home.root.join("config.lock"))?;
         lock.lock()?;
         let mut settings = Settings::load(home);
         change(&mut settings);
@@ -138,6 +143,16 @@ impl Settings {
                 String::new()
             }
         };
+        let mut whole = |key: &str, default: u32| match values.get(key).map(|v| (v, v.parse::<u32>())) {
+            None => default,
+            Some((_, Ok(n))) if (1..=100_000).contains(&n) => n,
+            Some((v, _)) => {
+                problems.push(format!("{key} = {v}: a whole number from 1 to 100000; the default is used"));
+                default
+            }
+        };
+        let trash_days = whole("memory.trash_days", default.trash_days);
+        let trash_mb = whole("memory.trash_mb", default.trash_mb);
         let split = "screen.notes_split";
         let notes_split = match values.get(split).map(|v| (v, v.parse::<u16>())) {
             None => default.notes_split,
@@ -157,6 +172,8 @@ impl Settings {
             personal,
             advisor,
             advisor_model,
+            trash_days,
+            trash_mb,
             problems,
         }
     }
@@ -210,6 +227,18 @@ impl Settings {
                 self.advisor_model.clone(),
                 "the decision model that does it, one your key offers (Settings tab: Advisor)",
             ),
+            Setting {
+                number: true,
+                ..one(
+                    "memory.trash_days",
+                    self.trash_days.to_string(),
+                    "days the trash keeps what was overwritten or removed (pg trash)",
+                )
+            },
+            Setting {
+                number: true,
+                ..one("memory.trash_mb", self.trash_mb.to_string(), "MB the trash keeps at most, the newest always")
+            },
         ]
     }
 

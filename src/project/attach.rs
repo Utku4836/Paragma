@@ -259,7 +259,7 @@ pub fn keep(project: &Project, rel: &str, source: &Path) -> Result<Kept> {
     // Attachment cards may name a note's own folder, never another
     // project, a private namespace, or a linked external location.
     super::assets::owner_directory(project, &rel)?;
-    std::fs::create_dir_all(&dir)?;
+    crate::safe::create_dir(&dir)?;
     let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
     super::assets::safe_leaf(&name)?;
     let from = std::path::absolute(source).unwrap_or_else(|_| source.to_path_buf()).display().to_string();
@@ -293,13 +293,9 @@ pub fn keep(project: &Project, rel: &str, source: &Path) -> Result<Kept> {
                 ensure!(!dir.join(&old).exists(), "version destination already exists; not overwriting it");
                 let current = dir.join(&c.name);
                 ensure!(std::fs::symlink_metadata(&current)?.is_file(), "not a regular attachment");
-                std::fs::hard_link(&current, dir.join(&old)).or_else(|_| {
-                    use std::io::Write;
-                    let bytes = std::fs::read(&current)?;
-                    let mut dest = std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&old))?;
-                    dest.write_all(&bytes)?;
-                    dest.sync_all()
-                })?;
+                if crate::safe::hard_link(&current, &dir.join(&old)).is_err() {
+                    crate::safe::create_new(&dir.join(&old), &std::fs::read(&current)?)?;
+                }
                 c.versions.push((old.clone(), c.size, c.date.clone(), c.hash.clone()));
                 super::files::write_atomic(&dir.join(&name), &bytes)?;
                 c.size = bytes.len() as u64;
@@ -323,7 +319,7 @@ pub fn keep(project: &Project, rel: &str, source: &Path) -> Result<Kept> {
                 let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
                 std::io::Write::write_all(&mut temp, &bytes)?;
                 temp.as_file().sync_all()?;
-                temp.persist_noclobber(dir.join(&file)).map_err(|e| e.error)?;
+                crate::safe::persist(temp, &dir.join(&file))?;
                 all.push(Card {
                     details: Some(Details { key, ..Details::default() }),
                     name: file.clone(),

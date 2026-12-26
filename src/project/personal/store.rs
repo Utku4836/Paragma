@@ -88,15 +88,7 @@ fn directory(path: &Path, create: bool) -> Result<bool> {
         }
     };
     if !check()? && create {
-        let builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        let builder = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = builder;
-            builder.mode(0o700);
-            builder
-        };
-        match builder.create(path) {
+        match crate::safe::create_private_dir(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e).context("create User directory"),
@@ -399,7 +391,7 @@ pub(super) fn load(home: &Home) -> Result<Personal> {
 }
 
 pub(super) fn change<T>(home: &Home, edit: impl FnOnce(&mut Personal) -> Result<T>) -> Result<T> {
-    fs::create_dir_all(&home.root)?;
+    crate::safe::create_dir(&home.root)?;
     let root = home.root.join("user");
     directory(&root, true)?;
     let lock = root.join("lock");
@@ -492,9 +484,12 @@ pub(super) fn change<T>(home: &Home, edit: impl FnOnce(&mut Personal) -> Result<
     for (path, digest) in disk {
         if !retained.contains(&path)
             && read(&path, NOTE_LIMIT).ok().flatten().is_some_and(|s| files::digest(s.as_bytes()) == digest)
-            && let Err(err) = fs::remove_file(&path)
+            && let Err(err) = crate::safe::remove(&path)
         {
-            eprintln!("User memory saved, but a retired local note file could not be removed: {:?}", err.kind());
+            eprintln!(
+                "User memory saved, but a retired local note file could not be removed: {}",
+                crate::output::error_text(&err)
+            );
         }
     }
     Ok(answer)

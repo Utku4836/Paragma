@@ -126,9 +126,9 @@ impl WebDav {
             child.stdin.take().context("curl's input")?.write_all(config.as_bytes())?;
         }
         let done = child.wait_with_output()?;
-        let _ = std::fs::remove_file(&input);
+        let _ = crate::safe::remove(&input);
         let body = std::fs::read(&out);
-        let _ = std::fs::remove_file(&out);
+        let _ = crate::safe::remove(&out);
         let code = String::from_utf8_lossy(&done.stdout).trim().parse::<u16>().unwrap_or(0);
         // Headers can say 200 even when the connection broke mid-body.
         if code == 0 || !done.status.success() {
@@ -233,14 +233,14 @@ impl WebDav {
         let mut out = Vec::with_capacity(reqs.len());
         let mut read_error = None;
         for (i, code) in codes.into_iter().enumerate() {
-            let _ = std::fs::remove_file(file("in", i));
+            let _ = crate::safe::remove(&file("in", i));
             let body = std::fs::read(file("out", i)).unwrap_or_else(|e| {
                 if matches!(reqs[i].method, "GET" | "PROPFIND") && matches!(code, 200 | 207) {
                     read_error = Some(e);
                 }
                 Vec::new()
             });
-            let _ = std::fs::remove_file(file("out", i));
+            let _ = crate::safe::remove(&file("out", i));
             out.push(Answer { code, body });
         }
         // no answer at all: a curl too old for several at once (before
@@ -715,7 +715,7 @@ pub fn password_of(home: &crate::project::Home, url: &str, user: &str) -> Option
 
 pub fn forget_password(home: &crate::project::Home, url: &str, user: &str) {
     let _ = credential("reject", &credential_input(url, user, None));
-    let _ = std::fs::remove_file(file(home));
+    let _ = crate::safe::remove(&file(home));
 }
 
 #[cfg(all(test, paragma_local))]

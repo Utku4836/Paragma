@@ -89,6 +89,8 @@ fn update_locked<T>(
 ) -> Result<(String, T, String)> {
     let file = project.note_file(rel);
     let rel = project.rel(&file);
+    // whoever asks (a command, the screen, MCP), nothing leads out
+    crate::safe::Inside::new(project, &rel)?;
     // what a writer killed here before left behind
     if let Some(dir) = file.parent() {
         files::clear_leftovers(dir);

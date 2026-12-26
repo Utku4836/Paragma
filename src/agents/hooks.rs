@@ -114,7 +114,7 @@ pub fn remove(path: &Path) -> Result<Change> {
         if !installed(path) {
             return Ok(Change::Unchanged); // a file of that name, but not pg's
         }
-        std::fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
+        crate::safe::remove(path)?;
         return Ok(Change::Written);
     }
     let before = read(path)?;

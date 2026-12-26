@@ -1,5 +1,8 @@
 //! Exercise the public CLI with a private memory, an actual Git checkout
 //! and fresh reports. No network, user settings or installed test runner.
+
+#![allow(clippy::disallowed_methods, reason = "tests make their own throwaway files")]
+
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

@@ -171,7 +171,7 @@ pub(super) fn owner_directory(project: &Project, rel: &str) -> Result<()> {
                 meta.is_dir() && !meta.is_symlink() && dir.canonicalize()?.starts_with(&root),
                 "owner folder is not a regular project directory"
             ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::safe::create_dir(&dir)?,
             Err(e) => return Err(e.into()),
         }
     }
@@ -541,7 +541,7 @@ fn relocate_inner(
         parent.push(component);
         match parent.symlink_metadata() {
             Ok(m) => ensure!(m.is_dir() && !m.is_symlink(), "choose an ordinary destination folder"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&parent)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::safe::create_dir(&parent)?,
             Err(e) => return Err(e.into()),
         }
         ensure!(parent.canonicalize()?.starts_with(&base), "destination outside project");
@@ -556,7 +556,7 @@ fn relocate_inner(
     let mut tmp = tempfile::NamedTempFile::new_in(&parent)?;
     tmp.write_all(&bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(&target).map_err(|e| e.error)?;
+    crate::safe::persist(tmp, &target)?;
     cards[i].name = name.to_owned();
     let d = details(&mut cards[i], &asset)?;
     d.rel = Some(destination.to_owned());
@@ -570,7 +570,7 @@ fn relocate_inner(
     // it in that case; otherwise retire only the bytes actually copied.
     if reclaim && !retains_path(project, &index, &asset.rel).unwrap_or(true) && fs::read(&source)? == fs::read(&target)?
     {
-        fs::remove_file(source)?;
+        crate::safe::remove(&source)?;
     }
     Ok(())
 }

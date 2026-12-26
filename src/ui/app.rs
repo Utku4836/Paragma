@@ -1909,8 +1909,9 @@ impl App {
             return self.say("could not merge (no temporary folder): reload or keep yours", true);
         };
         let (b, m, t) = (dir.path().join("base"), dir.path().join("mine"), dir.path().join("theirs"));
-        let ok =
-            std::fs::write(&b, base).is_ok() && std::fs::write(&m, &mine).is_ok() && std::fs::write(&t, them).is_ok();
+        let ok = crate::safe::write_plain(&b, base).is_ok()
+            && crate::safe::write_plain(&m, &mine).is_ok()
+            && crate::safe::write_plain(&t, them).is_ok();
         let out = ok.then(|| {
             std::process::Command::new("git")
                 .args(["merge-file", "-p", "-L", "yours", "-L", "before", "-L", "outside"])
@@ -2117,6 +2118,9 @@ impl App {
                 if let Some(e) = rel.split('/').find_map(|part| crate::project::check_name(part).err()) {
                     return self.say(e.to_string(), true);
                 }
+                if let Err(e) = crate::safe::check_new(&p.dir, &format!("{rel}.md")) {
+                    return self.say(e.to_string(), true);
+                }
                 match crate::index::update_note(&p, &format!("{rel}.md"), |n, exists, _| {
                     if !exists {
                         n.props.set_text("type", crate::note::Kind::Note.as_str());
@@ -2144,7 +2148,10 @@ impl App {
                 if let Some(e) = f.split('/').find_map(|part| crate::project::check_name(part).err()) {
                     return self.say(e.to_string(), true);
                 }
-                match std::fs::create_dir_all(p.dir.join(&f)) {
+                let made = crate::safe::Inside::new(&p, &f)
+                    .and_then(|at| crate::safe::check_new(&p.dir, &at.rel).map(|()| at.path))
+                    .and_then(|path| crate::safe::create_dir(&path));
+                match made {
                     Ok(()) => {
                         self.expanded.insert(format!("{f}/"));
                         self.reload();
@@ -2360,10 +2367,8 @@ impl App {
         match what {
             Confirm::FileChange(edit, text) => self.apply_file_input(edit, &text),
             Confirm::FileBatch(b, receipt) => self.commit_batch(b, receipt),
-            Confirm::Archive(rel) => {
-                let what = rel.trim_end_matches(".md").trim_end_matches('/').to_string();
-                self.act(pg(&["rm", &what]));
-            }
+            // (with its .md or '/': a note and a folder may share a name)
+            Confirm::Archive(rel) => self.act(pg(&["rm", &rel])),
             Confirm::DropStep(n) => self.act(pg(&["steps", "--drop", &n.to_string()])),
             Confirm::CloseUnsaved => self.close_note(true),
             Confirm::QuitUnsaved => {
@@ -2377,7 +2382,7 @@ impl App {
                 project: false,
                 then: Then::Status,
             }),
-            Confirm::Undo(n) => self.act(pg(&["undo", &n.to_string()])),
+            Confirm::Undo(n) => self.act(pg(&["undo", "--event", &n.to_string()])),
             Confirm::MoveInto(from, folder) => {
                 let name = from.trim_end_matches('/').trim_end_matches(".md");
                 let leaf = name.rsplit('/').next().unwrap_or(name);

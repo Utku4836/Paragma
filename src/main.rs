@@ -1,5 +1,7 @@
 //! pg: Paragma, memory for coding agents.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, reason = "tests make their own throwaway files"))]
+
 mod advisor;
 mod agents;
 mod cli;
@@ -14,6 +16,7 @@ mod note;
 mod output;
 mod project;
 mod record;
+mod safe;
 mod search;
 mod settings;
 mod skills;

@@ -57,7 +57,7 @@ pub fn check_latest_later(home: &Home) {
     }
     // looked now, so a second command does not start a second look
     let old = std::fs::read_to_string(&path).ok().and_then(|t| t.split_whitespace().next().map(str::to_string));
-    let _ = std::fs::write(
+    let _ = crate::safe::write_plain(
         &path,
         format!(
             "{} {}
@@ -85,7 +85,7 @@ pub fn look_up_latest(home: &Home) {
     };
     let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
     if let Some(version) = v["version"].as_str() {
-        let _ = std::fs::write(
+        let _ = crate::safe::write_plain(
             home.root.join(LATEST),
             format!(
                 "{version} {}

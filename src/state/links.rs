@@ -11,6 +11,7 @@
 
 use crate::output::now;
 use crate::project::{Home, files};
+use crate::safe::{self, trash};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -24,6 +25,7 @@ impl Links {
     /// Links `folder` to `project` (used now), then saves. Callers changing
     /// links run under `Links::lock`.
     pub fn link(home: &Home, folder: &Path, project: &str) -> Result<()> {
+        let (mut added, mut key) = (false, String::new());
         Links::change(home, |links| {
             // a folder above already linked to the project: just mark it used
             let above = ancestors(folder).find_map(|key| {
@@ -37,9 +39,15 @@ impl Links {
                 }
             };
             let list = &mut links.folders[i].1;
+            added = !list.iter().any(|(p, _)| p == project);
             list.retain(|(p, _)| p != project);
             list.push((project.to_string(), now()));
-        })
+            key = links.folders[i].0.clone();
+        })?;
+        if added {
+            trash::linked(home, &key, project);
+        }
+        Ok(())
     }
 
     /// Takes the links of a project out: from these folders (keys as
@@ -48,37 +56,78 @@ impl Links {
         let mut gone = Vec::new();
         Links::change(home, |links| {
             for (f, list) in &mut links.folders {
-                if only.is_none_or(|o| o.contains(f)) && list.iter().any(|(p, _)| p == project) {
+                if only.is_none_or(|o| o.contains(f))
+                    && let Some(used) = list.iter().find(|(p, _)| p == project).map(|(_, used)| *used)
+                {
                     list.retain(|(p, _)| p != project);
-                    gone.push(f.clone());
+                    gone.push((f.clone(), used));
                 }
             }
             links.folders.retain(|(_, list)| !list.is_empty());
         })?;
-        Ok(gone)
+        trash::unlinked(home, project, &gone);
+        Ok(gone.into_iter().map(|(f, _)| f).collect())
     }
 
     /// A project got a new name.
     pub fn rename_project(home: &Home, old: &str, new: &str) -> Result<()> {
+        let mut renamed = false;
         Links::change(home, |links| {
             for (_, list) in &mut links.folders {
                 for (p, _) in list.iter_mut() {
                     if p == old {
                         *p = new.to_string();
+                        renamed = true;
                     }
                 }
             }
-        })
+        })?;
+        if renamed {
+            trash::renamed(home, old, new);
+        }
+        Ok(())
     }
 
     /// A project is gone: its folders forget it.
     pub fn forget_project(home: &Home, name: &str) -> Result<()> {
+        let mut gone = Vec::new();
         Links::change(home, |links| {
-            for (_, list) in &mut links.folders {
-                list.retain(|(p, _)| p != name);
+            for (folder, list) in &mut links.folders {
+                list.retain(|(p, used)| {
+                    if p == name {
+                        gone.push((folder.clone(), *used));
+                    }
+                    p != name
+                });
             }
             links.folders.retain(|(_, list)| !list.is_empty());
-        })
+        })?;
+        trash::unlinked(home, name, &gone);
+        Ok(())
+    }
+
+    /// A folder linked to a project again, as it was (pg undo).
+    pub(crate) fn restore(home: &Home, folder: &str, project: &str, used: i64) -> Result<()> {
+        let mut added = false;
+        Links::change(home, |links| {
+            let i = match links.folders.iter().position(|(f, _)| f == folder) {
+                Some(i) => i,
+                None => {
+                    links.folders.push((folder.to_string(), Vec::new()));
+                    links.folders.len() - 1
+                }
+            };
+            let list = &mut links.folders[i].1;
+            if !list.iter().any(|(p, _)| p == project) {
+                list.push((project.to_string(), used));
+                list.sort_by_key(|(_, used)| *used);
+                added = true;
+            }
+        })?;
+        if added {
+            trash::linked(home, folder, project);
+        }
+        Ok(())
     }
 
     /// The folders linked to a project.
@@ -103,7 +152,7 @@ impl Links {
             && !matches!(serde_json::from_slice::<Value>(&bytes), Ok(Value::Object(_)))
         {
             let aside = dir.join(format!(".links.broken-{}", crate::output::now()));
-            std::fs::rename(&path, &aside)?;
+            safe::rename(&path, &aside)?;
             eprintln!(
                 "pg: the folder links file could not be read; kept as {} (each project's folder: pg link <folder> -p <project>)",
                 aside.display()

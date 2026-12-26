@@ -20,8 +20,8 @@ pub fn add(home: &Home, what: &str) {
         return;
     }
     let line = format!("{}\t{what}\n", crate::output::date(crate::output::now()));
-    let _ = std::fs::create_dir_all(&home.root);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path(home)) {
+    let _ = crate::safe::create_dir(&home.root);
+    if let Ok(mut f) = crate::safe::log_file(&path(home)) {
         let _ = f.write_all(line.as_bytes());
     }
     trim(home);
