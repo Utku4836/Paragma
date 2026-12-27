@@ -308,6 +308,16 @@ The first command connects to GitHub. Use `--new` for a new private memory repos
 
 To make a backup, run `pg sync backup`. Find local copies with `pg sync backups`. A ZIP contains a file list and hashes. `pg sync restore <zip> --check` previews the restore. Restoring merges by default, and `--replace` replaces the current memory. `pg sync backup --daily on --to <folder>` runs on the first command of each day and keeps the last seven daily copies.
 
+**Keeping both snapshots on 2.0.7:** Manual backups use the minute in their filenames. A second backup to the same folder in that minute can replace the first ZIP. For two copies you want to keep, give each one a fresh folder outside your memory. For example, from your backup directory, with neither folder used before:
+
+```sh
+pg sync backup "Before edit"
+# Make your changes, then save the second snapshot separately.
+pg sync backup "After edit"
+```
+
+Use the exact ZIP path printed by each command, not just the folder name. To preview what restoring either snapshot would do, without applying the restore, pass its quoted ZIP path to `pg sync restore` with `--check`.
+
 ## Internals
 
 1. **Index the project.** Markdown holds the plan, handoffs, decisions and notes. A write updates the note atomically. Repeated structured records can update an existing entry. Local indexes can be rebuilt from the files. `pg doctor` checks their integrity.
