@@ -27,3 +27,20 @@ file reference. Text selections are capped at 160 lines and PDF selections at
 eight pages. Preview inputs must be regular files of at most 24 MiB. Text
 output is bounded; `pdftotext` times out. An absent tool does not trigger an
 online fallback.
+
+### Checking a citation on 2.0.7
+
+- **Slide decks:** If slides were reordered or removed, the number in
+  `pg read 'briefing.pptx#1'` can refer to a different slide than slide 1 in
+  the presentation. Check the displayed title and content in your slide
+  viewer. For a text citation, export the deck locally to PDF, one slide per
+  page in presentation order. Read `pg read --attachment 'briefing.pdf#page=1'`
+  and cite that **PDF and page**, not a PowerPoint part number. The PDF must
+  have a text layer; a page's returned text does not describe its visuals.
+- **Kept text files:** A small `--budget` can show numbered lines but omit
+  their `Source:` line. Repeat the selection with a larger budget (for
+  example, `--budget 1000`). Use the lines from **that** result and copy its
+  whole `Source:` reference, including the revision and line selector. To
+  verify it, run `pg read --attachment '<copied-reference>' --budget 1000`.
+  If the file changed between reads, don't assign the new citation to the
+  earlier excerpt.
