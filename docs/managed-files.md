@@ -23,6 +23,30 @@ When the matches do not all fit in `--budget`, the last line says how many were 
 
 The source line includes the revision. Keep the whole `file:…@…#…` citation for later. The same reference remains valid after an authorized rename; an old revision is opened only when its original bytes are available. See [file previews](file-previews.md) for selecting a line, a page or a part of an image or recording.
 
+### Read a Word section or Excel range from an older edition (2.0.7)
+
+For a visible original you can already open locally, first resolve its **complete
+edition reference**, including the `@…` suffix:
+
+```sh
+pg read --attachment '<file-reference@edition>' --budget 600
+```
+
+Use the exact path on the returned `File:` line (without “(to look at, not to
+change)”). Run **one** of these, replacing the path and the unique heading or sheet range:
+
+```sh
+pg read '<exact Word path>#Kapsam' --budget 600
+pg read '<exact workbook path>#Özet!A1:B1' --budget 600
+```
+
+Do not guess the retained filename or substitute the current edition. Keep the
+edition reference and the part name together in your notes. The second command
+reads a path, not a pinned snapshot: use it only while the file is unchanged.
+If the **path itself** contains `#`, the part command cannot distinguish it from
+the selector separator. Instead, open that exact original in a local Office viewer
+and choose the section or range there. This is a local workflow, not an MCP grant.
+
 ## Edit or move
 
 ```sh
