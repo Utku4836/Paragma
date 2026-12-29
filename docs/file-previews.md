@@ -27,3 +27,20 @@ file reference. Text selections are capped at 160 lines and PDF selections at
 eight pages. Preview inputs must be regular files of at most 24 MiB. Text
 output is bounded; `pdftotext` times out. An absent tool does not trigger an
 online fallback.
+
+### Check the original before citing spreadsheet cells (2.0.7)
+
+A sheet range in `pg read` and a spreadsheet excerpt in `pg find` can both
+show text at the wrong cell address. For example, when a workbook stores a
+blank entry as `<si/>` in its shared-string table, later cells may show a
+different entry. A second Paragma read is not an independent check.
+
+For text you will quote, open the same edition of the original workbook
+locally in Excel or LibreOffice Calc and check the sheet and cell there. For a
+managed file, `pg read --attachment '<file-reference@edition>' --budget 600`
+reports the retained path on the `File:` line. If the line does not fit, raise
+the budget. If that edition is unavailable, do not substitute the latest one.
+Open the printed path without saving over the file. The workbook itself is
+unchanged by the preview; checking it does not repair an indexed excerpt.
+A spreadsheet app may recalculate formulas on open. A newly calculated result
+is not evidence of the value saved with that edition.
