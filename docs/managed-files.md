@@ -34,6 +34,20 @@ A description says what the file is, in words you would search for; `pg find` an
 
 When restore or sync preserves two conflicting versions of an owner note, Paragma does not choose one silently. Inspect the two Markdown records by path and keep copies of both before reconciling. Move the unwanted duplicate to the project archive by its exact note path (not the shared ID), then reopen the surviving reference.
 
+### Keep a shared rule attachment readable (2.0.7)
+
+After folder sync, an ordinary note and the project's `rules.md` can point to the **same file** if two devices attached the same filename and bytes independently. Check the link destinations, relative to each note: matching names alone aren't enough. Moving the ordinary note's file can break the rule's link even though the moved bytes still exist.
+
+**Before moving:** keep the shared file in place. Read the **ordinary note's** file reference with `pg read --attachment "<file-reference>"`; `rules.md` may not have a usable reference of its own. On the rule card, use the main line's `hash` for the current edition or the matching nested `v1`, `v2`, … line's hash for a historical edition. The revision after `@` in the read's `Source:` line should match. Use a retained `@revision` if needed; don't guess a reference. If `Source:` or `File:` is missing, raise `--budget` and read again.
+
+To keep an independent copy in another folder, choose a **fresh owner note** there. For example, if `collection/sources` hasn't been used, substitute the actual local path from `File:`:
+
+```sh
+pg write collection/sources --file "/path/shown/by/pg/evidence.txt" --attach
+```
+
+This copy has its own reference; later edits aren't shared. **After an accidental move:** only if the revision and contents match, copy the bytes from the reported local `File:` back to the rule's **missing link destination**. If they don't match, stop and look for the matching edition or backup. Never overwrite an existing file or move the remaining copy. Run your normal sync and verify the rule's link on the other device.
+
 ## Edit a selected file through local MCP
 
 Local stdio editing is off unless the owner adds grants to that client's launch command. A read grant never implies an edit grant. Pin the exact project, then repeat `--file-mutation OPERATION=REFERENCE` for each desired pair (supported operations are `annotate`, `relocate` and `revise`):
