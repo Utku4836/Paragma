@@ -76,6 +76,8 @@ python -I bench/perf/quality.py <pg binary> [--json out.json] [--skip-facts]
 
 It takes about a minute here and starts nothing in the background. It is not in CI yet.
 
+Run `python -I bench/perf/continuity.py <pg binary>` for a short, offline behavior gate over disposable linked projects and a separate home. It uses actual CLI writes and stdio MCP to check explicit decision supersession across sessions, active versus historical retrieval, visible evidence under a tiny budget, and default project isolation. Vectors are off; its deterministic fixture action is a regression check, not a model-quality, autonomous-agent, or access-control benchmark.
+
 ## Behaviour check (`golden.py`)
 
 ```sh

@@ -44,6 +44,7 @@ jobs:
           node tools/npm-smoke.cjs "$RUNNER_TEMP/pg-candidate"
           python -I bench/perf/test_replay.py
           python -I bench/perf/test_isolation.py
+          python -I bench/perf/continuity.py "$RUNNER_TEMP/pg-candidate"
       - name: Check out the comparison revision
         if: runner.os == 'Linux' && github.event_name == 'pull_request'
         uses: actions/checkout@v4
