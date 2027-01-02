@@ -8,6 +8,7 @@ use super::app::{
     SECTIONS, Section, SyncRow, SyncView, Then,
 };
 use super::data::{self, AgentState, SetupRow};
+use crate::output::count;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::{Duration, Instant};
 
@@ -50,65 +51,31 @@ impl App {
         };
         let note = data::plan_note(&p);
         let mut out = vec![HomeRow::Goal(crate::project::plan::goal(&note)), HomeRow::Blank];
-        let claims: std::collections::HashMap<usize, String> =
-            self.agents.iter().flat_map(|a| a.steps.iter().map(move |s| (*s, a.who.clone()))).collect();
-        let all = crate::project::plan::steps(&note);
-        let mut open: Vec<(usize, crate::project::plan::Step)> =
-            crate::project::plan::in_order(&all).into_iter().map(|(n, s)| (n, s.clone())).collect();
-        let total = open.len();
-        let questions = crate::project::plan::questions(&note);
-        let pending = questions.iter().filter(|q| q.answer.is_none()).count();
-        out.push(HomeRow::Stats(total, pending));
-        // the version at work now on top, how far it is, its steps next
-        match open.first().and_then(|(_, s)| crate::project::plan::version(&s.text).map(|v| (v, s.text.clone()))) {
-            Some((v, text)) => {
-                let of: Vec<&crate::project::plan::Step> = all
-                    .iter()
-                    .filter(|s| {
-                        !s.dropped && !s.deferred && crate::project::plan::version(&s.text).as_ref() == Some(&v)
-                    })
-                    .collect();
-                let done = of.iter().filter(|s| s.done).count();
-                let name = crate::project::plan::version_name(&text).unwrap_or_default();
-                out.push(HomeRow::Version(name, done, of.len()));
-                open.retain(|(_, s)| crate::project::plan::version(&s.text).as_ref() == Some(&v));
+        self.home_connected(&p, &mut out);
+        self.home_waiting(&p, &note, &mut out);
+        self.home_next(&note, &mut out);
+        // what memory is for: what the agents kept, and what they got from it
+        for (i, (title, records)) in
+            [("Learned", data::learned(&p, 10)), ("Given to your agents", data::given(&p, 8))].into_iter().enumerate()
+        {
+            out.push(if i == 0 { HomeRow::Column } else { HomeRow::Blank });
+            out.push(HomeRow::Title(title.into()));
+            if records.is_empty() {
+                out.push(HomeRow::Line(["nothing kept lately", "nothing lately"][i].into()));
             }
-            None => out.push(HomeRow::Title("Next actions".into())),
+            out.extend(records.into_iter().map(|r| HomeRow::Record(r.path, r.text, r.id, r.at)));
         }
-        if open.is_empty() {
-            out.push(HomeRow::Jump(Section::Plan, "Open Plan to add a next step".into()));
+        if !self.activity.is_empty() {
+            out.push(HomeRow::Jump(Section::Activity, "everything your agents did".into()));
         }
-        // as many as the board has room for: the card cuts what it cannot show
-        let limit = 3;
-        let more = total.saturating_sub(open.len().min(limit));
-        for (n, s) in open.into_iter().take(limit) {
-            let by = claims.get(&n).map(|w| format!("taken by {w}")).unwrap_or_default();
-            out.push(HomeRow::Step(n, s.text, by));
-        }
-        if more > 0 {
-            out.push(HomeRow::Jump(Section::Plan, format!("{more} more in Plan")));
-        }
-        let questions: Vec<_> = questions.into_iter().enumerate().filter(|(_, q)| q.answer.is_none()).take(2).collect();
-        if !questions.is_empty() {
+        if let Some(h) = crate::project::plan::handoffs(&note).into_iter().next() {
             out.push(HomeRow::Blank);
-            out.push(HomeRow::Title("Waiting for input".into()));
-            out.extend(questions.into_iter().map(|(n, q)| HomeRow::Question(n + 1, q.text)));
+            let day = h.heading.split_whitespace().next().unwrap_or_default();
+            out.push(HomeRow::Title(format!("Last handoff · {day}")));
+            let lines = h.text.lines().filter(|l| !l.trim().is_empty()).flat_map(|l| super::draw::wrap_words(l, 68));
+            out.extend(lines.take(5).map(HomeRow::Handoff));
         }
-        let settle = data::to_settle(&self.home, &p);
-        if !settle.is_empty() {
-            out.push(HomeRow::Blank);
-            out.push(HomeRow::Title("For you to settle".into()));
-            out.extend(settle.into_iter().map(HomeRow::Line));
-        }
-        let due: Vec<(String, String, i64)> = self.catalog.due.iter().take_while(|d| d.2 <= 14).cloned().collect();
-        if !due.is_empty() {
-            out.push(HomeRow::Blank);
-            out.push(HomeRow::Title("Due soon".into()));
-            for (rel, d, left) in due.into_iter().take(5) {
-                out.push(HomeRow::Due(rel, d, left));
-            }
-        }
-        let recent: Vec<&String> = self.recent.iter().filter(|r| p.dir.join(r).is_file()).take(3).collect();
+        let recent: Vec<&String> = self.recent.iter().filter(|r| p.dir.join(r).is_file()).take(5).collect();
         if !recent.is_empty() {
             out.push(HomeRow::Blank);
             out.push(HomeRow::Title("Recent notes".into()));
@@ -120,45 +87,169 @@ impl App {
                 .unwrap_or_else(|| r.trim_end_matches(".md").rsplit('/').next().unwrap_or(r).to_string());
             out.push(HomeRow::Recent(r.clone(), title));
         }
-        // what memory is for: what the agents kept, and what they got from it;
-        // the commands they ran are in Activity
-        for (title, records) in
-            [("Learned lately", data::learned(&p, 8)), ("Given to your agents lately", data::given(&p, 5))]
-        {
-            if !records.is_empty() {
-                out.push(HomeRow::Blank);
-                out.push(HomeRow::Title(title.into()));
-                out.extend(records.into_iter().map(|r| HomeRow::Record(r.path, r.text, r.id, r.at)));
-            }
-        }
-        if !self.activity.is_empty() {
-            out.push(HomeRow::Blank);
-            out.push(HomeRow::Jump(Section::Activity, "Everything your agents did: Activity".into()));
-        }
-        for a in self.agents.iter().filter(|a| a.state == AgentState::AtWork).take(2) {
-            out.push(HomeRow::Agent(a.who.clone(), a.doing.clone()));
-        }
-        if let Some(c) = crate::sync::Config::load(&self.home) {
-            let s = crate::sync::Status::load(&self.home);
-            if !s.error.is_empty() {
-                out.push(HomeRow::Sync(format!("{}: the last sync failed", c.place()), true));
-            } else if !s.conflicts.is_empty() {
-                out.push(HomeRow::Sync(format!("{} conflicts · open Sync to review", s.conflicts.len()), true));
-            } else if self.unsent > 0 {
-                out.push(HomeRow::Sync(format!("{} changes waiting to sync", self.unsent), false));
-            }
-        }
-        if let Some(h) = crate::project::plan::handoffs(&note).into_iter().next() {
-            out.push(HomeRow::Blank);
-            out.push(HomeRow::Title("Last handoff".into()));
-            out.push(HomeRow::Handoff(h.heading, h.text));
-        }
         out
+    }
+
+    /// Whether the agents get this memory, what they do now, the sync, and
+    /// what memory holds.
+    fn home_connected(&self, p: &crate::project::Project, out: &mut Vec<HomeRow>) {
+        out.push(HomeRow::Title("Connected".into()));
+        out.extend(data::connected(p).into_iter().map(|l| HomeRow::Link(l.name, l.says, l.alert, Section::Setup)));
+        for a in self.agents.iter().filter(|a| a.state == AgentState::AtWork).take(2) {
+            // (under its own line when its hooks are named above)
+            let name = a.who.split(" · ").next().unwrap_or(&a.who).to_string();
+            let named = out.iter().any(|r| matches!(r, HomeRow::Link(n, ..) if *n == name));
+            out.push(HomeRow::Agent(if named { String::new() } else { name }, a.doing.clone()));
+        }
+        let (says, alert) = match crate::sync::Config::load(&self.home) {
+            None => ("only on this computer".to_string(), false),
+            Some(c) => {
+                let s = crate::sync::Status::load(&self.home);
+                match () {
+                    _ if !s.error.is_empty() => (format!("{}: the last sync failed", c.place()), true),
+                    _ if !s.conflicts.is_empty() => {
+                        (format!("{} changed on two computers", count(s.conflicts.len() as i64, "note")), true)
+                    }
+                    _ if self.unsent > 0 => (format!("{} waiting to go", count(self.unsent as i64, "change")), false),
+                    _ => (format!("up to date with {}", c.place()), false),
+                }
+            }
+        };
+        out.push(HomeRow::Link("Sync".into(), says, alert, Section::Sync));
+        out.push(HomeRow::Link("Memory".into(), data::holds(p), false, Section::Notes));
+    }
+
+    /// What only the user can do.
+    fn home_waiting(&self, p: &crate::project::Project, note: &crate::note::Note, out: &mut Vec<HomeRow>) {
+        out.push(HomeRow::Blank);
+        out.push(HomeRow::Title("Waiting for you".into()));
+        let questions = crate::project::plan::questions(note).into_iter().enumerate();
+        out.extend(
+            questions.filter(|(_, q)| q.answer.is_none()).take(5).map(|(n, q)| HomeRow::Question(n + 1, q.text)),
+        );
+        let due = self.catalog.due.iter().take_while(|d| d.2 <= 14).take(5);
+        out.extend(due.map(|(rel, d, left)| HomeRow::Due(rel.clone(), d.clone(), *left)));
+        let [guesses, subjects, unasked] = data::to_settle(&self.home, p);
+        out.extend((guesses > 0).then_some(HomeRow::Guesses(guesses)));
+        out.extend((subjects > 0).then_some(HomeRow::Settle(subjects)));
+        out.extend((unasked > 0).then_some(HomeRow::Unasked(unasked)));
+        out.push(HomeRow::Undo);
+    }
+
+    /// The steps to take, the version at work now on top.
+    fn home_next(&self, note: &crate::note::Note, out: &mut Vec<HomeRow>) {
+        use crate::project::plan;
+        const STEPS: usize = 8;
+        let claims: std::collections::HashMap<usize, String> =
+            self.agents.iter().flat_map(|a| a.steps.iter().map(move |s| (*s, a.who.clone()))).collect();
+        let all = plan::steps(note);
+        let mut open: Vec<(usize, plan::Step)> =
+            plan::in_order(&all).into_iter().map(|(n, s)| (n, s.clone())).collect();
+        let total = open.len();
+        out.push(HomeRow::Blank);
+        match open.first().and_then(|(_, s)| plan::version(&s.text).map(|v| (v, s.text.clone()))) {
+            Some((v, text)) => {
+                let of: Vec<&plan::Step> = all
+                    .iter()
+                    .filter(|s| !s.dropped && !s.deferred && plan::version(&s.text).as_ref() == Some(&v))
+                    .collect();
+                let done = of.iter().filter(|s| s.done).count();
+                out.push(HomeRow::Version(plan::version_name(&text).unwrap_or_default(), done, of.len()));
+                open.retain(|(_, s)| plan::version(&s.text).as_ref() == Some(&v));
+            }
+            None => out.push(HomeRow::Title("Next".into())),
+        }
+        if total == 0 {
+            out.push(HomeRow::Jump(Section::Plan, "add a next step".into()));
+        }
+        let shown = open.len().min(STEPS);
+        for (n, s) in open.into_iter().take(STEPS) {
+            let by = claims.get(&n).map(|w| format!("{w} is on it")).unwrap_or_default();
+            out.push(HomeRow::Step(n, s.text, by));
+        }
+        if total > shown {
+            out.push(HomeRow::Jump(Section::Plan, format!("+{} more in Plan", total - shown)));
+        }
+    }
+
+    /// The changes of the last month: Enter takes one back.
+    fn undo_window(&mut self) {
+        let Some(p) = self.project.clone() else { return };
+        match crate::cli::changes_of(&self.home, &p) {
+            Ok(rows) if rows.is_empty() => self.say("nothing to take back", false),
+            Ok(rows) => {
+                let take =
+                    |n: u64| Act::Pg { args: vec!["undo".into(), n.to_string()], project: true, then: Then::Status };
+                let all = rows.into_iter().take(200).map(|(n, what)| (what, n.to_string(), take(n))).collect();
+                self.modal = Some(Modal::Pick { title: "Take back a change".into(), text: String::new(), all, cur: 0 });
+            }
+            Err(e) => self.say(&crate::output::error_text(&e), true),
+        }
+    }
+
+    /// A key in the window that settles the subjects.
+    pub fn settle_key(&mut self, k: KeyCode, mut groups: Vec<Vec<data::InForce>>, mut at: usize, mut cur: usize) {
+        let Some(group) = groups.get_mut(at) else {
+            self.modal = None;
+            return;
+        };
+        cur = cur.min(group.len().saturating_sub(1));
+        match k {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.modal = None;
+                return;
+            }
+            KeyCode::Down => cur = (cur + 1).min(group.len() - 1),
+            KeyCode::Up => cur = cur.saturating_sub(1),
+            KeyCode::Left => group[cur].archive = false,
+            KeyCode::Right => group[cur].archive = true,
+            KeyCode::Char(' ') => group[cur].archive ^= true,
+            KeyCode::Enter => {
+                let (gone, stay): (Vec<_>, Vec<_>) = group.iter().cloned().partition(|d| d.archive);
+                if !self.settle(&gone, &stay) {
+                    return;
+                }
+                (at, cur) = (at + 1, 0);
+            }
+            _ => {}
+        }
+        self.modal = (at < groups.len()).then_some(Modal::Settle { groups, at, cur });
+    }
+
+    /// Archives the chosen decisions of a subject; the ones that stay are
+    /// not asked about again until one of them changes.
+    fn settle(&mut self, gone: &[data::InForce], stay: &[data::InForce]) -> bool {
+        let name = self.project_name();
+        let ids = stay.iter().map(|d| d.id.clone()).collect::<Vec<_>>().join(",");
+        let commands = gone
+            .iter()
+            .map(|d| vec!["rm".to_string(), d.id.clone()])
+            .chain((stay.len() > 1).then(|| vec!["write".into(), "--confirm".into(), ids]));
+        for args in commands {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let ran = data::pg(&self.exe, &self.home.root, name.as_deref(), &refs);
+            if !ran.ok {
+                self.modal = None;
+                self.say(data::first(&ran.out), true);
+                self.reload();
+                return false;
+            }
+        }
+        let what = match gone.len() {
+            0 => "all stay in force".to_string(),
+            n => format!("{} archived (u takes it back)", count(n as i64, "decision")),
+        };
+        self.say(&what, false);
+        self.reload();
+        true
     }
 
     pub fn home_key(&mut self, c: char, row: usize) {
         if c == 'n' && self.project.is_some() {
             return self.ask(Ask::NewNote, "New note (folder/name)", "");
+        }
+        if c == 'u' && self.project.is_some() {
+            return self.undo_window();
         }
         if c != '\n' && c != '→' {
             return;
@@ -192,7 +283,27 @@ impl App {
                 self.open_note(&rel, false);
             }
             Some(HomeRow::Agent(..)) => self.go(Section::Agents),
-            Some(HomeRow::Sync(..)) => self.go(Section::Sync),
+            Some(HomeRow::Link(_, _, _, section)) => self.go(section),
+            Some(HomeRow::Guesses(_)) => self.go(Section::User),
+            Some(HomeRow::Undo) => self.undo_window(),
+            Some(HomeRow::Unasked(n)) => {
+                let what = format!("{} found by a search and not with your messages yet.", count(n as i64, "record"));
+                self.modal = Some(Modal::Message {
+                    title: "Records that lack your words".into(),
+                    lines: vec![
+                        what,
+                        "A record comes with a message when it also holds how you would ask for it.".into(),
+                        String::new(),
+                        "Say to your agent: prepare my old records".into(),
+                        "It writes two short sentences for each, in your language. The records stay as they are."
+                            .into(),
+                    ],
+                });
+            }
+            Some(HomeRow::Settle(_)) => {
+                let groups = self.project.as_ref().map(data::subjects).unwrap_or_default();
+                self.modal = (!groups.is_empty()).then_some(Modal::Settle { groups, at: 0, cur: 0 });
+            }
             Some(HomeRow::Handoff(..)) => self.go(Section::Plan),
             Some(HomeRow::Jump(section, _)) => self.go(section),
             Some(HomeRow::Projects) => self.go(Section::Projects),

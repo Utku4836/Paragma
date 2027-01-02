@@ -927,6 +927,11 @@ fn hook_seen(state: &State, agent: &str, event: &str, ms: u64) {
     }
 }
 
+/// When a hook of this agent ran last in the project.
+pub fn last_ran(state: &State, agent: &str) -> Option<i64> {
+    state.get(&format!("hooks:{agent}"))?.split_whitespace().next()?.parse().ok()
+}
+
 /// How the hooks fare, a line for each agent.
 pub(super) fn seen_lines(state: &State) -> Vec<String> {
     let now = crate::output::now();

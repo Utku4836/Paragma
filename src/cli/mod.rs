@@ -44,9 +44,11 @@ use crate::safe;
 use crate::state::links::Links;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+pub use hook::last_ran as hook_ran;
 pub use ls::without_a_question;
 use std::path::PathBuf;
 use std::process::ExitCode;
+pub use undo::changes_of;
 
 /// pg --help: the commands by what they do. Looking changes nothing;
 /// changing memory is write, mv, rm and undo.

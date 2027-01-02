@@ -463,73 +463,181 @@ fn titled(name: &str, app: &App, section: Section) -> String {
     if n == 0 { name.to_string() } else { format!("{name}  {}/{n}", app.cur[k] + 1) }
 }
 
-/// One Home feed at all widths. A larger viewport exposes more of the
-/// same project work rather than reordering it into separate panels.
+/// Cells of a row's first column on Home: names and counts, and the ids of
+/// what memory holds.
+const LABEL: usize = 11;
+const ID: usize = 4;
+/// From this width on Home stands in two columns.
+const TWO_COLUMNS: u16 = 100;
+
+/// A row of Home: what it is, what it says, and at the right end when or
+/// what Enter does.
+fn home_row(label: Span<'static>, text: &str, style: Style, end: &str, width: usize) -> Line<'static> {
+    labelled(LABEL, label, text, style, end, width)
+}
+
+fn labelled(room: usize, label: Span<'static>, text: &str, style: Style, end: &str, width: usize) -> Line<'static> {
+    let label_room = room.max(label.width());
+    let between = usize::from(label_room > 0);
+    let used = 2 + label_room + between;
+    let end = if end.is_empty() { String::new() } else { format!("  {end}") };
+    let room = width.saturating_sub(used + Span::raw(&*end).width() + 1);
+    let text = ellipsis(text, room);
+    let gap = " ".repeat(label_room - label.width() + between);
+    let fill = " ".repeat(room.saturating_sub(Span::raw(&*text).width()));
+    Line::from(vec![
+        Span::raw(" "),
+        label,
+        Span::raw(gap),
+        Span::styled(text, style),
+        Span::raw(fill),
+        Span::styled(end, theme::faint()),
+    ])
+}
+
+fn home_line(row: &HomeRow, now: i64, width: usize) -> Line<'static> {
+    let (muted, text) = (theme::dim(), theme::text());
+    let id = |s: String| Span::styled(s, theme::accent());
+    let name = |s: &str| Span::styled(ellipsis(s.split(" · ").next().unwrap_or(s), LABEL), theme::text());
+    let heading = |s: String| Line::from(Span::styled(format!(" {s}"), theme::heading()));
+    match row {
+        HomeRow::Goal(goal) => {
+            let goal = if goal.is_empty() { "No goal recorded" } else { goal };
+            let bold = text.add_modifier(Modifier::BOLD);
+            Line::from(Span::styled(format!(" {}", ellipsis(goal, width.saturating_sub(3))), bold))
+        }
+        HomeRow::Title(title) => heading(title.clone()),
+        HomeRow::Version(v, done, total) => {
+            let [lit, rest] = progress(*done, *total, 12);
+            let mut line = heading(format!("Next · {v}  "));
+            line.spans.extend([lit, rest, Span::styled(format!("  {done}/{total}"), muted)]);
+            line
+        }
+        HomeRow::Link(who, says, alert, _) => {
+            home_row(name(who), says, if *alert { theme::warn() } else { text }, "", width)
+        }
+        HomeRow::Agent(who, doing) => home_row(name(who), doing, muted, "at work", width),
+        HomeRow::Question(n, q) => home_row(id(format!("question {n}")), q, text, "answer", width),
+        HomeRow::Due(rel, date, left) => {
+            home_row(id(date.clone()), rel, if *left < 0 { theme::warn() } else { text }, "due", width)
+        }
+        HomeRow::Guesses(n) => {
+            let what = "about you wait for your yes";
+            home_row(id(crate::output::count(*n as i64, "note")), what, text, "open", width)
+        }
+        HomeRow::Settle(n) => {
+            let what = if *n == 1 { "has" } else { "have" };
+            let what = format!("{what} more than one decision in force");
+            home_row(id(crate::output::count(*n as i64, "subject")), &what, text, "choose", width)
+        }
+        HomeRow::Unasked(n) => {
+            let what = "lack your words: tell your agent \"prepare my old records\"";
+            home_row(id(crate::output::count(*n as i64, "record")), what, text, "", width)
+        }
+        HomeRow::Undo => home_row(id("changes".into()), "of the last 30 days can be taken back", text, "show", width),
+        HomeRow::Step(n, step, by) => home_row(id(n.to_string()), step, text, by, width),
+        HomeRow::Record(_, said, which, at) => {
+            let when = if *at > 0 { crate::output::ago(*at, now) } else { String::new() };
+            labelled(ID, id(which.clone()), said, text, &when, width)
+        }
+        HomeRow::Recent(_, title) => labelled(0, Span::raw(""), title, text, "", width),
+        HomeRow::Jump(section, label) => {
+            let room = if *section == Section::Plan { LABEL } else { ID };
+            labelled(room, Span::raw(""), label, muted, "", width)
+        }
+        HomeRow::Handoff(said) => labelled(0, Span::raw(""), said, text, "", width),
+        HomeRow::Line(value) => {
+            Line::from(Span::styled(format!(" {}", ellipsis(value, width.saturating_sub(3))), muted))
+        }
+        HomeRow::Projects => Line::from(Span::styled(" Choose a project", theme::accent())),
+        HomeRow::Blank | HomeRow::Column => Line::raw(""),
+    }
+}
+
+/// Home: one feed, and where the window is wide its second half beside the
+/// first, so that both are seen at once.
 fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
     if app.project.is_none() {
         return draw_home_welcome(f, app, area);
     }
     let now = crate::output::now();
-    let muted = theme::dim();
-    let strong = theme::text().add_modifier(Modifier::BOLD);
-    let lines = app
-        .home_list
-        .iter()
-        .map(|row| match row {
-            HomeRow::Goal(goal) => Line::from(vec![
-                Span::styled(" ", theme::text()),
-                Span::styled(if goal.is_empty() { "No goal recorded".to_string() } else { goal.clone() }, strong),
-            ]),
-            HomeRow::Title(title) => Line::from(Span::styled(format!(" {title}"), strong)),
-            HomeRow::Step(n, step, claim) => Line::from(vec![
-                Span::styled(format!("  {:>2}. ", n), muted),
-                Span::styled(step.clone(), theme::text()),
-                Span::styled(if claim.is_empty() { String::new() } else { format!("  ·  {claim}") }, muted),
-            ]),
-            HomeRow::Version(v, done, total) => Line::from(vec![
-                Span::styled(format!(" NEXT · {v}"), theme::heading()),
-                Span::styled(format!("  {done}/{total} done"), muted),
-            ]),
-            HomeRow::Question(_, q) => {
-                Line::from(vec![Span::styled("  ! ", muted), Span::styled(q.clone(), theme::text())])
-            }
-            HomeRow::Record(_, text, id, at) => Line::from(vec![
-                Span::styled(format!("  {id:<5}"), theme::accent()),
-                Span::styled(
-                    if *at > 0 { format!("{:>10}  ", crate::output::ago(*at, now)) } else { String::new() },
-                    theme::faint(),
-                ),
-                Span::styled(text.clone(), theme::text()),
-            ]),
-            HomeRow::Stats(open, waiting) => {
-                Line::from(Span::styled(format!(" {open} open  ·  {waiting} waiting"), muted))
-            }
-            HomeRow::Jump(_, label) => Line::from(Span::styled(format!("  {label}"), theme::text())),
-            HomeRow::Due(rel, date, _) => Line::from(vec![
-                Span::styled(format!("  ! {date}  "), theme::warn()),
-                Span::styled(rel.clone(), theme::text()),
-            ]),
-            HomeRow::Recent(_, title) => Line::from(vec![
-                Span::styled(format!("  {} ", theme::semantic_icon("\u{f15c}", ":")), theme::link()),
-                Span::styled(title.clone(), theme::text()),
-            ]),
-            HomeRow::Agent(who, doing) => Line::from(vec![
-                Span::styled(format!("  {} {who}  ", theme::semantic_icon("\u{f007}", "@")), theme::accent()),
-                Span::styled(doing.clone(), muted),
-            ]),
-            HomeRow::Sync(value, alert) => {
-                Line::from(Span::styled(format!("  {value}"), if *alert { theme::warn() } else { muted }))
-            }
-            HomeRow::Handoff(title, text) => Line::from(vec![
-                Span::styled(format!("  {}  ", crate::output::one_line(title, 40)), muted),
-                Span::styled(crate::output::one_line(text, 200), theme::text()),
-            ]),
-            HomeRow::Line(value) => Line::from(Span::styled(format!("  {value}"), muted)),
-            HomeRow::Projects => Line::from(Span::styled("  Choose a project", theme::accent())),
-            HomeRow::Blank => Line::raw(""),
-        })
-        .collect();
-    draw_list(f, app, area, Section::Home, lines, "No project work recorded yet.");
+    let split = app.home_list.iter().position(|r| *r == HomeRow::Column);
+    // the goal stands over both
+    let top = app.home_list.iter().take_while(|r| matches!(r, HomeRow::Goal(_) | HomeRow::Blank)).count();
+    let Some(split) = split.filter(|s| area.width >= TWO_COLUMNS && area.height > 6 && *s > top) else {
+        let lines = app.home_list.iter().map(|r| home_line(r, now, area.width as usize)).collect();
+        return draw_list(f, app, area, Section::Home, lines, "No project work recorded yet.");
+    };
+    let total = app.home_list.len();
+    app.top[super::app::index(Section::Home)] = 0;
+    app.page[super::app::index(Section::Home)] = area.height as usize;
+    let over = Rect { height: top as u16, ..area };
+    let below = Rect { y: area.y + top as u16, height: area.height - top as u16, ..area };
+    let half = below.width / 2;
+    draw_rows(f, app, over, 0..top, now);
+    draw_rows(f, app, Rect { width: half - 1, ..below }, top..split, now);
+    draw_rows(f, app, Rect { x: below.x + half + 1, width: below.width - half - 1, ..below }, split + 1..total, now);
+}
+
+/// Some rows of Home in a place of their own; they move only when the
+/// chosen one would be out of it.
+fn draw_rows(f: &mut Frame, app: &mut App, area: Rect, rows: std::ops::Range<usize>, now: i64) {
+    let cur = app.cur[super::app::index(Section::Home)];
+    let height = area.height as usize;
+    let down = if rows.contains(&cur) { (cur - rows.start + 1).saturating_sub(height) } else { 0 };
+    let focused = app.focus == Focus::Main && app.modal.is_none() && app.open.is_none();
+    for (i, row) in rows.skip(down).take(height).enumerate() {
+        let r = Rect { y: area.y + i as u16, height: 1, ..area };
+        let hovered = app.hover.is_some_and(|(x, y)| r.contains((x, y).into())) && app.home_list[row].acts();
+        let line = home_line(&app.home_list[row], now, area.width as usize);
+        let bar = if row == cur { Span::styled(mark::BAR, theme::chosen()) } else { Span::raw(" ") };
+        let style = match () {
+            _ if row == cur && focused => Some(theme::focus_text()),
+            _ if row == cur => Some(theme::text().add_modifier(Modifier::UNDERLINED)),
+            _ if hovered => Some(theme::hovered()),
+            _ => None,
+        };
+        let spans = std::iter::once(bar).chain(line.spans);
+        let line = match style {
+            Some(st) => Line::from(spans.map(|s| s.style(st)).collect::<Vec<_>>()),
+            None => Line::from(spans.collect::<Vec<_>>()),
+        };
+        f.render_widget(line, r);
+        app.hits.push((r, Hit::Row(row)));
+    }
+}
+
+/// The window that settles one subject: each decision kept or archived.
+fn draw_settle(f: &mut Frame, app: &mut App, area: Rect, groups: &[Vec<super::data::InForce>], at: usize, cur: usize) {
+    let Some(group) = groups.get(at) else { return };
+    let r = centered(area, 120, group.len() as u16 + 6);
+    f.render_widget(Clear, r);
+    let b = block(&format!("One subject, {} decisions in force · {} of {}", group.len(), at + 1, groups.len()), true);
+    let inner = b.inner(r);
+    f.render_widget(b, r);
+    const CHOICE: usize = 13; // "keep  archive"
+    let rows = (inner.height as usize).saturating_sub(3);
+    let down = (cur + 1).saturating_sub(rows);
+    for (i, d) in group.iter().enumerate().skip(down).take(rows) {
+        let rr = Rect { y: inner.y + 1 + (i - down) as u16, height: 1, ..inner };
+        let chosen = i == cur;
+        let style = if chosen { theme::focus_text() } else { theme::text() };
+        let room = (inner.width as usize).saturating_sub(CHOICE + 3);
+        let mut line = home_row(Span::styled(d.id.clone(), theme::accent()), &d.text, style, &d.date, room);
+        line.spans.insert(0, Span::styled(if chosen { mark::BAR } else { " " }, theme::chosen()));
+        let pick = |on: bool| if on { theme::focus_text().add_modifier(Modifier::UNDERLINED) } else { theme::faint() };
+        line.spans.extend([
+            Span::raw("   "),
+            Span::styled("keep", pick(!d.archive)),
+            Span::raw("  "),
+            Span::styled("archive", pick(d.archive)),
+        ]);
+        f.render_widget(line, rr);
+        app.hits.push((rr, Hit::Row(i)));
+    }
+    let hint = [("↑↓", "choose"), ("←→", "keep or archive"), ("Enter", "done, next"), ("Esc", "later")];
+    let foot = Rect { y: inner.bottom().saturating_sub(1), height: 1, ..inner };
+    f.render_widget(Line::from(keys(&hint)), foot);
 }
 
 /// No project yet: the banner where there is room, and the way to one.
@@ -1478,7 +1586,7 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         match app.section {
             Section::Home => {
-                vec![("Enter", "open"), ("n", "new note"), ("Ctrl+K", "commands"), ("/", "search"), ("q", "quit")]
+                vec![("Enter", "open"), ("u", "take back"), ("n", "new note"), ("q", "quit")]
             }
             Section::Projects => {
                 vec![("Enter", "open"), ("n", "new project"), ("/", "search"), ("Tab", "tabs"), ("q", "quit")]
@@ -1574,7 +1682,7 @@ fn draw_footer(f: &mut Frame, app: &mut App, area: Rect) {
 
 /// Text in lines of at most `width` characters, broken between words (a
 /// longer word, a path, inside it).
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut line = String::new();
     for word in text.split(' ') {
@@ -1761,6 +1869,7 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
                 "type a part of the name · ↑↓ choose · Enter take it · Esc close",
             );
         }
+        Modal::Settle { groups, at, cur } => draw_settle(f, app, area, &groups, at, cur),
         Modal::Search { text, results, cur, note } => {
             // what the note says first, where it is after it (once)
             let rows: Vec<(String, String, bool)> = results

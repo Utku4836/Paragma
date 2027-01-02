@@ -571,7 +571,6 @@ fn home_keeps_the_same_navigation_and_feed_order_in_full_screen() {
     app.home_list = vec![
         HomeRow::Goal("Prepare the atlas".into()),
         HomeRow::Blank,
-        HomeRow::Stats(1, 1),
         HomeRow::Title("Next actions".into()),
         HomeRow::Step(1, "Verify the route".into(), String::new()),
         HomeRow::Blank,
@@ -585,7 +584,7 @@ fn home_keeps_the_same_navigation_and_feed_order_in_full_screen() {
     ];
     app.home_list
         .extend((1..=14).map(|i| HomeRow::Record(String::new(), format!("Project event {i:02}"), format!("n{i}"), 1)));
-    app.set_cur(4);
+    app.set_cur(3);
     let narrow = screen(&mut app, 76, 23);
     let full = screen(&mut app, 148, 36);
     for output in [&narrow, &full] {
@@ -598,7 +597,7 @@ fn home_keeps_the_same_navigation_and_feed_order_in_full_screen() {
             .iter()
             .map(|word| output.lines().position(|line| line.contains(word)).unwrap())
             .collect();
-        assert_eq!(y, [7, 10, 13, 16]);
+        assert_eq!(y, [6, 9, 12, 15]);
     }
     assert!(!narrow.contains("Project event 14") && full.contains("Project event 14"));
     let mut term = Terminal::new(TestBackend::new(148, 36)).unwrap();
@@ -705,7 +704,7 @@ fn home_latest_decision_uses_current_records_and_recorded_order() {
     app.reload();
     app.go(Section::Home);
     assert_eq!(app.catalog.latest_decision.as_ref().unwrap().2, "d3");
-    assert!(screen(&mut app, 76, 23).contains("Use documented tide times"));
+    assert!(screen(&mut app, 76, 40).contains("Use documented tide times"));
 
     // An edit on a later day cannot date an undated decision; its actual
     // creation event remains the fallback. An edit-only record is undated.

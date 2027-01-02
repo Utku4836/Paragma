@@ -97,7 +97,7 @@ Run `pg` on its own. You and your agents share the same project files. Changes f
 
 | Tab | What to do |
 | --- | --- |
-| Home (**1**) | The goal and the next steps, what waits for you to settle, what your agents learned lately and what they got from memory. Its pages: **Projects** to switch, **Agents** to see who took a step and leave a message, **Activity** for the full entry of a change. In Activity, **w** summarizes agent writes from the past 14 days, **r** drafts release notes from completed steps and **c** copies the text; neither publishes anything. |
+| Home (**1**) | The goal; whether your agents are connected; what waits for you; the next steps; what your agents learned and what they got from memory. Several decisions on one subject are settled in a window, each kept or archived by itself. **u** takes back a change of the last 30 days. Its pages: **Projects** to switch, **Agents** to see who took a step and leave a message, **Activity** for the full entry of a change. In Activity, **w** summarizes agent writes from the past 14 days, **r** drafts release notes from completed steps and **c** copies the text; neither publishes anything. |
 | Notes (**2**) | Follow backlinks, drag a note to another folder or drop a file into the window to attach it. Drag the divider to resize the panes. If a file has changed, keep the draft and merge the edits or choose a version. Its page **Files** lists every attachment: **Enter** opens it, **d** says what it is, **g** goes to its note. |
 | Plan (**3**) | Track open, deferred and completed steps. Prefix a step with a version such as `0.8.0` to group it under that version. |
 | Memory (**4**) | Your own notes, in every project: read, correct, confirm or forget them. |
