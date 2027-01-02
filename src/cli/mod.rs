@@ -302,7 +302,6 @@ const REMOVED: &[(&str, &str)] = &[
     ("--orchestration", AUTONOMY),
     ("--job-off", AUTONOMY),
     ("--job-on", AUTONOMY),
-    ("--allow", AUTONOMY),
     ("--provider", AUTONOMY),
     ("--model", AUTONOMY),
     ("--token-cap", AUTONOMY),

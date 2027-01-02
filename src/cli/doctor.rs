@@ -333,7 +333,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     }
     {
         let hooks = super::hook::seen_lines(&crate::state::State::open(project)?);
-        for line in hooks {
+        for line in hooks.into_iter().chain(super::hook::failures(&cx.home)) {
             println!("{line}");
         }
     }

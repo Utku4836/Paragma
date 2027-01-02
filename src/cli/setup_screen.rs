@@ -18,10 +18,7 @@ const SCOPES: [&str; 4] = ["Every conversation", "One conversation", "This folde
 
 /// The choices on the first screen: (name, what it does).
 const MODES: [(&str, &str); 4] = [
-    (
-        "Recommended",
-        "instructions and hooks: the brief, the right notes and known fixes come by themselves",
-    ),
+    ("Recommended", "instructions and hooks: the brief, the right notes and known fixes come by themselves"),
     ("Instructions", "only a short section in the agent's instructions file; the agent calls pg when it thinks of it"),
     (
         "MCP",
