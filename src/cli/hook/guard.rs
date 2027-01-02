@@ -4,6 +4,7 @@
 //! hook.
 
 use crate::project::env::Secret;
+use crate::shell;
 use serde_json::Value;
 use std::io::Write;
 use std::path::Path;
@@ -67,9 +68,8 @@ pub fn stops(tool: &str, input: &Value, keys: &[Secret], cwd: &Path) -> Option<S
     if keys.is_empty() {
         return None;
     }
-    if tool == "Bash" {
-        let command = input["command"].as_str().unwrap_or("");
-        return commits(command).then(|| in_commit(command, &keys, cwd)).flatten();
+    if super::runs_a_line(tool) {
+        return in_commits(input["command"].as_str().unwrap_or(""), &keys, cwd);
     }
     for (file, text) in put_in(tool, input) {
         if env_file(&file) {
@@ -86,36 +86,20 @@ pub fn stops(tool: &str, input: &Value, keys: &[Secret], cwd: &Path) -> Option<S
     None
 }
 
-/// Whether a command line makes a commit.
-fn commits(command: &str) -> bool {
-    let words: Vec<&str> = command.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(')).collect();
-    words.iter().enumerate().any(|(i, w)| {
-        w.rsplit('/').next() == Some("git")
-            && words[i + 1..].iter().filter(|w| !w.is_empty()).take(8).any(|w| *w == "commit")
-    })
-}
-
-/// A key in what the commit would take in: what is staged, and what the same
-/// line adds or commits straight from the files, in every checkout it names.
-fn in_commit(command: &str, keys: &[&Secret], cwd: &Path) -> Option<String> {
-    let words: Vec<&str> = command
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
-        .map(|w| w.trim_matches(['"', '\'']))
-        .filter(|w| !w.is_empty())
+/// A key in what a commit of this line would take in: what is staged, and
+/// what the line adds or commits straight from the files, in every checkout
+/// a commit of it is made in.
+fn in_commits(line: &str, keys: &[&Secret], cwd: &Path) -> Option<String> {
+    let commands = shell::placed(line, cwd);
+    let git: Vec<(std::path::PathBuf, &Vec<String>)> = commands
+        .iter()
+        .map(|(at, c)| (shell::git_folder(c, at), c))
+        .filter(|(at, c)| shell::is(c, "git commit", at) || shell::is(c, "git add", at))
         .collect();
-    // where each commit of the line is made
-    let (mut here, mut places) = (cwd.to_path_buf(), Vec::new());
-    for (i, w) in words.iter().enumerate() {
-        match *w {
-            "cd" => here = words.get(i + 1).map_or(here.clone(), |to| here.join(to)),
-            "commit" => {
-                let git = words[..i].iter().rposition(|w| w.rsplit('/').next() == Some("git")).unwrap_or(i);
-                let there = words[git..i].windows(2).find(|p| p[0] == "-C").map(|p| here.join(p[1]));
-                places.push(there.unwrap_or_else(|| here.clone()));
-            }
-            _ => {}
-        }
-    }
+    let words: Vec<&str> = git.iter().flat_map(|(_, c)| c.iter().map(String::as_str)).collect();
+    let mut places: Vec<&Path> =
+        git.iter().filter(|(at, c)| shell::is(c, "git commit", at)).map(|(at, _)| at.as_path()).collect();
+    places.dedup();
     let (key, file, line) = places.iter().find_map(|place| in_checkout(place, &words, keys))?;
     Some(format!(
         "Paragma: this commit would hold the value of ${key} ({file}:{line}). Take it out and read it from the \
@@ -244,9 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn commits_are_known_by_their_command_and_the_line_is_named() {
-        assert!(commits("git commit -m x") && commits("cd a && git -c user.name=t commit -qm x"));
-        assert!(!commits("git log --grep commits") && !commits("echo commit"));
+    fn the_line_a_key_is_on_is_named() {
         let diff = "+++ b/src/a.go\n@@ -1,0 +7,2 @@\n+fine\n+k = \"shk_9f8e7d6c5b\"\n";
         let k = key("SHOP_API", "shk_9f8e7d6c5b");
         assert_eq!(added(diff, &[&k]), Some(("SHOP_API".into(), "src/a.go".into(), 8)));
@@ -295,6 +277,9 @@ mod tests {
             assert!(stop(c).is_some_and(|s| s.contains("(new.go:1)")), "{c}");
         }
         git(&a, &["add", "-A"]);
-        assert!(stop("git commit -m x").is_some());
+        for c in ["git commit -m x", "git 'commit' -m x", "bash -c 'git commit -m x'", "eval \"git commit -m x\""] {
+            assert!(stop(c).is_some(), "{c}");
+        }
+        assert!(stop("git log --grep commit").is_none() && stop("echo git commit").is_none());
     }
 }

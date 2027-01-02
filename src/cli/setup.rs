@@ -95,6 +95,10 @@ struct Options {
     #[arg(long)]
     json: bool,
 
+    /// Let hooks and apps run the version of pg before this one again
+    #[arg(long, conflicts_with_all = ["list", "check", "update", "hooks", "no_hooks", "mcp", "no_mcp", "global", "dir"])]
+    back: bool,
+
     /// Bring what pg set up (instructions, hooks, MCP servers) up to this version now; a new version does it by
     /// itself before its first command. Only Paragma's own lines change, never yours
     #[arg(long, conflicts_with_all = ["list", "hooks", "no_hooks", "mcp", "no_mcp", "global", "dir"])]
@@ -196,6 +200,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         } else {
             print!("{}", whole::settings_text(&cx.home, &style));
         }
+        return Ok(());
+    }
+    if a.back {
+        let now = crate::program::back()?;
+        println!("ok hooks and apps run pg {now} again; the next version you install takes its place");
         return Ok(());
     }
     if a.check || a.remove {
@@ -322,7 +331,7 @@ fn mcp_setup(home: &Home, style: &Style, id: &str, add: bool) -> Result<()> {
 
 /// Adds or takes out Paragma's MCP server in one app; the line saying how.
 pub(super) fn mcp_connect(home: &Home, style: &Style, c: &mcp::Client, add: bool) -> Result<String> {
-    let change = if add { mcp::install(c, &std::env::current_exe()?)? } else { mcp::remove(c)? };
+    let change = if add { mcp::install(c, &crate::program::to_run()?)? } else { mcp::remove(c)? };
     if add {
         crate::upgrade::remember_mcp(home, c.id);
     }
@@ -364,7 +373,7 @@ pub(super) fn connect(
     };
     let mut lines = vec![line(path, &what)];
     if let Some(file) = hooks_file {
-        let exe = std::env::current_exe()?;
+        let exe = crate::program::to_run()?;
         let what = match hooks::install(agent.id, file, &exe)? {
             hooks::Change::Written => "hooks written",
             hooks::Change::Unchanged => "hooks already up to date",

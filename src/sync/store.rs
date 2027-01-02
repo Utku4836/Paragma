@@ -15,6 +15,7 @@
 //! become such a `.conflict.md` too. Every file written there is read back
 //! and compared.
 
+use super::guard::{self, Removals};
 use super::repo::{conflict_name, device_dir, fingerprint, kept, remove_empty_dirs, walk};
 use super::{Config, MARKER, format};
 use crate::project::Home;
@@ -134,7 +135,9 @@ impl Store for Folder {
         let mut tmp = tempfile::Builder::new().prefix(TEMP).tempfile_in(dir)?;
         std::io::Write::write_all(&mut tmp, bytes)
             .with_context(|| format!("write {rel} in {}", self.root.display()))?;
-        tmp.persist(&to).with_context(|| format!("put {rel} in place in {}", self.root.display()))?;
+        #[allow(clippy::disallowed_methods, reason = "a file in the sync's place, not memory")]
+        let put = tmp.persist(&to);
+        put.with_context(|| format!("put {rel} in place in {}", self.root.display()))?;
         if std::fs::read(&to).ok().as_deref() != Some(bytes) {
             return Err(ReadBack { rels: vec![rel.to_string()], place: self.place() }.into());
         }
@@ -142,11 +145,8 @@ impl Store for Folder {
     }
 
     fn remove(&self, rel: &str) -> Result<()> {
-        match std::fs::remove_file(self.root.join(rel)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("remove {rel} in {}", self.root.display())),
-        }
+        crate::sync::fsx::remove_gone(self.root.join(rel))
+            .with_context(|| format!("remove {rel} in {}", self.root.display()))?;
         remove_empty_dirs(&self.root, rel);
         Ok(())
     }
@@ -165,12 +165,6 @@ fn stamp(m: &std::fs::Metadata) -> String {
 
 /// What a sync did.
 pub use super::repo::Outcome;
-
-/// More of the files than this share gone from one side at once, of more
-/// than `MASS` files, is not taken as deleted: a cloud folder emptied by
-/// its program, a disk not there, are said instead.
-const MASS_SHARE: f64 = 0.5;
-const MASS: usize = 10;
 
 /// A file as it was at the last sync: its bytes' fingerprint here and
 /// there, and its stamp there.
@@ -194,6 +188,12 @@ pub struct Mirror<'a> {
     /// Files changed only here, written to the place together at the end
     /// of the sync.
     sending: std::cell::RefCell<Vec<(String, Vec<u8>)>>,
+    /// What the owner said about files gone from one side.
+    removals: Removals,
+    /// Key files gone here that stay in the place, and those gone there
+    /// that stay here (sync/guard.rs).
+    stay_there: std::cell::RefCell<BTreeSet<String>>,
+    stay_here: std::cell::RefCell<BTreeSet<String>>,
 }
 
 impl<'a> Mirror<'a> {
@@ -206,7 +206,16 @@ impl<'a> Mirror<'a> {
             env: std::cell::Cell::new(config.env && !config.public),
             fetched: Default::default(),
             sending: Default::default(),
+            removals: Removals::default(),
+            stay_there: Default::default(),
+            stay_here: Default::default(),
         }
+    }
+
+    /// With what the owner said about files gone from one side.
+    pub fn removing(mut self, removals: Removals) -> Mirror<'a> {
+        self.removals = removals;
+        self
     }
 
     fn manifest_path(&self) -> PathBuf {
@@ -260,12 +269,12 @@ impl<'a> Mirror<'a> {
         match bytes {
             Some(b) if is_text(rel) => {
                 if let Some(d) = p.parent() {
-                    let _ = std::fs::create_dir_all(d);
+                    let _ = crate::safe::create_dir(d);
                 }
                 let _ = crate::sync::fsx::write(&p, b);
             }
             _ => {
-                let _ = std::fs::remove_file(&p);
+                let _ = crate::safe::remove(&p);
             }
         }
     }
@@ -362,6 +371,7 @@ impl<'a> Mirror<'a> {
             let saved = self.save_base(&base);
             if done.is_ok() {
                 saved?;
+                guard::kept_there(self.home, self.stay_there.borrow().clone(), &self.store.place())?;
             }
         }
         done.map(|()| out)
@@ -429,17 +439,48 @@ impl<'a> Mirror<'a> {
         let held = self.held();
         // most of the files gone from one side at once: said, not followed.
         // Moved or archived ones are not gone, they have come up elsewhere
-        let new_there = there.keys().filter(|r| !base.contains_key(*r)).count();
-        let new_here = here.iter().filter(|r| !base.contains_key(*r)).count();
-        let gone_there = base.keys().filter(|r| !there.contains_key(*r) && !busy.contains(*r)).count();
-        let gone_here = base.keys().filter(|r| !here.contains(*r) && !held.contains(*r)).count();
-        let (gone_there, gone_here) = (gone_there.saturating_sub(new_there), gone_here.saturating_sub(new_here));
-        for (gone, side) in [(gone_there, self.store.place()), (gone_here, "this computer".to_string())] {
-            if base.len() > MASS && gone as f64 > base.len() as f64 * MASS_SHARE {
-                bail!(
-                    "{gone} of the memory's {} files are gone from {side} since the last sync: not followed (pg sync restore brings a backup back; pg sync disconnect stops syncing)",
-                    base.len()
-                );
+        let new_there: Vec<&String> = there.keys().filter(|r| !base.contains_key(*r)).collect();
+        let new_here: Vec<&String> = here.iter().filter(|r| !base.contains_key(*r)).collect();
+        let (stay_there, stay_here) = self.keys_staying(base, &here, &there)?;
+        // (projects staying here, and .env files turned off, are not gone)
+        let counts = |r: &&String| self.config.goes(r) && (self.env.get() || !is_env(r));
+        let all = base.keys().filter(counts).count();
+        // (with no stamp: kept here by an earlier sync, not gone since)
+        let gone_there: Vec<String> = base
+            .keys()
+            .filter(counts)
+            .filter(|r| !there.contains_key(*r) && !busy.contains(*r) && !stay_here.contains(*r))
+            .filter(|r| !base[*r].stamp.is_empty())
+            .cloned()
+            .collect();
+        let gone_here: Vec<String> = base
+            .keys()
+            .filter(counts)
+            .filter(|r| !here.contains(*r) && !held.contains(*r) && !stay_there.contains(*r))
+            .cloned()
+            .collect();
+        match self.removals {
+            Removals::Ask => {
+                guard::check(all, &gone_there, new_there.len(), &self.store.place())?;
+                guard::check(all, &gone_here, new_here.len(), "this computer")?;
+            }
+            Removals::Take => {}
+            Removals::Back => {
+                // as if never synced: each goes back to the side that lost it
+                // (one that moved is not lost)
+                let mut moved = BTreeSet::new();
+                for rel in new_here {
+                    moved.extend(super::fsx::read_optional(projects.join(rel))?.map(|b| fingerprint(&b)));
+                }
+                let held_back: Vec<String> =
+                    base.iter().filter(|(_, w)| w.stamp.is_empty()).map(|(r, _)| r.clone()).collect();
+                for rel in gone_here.iter().chain(&gone_there).chain(&stay_there).chain(&stay_here).chain(&held_back) {
+                    let kept = stay_there.contains(rel) || stay_here.contains(rel);
+                    if base.get(rel).is_some_and(|w| kept || !moved.contains(&w.hash)) {
+                        base.remove(rel);
+                        self.keep_base_text(rel, None);
+                    }
+                }
             }
         }
         // a cloud program's copies of a file two computers changed at once
@@ -481,6 +522,9 @@ impl<'a> Mirror<'a> {
             self.make_room(&here, base, out)?;
         }
         let here: BTreeSet<String> = self.local_files()?.into_iter().collect();
+        let (stay_there, stay_here) = self.keys_staying(base, &here, &there)?;
+        self.stay_there.replace(stay_there);
+        self.stay_here.replace(stay_here);
         let mut all: BTreeSet<String> = here;
         all.extend(there.keys().cloned());
         all.extend(base.keys().cloned());
@@ -770,6 +814,55 @@ impl<'a> Mirror<'a> {
         }
     }
 
+    /// The key files that lost their keys on one side and are not moved to
+    /// another key file: (gone or emptied here, gone there). Neither is
+    /// followed, unless the owner said the ones gone here are.
+    fn keys_staying(
+        &self,
+        base: &BTreeMap<String, Was>,
+        here: &BTreeSet<String>,
+        there: &BTreeMap<String, String>,
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+        let (mut out, mut back) = (BTreeSet::new(), BTreeSet::new());
+        if !self.env.get() {
+            return Ok((out, back));
+        }
+        let projects = self.home.projects_dir();
+        let (mut came_here, mut came_there) = (Vec::new(), Vec::new());
+        for rel in here.iter().filter(|r| is_env(r) && !base.contains_key(*r)) {
+            came_here.extend(super::fsx::read_optional(projects.join(rel))?);
+        }
+        for rel in there.keys().filter(|r| is_env(r) && !base.contains_key(*r)) {
+            came_there.extend(self.store.read_opt(rel)?);
+        }
+        for (rel, was) in base.iter().filter(|(r, _)| is_env(r)) {
+            let now = match here.contains(rel) {
+                true => super::fsx::read_optional(projects.join(rel))?,
+                false => None,
+            };
+            if self.removals != Removals::Take
+                && there.contains_key(rel)
+                && now.as_deref().map(fingerprint) != Some(was.hash)
+            {
+                // (what it was is not known: a file gone is kept)
+                let old = self.base_text(rel);
+                if old.as_deref().map_or(now.is_none(), |old| {
+                    guard::drops_keys(old, now.as_deref()) && !guard::moved(old, &mut came_here)
+                }) {
+                    out.insert(rel.clone());
+                }
+            }
+            if let Some(now) = &now
+                && !there.contains_key(rel)
+                && !was.stamp.is_empty()
+                && !guard::moved(now, &mut came_there)
+            {
+                back.insert(rel.clone());
+            }
+        }
+        Ok((out, back))
+    }
+
     /// A file of the place: read ahead with the others, else now.
     fn fetch(&self, rel: &str) -> Result<Vec<u8>> {
         match self.fetched.borrow_mut().remove(rel) {
@@ -816,6 +909,8 @@ impl<'a> Mirror<'a> {
         };
         match (here_changed, there_changed) {
             (false, false) => {}
+            // keys gone here stay in the place as they are
+            (true, false) if self.stay_there.borrow().contains(rel) => {}
             (true, false) => match &local {
                 Some(b) => {
                     // The local file reserves its name. Only real remote files
@@ -836,15 +931,26 @@ impl<'a> Mirror<'a> {
             (false, true) => match &stamp {
                 Some(s) => {
                     let bytes = self.fetch(rel)?;
-                    take(&bytes, s, base)?;
-                    out.got += 1;
+                    match &local {
+                        // emptied of its keys there: they stay here
+                        Some(now) if is_env(rel) && guard::drops_keys(now, Some(&bytes)) => {
+                            base.insert(rel.to_string(), Was { hash: fingerprint(now), stamp: s.clone() });
+                            guard::kept_here(self.home, &[rel.to_string()], &self.store.place());
+                        }
+                        _ => {
+                            take(&bytes, s, base)?;
+                            out.got += 1;
+                        }
+                    }
                 }
                 // keys are never deleted here because they are gone there
-                // (.env turned off on another computer, said before its
-                // marker came): kept, and not sent again until changed
-                None if is_env(rel) && local.is_some() => {
+                // (removed on another computer, or .env turned off there
+                // and said before its marker came): kept, and not sent
+                // again until changed
+                None if self.stay_here.borrow().contains(rel) => {
                     let hash = local.as_ref().map(|b| fingerprint(b)).unwrap_or(0);
                     base.insert(rel.to_string(), Was { hash, stamp: String::new() });
+                    guard::kept_here(self.home, &[rel.to_string()], &self.store.place());
                 }
                 None => {
                     if local.is_some() {
@@ -871,6 +977,15 @@ impl<'a> Mirror<'a> {
                     (Some(a), None) => {
                         put(a, base, there)?;
                         out.sent += 1;
+                    }
+                    // keys emptied on one side are not joined away
+                    (Some(a), Some(b)) if is_env(rel) && guard::drops_keys(a, Some(b)) => {
+                        put(a, base, there)?;
+                        out.sent += 1;
+                    }
+                    (Some(a), Some(b)) if is_env(rel) && guard::drops_keys(b, Some(a)) => {
+                        take(b, stamp.as_deref().unwrap_or(""), base)?;
+                        out.got += 1;
                     }
                     (None, Some(b)) => {
                         take(b, stamp.as_deref().unwrap_or(""), base)?;
@@ -953,8 +1068,8 @@ impl<'a> Mirror<'a> {
     /// no base joins both sides (a note both have keeps both sides' lines).
     pub fn restore(&self) -> Result<Outcome> {
         self.known_marker()?;
-        let _ = std::fs::remove_file(self.manifest_path());
-        let _ = std::fs::remove_dir_all(&self.base_dir);
+        let _ = crate::safe::remove(&self.manifest_path());
+        let _ = crate::safe::remove_tree(&self.base_dir);
         // connected to on purpose: a note that the memory left is taken out
         if self.marker().is_some_and(|m| m.get("moved_to").is_some_and(|v| !v.is_null())) {
             self.mark(None)?;
@@ -999,9 +1114,18 @@ impl<'a> Mirror<'a> {
         let projects = self.home.projects_dir();
         let here: BTreeSet<String> = self.local_files()?.into_iter().collect();
         let held = self.held();
-        for rel in self.there_files()? {
-            if !here.contains(&rel) && !held.contains(&rel) {
-                self.store.remove(&rel)?;
+        let there: BTreeSet<String> = self.there_files()?.into_iter().collect();
+        let mut came = Vec::new();
+        for rel in here.iter().filter(|r| is_env(r) && !there.contains(*r)) {
+            came.extend(super::fsx::read_optional(projects.join(rel))?);
+        }
+        for rel in &there {
+            // (keys this computer has no file for stay, as in a repository)
+            if !here.contains(rel)
+                && !held.contains(rel)
+                && (!is_env(rel) || guard::moved(&self.store.read(rel)?, &mut came))
+            {
+                self.store.remove(rel)?;
             }
         }
         let mut sent = 0;

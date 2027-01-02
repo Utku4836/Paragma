@@ -6,7 +6,7 @@
 
 use super::{Label, Origin, Personal, Preference};
 use crate::embed;
-use crate::output::one_line;
+use crate::output::{flat, one_line};
 use crate::project::Home;
 use anyhow::Result;
 use rusqlite::Connection;
@@ -19,6 +19,7 @@ pub const CATEGORIES: &[&str] = &["About me", "Preferences", "Rules", "Open topi
 pub const PRIVATE: &str = "Private";
 pub const BEFORE: &str = "before ";
 pub const MUST: &str = "must";
+pub const ASK: &str = "ask first";
 /// A note this close to the message is worth giving.
 const SPEAK: f32 = 0.42;
 /// ... and this close, when personal memory itself was asked.
@@ -29,7 +30,8 @@ const BESIDE: usize = 2;
 pub const SAME: f32 = 0.88;
 /// ... or are on the same subject: worth a look before a second one is kept.
 pub const SUBJECT: f32 = 0.60;
-const LINE: usize = 160;
+/// Characters of a note: a wish cut short is not followed.
+const LINE: usize = 400;
 /// A guess older than this is asked about.
 const GUESS_DAYS: i64 = 14;
 
@@ -90,7 +92,7 @@ pub fn has(r: &Preference, tag: &str) -> bool {
 /// "- p3 (preference): Short answers." A guess is named as one.
 pub fn line(r: &Preference) -> String {
     let guess = if r.origin == Origin::Inferred { ", an agent's guess, not the user's word" } else { "" };
-    format!("- p{} ({}{guess}): {}", r.id, r.category, one_line(&said(r), LINE))
+    format!("- p{} ({}{guess}): {}", r.id, r.category, flat(&said(r), LINE))
 }
 
 /// The note closest to a message, when close enough and not told yet.
@@ -104,82 +106,84 @@ pub fn for_message(home: &Home, told: &HashSet<String>, message: &str) -> Result
     Ok(found.map(|(close, r)| (format!("p{}", r.id), line(r), close)))
 }
 
-/// A command without the text it only carries: a here-document's body and
-/// quoted strings are a file or a message, not what is run. What `sh -c`
-/// and the like take in quotes is.
-fn spoken(command: &str) -> String {
-    let mut out = String::new();
-    let mut ends: Vec<String> = Vec::new();
-    let mut quote: Option<(char, bool)> = None;
-    for line in command.split_inclusive('\n') {
-        if let Some(end) = ends.first() {
-            if line.trim() == end {
-                ends.remove(0);
-            }
-            continue;
-        }
-        let mut before = ' ';
-        for (i, c) in line.char_indices() {
-            match quote {
-                Some((q, _)) if c == q && before != '\\' => quote = None,
-                Some((_, run)) => out.extend(run.then_some(c)),
-                None if matches!(c, '\'' | '"') && before != '\\' => {
-                    let script = out
-                        .split_whitespace()
-                        .last()
-                        .is_some_and(|w| w.starts_with('-') && !w.starts_with("--") && w.ends_with('c'));
-                    // these run what they are given as a command
-                    let first = out.rsplit([';', '&', '|', '\n', '(']).next().and_then(|s| s.split_whitespace().next());
-                    let run = script || first.is_some_and(|w| ["eval", "ssh", "watch"].contains(&w));
-                    quote = Some((c, run));
-                    out.push(' ');
-                }
-                None => {
-                    if c == '<' && before == '<' && !line[i + 1..].starts_with('<') && !line[..i - 1].ends_with('<') {
-                        let word = line[i + 1..].trim_start_matches('-').trim_start();
-                        let end: String = word
-                            .trim_start_matches(['\'', '"', '\\'])
-                            .chars()
-                            .take_while(|c| c.is_alphanumeric() || *c == '_')
-                            .collect();
-                        ends.extend((!end.is_empty()).then_some(end));
-                    }
-                    out.push(c);
-                }
-            }
-            before = if before == '\\' && c == '\\' { ' ' } else { c };
-        }
-    }
-    out
+/// What a rule for a command does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Force {
+    /// It is said beside the command.
+    Say,
+    /// The command stops once, until the rule is read.
+    Stop,
+    /// The command waits for the owner's word.
+    Ask,
 }
 
-/// Notes to read before a command: tagged "before <word>", the word among
-/// the command's own. With each, whether it must be read first.
-pub fn before(home: &Home, told: &HashSet<String>, command: &str) -> Result<Vec<(String, String, bool)>> {
+/// When agents get a note without asking for it, in a few words.
+pub fn when(r: &Preference, settings: &crate::settings::Settings) -> String {
+    let private = r.category.split('/').next().unwrap_or("").eq_ignore_ascii_case(PRIVATE);
+    let commands: Vec<&str> = r.tags.iter().filter_map(|t| t.strip_prefix(BEFORE)).collect();
+    let stops = has(r, MUST) || has(r, ASK);
+    let manual = settings.mode == "manual";
+    if private || !settings.personal {
+        let why = if private { "private" } else { "personal memory is off in Settings" };
+        return format!("only when asked for ({why})");
+    }
+    if r.origin == Origin::Inferred {
+        return match manual {
+            true => "only when asked for (manual mode)".into(),
+            false => "with a message close to it, named as an agent's guess".into(),
+        };
+    }
+    if !commands.is_empty() && (stops || !manual) {
+        let does = match (has(r, ASK), has(r, MUST)) {
+            (true, _) => ", which waits for your answer",
+            (_, true) => ", which stops once",
+            _ => "",
+        };
+        return format!("right before {}{does}", commands.join(", "));
+    }
+    match manual {
+        true => "only when asked for (manual mode)".into(),
+        false => "when a conversation starts, and with a message close to it".into(),
+    }
+}
+
+/// The owner's rule for a command that is about to run.
+pub struct Ruled {
+    pub id: String,
+    pub line: String,
+    /// The command it is for, as the owner named it.
+    pub command: String,
+    pub force: Force,
+}
+
+/// The notes to read before a command: tagged "before git push", one of
+/// what the line runs being that (shell.rs).
+pub fn before(home: &Home, line_run: &str, here: &std::path::Path) -> Result<Vec<Ruled>> {
     let p = Personal::load(home)?;
-    // each command of the line, as its words
-    let commands: Vec<Vec<String>> = spoken(command)
-        .split([';', '&', '|', '\n'])
-        .map(|c| {
-            c.split(|c: char| !c.is_alphanumeric() && c != '-')
-                .filter(|w| !w.is_empty() && !w.starts_with('-'))
-                .map(str::to_lowercase)
-                .collect()
-        })
+    let rules: Vec<(&Preference, &str)> = open_ones(&p)
+        .filter(|r| r.origin == Origin::Stated)
+        .flat_map(|r| r.tags.iter().filter_map(move |t| Some((r, t.strip_prefix(BEFORE)?))))
         .collect();
-    // "git push": its words in their order, whatever stands between
-    let holds = |said: &str| {
-        let said = said.to_lowercase();
-        commands.iter().any(|c| {
-            let mut words = c.iter();
-            !said.trim().is_empty() && said.split_whitespace().all(|w| words.any(|x| x == w))
-        })
-    };
-    Ok(open_ones(&p)
-        .filter(|r| r.origin == Origin::Stated && !told.contains(&format!("p{}", r.id)))
-        .filter(|r| r.tags.iter().filter_map(|t| t.strip_prefix(BEFORE)).any(&holds))
-        .map(|r| (format!("p{}", r.id), line(r), has(r, MUST)))
-        .collect())
+    if rules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let commands = crate::shell::placed(line_run, here);
+    let mut out: Vec<Ruled> = Vec::new();
+    for (r, command) in rules {
+        let id = format!("p{}", r.id);
+        if out.iter().any(|o| o.id == id)
+            || !commands.iter().any(|(at, c)| crate::shell::is(c, command, &crate::shell::git_folder(c, at)))
+        {
+            continue;
+        }
+        let force = match (has(r, ASK), has(r, MUST)) {
+            (true, _) => Force::Ask,
+            (_, true) => Force::Stop,
+            _ => Force::Say,
+        };
+        out.push(Ruled { id, line: line(r), command: command.to_string(), force });
+    }
+    Ok(out)
 }
 
 /// The owner in a few lines, for the start of a conversation: rules, what
@@ -196,7 +200,7 @@ pub fn card(home: &Home, tokens: usize) -> Result<Vec<String>> {
             return 5;
         }
         match CATEGORIES.iter().position(|c| c.eq_ignore_ascii_case(top)) {
-            _ if has(r, MUST) => 0,
+            _ if has(r, MUST) || has(r, ASK) => 0,
             Some(2) => 1,
             Some(0) => 3,
             Some(3) => 4,
@@ -262,13 +266,15 @@ pub fn upkeep(home: &Home, now: i64) -> Result<Vec<String>> {
 }
 
 /// The tags of a note, made when they are new.
-pub fn tags(p: &mut Personal, before: Option<&str>, must: bool) -> Result<Vec<String>> {
+pub fn tags(p: &mut Personal, before: Option<&str>, force: Force) -> Result<Vec<String>> {
     let mut wanted: Vec<String> = Vec::new();
     for word in before.unwrap_or("").split(',').map(str::trim).filter(|w| !w.is_empty()) {
         wanted.push(format!("{BEFORE}{}", word.to_lowercase()));
     }
-    if must {
-        wanted.push(MUST.into());
+    match force {
+        Force::Say => {}
+        Force::Stop => wanted.push(MUST.into()),
+        Force::Ask => wanted.push(ASK.into()),
     }
     for t in &wanted {
         if p.resolve(Label::Tag, t).is_err() {
@@ -276,27 +282,4 @@ pub fn tags(p: &mut Personal, before: Option<&str>, must: bool) -> Result<Vec<St
         }
     }
     p.tags_for(&wanted)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::spoken;
-
-    #[test]
-    fn a_command_is_what_runs_not_the_text_it_carries() {
-        for (command, has) in [
-            ("git commit -m 'fix'", true),
-            ("cd x && git add -A && git commit -qm \"a \\\"b\\\" c\"", true),
-            ("bash -c 'git commit -m x'", true),
-            ("sh -lc \"git commit\"", true),
-            ("cat > a.md <<'E'\nhow to commit\nE\ngit commit", true),
-            ("cat > a.md <<'E'\nhow to commit\nE\nls", false),
-            ("cat <<-EOF | wc\ncommit\nEOF", false),
-            ("echo \"commit later\"", false),
-            ("grep -rn 'commit' src", false),
-            ("cat <<< commit", true),
-        ] {
-            assert_eq!(spoken(command).contains("commit"), has, "{command}: {:?}", spoken(command));
-        }
-    }
 }

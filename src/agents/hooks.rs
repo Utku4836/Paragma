@@ -28,7 +28,7 @@ fn events(agent: &str) -> &'static [(&'static str, Option<&'static str>)] {
             ("SessionStart", Some("startup|resume|clear|compact")),
             ("UserPromptSubmit", None),
             ("SubagentStart", None),
-            ("PreToolUse", Some("Bash|Edit|Write|MultiEdit|NotebookEdit")),
+            ("PreToolUse", Some("Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit")),
             ("PostToolUse", Some("Bash|Edit|Write|MultiEdit|NotebookEdit")),
             ("PostToolUseFailure", Some("Bash")),
             ("Stop", None),
@@ -114,7 +114,7 @@ pub fn remove(path: &Path) -> Result<Change> {
         if !installed(path) {
             return Ok(Change::Unchanged); // a file of that name, but not pg's
         }
-        std::fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
+        crate::safe::remove(path)?;
         return Ok(Change::Written);
     }
     let before = read(path)?;
@@ -324,7 +324,7 @@ fn write_if_changed(path: &Path, before: &Value, after: &Value) -> Result<Change
     if before == after {
         return Ok(Change::Unchanged);
     }
-    let text = serde_json::to_string_pretty(after)? + "\n";
+    let text = super::layout::apply(&std::fs::read_to_string(path).unwrap_or_default(), before, after);
     crate::project::files::write_settings(path, text.as_bytes())?;
     Ok(Change::Written)
 }

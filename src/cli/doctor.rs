@@ -184,7 +184,7 @@ fn experts(cx: &Context, project: &crate::project::Project) -> Result<()> {
             .count()
     };
     println!(
-        "what pg did by itself (30 days): {} for conversations that stopped, {}, {}, {}, recipes kept {}; {} undone (pg undo lists them)",
+        "what pg did by itself (30 days): {} for conversations that stopped, {}, {}, {}, recipes kept {}; {} undone (pg undo --list)",
         count(count_of("handoff") as i64, "handoff"),
         count(count_of("draft") as i64, "draft record"),
         count(count_of("flaky") as i64, "flaky test record"),
@@ -246,7 +246,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     if a.rebuild {
         index.rebuild(project)?;
         for f in ["code.db", "code.db-wal", "code.db-shm"] {
-            let _ = std::fs::remove_file(project.meta_dir().join(f));
+            let _ = crate::safe::remove(&project.meta_dir().join(f));
         }
     }
     let code = crate::code::notes::open(&cx.home, project)?;
@@ -291,6 +291,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     for line in keys_out_of_place(cx, project) {
         println!("{line}");
     }
+    for line in crate::damage::lines(&cx.home, Some(project)) {
+        println!("{line}");
+    }
     for problem in crate::settings::Settings::load(&cx.home).problems {
         println!("config.toml, not read: {problem}");
     }
@@ -312,8 +315,15 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         let verb = if without_id == 1 { "is" } else { "are" };
         println!("{} without an id (written outside pg) {verb} found by path", count(without_id, "note"));
     }
-    if crate::advisor::without_a_key(&cx.home).contains(&project.name) {
-        println!("the advisor is on, but this project keeps no key for it: {}", crate::advisor::GIVE_A_KEY);
+    if crate::advisor::chosen(&crate::settings::Settings::load(&cx.home)).is_some()
+        && let Some(pace) = crate::advisor::pace(&cx.home)
+    {
+        println!("advisor: {pace}");
+    }
+    if let Some(provider) = crate::advisor::chosen(&crate::settings::Settings::load(&cx.home))
+        && crate::advisor::without_a_key(&cx.home).contains(&project.name)
+    {
+        println!("the advisor is on, but this project keeps no key for it: {}", provider.give_a_key());
     }
     for line in crate::record::secrets::in_notes_lines(project) {
         println!("{line}");

@@ -80,6 +80,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     if let Some(number) = a.take {
         take(project, &state, number, a.force, &cx.cwd.to_string_lossy())?;
     }
+    let mut not_there: Vec<String> = Vec::new();
     if a.changes() {
         let text = a.text.join(" ");
         if a.edit.is_some() && text.trim().is_empty() {
@@ -100,12 +101,12 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             Some("end") => Some(plan::After::End),
             Some(n) => Some(plan::After::Step(numbers(&[n.to_string()], "--after")?[0])),
         };
-        let (_, said) = update_note(project, plan::FILE, |n, exists, _| {
+        let (_, (said, missed)) = update_note(project, plan::FILE, |n, exists, _| {
             if !exists {
                 n.props.set_text("type", Kind::Project.as_str());
                 n.props.set_text("title", project.name.clone());
             }
-            let mut said = Vec::new();
+            let (mut said, mut missed): (Vec<String>, Vec<String>) = Default::default();
             if let Some(number) = a.edit {
                 let old = number.checked_sub(1).and_then(|i| plan::steps(n).get(i).map(|s| s.text.clone()));
                 let text = plan::rewritten(old.as_deref().unwrap_or_default(), &text);
@@ -137,7 +138,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 let mut changed: i64 = 0;
                 for &number in list {
                     let Some(step) = open(number) else {
-                        said.push(format!("no open step {number}"));
+                        missed.push(format!("no open step {number}"));
                         continue;
                     };
                     let text =
@@ -145,7 +146,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                     plan::edit_number(n, number, &text);
                     changed += 1;
                 }
-                said.insert(0, format!("ok {} {what}", count(changed, "step")));
+                said.extend((changed > 0).then(|| format!("ok {} {what}", count(changed, "step"))));
             }
             for (list, later, what) in [(&defer, true, "deferred"), (&resume, false, "back in the work")] {
                 if list.is_empty() {
@@ -155,30 +156,30 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 for &number in list {
                     match plan::defer_number(n, number, later) {
                         Some(_) => changed += 1,
-                        None => said.push(format!("no step {number} that is not done")),
+                        None => missed.push(format!("no step {number} that is not done")),
                     }
                 }
-                said.insert(0, format!("ok {} {what}", count(changed, "step")));
+                said.extend((changed > 0).then(|| format!("ok {} {what}", count(changed, "step"))));
             }
             if !done.is_empty() {
                 let mut closed: i64 = 0;
                 for &number in &done {
                     match plan::close_number(n, number) {
                         Some(_) => closed += 1,
-                        None => said.push(format!("no open step {number}")),
+                        None => missed.push(format!("no open step {number}")),
                     }
                 }
-                said.insert(0, format!("ok {} done", count(closed, "step")));
+                said.extend((closed > 0).then(|| format!("ok {} done", count(closed, "step"))));
             }
             if !reopen.is_empty() {
                 let mut opened: i64 = 0;
                 for &number in &reopen {
                     match plan::reopen_number(n, number) {
                         Some(_) => opened += 1,
-                        None => said.push(format!("no done step {number}")),
+                        None => missed.push(format!("no done step {number}")),
                     }
                 }
-                said.insert(0, format!("ok {} open again", count(opened, "step")));
+                said.extend((opened > 0).then(|| format!("ok {} open again", count(opened, "step"))));
             }
             drop.sort_unstable();
             drop.dedup();
@@ -186,17 +187,18 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
             for &number in &drop {
                 match plan::drop_number(n, number) {
                     Some(_) => dropped += 1,
-                    None => said.push(format!("no step {number}")),
+                    None => missed.push(format!("no step {number}")),
                 }
             }
             if !a.drop.is_empty() {
-                said.insert(0, format!("ok {} taken out", count(dropped, "step")));
+                said.extend((dropped > 0).then(|| format!("ok {} taken out", count(dropped, "step"))));
             }
-            Ok(said)
+            Ok((said, missed))
         })?;
         for l in said {
             println!("{l}");
         }
+        not_there = missed;
         for line in tick_notes(project, &done)? {
             println!("{line}");
         }
@@ -226,7 +228,7 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         for line in super::perceive::news(project, &state)? {
             println!("{line}");
         }
-        return Ok(());
+        return all_there(&not_there);
     }
     // Filter after numbering: a branch view never renumbers another step.
     let visible: Vec<_> = steps
@@ -269,7 +271,15 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     for line in super::perceive::news(project, &state)? {
         println!("{line}");
     }
-    Ok(())
+    all_there(&not_there)
+}
+
+/// A number that is no such step is an error, said after what there is.
+fn all_there(missed: &[String]) -> Result<()> {
+    if missed.is_empty() {
+        return Ok(());
+    }
+    Err(fail(NOT_FOUND, format!("{}: the numbers are those pg steps shows", missed.join("; "))))
 }
 
 /// Ticks the to-dos in the project's notes that name a closed step

@@ -313,6 +313,10 @@ fn instructions(cx: &Context, hooked: bool) -> String {
     let how = crate::skills::MCP;
     let brief = match &cx.project {
         Some(_) if hooked => "\n\nParagma's hooks give this conversation the project's brief at its start.".to_string(),
+        // (nothing unasked in manual mode)
+        Some(project) if crate::settings::Settings::load(&cx.home).mode == "manual" => {
+            format!("\n\nThis folder's project is {}: pg_open gives its brief.", project.name)
+        }
         Some(project) => {
             let (code, text) = pg(&cx.cwd, &["--project".into(), project.name.clone(), "open".into()]);
             if code == 0 { format!("\n\nThe brief of this folder's project (pg open):\n{text}") } else { String::new() }
@@ -434,6 +438,9 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
             if yes(a, "append") {
                 v.push("--append".into());
             }
+            if yes(a, "replace") {
+                v.push("--replace".into());
+            }
             v.extend(s(a, "answer"));
             for q in list(a, "asked") {
                 flag(&mut v, "--asked", Some(q));
@@ -502,7 +509,8 @@ pub fn command(name: &str, a: &Value) -> Option<Vec<String>> {
         }
         "pg_undo" => {
             v.push("undo".into());
-            v.extend(s(a, "which"));
+            // without which: only listed
+            v.push(s(a, "which").unwrap_or_else(|| "--list".into()));
         }
         "pg" => {
             v = list(a, "args");
@@ -614,7 +622,7 @@ fn tools() -> Value {
             "Record knowledge",
             "Keep one thing: a decision (one sentence) with why, a rule, an error with cause and fix, or a note or skill as path and text. supersedes: ids it replaces (d2,d9). confirm: an id, goal or step:4 that still holds. tell: a line for the other conversations. ask, or question with answer: what waits on the user. description: what a note or file is about. title with path (an id, d5): a short title for a record that has a long one.",
             json!({"rule":text,"decision":text,"why":text,"supersedes":text,"error":text,"cause":text,"fix":text,
-                "path":text,"text":text,"append":flag,"confirm":text,"tell":text,"ask":text,
+                "path":text,"text":text,"append":flag,"replace":{"type":"boolean","description":"Replace a text even where that drops rules, steps or handoffs."},"confirm":text,"tell":text,"ask":text,
                 "question":text,"answer":text,"description":text,"title":text,
                 "asked":{"type":"array","items":{"type":"string"},"maxItems":4,"description":"How the user would bring it up, in their words and language: two short sentences. With path (an id, d5) for a record that is there."}}),
             &[]
@@ -651,8 +659,8 @@ fn tools() -> Value {
         ),
         tool(
             "pg_undo",
-            "Review automatic actions",
-            "What Paragma did by itself, listed; which: a number or last takes it back.",
+            "Undo changes to memory",
+            "The changes to memory, listed; which: a number, or last, takes one back (files, folder links and skill copies). Only the user takes out a whole project.",
             json!({"which":text}),
             &[]
         ),

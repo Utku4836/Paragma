@@ -1,13 +1,13 @@
 Paragma (`pg`) keeps what one conversation should tell the next: this project's decisions, rules, steps, known fixes, skills and notes, and what the user wants from every agent. Hooks bring much of it by themselves. Without them, run these commands yourself.
 
 **Starting**
-- In a folder already linked to a project, `pg open`; read the brief and take the next step. A new project: `pg open <name> --goal "..." --step "..."`.
-- Before work on a topic: `pg find "<topic>"`, then `pg read <id>` for a result in full; `pg find "<topic>" --summary` is where it stands, on one page. Before you change a function: `pg read <function>` shows its callers and tests. `api:n3` is a note of a linked project (`pg link --with <project>`). Send independent lookups together.
+- In a folder already linked to a project, `pg open`; read the brief and take the next step. Anywhere else, for work that is no code too: one of `pg ls`, or a new one: `pg open <name> --goal "..." --step "..."`.
+- Before work on a topic: `pg find "<topic>"`, then `pg read <id>` for a result in full; `pg find "<topic>" --summary` is where it stands, on one page. Before you change a function: `pg read <function>` shows its callers and tests. `api:n3` is a note of a linked project (`pg link --with <project>`).
 
-**The user** (personal memory: `p` notes, the same in every project and for every agent; what they say now comes first)
+**The user** (`p` notes, the same in every project; what they say now comes first)
 - When they state a lasting wish, correct how you work or tell something true beyond this project, keep it at once and say so in one line: `pg write --user "<one sentence>" --why "..."`. For this project alone it is a project rule. What you only conclude: `--guess`.
 - What is kept about them, their taste before you design or word something: `pg find --user "<topic>"`, all of it `pg ls --user`, one `pg read p2`.
-- `--before commit` brings a note right before such a command; `--must` only when they call it very important. Never keep credentials, health, or what they ask you not to.
+- `--before "git push"` brings it right before that command; `--must` stops that once, `--ask-first` until they answer. Never keep credentials, health, or what they ask you not to.
 
 **Working**
 - Builds and tests: `pg run -- <command>`; a benchmark: `pg run --measure "<name>" -- <command>` tells its numbers against the last time. On an error: a matching project skill first, then `pg find "<error line>"`. A known fix is a lead: check it against the code, then rerun what failed.

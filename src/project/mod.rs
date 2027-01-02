@@ -22,7 +22,8 @@ pub mod scan;
 pub mod skills;
 pub(crate) mod snapshot;
 
-use anyhow::{Context, Result, bail};
+pub use crate::safe::check_name;
+use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 /// Where Paragma keeps everything: $PARAGMA_HOME, else ~/.paragma.
@@ -58,16 +59,24 @@ impl Home {
         out
     }
 
+    /// The project called `name`: a folder right below projects/, nothing
+    /// else.
     pub fn project(&self, name: &str) -> Option<Project> {
+        if !crate::safe::is_child_name(name) {
+            return None;
+        }
         let p = self.project_at(name);
         p.dir.is_dir().then_some(p)
     }
 
     pub fn create_project(&self, name: &str) -> Result<Project> {
-        check_name(name)?;
         let p = self.project_at(name);
-        let dir = p.meta_dir();
-        std::fs::create_dir_all(&dir).with_context(|| format!("make the folder {}", dir.display()))?;
+        if self.project(name).is_none() {
+            crate::safe::check_new_name(name)?;
+            crate::safe::check_twin(&self.projects_dir(), name)?;
+        }
+        crate::safe::create_dir(&p.dir)?;
+        crate::safe::create_dir(&p.meta_dir())?;
         env::create(&p)?;
         skills::ensure(&p);
         Ok(p)
@@ -110,16 +119,6 @@ impl Project {
     pub fn rel(&self, file: &Path) -> String {
         file.strip_prefix(&self.dir).unwrap_or(file).to_string_lossy().replace('\\', "/")
     }
-}
-
-/// Names of projects, folders and notes: anything a file system on every
-/// platform accepts, without path separators.
-pub fn check_name(name: &str) -> Result<()> {
-    let bad = |c: char| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control();
-    if name.trim().is_empty() || name != name.trim() || name.starts_with('.') || name.chars().any(bad) {
-        bail!("{name:?} cannot be a name: use letters, digits, spaces, '-' or '_'");
-    }
-    Ok(())
 }
 
 #[cfg(all(test, paragma_local))]

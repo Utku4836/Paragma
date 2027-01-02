@@ -5,12 +5,13 @@
 //! pg rm r3                  one rule (its line leaves rules.md)
 //! pg rm physics/            a folder
 //! pg rm old-project         a project
-//! pg rm e45 --hard          gone for good
+//! pg rm e45 --hard          not kept in .archive/
 //! ```
 //!
-//! Without --hard nothing is lost: it moves to the project's `.archive/`
-//! folder (projects to `projects/.archive/`), which search and `ls` do not
-//! look at, and `pg mv` brings it back.
+//! Without --hard it moves to the project's `.archive/` folder (projects to
+//! `projects/.archive/`), which search and `ls` do not look at, and `pg mv`
+//! brings it back. With or without, the trash keeps it for `pg undo`. A whole
+//! project is removed only by the user, in their own terminal.
 
 use super::Context;
 use super::target::{Target, resolve};
@@ -18,10 +19,11 @@ use crate::index::{Index, update_note};
 use crate::note::rule_line;
 use crate::output::{date, now};
 use crate::project::{Project, files};
+use crate::safe;
 use crate::state::State;
 use crate::state::journal::Did;
 use crate::state::links::Links;
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use std::path::Path;
 
 #[derive(clap::Args)]
@@ -32,7 +34,7 @@ pub struct Args {
     /// A note (id or path), a rule id, a folder/ or a project
     target: String,
 
-    /// Delete for good instead of moving to .archive/
+    /// Do not keep it in .archive/ (pg undo still brings it back, as long as the trash keeps it)
     #[arg(long)]
     hard: bool,
 }
@@ -46,7 +48,8 @@ impl Args {
 }
 
 pub fn run(cx: &Context, a: Args) -> Result<()> {
-    match resolve(cx, &a.target)? {
+    let hard = if a.hard { " (pg undo brings it back)" } else { "" };
+    match resolve(cx, &a.target, "rm")? {
         Target::Rule { project, rel, id } => {
             let mut removed: Vec<String> = Vec::new();
             update_note(&project, &rel, |n, _, _| {
@@ -72,39 +75,53 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
                 files::write_atomic(&file, format!("{}\n{line}\n", old.trim_end()).as_bytes())?;
             }
             State::open(&project)?.record(Did::Rm { what: id.to_string() })?;
-            println!("ok removed {id}{}", if a.hard { "" } else { " (kept in .archive/rules)" });
+            println!("ok removed {id}{}", if a.hard { hard } else { " (kept in .archive/rules)" });
         }
         Target::Note { project, rel } => {
             let what = rel.trim_end_matches(".md").to_string();
             let kept = take_out(&project, &rel, a.hard)?;
             State::open(&project)?.record(Did::Rm { what: rel.to_string() })?;
-            println!("ok removed {}/{what}{}", project.name, kept_note(&project, &what, kept));
+            println!("ok removed {}/{what}{}{hard}", project.name, kept_note(&project, &what, kept));
         }
         Target::Folder { project, rel } => {
             let kept = take_out(&project, &rel, a.hard)?;
             State::open(&project)?.record(Did::Rm { what: format!("{rel}/") })?;
-            println!("ok removed {}/{rel}/{}", project.name, kept_note(&project, &rel, kept));
+            println!("ok removed {}/{rel}/{}{hard}", project.name, kept_note(&project, &rel, kept));
         }
-        Target::Project(project) => {
-            let dir = cx.home.projects_dir();
-            crate::project::publish::withdraw(&project, &cx.code_dirs(&project));
-            if a.hard {
-                std::fs::remove_dir_all(&project.dir).context("delete the project")?;
-                println!("ok deleted project {}", project.name);
-            } else {
-                let to = free(&dir.join(ARCHIVE), &project.name);
-                std::fs::create_dir_all(dir.join(ARCHIVE))?;
-                rename(&project.dir, &to)?;
-                println!(
-                    "ok removed project {} (kept in projects/{ARCHIVE}/{})",
-                    project.name,
-                    to.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
-                );
-            }
-            Links::forget_project(&cx.home, &project.name)?;
-        }
+        Target::Project(project) => remove_project(cx, &project, a.hard)?,
     }
     Ok(())
+}
+
+/// Takes a whole project out of memory: the owner's own act, at their
+/// terminal. No code folder is touched.
+fn remove_project(cx: &Context, project: &Project, hard: bool) -> Result<()> {
+    let name = &project.name;
+    super::owner_only(&format!(
+        "pg rm {name}{} removes the whole project from Paragma's memory (never a code folder)",
+        if hard { " --hard" } else { "" }
+    ))?;
+    let dir = cx.home.projects_dir();
+    crate::project::publish::withdraw(project, &cx.code_dirs(project));
+    let keys = !crate::project::env::load(project).is_empty();
+    if hard {
+        safe::remove_tree(&project.dir)?;
+        println!("ok removed project {name} from Paragma's memory, no code folder touched (pg undo brings it back)");
+        if keys {
+            println!(
+                "its keys are not kept in the trash: they stay in projects/{ARCHIVE}/{name}/ until you delete them"
+            );
+        }
+    } else {
+        let to = free(&dir.join(ARCHIVE), name);
+        safe::create_dir(&dir.join(ARCHIVE))?;
+        safe::rename(&project.dir, &to)?;
+        println!(
+            "ok removed project {name} (kept in projects/{ARCHIVE}/{}): pg undo brings it back; no code folder touched",
+            to.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+        );
+    }
+    Links::forget_project(&cx.home, name)
 }
 
 /// Moves a note or folder to the project's archive (or deletes it), under
@@ -123,15 +140,15 @@ fn take_out_checked(
     let from = project.dir.join(rel);
     let mut archived = None;
     if hard {
-        if from.is_dir() { std::fs::remove_dir_all(&from)? } else { std::fs::remove_file(&from)? }
+        if from.is_dir() { safe::remove_tree(&from)? } else { safe::remove(&from)? }
     } else {
         let to = project.dir.join(ARCHIVE).join(rel);
         let to = if to.exists() { free(to.parent().unwrap_or(&project.dir), &name_of(&to)) } else { to };
-        std::fs::create_dir_all(to.parent().unwrap_or(&project.dir))?;
+        safe::create_dir(to.parent().unwrap_or(&project.dir))?;
         if let Some(expected) = expected {
             expected.verify(&from)?;
         }
-        rename(&from, &to)?;
+        safe::rename(&from, &to)?;
         archived = Some(project.rel(&to));
     }
     prune_empty(&project.dir, rel);
@@ -153,8 +170,8 @@ pub(crate) fn prune_empty(project_dir: &std::path::Path, rel: &str) {
         if parent == project_dir || !parent.starts_with(project_dir) {
             break;
         }
-        // remove_dir fails on a folder that is not empty: what we want
-        if std::fs::remove_dir(parent).is_err() {
+        // fails on a folder that is not empty: what we want
+        if !safe::remove_empty_dir(parent) {
             break;
         }
         dir = parent.to_path_buf();
@@ -164,9 +181,8 @@ pub(crate) fn prune_empty(project_dir: &std::path::Path, rel: &str) {
 /// Where what was taken out is, as the archive named it, and how it comes back.
 fn kept_note(project: &Project, rel: &str, archived: Option<String>) -> String {
     let Some(at) = archived else { return String::new() };
-    let word = |p: String| if p.contains(char::is_whitespace) { format!("\"{p}\"") } else { p };
-    let from = word(format!("{}/{}", project.name, at.trim_end_matches(".md").trim_end_matches('/')));
-    format!(" (kept in .archive: pg mv {from} {} brings it back)", word(rel.trim_end_matches('/').to_string()))
+    let from = crate::output::word(&format!("{}/{}", project.name, at.trim_end_matches(".md").trim_end_matches('/')));
+    format!(" (kept in .archive: pg mv {from} {} brings it back)", crate::output::word(rel.trim_end_matches('/')))
 }
 
 fn name_of(p: &Path) -> String {
@@ -186,19 +202,4 @@ fn free(dir: &Path, name: &str) -> std::path::PathBuf {
         n += 1;
     }
     p
-}
-
-/// A rename that tolerates Windows holding the file for an instant.
-pub fn rename(from: &Path, to: &Path) -> Result<()> {
-    let mut tries = 0;
-    loop {
-        match std::fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(_) if tries < 50 => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(e) => return Err(e).with_context(|| format!("move {} to {}", from.display(), to.display())),
-        }
-    }
 }

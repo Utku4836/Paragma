@@ -113,17 +113,24 @@ pub fn part(path: &Path, which: &str) -> Result<Part> {
 
 // ---------- Excel ----------
 
+/// The files a document's main part names, by the id it names them with.
+/// `dir` is the main part's folder, "xl" or "ppt".
+fn targets(zip: &mut zip::ZipArchive<std::fs::File>, dir: &str, main: &str) -> HashMap<String, String> {
+    let rels = entry(zip, &format!("{dir}/_rels/{main}.rels")).unwrap_or_default();
+    let own = format!("{dir}/");
+    elements(&rels, "Relationship")
+        .into_iter()
+        .filter_map(|a| {
+            let file = a.get("Target")?.trim_start_matches('/').trim_start_matches(&own).to_string();
+            Some((a.get("Id")?.clone(), format!("{own}{file}")))
+        })
+        .collect()
+}
+
 /// The sheets' names and their files in the workbook, in order.
 fn sheets(zip: &mut zip::ZipArchive<std::fs::File>) -> Vec<(String, String)> {
     let workbook = entry(zip, "xl/workbook.xml").unwrap_or_default();
-    let rels = entry(zip, "xl/_rels/workbook.xml.rels").unwrap_or_default();
-    let mut targets: HashMap<String, String> = HashMap::new();
-    for attrs in elements(&rels, "Relationship") {
-        if let (Some(id), Some(t)) = (attrs.get("Id"), attrs.get("Target")) {
-            let t = t.trim_start_matches('/').trim_start_matches("xl/");
-            targets.insert(id.clone(), format!("xl/{t}"));
-        }
-    }
+    let targets = targets(zip, "xl", "workbook.xml");
     elements(&workbook, "sheet")
         .into_iter()
         .filter_map(|a| Some((a.get("name")?.clone(), targets.get(a.get("r:id")?)?.clone())))
@@ -135,13 +142,18 @@ fn shared_strings(zip: &mut zip::ZipArchive<std::fs::File>) -> Vec<String> {
     let mut out = Vec::new();
     let mut r = Reader::from_str(&xml);
     let mut cur: Option<String> = None;
-    let mut in_t = false;
+    let (mut in_t, mut reading) = (false, false);
     loop {
         match r.read_event() {
+            // an empty string keeps its place: the ones after it are found by number
+            Ok(Event::Empty(e)) if e.local_name().as_ref() == b"si" => out.push(String::new()),
             Ok(Event::Start(e)) if e.local_name().as_ref() == b"si" => cur = Some(String::new()),
+            // how a text is read aloud (phonetic runs) is not in the cell
+            Ok(Event::Start(e)) if e.local_name().as_ref() == b"rPh" => reading = true,
+            Ok(Event::End(e)) if e.local_name().as_ref() == b"rPh" => reading = false,
             Ok(Event::Start(e)) if e.local_name().as_ref() == b"t" => in_t = true,
             Ok(Event::End(e)) if e.local_name().as_ref() == b"t" => in_t = false,
-            Ok(Event::Text(t)) if in_t => {
+            Ok(Event::Text(t)) if in_t && !reading => {
                 if let (Some(c), Ok(s)) = (cur.as_mut(), t.unescape()) {
                     c.push_str(&s);
                 }
@@ -426,18 +438,35 @@ fn docx_parts(path: &Path) -> Result<Vec<Part>> {
 
 // ---------- PowerPoint ----------
 
-fn pptx_parts(path: &Path) -> Result<Vec<Part>> {
-    let mut zip = archive(path)?;
-    let mut slides: Vec<(usize, String)> = (0..zip.len())
+/// The slides' files as the presentation shows them: a file's number is when
+/// its slide was made, not its place.
+fn slides(zip: &mut zip::ZipArchive<std::fs::File>) -> Vec<String> {
+    let presentation = entry(zip, "ppt/presentation.xml").unwrap_or_default();
+    let targets = targets(zip, "ppt", "presentation.xml");
+    let shown: Vec<String> = elements(&presentation, "sldId")
+        .into_iter()
+        .filter_map(|a| targets.get(a.get("r:id")?).cloned())
+        .filter(|file| zip.index_for_name(file).is_some())
+        .collect();
+    if !shown.is_empty() {
+        return shown;
+    }
+    // (it does not say: as they are numbered)
+    let mut numbered: Vec<(usize, String)> = (0..zip.len())
         .filter_map(|i| {
             let name = zip.by_index(i).ok()?.name().ok()?.to_string();
             let n = name.strip_prefix("ppt/slides/slide")?.strip_suffix(".xml")?.parse::<usize>().ok()?;
             Some((n, name))
         })
         .collect();
-    slides.sort();
+    numbered.sort();
+    numbered.into_iter().map(|(_, file)| file).collect()
+}
+
+fn pptx_parts(path: &Path) -> Result<Vec<Part>> {
+    let mut zip = archive(path)?;
     let mut out = Vec::new();
-    for (n, file) in slides {
+    for (n, file) in (1..).zip(slides(&mut zip)) {
         let xml = entry(&mut zip, &file).unwrap_or_default();
         let mut r = Reader::from_str(&xml);
         let mut lines: Vec<String> = Vec::new();
@@ -462,12 +491,10 @@ fn pptx_parts(path: &Path) -> Result<Vec<Part>> {
                 _ => {}
             }
         }
-        let title = lines.first().cloned().unwrap_or_default();
         out.push(Part {
             name: format!("{n}"),
             text: if lines.is_empty() { format!("(slide {n}: no text)") } else { lines.join("\n") },
         });
-        let _ = title;
     }
     Ok(out)
 }

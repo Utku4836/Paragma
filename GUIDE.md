@@ -25,6 +25,8 @@ Tell your agent "set up Paragma" and it follows [INSTALL.md](INSTALL.md), or run
 Paragma writes only its own section, hooks and server entry; your lines stay. `--check` runs each hook as the agent does, on a memory made for the trial, and starts each MCP server. `--list`, `--check` and `settings` take `--json` for scripts. Start a new conversation to load the instructions.
 
 - **Upgrade.** The first command after an update refreshes what Paragma set up. `pg doctor` checks the project.
+- **The program hooks run.** With npm, hooks and apps run Paragma's own copy in `~/.local/share/paragma` (Windows: `%LOCALAPPDATA%\paragma`), so an update or a blocked install script does not stop them. The version before is kept: `pg setup --back` returns to it.
+- **Another `pg`.** PostgreSQL and some systems have a program of that name. `paragma` runs the same commands, and `pg setup --check` says when a terminal finds the other one first.
 - **Install without npm.** The one-line scripts in [INSTALL.md](INSTALL.md#1-find-or-install-pg) take the program from the latest release and check it. By hand: download it from [Releases](https://github.com/Utku4836/Paragma/releases), check it against `SHA256SUMS` and put it on your `PATH`. If npm skips its install script, the first `pg` fetches the program.
 
 ## Hooks
@@ -34,7 +36,7 @@ With hooks, Claude Code, Codex, Antigravity and OpenCode get from memory what th
 | When | What the agent gets |
 | --- | --- |
 | A conversation starts, or was compacted | The project's brief |
-| You send a message | Up to two notes close to it in meaning, in any language, and of a long note the part it is about; nothing when none is close |
+| You send a message | Up to three notes close to it in meaning, in any language, each with the reason for a decision or the fix of an error; nothing when none is close. In a folder of no project: those of the project this conversation opened |
 | A file is about to change | Rules, decisions and errors recorded about that file or function |
 | A command fails | The recorded fix of that error |
 | A subagent starts | The project's rules |
@@ -57,7 +59,18 @@ pg ls --unasked                               # records that still lack it, 25 a
 
 Your agent writes these two sentences with every record, in your language. They are searched and never shown. `pg ls --unasked` helps it catch up on older records.
 
-**The advisor** is optional and off. With `pg setup --set memory.advisor=google` and a `GEMINI_API_KEY` in the project, Google's decision model reads your message and the start of up to ten notes near it, and says which of them the agent needs. It also tells when you state something lasting, such as "from now on, short answers", so that your agent keeps it at once. That means fewer wrong notes, at the price of about half a second and of sending those texts to Google. Personal notes and keys are never sent. Each project needs the key in its own env file; `pg setup --check` tells whether the advisor answers there. Without a network or an answer in time, the search on your computer decides alone.
+**The advisor** is optional and off. A decision model reads your message and the start of up to ten notes near it, and says which of them the agent needs. It also tells when you state something lasting, such as "from now on, short answers", so that your agent keeps it at once. That means fewer wrong notes, at the price of a short wait, 1.2 seconds at most, and of sending those texts to the provider you choose. Personal notes and keys are never sent. Without a network or an answer in time, the search on your computer decides alone. After three late answers in a row it is not asked for ten minutes; `pg doctor` says how fast it answers.
+
+To choose, press Enter on *Advisor* in the Settings tab of `pg`: first the provider, then one of the decision models it offers your key right now. Or in a terminal:
+
+| Provider | `pg setup --set` | Key in the project |
+|---|---|---|
+| Google Gemini | `memory.advisor=google` | `GEMINI_API_KEY` |
+| OpenRouter, with the models of many makers | `memory.advisor=openrouter` | `OPENROUTER_API_KEY` |
+| Jev, from TypeSafe | `memory.advisor=jev` | `TYPESAFE_API_KEY` |
+| OpenAI | `memory.advisor=openai` | `OPENAI_API_KEY` |
+
+`pg setup --set memory.advisor_model=<name>` names the model. OpenRouter needs that choice; from the others the newest is taken until you choose. Each project needs the key in its own env file. `pg setup --check` tells whether the advisor answers there, and how fast.
 
 Choose a folder or global scope in `pg setup`; `pg setup hooks` shows the commands of both. In Codex, review the hooks with `/hooks`. A folder that belongs to several projects gets nothing unasked: run `pg -p <project> open` for the one you mean. `pg doctor --hooks` shows the last event and its timing.
 
@@ -124,8 +137,8 @@ What is true of you holds in every project: how you like to work, your rules, wh
 
 ```sh
 pg write --user "Short answers, no filler" --why "said it twice"
-pg write --user "Commits carry no tool names" --before commit
-pg write --user "Ask before publishing" --before publish,push --must
+pg write --user "Commits carry no tool names" --before "git commit"
+pg write --user "Ask before publishing" --before "npm publish,git push" --ask-first
 pg write --user "Prefers dark themes" --guess
 pg write --confirm p4
 pg write --user p1 "Short answers, with the reason"
@@ -137,7 +150,7 @@ pg mv --user p1 "Preferences/Writing"
 pg rm --user p1
 ```
 
-A rule with `--before` comes once in a conversation, right before a command that holds that word. With `--must` the command stops the first time, so the agent reads the rule and runs it again.
+A rule with `--before` comes once in a conversation, right before that command, however the line is written: `git -C shop push`, `bash -c "git push"` and a Git alias are `git push`; `grep push` is not. With `--must` the command stops the first time, so the agent reads the rule and runs it again. With `--ask-first` it stops until you have answered. Both also work in folders of no project and in manual mode. Paragma reads the command line, not what a script does when it runs: this is a reminder, not a firewall.
 
 Your agent sends what it gets to its own provider, like anything it reads. Personal notes are not in project sync, backups, bridges or the MCP server. For a private backup, copy the whole `user/` folder. If you kept personal notes before 1.6, agents do not get them unasked until you run `pg setup --personal on`.
 
@@ -165,7 +178,7 @@ Searches and hooks in `shop` then also bring what `api` knows, named `api:n3`, a
 
 A skill says how a recurring task is done in this project, such as publishing a release. Each project keeps its own in `<project>-skills/`, one procedure per file, grouped by topic. Start it with the lines `When:` and `Not when:`, then the steps, the pitfalls and how to check the result.
 
-**Agents find them by themselves.** The skills live in Paragma. Agents only look in folders of their own, so Paragma also puts a copy there, in the project's code folders: `.claude/skills/` for Claude Code, `.agents/skills/` for Codex, Antigravity and OpenCode. The copies follow the skills in memory, stay out of Git through `.git/info/exclude` and never touch a skill you put there yourself. Edit the one in memory. `skills = "off"` under `[memory]` in `~/.paragma/config.toml` takes the copies out.
+**Agents find them by themselves.** The skills live in Paragma. Agents only look in folders of their own, so Paragma also puts a copy there, in the project's code folders: `.claude/skills/` for Claude Code, `.agents/skills/` for Codex, Antigravity and OpenCode. The copies follow the skills in memory, stay out of Git through `.git/info/exclude` and never touch a skill you put there yourself. Edit the one in memory. A copy corrected in place is taken into its skill by the next `pg` command there and the next `pg open` says so; when the skill changed too, neither is touched. `skills = "off"` under `[memory]` in `~/.paragma/config.toml` takes the copies out.
 
 **The right one comes with your message.** With hooks, "let's publish the new version" names the release skill before the agent starts. A failed test or build in `pg run` names the skill for that error.
 
@@ -204,7 +217,7 @@ pg run -- go test ./...
 
 `pg run` tells new failures from old ones, names flaky tests and brings recorded fixes. It counts the tests of Cargo, pytest, unittest, Node, Jest, Vitest, Mocha and .NET. For scripts: `pg run --json -- go test ./...`. After following a project skill, `pg run --used-skill <skill path> -- <check>` links the skill to a passing check; it records what the caller says, not a proof.
 
-`pg finish` writes a handoff in the agent's own words. When a conversation went quiet without one, the next `pg open` writes it from what is on record, marked "(written by pg)": the notes, files, runs and commits, the step the work was at, the check that failed last and the files left uncommitted. It never replaces an agent's own, and `pg undo` takes it back.
+`pg finish` writes a handoff in the agent's own words. When a conversation went quiet without one, the next `pg open` writes it from what is on record, marked "(written by pg)": the notes, files, runs and commits, the step the work was at, the check that failed last and the files left uncommitted. It never replaces an agent's own, and `pg undo <number>` takes it back.
 
 Hooks read your message only to compare it with your notes, on your computer. It is not kept, and not sent anywhere unless the advisor is on.
 
@@ -236,7 +249,7 @@ pg ls --todo
 - **Code.** A rule, a decision or an error is about the files its text names by path (`src/pay.rs`, `src/pay.rs#refund`). Your agent hears of it before it changes them.
 - **Descriptions.** `pg write money/budget --description "Yearly plan, approved in May"` says what a note is about. The same works for a stored file by its reference from `pg ls --files`. Search and lists show it.
 - **Tasks and questions.** Check a task with `pg write --check n4.2`. `pg write --ask "Which address goes on invoices?"` keeps the question in the brief until `pg write --answer 1 "The registered office"`.
-- **Housekeeping.** `pg ls` lists projects or notes. `pg mv` moves and renames. `pg rm` archives by default in `.archive/`; `pg read .archive/<note>` still opens it, and a search says when an archived note fits better. `pg undo` lists actions Paragma took on its own. Use the listed action number to reverse one.
+- **Housekeeping.** `pg ls` lists projects or notes. `pg mv` moves and renames. `pg rm` archives by default in `.archive/`; `pg read .archive/<note>` still opens it, and a search says when an archived note fits better. Nothing is lost: what a command overwrote, removed or moved is kept for 30 days (200 MB at most; `memory.trash_days`, `memory.trash_mb`). `pg undo` takes back the last change, `pg undo --list` shows them with their numbers, what Paragma did by itself among them, and `pg undo <number>` takes one back. `pg trash empty` deletes the kept copies for good; it, and removing a whole project, only work from your own terminal.
 
 ### What is out of date
 
@@ -297,6 +310,10 @@ pg sync connect webdav https://cloud.example.com/remote.php/dav/files/me/Paragma
 ```
 
 The first command connects to GitHub. Use `--new` for a new private memory repository. Cloud shortcuts include `onedrive`, `gdrive`, `dropbox` and `icloud`. Background sync transfers changes in both directions. Use `pg sync now`, `pg sync pause`, `pg sync resume` or `pg sync disconnect` to control it. `pg sync history` lists earlier activity.
+
+**A sync does not take much out by itself.** When more than half of a memory of over ten files is gone from one side at once, it stops, names them and changes nothing. You go on from your own terminal with `pg sync now --remove` (they are gone on purpose: out on the other side too) or `pg sync now --bring-back` (copied back). A project env file that was deleted or left without keys is never taken from the other side, not even one: it stays there and pg says so once. What a sync brings in over your notes is kept like any change: `pg undo --list`, then `pg undo <number>`. For Git, Paragma keeps its clone outside memory, in `~/.local/state/paragma`, and runs no hooks there.
+
+The sync belongs to the folder it was set up in. A copy of the memory does not sync until you connect it (`pg sync connect`), and a memory you moved on purpose goes on after `pg sync here` in your own terminal.
 
 | Situation | What to check |
 | --- | --- |

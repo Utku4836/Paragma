@@ -155,6 +155,9 @@ impl Page<'_> {
                     if !c.account.is_empty() {
                         out.push_str(&format!("  {} {}\n", st.dim("account   "), c.account));
                     }
+                    if let Some(line) = crate::sync::guard::copied(&self.cx.home) {
+                        out.push_str(&format!("  {}\n", st.bad(&line)));
+                    }
                     for l in super::git::status_lines(&s) {
                         let (k, v) = l.split_once(": ").unwrap_or(("", l.as_str()));
                         let v = if k.starts_with("last try failed") { st.bad(v) } else { v.to_string() };

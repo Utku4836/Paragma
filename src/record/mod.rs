@@ -21,7 +21,7 @@ pub mod upkeep;
 use crate::embed;
 use crate::index::{Index, NoteGuard, Piece, update_note, update_note_selected};
 use crate::note::{Kind, Note, Value, rule_line};
-use crate::output::{date, now, one_line};
+use crate::output::{date, flat, now, one_line};
 use crate::project::Project;
 use anyhow::{Result, bail};
 
@@ -44,6 +44,10 @@ const SAME_SUBJECT: f32 = 0.60;
 /// alone" and "review the PRs, merge the good ones" are 0.54 alike, and the
 /// next one is 0.47; of 400 real decisions half have some other at 0.55.
 const STANDS_OUT: (f32, f32) = (0.50, 0.06);
+/// A decision this close to a new one is shown with it, a few at most: of 50
+/// that took the place of an earlier one, 33 had it among these.
+const CLOSE: f32 = 0.45;
+const CLOSE_SHOWN: usize = 3;
 /// Rules this close are about the same work: of 29 real ones, those on the
 /// test suite and those on releases come together, others do not.
 const SAME_WORK: f32 = 0.50;
@@ -214,6 +218,7 @@ pub fn rule_elsewhere(home: &crate::project::Home, project: &Project, text: &str
 /// Writes a rule. One that is all but the same as a rule in force takes its
 /// place, as the newer word; the older stays readable and can come back.
 pub fn rule(project: &Project, text: &str, group: Option<&str>) -> Result<Written> {
+    not_empty(text, "the rule")?;
     read_before(project, Kind::Rule, text);
     let near = nearest(&Index::open(project)?, Kind::Rule, text)?;
     if let Some((old, _)) = near.filter(|(p, close)| *close >= SAME_RULE && !same_words(&p.text, text)) {
@@ -226,6 +231,14 @@ pub fn rule(project: &Project, text: &str, group: Option<&str>) -> Result<Writte
         }
     }
     write_rule(project, text, group, true)
+}
+
+/// A record without a word in it would be one more line that says nothing.
+fn not_empty(text: &str, what: &str) -> Result<()> {
+    if text.chars().any(char::is_alphanumeric) {
+        return Ok(());
+    }
+    bail!("{what} is empty: nothing was written")
 }
 
 /// The heading a rule stands under.
@@ -320,7 +333,7 @@ fn write_rule(project: &Project, text: &str, group: Option<&str>, update: bool) 
         |n, exists, index, (near, same, close)| {
             let mut notes = Vec::new();
             if !same && let Some(piece) = on_its_subject(index, Kind::Rule, &text)? {
-                notes.push(on_the_subject(&piece, "--rule"));
+                notes.push(on_the_subject(&piece));
             }
             if let Some((piece, _)) = near.filter(|_| same) {
                 replace_rule_line(n, exists, &piece, &text)?;
@@ -352,11 +365,36 @@ fn write_rule(project: &Project, text: &str, group: Option<&str>, update: bool) 
 /// The record in force a new one is closest to. Whether the two agree is for
 /// the agent to see: words and numbers do not tell ("çekme" and "çek" differ
 /// by an ending, two release numbers contradict nothing).
-fn on_the_subject(piece: &Piece, option: &str) -> String {
+/// The decisions in force close to a new one, for its writer to say whether
+/// it takes the place of one: when and why each was made.
+fn close_to(project: &Project, index: &Index, text: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for (piece, _) in near(index, Kind::Decision, text, CLOSE_SHOWN)?.into_iter().filter(|(_, c)| *c >= CLOSE) {
+        let note = crate::project::files::read_text(&project.note_file(&piece.path)).map(|t| Note::parse(&t));
+        let (date, why) = match &note {
+            Ok(n) => (n.props.text("date").map(|d| format!(", {d}")), n.section("Why")),
+            Err(_) => (None, None),
+        };
+        let why = why.filter(|w| !w.trim().is_empty()).map(|w| format!(", why: {}", flat(&w, 100)));
+        out.push(format!(
+            "on the same subject: {} ({}){}{}",
+            piece.id,
+            one_line(&what_it_says(Kind::Decision, &piece.text), 140),
+            date.unwrap_or_default(),
+            why.unwrap_or_default()
+        ));
+    }
+    if !out.is_empty() {
+        out.push("if this one takes the place of one: pg write --decision \"...\" --supersedes <id>".into());
+    }
+    Ok(out)
+}
+
+fn on_the_subject(piece: &Piece) -> String {
     format!(
-        "on the same subject: {} ({}). If this one takes its place: pg write {option} \"...\" --supersedes {}",
+        "on the same subject: {} ({}). If this one takes its place: pg write --rule \"...\" --supersedes {}",
         piece.id,
-        one_line(&what_it_says(if option == "--rule" { Kind::Rule } else { Kind::Decision }, &piece.text), 90),
+        one_line(&what_it_says(Kind::Rule, &piece.text), 90),
         piece.id
     )
 }
@@ -391,6 +429,7 @@ fn write_decision(
     d: &DecisionInput,
     auto_rejected: Option<bool>,
 ) -> Result<(Written, Option<CreatedDecision>)> {
+    not_empty(d.text, "the decision")?;
     let title = d.title.map(str::to_string).unwrap_or_else(|| title_of(d.text));
     let same_decision = |score: f32, current_title: Option<&str>| {
         score >= SAME_DECISION
@@ -447,10 +486,8 @@ fn write_decision(
         |n, _exists, index, (old, updated)| {
             let mut notes = Vec::new();
             if updated.is_none() {
-                if old.is_empty()
-                    && let Some(piece) = on_its_subject(index, Kind::Decision, d.text)?
-                {
-                    notes.push(on_the_subject(&piece, "--decision"));
+                if old.is_empty() {
+                    notes.extend(close_to(project, index, d.text)?);
                 }
                 if let Some(rejected) = auto_rejected {
                     n.props.set_text("from", "the user");
@@ -958,7 +995,7 @@ fn what_it_says(kind: Kind, text: &str) -> String {
     section.unwrap_or_else(|| text.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join(" "))
 }
 
-fn folded(text: &str) -> String {
+pub(crate) fn folded(text: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     text.to_lowercase()
         .replace('ı', "i")

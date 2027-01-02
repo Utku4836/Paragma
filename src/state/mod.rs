@@ -2,9 +2,11 @@
 //! conversations that worked on the project and what they did.
 
 pub mod conversation;
+pub mod held;
 pub mod journal;
 pub mod links;
 pub mod migrate;
+pub mod opened;
 pub mod outcome;
 pub mod usage;
 

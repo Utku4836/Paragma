@@ -1,6 +1,8 @@
 //! Disposable two-project fixtures. User never reads an
 //! installed account, past conversation or the actual user's preferences.
 
+#![allow(clippy::disallowed_methods, reason = "tests make their own throwaway files")]
+
 use serde_json::{Value, json};
 use std::{
     fs,

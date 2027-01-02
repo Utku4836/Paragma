@@ -6,15 +6,17 @@ use super::{RecordStatus, rank};
 use crate::index::Index;
 use crate::note::Kind;
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A note this close to the message is worth giving unasked. Measured on
 /// 100 messages: greetings, "go on" and talk about other things stay below.
 const SPEAK: f32 = 0.42;
-/// A second note must be nearly as close as the first.
-const NEXT: f32 = 0.08;
-/// Pieces looked at: several can be of one note.
-const LOOKED_AT: usize = 40;
+/// The next ones must be nearly as close as the first. Measured on 259 real
+/// messages with the two before it: three notes this near brought the right
+/// one to 71 of 155, two within 0.08 to 67, and no more messages a wrong one.
+const NEXT: f32 = 0.10;
+/// So much closer a note of some other project has to be.
+const ELSEWHERE: f32 = 0.08;
 
 pub struct Bearing {
     pub id: String,
@@ -28,18 +30,50 @@ pub struct Bearing {
 
 /// The closest records in force, at most `max`, without the ones in `told`.
 pub fn on(index: &Index, message: &str, told: &HashSet<String>, max: usize) -> Result<Vec<Bearing>> {
-    let found = near(index, message, max + told.len(), SPEAK)?;
+    let found = near(index, by_record(index, rank::alike(index, message)?)?, max + told.len(), SPEAK, false)?;
     // one told before still says what the message is about
     let best = found.first().map_or(0.0, |b| b.close);
     Ok(found.into_iter().filter(|b| b.close >= best - NEXT && !told.contains(&b.id)).take(max).collect())
 }
 
-fn near(index: &Index, message: &str, max: usize, least: f32) -> Result<Vec<Bearing>> {
-    let mut alike = rank::alike(index, message)?;
+/// Each record once, by its closest piece, as close as its two closest
+/// pieces are on average: in a long note one of many pieces is near almost
+/// any message, two seldom are.
+fn by_record(index: &Index, alike: Vec<(i64, f32)>) -> Result<Vec<(i64, f32)>> {
+    let mut st = index.db.prepare_cached("SELECT rowid, ref FROM chunks WHERE asks_for IS NULL")?;
+    let mut of: HashMap<i64, String> =
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    // record -> its closest piece, how close, and the next one
+    let mut two: HashMap<String, (i64, f32, Option<f32>)> = HashMap::new();
+    for (piece, close) in alike {
+        let Some(id) = of.remove(&piece) else { continue };
+        two.entry(id)
+            .and_modify(|(best, first, second)| {
+                if close > *first {
+                    *second = Some(*first);
+                    (*best, *first) = (piece, close);
+                } else if second.is_none_or(|s| close > s) {
+                    *second = Some(close);
+                }
+            })
+            .or_insert((piece, close, None));
+    }
+    Ok(two.into_values().map(|(piece, first, second)| (piece, second.map_or(first, |s| (first + s) / 2.0))).collect())
+}
+
+/// The closest of `alike` (piece, how close) as records in force. `raw`:
+/// also decisions kept as somebody's raw words.
+/// The one record in force closest to a message, when it is closer than one
+/// has to be in the project at work: this project was not named.
+pub fn clear(index: &Index, message: &str) -> Result<Option<Bearing>> {
+    Ok(near(index, by_record(index, rank::alike(index, message)?)?, 1, SPEAK + ELSEWHERE, false)?.pop())
+}
+
+fn near(index: &Index, mut alike: Vec<(i64, f32)>, max: usize, least: f32, raw: bool) -> Result<Vec<Bearing>> {
     alike.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     if std::env::var_os("PG_EXPLAIN").is_some() {
         let mut name = index.db.prepare("SELECT ref, kind FROM chunks WHERE rowid = ?1")?;
-        for (row, close) in alike.iter().take(LOOKED_AT) {
+        for (row, close) in &alike {
             let (id, kind): (String, String) = name.query_row([row], |r| Ok((r.get(0)?, r.get(1)?)))?;
             eprintln!("explain: near {kind} {id} {close:.3}");
         }
@@ -50,7 +84,7 @@ fn near(index: &Index, message: &str, max: usize, least: f32) -> Result<Vec<Bear
         super::INDEX_STATUS
     ))?;
     let mut out: Vec<Bearing> = Vec::new();
-    for (piece, close) in alike.into_iter().take(LOOKED_AT) {
+    for (piece, close) in alike {
         if out.len() == max || close < least {
             break;
         }
@@ -71,6 +105,9 @@ fn near(index: &Index, message: &str, max: usize, least: f32) -> Result<Vec<Bear
         if found.kind == Kind::Project || !status.is_current() || out.iter().any(|b| b.id == found.id) {
             continue;
         }
+        if !raw && found.kind == Kind::Decision && raw_words(&found.text) {
+            continue;
+        }
         out.push(found);
     }
     Ok(out)
@@ -79,37 +116,18 @@ fn near(index: &Index, message: &str, max: usize, least: f32) -> Result<Vec<Bear
 /// The closest records in force whatever their distance, for the advisor to
 /// weigh: at most `max`, also those told before (they may be the answer).
 pub fn pool(index: &Index, message: &str, max: usize) -> Result<Vec<Bearing>> {
-    near(index, message, max, f32::MIN)
+    near(index, rank::alike(index, message)?, max, f32::MIN, true)
 }
 
-/// Characters of a note looked at as one part.
-const PART: usize = 260;
-/// Parts of a long note read for meaning.
-const PARTS: usize = 8;
-
-/// The part of a long text a message is about: whole lines and sentences,
-/// the closest in meaning. A short text is given as it is.
-pub fn part_about(text: &str, message: &str) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for sentence in text.split_inclusive(['\n']).flat_map(|l| l.split_inclusive(". ")) {
-        match parts.last_mut() {
-            Some(p) if p.chars().count() + sentence.chars().count() <= PART => p.push_str(sentence),
-            _ => parts.push(sentence.to_string()),
-        }
-    }
-    parts.retain(|p| p.chars().any(char::is_alphanumeric));
-    if parts.len() < 2 {
-        return text.to_string();
-    }
-    let asked = crate::embed::ask(message);
-    let closest = parts
-        .iter()
-        .take(PARTS)
-        .enumerate()
-        .map(|(i, p)| (i, crate::embed::similarity(&asked, &crate::embed::ask(p))))
-        .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)));
-    match closest {
-        Some((i, _)) if i > 0 => format!("... {}", parts[i].trim()),
-        _ => text.to_string(),
-    }
+/// Whether a decision is what somebody typed and not a statement of what was
+/// decided, by its form alone: it begins in lower case or with a quote, has
+/// no full stop at its end and no "subject:" at its start. Such a one is near
+/// many messages and tells little; a search still finds it.
+fn raw_words(text: &str) -> bool {
+    const SUBJECT: usize = 60;
+    let Some(said) = crate::note::Note::parse(text).section("Decision") else { return false };
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    said.starts_with(|c: char| c.is_lowercase() || matches!(c, '"' | '\'' | '\u{201c}' | '\u{2018}'))
+        && !said.ends_with('.')
+        && !said.chars().take(SUBJECT).any(|c| c == ':')
 }

@@ -247,12 +247,8 @@ struct SleepLock {
 
 impl SleepLock {
     fn try_take(project: &Project) -> Result<Option<SleepLock>> {
-        std::fs::create_dir_all(project.meta_dir())?;
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(project.meta_dir().join("sleep.lock"))?;
+        crate::safe::create_dir(&project.meta_dir())?;
+        let f = crate::safe::lock_file(&project.meta_dir().join("sleep.lock"))?;
         Ok(match f.try_lock() {
             Ok(()) => Some(SleepLock { _file: f }),
             Err(_) => None,

@@ -1,4 +1,7 @@
 //! Public entry points, isolated local memory, no provider or network.
+
+#![allow(clippy::disallowed_methods, reason = "tests make their own throwaway files")]
+
 use serde_json::{Value, json};
 use std::{
     fs,

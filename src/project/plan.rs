@@ -20,6 +20,7 @@
 //! ```
 
 use crate::note::Note;
+use crate::record::folded;
 
 /// The project note's path in the project.
 pub const FILE: &str = "project.md";
@@ -378,9 +379,9 @@ pub fn answer(note: &mut Note, which: &str, answer: &str) -> Result<String, usiz
     let hits: Vec<usize> = match which.trim_end_matches('.').parse::<usize>() {
         Ok(n) => (n >= 1 && n <= qs.len() && qs[n - 1].answer.is_none()).then_some(n - 1).into_iter().collect(),
         Err(_) => {
-            let part = which.to_lowercase();
+            let part = folded(which);
             (0..qs.len())
-                .filter(|&i| qs[i].answer.is_none() && !part.is_empty() && qs[i].text.to_lowercase().contains(&part))
+                .filter(|&i| qs[i].answer.is_none() && !part.is_empty() && folded(&qs[i].text).contains(&part))
                 .collect()
         }
     };
@@ -435,10 +436,10 @@ pub fn close_number(note: &mut Note, n: usize) -> Option<String> {
 /// Ticks off the one open step whose text holds `part` (in any case): its
 /// text; Err with how many open steps hold it when not exactly one does.
 pub fn close_part(note: &mut Note, part: &str) -> Result<String, usize> {
-    let part = part.trim().to_lowercase();
+    let part = folded(part.trim());
     let mut steps = steps(note);
     let hits: Vec<usize> = (0..steps.len())
-        .filter(|&i| steps[i].pending() && !part.is_empty() && steps[i].text.to_lowercase().contains(&part))
+        .filter(|&i| steps[i].pending() && !part.is_empty() && folded(&steps[i].text).contains(&part))
         .collect();
     let [i] = hits[..] else { return Err(hits.len()) };
     steps[i].done = true;

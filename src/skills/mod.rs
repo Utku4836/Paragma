@@ -124,7 +124,7 @@ pub fn uninstall(path: &std::path::Path) -> Result<()> {
     let old = std::fs::read_to_string(path)?;
     let text = without_section(&old);
     if text.trim().is_empty() {
-        std::fs::remove_file(path)?;
+        crate::safe::remove(path)?;
     } else if text != old {
         files::write_settings(path, text.as_bytes())?;
     }
@@ -158,11 +158,11 @@ pub fn remove_general(home: &Home) {
         let old = dir.join(format!("paragma-{name}"));
         let file = old.join("SKILL.md");
         if std::fs::read_to_string(&file).is_ok_and(|t| t.starts_with(&format!("---\nname: paragma-{name}\n"))) {
-            let _ = std::fs::remove_file(&file);
-            let _ = std::fs::remove_dir(&old);
+            let _ = crate::safe::remove(&file);
+            crate::safe::remove_empty_dir(&old);
         }
     }
-    let _ = std::fs::remove_dir(&dir);
+    crate::safe::remove_empty_dir(&dir);
 }
 
 #[cfg(all(test, paragma_local))]

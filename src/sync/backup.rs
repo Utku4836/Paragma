@@ -46,7 +46,13 @@ impl Manifest {
 }
 
 /// A backup's file name for a moment.
-pub fn name(prefix: &str, at: i64) -> String {
+/// A file for a backup in `folder` that is not there yet: two in one minute
+/// are two files.
+pub fn place(folder: &Path, prefix: &str, at: i64) -> PathBuf {
+    folder.join(free(folder, &name(prefix, at)))
+}
+
+fn name(prefix: &str, at: i64) -> String {
     let d = crate::output::date(at);
     let s = at.rem_euclid(86_400);
     let t = format!("{:02}{:02}", s / 3600, s % 3600 / 60);
@@ -129,6 +135,7 @@ pub fn write_files(path: &Path, id: &str, files: Vec<(String, Vec<u8>)>) -> Resu
     zip_files(path, id, true, files.into_iter().map(Ok))
 }
 
+#[allow(clippy::disallowed_methods, reason = "a backup zip, written aside and put in place; not memory")]
 fn zip_files(
     path: &Path,
     id: &str,
@@ -137,7 +144,7 @@ fn zip_files(
 ) -> Result<Manifest> {
     let mut list = Vec::new();
     let dir = path.parent().context("a folder for the backup")?;
-    std::fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+    crate::safe::create_dir(dir)?;
     let tmp = dir.join(format!(".~pg-{}.zip", std::process::id()));
     let result = (|| -> Result<Manifest> {
         // it may hold .env files: for this user only
@@ -282,7 +289,7 @@ pub struct Restored {
 pub fn restore(home: &Home, path: &Path, mode: Mode) -> Result<Restored> {
     let (m, entries) = read_checked(path)?;
     let _lock = super::SyncLock::take(home, std::time::Duration::from_secs(120))?;
-    let safety = super::dir(home).join(name("before-restore-", crate::output::now()));
+    let safety = place(&super::dir(home), "before-restore-", crate::output::now());
     write(home, &safety, true).context("copy the memory before restoring")?;
     let result = apply(home, &entries, mode, m.env).and_then(|r| {
         check(home, &entries, mode)?;
@@ -290,7 +297,7 @@ pub fn restore(home: &Home, path: &Path, mode: Mode) -> Result<Restored> {
     });
     match result {
         Ok(r) => {
-            let _ = std::fs::remove_file(&safety);
+            let _ = crate::safe::remove(&safety);
             drop(_lock);
             super::trigger(home);
             Ok(r)
@@ -300,7 +307,7 @@ pub fn restore(home: &Home, path: &Path, mode: Mode) -> Result<Restored> {
             let back = read_checked(&safety).and_then(|(_, b)| apply(home, &b, Mode::Replace, true));
             match back {
                 Ok(_) => {
-                    let _ = std::fs::remove_file(&safety);
+                    let _ = crate::safe::remove(&safety);
                     Err(e.context("the restore failed; the memory is as it was before"))
                 }
                 Err(_) => {
@@ -519,7 +526,7 @@ pub fn daily_check(home: &Home) {
 /// oldest daily ones beyond `keep` removed.
 pub fn daily_now(home: &Home) -> Result<Option<PathBuf>> {
     crate::sync::fsx::create_dir_all(&home.root)?;
-    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(home.root.join("backup.lock"))?;
+    let f = crate::safe::lock_file(&home.root.join("backup.lock"))?;
     if f.try_lock().is_err() {
         return Ok(None);
     }
@@ -545,7 +552,7 @@ pub fn daily_now(home: &Home) -> Result<Option<PathBuf>> {
         .collect();
     old.sort();
     while old.len() > d.keep {
-        let _ = std::fs::remove_file(old.remove(0));
+        let _ = crate::safe::remove(&old.remove(0));
     }
     Ok(Some(path))
 }

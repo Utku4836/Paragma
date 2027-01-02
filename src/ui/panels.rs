@@ -18,6 +18,23 @@ const WATCH: Duration = Duration::from_millis(1500);
 /// How often whether the files are in the cloud is looked at again.
 const CLOUD_LOOK: Duration = Duration::from_secs(15);
 
+/// Those of a list whose name has every word typed.
+pub fn picked<'a>(all: &'a [(String, String, Act)], text: &str) -> Vec<&'a (String, String, Act)> {
+    let text = text.to_lowercase();
+    all.iter().filter(|(name, _, _)| text.split_whitespace().all(|w| name.to_lowercase().contains(w))).collect()
+}
+
+/// Settings changed as `pg setup --set` does.
+fn set_up(pairs: &[String]) -> Act {
+    Act::Pg {
+        args: std::iter::once("setup".to_string())
+            .chain(pairs.iter().flat_map(|p| ["--set".to_string(), p.clone()]))
+            .collect(),
+        project: false,
+        then: Then::Setup,
+    }
+}
+
 impl App {
     // ---------- Home ----------
 
@@ -755,10 +772,7 @@ impl App {
                 let next = all[(all.iter().position(|m| *m == now).unwrap_or(0) + 1) % all.len()];
                 self.act(pg(&["setup", "--mode", next], Then::Setup))
             }
-            (SetupRow::Advisor(now), '\n') => {
-                let next = if now == "off" { "google" } else { "off" };
-                self.act(pg(&["setup", "--set", &format!("memory.advisor={next}")], Then::Setup))
-            }
+            (SetupRow::Advisor(_), '\n') => self.ask_advisor(),
             (SetupRow::Doctor, '\n') => self.act(Act::Pg {
                 args: vec!["doctor".into()],
                 project: true,
@@ -768,11 +782,105 @@ impl App {
         }
     }
 
+    /// The window of the providers: which one weighs the notes, or none.
+    fn ask_advisor(&mut self) {
+        let settings = crate::settings::Settings::load(&self.home);
+        let now = crate::advisor::chosen(&settings).map(|p| p.id);
+        let project = self.project_name();
+        let mut cur = 0;
+        let mut options: Vec<(String, Act)> = Vec::new();
+        for p in crate::advisor::PROVIDERS {
+            if now == Some(p.id) {
+                cur = options.len();
+            }
+            let model = match settings.advisor_model.as_str() {
+                _ if now != Some(p.id) => String::new(),
+                "" => "  (now)".into(),
+                m => format!("  (now: {m})"),
+            };
+            options.push(match p.a_key(&self.home, project.as_deref()) {
+                Some(_) => (format!("{}{model}", p.name), Act::Models(p.id)),
+                None => {
+                    let give = Act::Pg {
+                        args: ["write", "--secret", p.key_title].map(String::from).to_vec(),
+                        project: true,
+                        then: Then::Status,
+                    };
+                    let none = Act::Tell(p.name.into(), vec![format!("Its key first: {}", p.give_a_key())]);
+                    let act = if project.is_some() { give } else { none };
+                    (format!("{}{model}  · no key yet: give this project one", p.name), act)
+                }
+            });
+        }
+        if now.is_none() {
+            cur = options.len();
+        }
+        let off = if now.is_none() { "  (now)" } else { "" };
+        options.push((
+            format!("Off: the search on this computer decides alone{off}"),
+            set_up(&["memory.advisor=off".into()]),
+        ));
+        let lines = vec![
+            "A decision model reads your message and up to ten notes near it, and says".into(),
+            "which ones fit. Those texts go to the provider you choose.".into(),
+        ];
+        self.modal = Some(Modal::Choose { title: "Advisor".into(), lines, options, cur });
+    }
+
+    /// The decision models a provider offers, read in the background; then
+    /// the window to choose one.
+    fn ask_models(&mut self, id: &str) {
+        let Some(provider) = crate::advisor::PROVIDERS.iter().find(|p| p.id == id) else { return };
+        let home = crate::project::Home { root: self.home.root.clone() };
+        let first = self.project_name();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let key = provider.a_key(&home, first.as_deref()).ok_or_else(|| anyhow::anyhow!("no key for it"));
+            let got = key.and_then(|k| provider.models(&k)).map_err(|e| crate::output::error_text(&e));
+            let _ = tx.send(JobDone::Models(provider, got));
+        });
+        self.jobs.push(Job { what: format!("the models of {}…", provider.name), rx, started: Instant::now() });
+    }
+
+    pub fn models_came(
+        &mut self,
+        provider: &'static crate::advisor::Provider,
+        got: Result<Vec<crate::advisor::Model>, String>,
+    ) {
+        if self.section != Section::Setup || self.modal.is_some() {
+            return;
+        }
+        let models = match got {
+            Ok(models) if !models.is_empty() => models,
+            Ok(_) => return self.show(provider.name, "It offers your key no decision model."),
+            Err(e) => return self.show(provider.name, &e),
+        };
+        let settings = crate::settings::Settings::load(&self.home);
+        let now = |m: &crate::advisor::Model| settings.advisor == provider.id && settings.advisor_model == m.name;
+        let cur = models.iter().position(now).unwrap_or(0);
+        let all = models
+            .iter()
+            .map(|m| {
+                let price = match m.price {
+                    Some(0.0) => "free".into(),
+                    Some(p) => format!("${} per million tokens", (p * 1000.0).round() / 1000.0),
+                    None => String::new(),
+                };
+                let about = if now(m) { format!("now  {price}") } else { price };
+                let pairs = [format!("memory.advisor={}", provider.id), format!("memory.advisor_model={}", m.name)];
+                (m.name.clone(), about, set_up(&pairs))
+            })
+            .collect();
+        let title = format!("{} · {}", provider.name, crate::output::count(models.len() as i64, "decision model"));
+        self.modal = Some(Modal::Pick { title, text: String::new(), all, cur });
+    }
+
     // ---------- doing what was chosen ----------
 
     pub fn act(&mut self, a: Act) {
         match a {
             Act::Nothing => {}
+            Act::Models(provider) => self.ask_models(provider),
             Act::SelectFile(project, reference) => self.select_found_file(&project, &reference),
             Act::Pg { args, project, then } => {
                 let exe = self.exe.clone();
@@ -1176,6 +1284,7 @@ impl App {
                 }
                 JobDone::FileReview(b, review) => self.file_reviewed(b, review),
                 JobDone::FileApplied(b, result) => self.file_applied(b, result),
+                JobDone::Models(provider, got) => self.models_came(provider, got),
                 JobDone::Account(got, moving) => self.accounted(got, moving),
                 JobDone::Opened(got, what) => self.git_opened(got, what),
             }
@@ -1431,6 +1540,32 @@ impl App {
                     }
                 }
             },
+            Some(Modal::Pick { text, all, cur, .. }) => {
+                let last = picked(all, text).len().saturating_sub(1);
+                match k.code {
+                    KeyCode::Esc => self.modal = None,
+                    KeyCode::Up => *cur = cur.saturating_sub(1),
+                    KeyCode::Down => *cur = (*cur + 1).min(last),
+                    KeyCode::PageDown => *cur = (*cur + 10).min(last),
+                    KeyCode::PageUp => *cur = cur.saturating_sub(10),
+                    KeyCode::Enter => {
+                        if let Some(act) = picked(all, text).get(*cur).map(|(_, _, act)| act.clone()) {
+                            self.modal = None;
+                            self.act(act);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        text.pop();
+                        *cur = 0;
+                    }
+                    _ => {
+                        if let Some(s) = typed {
+                            text.push_str(&s);
+                            *cur = 0;
+                        }
+                    }
+                }
+            }
             Some(Modal::Search { text, results, cur, note }) => match k.code {
                 KeyCode::Esc => {
                     self.search_due = None;
@@ -1491,7 +1626,7 @@ impl App {
             last.retain(|x| *x != u);
             last.insert(0, u);
             last.truncate(8);
-            let _ = std::fs::write(used_file(&self.home), last.join("\n"));
+            let _ = crate::safe::write_plain(used_file(&self.home), last.join("\n"));
         }
         let pg = |args: &[&str], project: bool, then: Then| Act::Pg {
             args: args.iter().map(|s| s.to_string()).collect(),

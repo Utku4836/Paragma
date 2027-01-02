@@ -21,6 +21,42 @@ impl Budget {
         tokens(block) <= self.left
     }
 
+    /// Adds what the rest means nothing without, whatever is left.
+    pub fn must(&mut self, block: &str) {
+        self.left = self.left.max(tokens(block));
+        self.add(block);
+    }
+
+    /// Adds a text that has to be known, whole or else its beginning and its
+    /// end in a third of what is left: what comes next is said at the end.
+    /// Whether it was whole.
+    pub fn add_both_ends(&mut self, head: &str, text: &str, more: &str) -> bool {
+        if self.add(&format!("{head}:\n{text}")) {
+            return true;
+        }
+        let room = (self.left / 3 * 7 / 2).saturating_sub(head.chars().count() + more.chars().count() + 16);
+        if room < 120 {
+            self.add(&format!("{head}: {more}"));
+            return false;
+        }
+        let all: Vec<char> = text.chars().collect();
+        // cut between words
+        let begin = (0..=room / 2).rev().find(|&i| all[i].is_whitespace()).unwrap_or(room / 2);
+        let from = all.len() - room / 2;
+        let end = (from..all.len()).find(|&i| all[i].is_whitespace()).unwrap_or(from);
+        let (start, rest): (String, String) = (all[..begin].iter().collect(), all[end..].iter().collect());
+        self.add(&format!("{head}, shortened; {more}:\n{} [...] {}", start.trim_end(), rest.trim_start()));
+        false
+    }
+
+    /// Adds as much of a line as fits, from its beginning. Whether any did.
+    pub fn add_start(&mut self, line: &str) -> bool {
+        // (tokens() counts 3.5 characters as one)
+        let most = (self.left * 7 / 2).saturating_sub(4);
+        let start: String = line.chars().take(most).collect();
+        !start.trim().is_empty() && self.add(&format!("{start}..."))
+    }
+
     /// Adds the block if it fits; false when it does not.
     pub fn add(&mut self, block: &str) -> bool {
         let t = tokens(block);
@@ -33,6 +69,18 @@ impl Budget {
             self.out.push('\n');
         }
         true
+    }
+}
+
+/// A name or path as a word of a command.
+pub fn word(s: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@' | '#' | '+' | '=' | ',');
+    match s.chars().all(plain) && !s.is_empty() {
+        true => s.to_string(),
+        // (in quotes no shell reads a $, ` or " as its own)
+        false => {
+            format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`"))
+        }
     }
 }
 
@@ -65,18 +113,21 @@ pub fn date(secs: i64) -> String {
 
 /// "2026-11-01" as seconds since the epoch (UTC midnight).
 pub fn parse_date(s: &str) -> Option<i64> {
-    let mut parts = s.trim().get(..10)?.split('-').map(|p| p.parse::<i64>().ok());
+    let given = s.trim().get(..10)?;
+    let mut parts = given.split('-').map(|p| p.parse::<i64>().ok());
     let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
+    // a day no month has (February 30) would come out as one of the next
+    let same = move |at: &i64| date(*at) == format!("{}-{m:02}-{d:02}", y);
     // days from civil (Howard Hinnant's algorithm)
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some((era * 146_097 + doe - 719_468) * 86_400)
+    Some((era * 146_097 + doe - 719_468) * 86_400).filter(same)
 }
 
 /// A time as a UTC date and minute: 2026-11-01 14:10Z.

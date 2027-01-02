@@ -17,6 +17,8 @@
 //!   --there join|update|replace|take   a memory found there: joined, made this one, or this one made it
 //! pg sync remove-there <where>     a memory in a place taken out (zipped first), nothing connected
 //! pg sync now | disconnect
+//! pg sync now --remove | --bring-back   files gone from one side: taken out on the other too, or copied back
+//! pg sync here                     a memory moved on purpose syncs from the folder it is in now
 //! pg sync pause | resume           nothing goes or comes meanwhile (this computer)
 //! pg sync projects [--skip a,b] [--take a]   which projects go from this computer
 //! pg sync history [--all]          what sync did here
@@ -30,6 +32,7 @@
 
 use super::{Context, USAGE, fail};
 use crate::sync::github::{Account, Repo};
+use crate::sync::guard::{self, Removals};
 use crate::sync::transfer::There;
 use crate::sync::{self, BRANCH, Config, FOLDER, NEW_REPO, Status, backup, cloud};
 use anyhow::{Context as _, Result};
@@ -57,7 +60,16 @@ enum What {
         /// Started by pg itself after a change: waits for a quiet moment
         #[arg(long, hide = true)]
         background: bool,
+        /// Files gone from one side since the last sync are gone on purpose: taken out on the other too (only you,
+        /// in your terminal)
+        #[arg(long, conflicts_with = "bring_back")]
+        remove: bool,
+        /// Files gone from one side since the last sync are copied back to it (only you, in your terminal)
+        #[arg(long)]
+        bring_back: bool,
     },
+    /// The memory was moved on purpose: it syncs from the folder it is in now (only you, in your terminal)
+    Here,
     /// Whether the .env files (API keys) go too: on or off
     Env { setting: String },
     /// Whether the files kept with notes (pg write --file) go too: on or off, and up to what size
@@ -181,6 +193,13 @@ pub struct Target {
 }
 
 /// `screen`: pg git alone opens the GitHub screen in a terminal.
+impl Args {
+    /// A backup brought back is the user's own change, not what a sync took.
+    pub(crate) fn restores(&self) -> bool {
+        matches!(self.what, Some(What::Restore { .. }))
+    }
+}
+
 pub fn run(cx: &Context, a: Args, screen: bool) -> Result<()> {
     match a.what {
         None => {
@@ -197,14 +216,36 @@ pub fn run(cx: &Context, a: Args, screen: bool) -> Result<()> {
             "pg sync remote is gone: pg sync connect keeps the memory the same on every computer (GitHub, git, a cloud folder, WebDAV)",
         )),
         Some(What::Connect(t)) => connect(cx, &t),
-        Some(What::Sync { background: true }) => sync::background(&cx.home),
-        Some(What::Sync { background: false }) => {
+        Some(What::Sync { background: true, .. }) => sync::background(&cx.home),
+        Some(What::Sync { background: false, remove, bring_back }) => {
             if need(cx)?.paused {
                 return Err(fail(USAGE, "syncing is paused on this computer: pg sync resume"));
             }
-            let s = sync::sync_now(&cx.home)?;
+            let removals = match (remove, bring_back) {
+                (true, _) => Removals::Take,
+                (_, true) => Removals::Back,
+                _ => Removals::Ask,
+            };
+            if removals != Removals::Ask {
+                super::owner_only(
+                    "pg sync now --remove takes files out on the other side, --bring-back copies them back",
+                )?;
+            }
+            let s = sync::sync_removing(&cx.home, removals)?;
             println!("ok synced: {}", s.did);
+            for line in guard::take_notices(&cx.home) {
+                println!("{line}");
+            }
             conflicts(&s);
+            Ok(())
+        }
+        Some(What::Here) => {
+            need(cx)?;
+            super::owner_only("pg sync here lets a memory that was moved or copied sync from this folder")?;
+            guard::bind(&cx.home)?;
+            sync::history::add(&cx.home, "syncing from this folder", true);
+            sync::trigger(&cx.home);
+            println!("ok syncing from this folder: what changed meanwhile goes now");
             Ok(())
         }
         Some(What::Env { setting }) => env(cx, &setting),
@@ -231,7 +272,7 @@ pub fn run(cx: &Context, a: Args, screen: bool) -> Result<()> {
             c.save(&cx.home)?;
             sync::history::add(&cx.home, "resumed", true);
             sync::trigger(&cx.home);
-            println!("ok resumed: what changed meanwhile goes now");
+            println!("ok resumed: {}", guard::copied(&cx.home).unwrap_or("what changed meanwhile goes now".into()));
             Ok(())
         }
         Some(What::Projects { skip, take }) => projects(cx, &skip, &take),
@@ -367,6 +408,9 @@ pub fn status(cx: &Context) -> Result<()> {
         _ => "",
     };
     println!("ok {}: {}{vis}{who}", kind_name(&c.kind), c.place());
+    if let Some(line) = guard::copied(&cx.home) {
+        println!("{line}");
+    }
     if c.paused {
         println!("paused: nothing goes or comes on this computer (pg sync resume)");
     }
@@ -849,7 +893,7 @@ fn backup_cmd(
         return Ok(());
     }
     let dir = std::path::absolute(folder.unwrap_or_else(downloads))?;
-    let path = dir.join(backup::name(backup::PREFIX, crate::output::now()));
+    let path = backup::place(&dir, backup::PREFIX, crate::output::now());
     let m = backup::write(&cx.home, &path, env)?;
     println!(
         "ok backed up: {} ({} of {}, {})",

@@ -72,7 +72,7 @@ pub fn together_ahead(dir: &Path, commits: usize) {
 pub fn exclude_file(dir: &Path) -> Option<std::path::PathBuf> {
     let path = git(dir, &["rev-parse", "--git-path", "info/exclude"])?;
     let path = dir.join(path.trim_end_matches(['\n', '\r']));
-    std::fs::create_dir_all(path.parent()?).ok()?;
+    crate::safe::create_dir(path.parent()?).ok()?;
     Some(path)
 }
 

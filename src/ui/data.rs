@@ -940,7 +940,7 @@ pub enum SetupRow {
     },
     /// What the hooks give unasked: normal, economical or manual.
     Mode(String),
-    /// Who weighs the notes near a message: off or a provider.
+    /// Who weighs the notes near a message: off, a provider or its model.
     Advisor(String),
     Doctor,
 }

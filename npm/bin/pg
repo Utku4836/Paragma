@@ -5,8 +5,7 @@
 // after it do not go through Node (see install.js, direct).
 "use strict";
 const { spawnSync } = require("child_process");
-const fs = require("fs");
-const { install, binaryPath, direct } = require("../install.js");
+const { install, binaryPath, direct, ready } = require("../install.js");
 
 async function main() {
   let exe = binaryPath();
@@ -15,7 +14,7 @@ async function main() {
     console.error("Build it from source: https://github.com/Utku4836/Paragma");
     process.exit(7);
   }
-  if (!fs.existsSync(exe)) {
+  if (!ready()) {
     try {
       exe = await install();
     } catch (e) {

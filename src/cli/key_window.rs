@@ -55,7 +55,7 @@ fn open_mark(answer: &Path) -> PathBuf {
 
 /// Whether the window was opened and is closed again.
 fn closed(answer: &Path) -> bool {
-    std::fs::OpenOptions::new().write(true).open(open_mark(answer)).is_ok_and(|f| f.try_lock().is_ok())
+    std::fs::File::open(open_mark(answer)).is_ok_and(|f| f.try_lock().is_ok())
 }
 
 /// Asks for a key without a value given: here when a person typed the
@@ -67,7 +67,7 @@ pub fn ask(cx: &Context, title: &str, about: &str) -> Result<()> {
         return here(project, &cx.code_dirs(project), title, about, None);
     }
     let dir = project.meta_dir().join("key-windows");
-    std::fs::create_dir_all(&dir)?;
+    crate::safe::create_dir(&dir)?;
     let answer = dir.join(format!("{}-{}", crate::output::now(), std::process::id()));
     let mut args = vec!["-p".to_string(), project.name.clone(), "key-window".into(), title.to_string()];
     if !about.trim().is_empty() {
@@ -86,12 +86,12 @@ pub fn ask(cx: &Context, title: &str, about: &str) -> Result<()> {
         // looked at before the answer: a window that answered closes after it
         let gone = closed(&answer);
         if let Some(said) = std::fs::read_to_string(&answer).ok().filter(|t| t.ends_with('\n')) {
-            let _ = std::fs::remove_file(&answer);
-            let _ = std::fs::remove_file(open_mark(&answer));
+            let _ = crate::safe::remove(&answer);
+            let _ = crate::safe::remove(&open_mark(&answer));
             break said.trim().to_string();
         }
         if gone {
-            let _ = std::fs::remove_file(open_mark(&answer));
+            let _ = crate::safe::remove(&open_mark(&answer));
             break "given-up".into();
         }
         if start.elapsed() > WAIT {
@@ -124,7 +124,7 @@ fn here(project: &Project, folders: &[PathBuf], title: &str, about: &str, answer
     }
     // held until this pg ends, however the window is closed
     let _open = answer.and_then(|a| {
-        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(open_mark(a)).ok()?;
+        let f = crate::safe::lock_file(&open_mark(a)).ok()?;
         f.try_lock().ok()?;
         Some(f)
     });
@@ -134,7 +134,7 @@ fn here(project: &Project, folders: &[PathBuf], title: &str, about: &str, answer
             Ok(Some(name)) => format!("kept {name}\n"),
             _ => "given-up\n".to_string(),
         };
-        let _ = std::fs::write(file, said);
+        let _ = crate::safe::write_plain(file, said);
     }
     if let Some(name) = kept? {
         println!("\r\n  ok ${name} is in {}", file_name(project));
@@ -331,7 +331,7 @@ fn open_window(pg: &Path, args: &[String], answer: &Path) -> bool {
     let home =
         std::env::var("PARAGMA_HOME").map(|h| format!("export PARAGMA_HOME={}\n", quoted(&h))).unwrap_or_default();
     let text = format!("#!/bin/sh\nrm -f \"$0\"\n{home}{}\nexit\n", line.join(" "));
-    std::fs::write(&script, text).is_ok()
+    crate::safe::write_plain(&script, text).is_ok()
         && std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).is_ok()
         && Command::new("open")
             .args(["-a", "Terminal"])

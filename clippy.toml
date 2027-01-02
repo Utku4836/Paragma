@@ -1,0 +1,24 @@
+# Memory is changed in one place only: src/safe.rs keeps what was there
+# (pg undo) and refuses paths that lead out. Code that writes other things
+# allows these where it does, saying why.
+disallowed-methods = [
+    { path = "std::fs::write", reason = "use crate::safe: it keeps what memory held" },
+    { path = "std::fs::remove_file", reason = "use crate::safe" },
+    { path = "std::fs::remove_dir", reason = "use crate::safe" },
+    { path = "std::fs::remove_dir_all", reason = "use crate::safe" },
+    { path = "std::fs::rename", reason = "use crate::safe" },
+    { path = "std::fs::copy", reason = "use crate::safe" },
+    { path = "std::fs::hard_link", reason = "use crate::safe" },
+    { path = "std::fs::create_dir", reason = "use crate::safe" },
+    { path = "std::fs::create_dir_all", reason = "use crate::safe" },
+    { path = "std::fs::File::create", reason = "use crate::safe" },
+    { path = "std::fs::File::create_new", reason = "use crate::safe" },
+    { path = "std::fs::OpenOptions::write", reason = "use crate::safe" },
+    { path = "std::fs::OpenOptions::append", reason = "use crate::safe" },
+    { path = "std::fs::OpenOptions::truncate", reason = "use crate::safe" },
+    { path = "std::fs::OpenOptions::create", reason = "use crate::safe" },
+    { path = "std::fs::OpenOptions::create_new", reason = "use crate::safe" },
+    { path = "std::fs::DirBuilder::create", reason = "use crate::safe" },
+    { path = "tempfile::NamedTempFile::persist", reason = "use crate::safe" },
+    { path = "tempfile::NamedTempFile::persist_noclobber", reason = "use crate::safe" },
+]

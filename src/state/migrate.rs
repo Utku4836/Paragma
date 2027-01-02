@@ -136,7 +136,7 @@ pub fn run(db: &mut Connection, path: &Path) -> Result<()> {
     if now >= VERSION {
         drop(tx);
         if let Some(c) = copy {
-            let _ = std::fs::remove_file(c);
+            let _ = crate::safe::remove(c.as_ref());
         }
         return refuse_newer(now);
     }
@@ -182,7 +182,7 @@ fn refuse_newer(found: i64) -> Result<()> {
 /// Copies the data as it is, to `.pg/backup/state-v<version>-<time>.part`.
 fn backup(db: &Connection, path: &Path, from: i64) -> Result<PathBuf> {
     let dir = path.with_file_name("backup");
-    std::fs::create_dir_all(&dir)?;
+    crate::safe::create_dir(&dir)?;
     // unique to this call: others may be copying at the same moment
     static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -198,7 +198,7 @@ fn keep(part: &Path) -> Result<()> {
     let stem = name.trim_end_matches(".part");
     let stem = stem.rsplit_once('-').map(|(s, _)| s).unwrap_or(stem);
     let dir = part.parent().unwrap_or(Path::new("."));
-    std::fs::rename(part, dir.join(format!("{stem}.db")))?;
+    crate::safe::rename(part, &dir.join(format!("{stem}.db")))?;
     let mut all: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -211,7 +211,7 @@ fn keep(part: &Path) -> Result<()> {
     all.sort();
     let extra = all.len().saturating_sub(BACKUPS);
     for (_, old) in all.into_iter().take(extra) {
-        let _ = std::fs::remove_file(old);
+        let _ = crate::safe::remove(old.as_ref());
     }
     Ok(())
 }

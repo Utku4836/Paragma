@@ -24,7 +24,7 @@ pub fn add(home: &crate::project::Home, what: &str, ok: bool) {
         std::fs::read_to_string(path(home)).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default();
     lines.push(json!({ "at": crate::output::now(), "what": what, "ok": ok }).to_string());
     let from = lines.len().saturating_sub(KEEP);
-    let _ = std::fs::create_dir_all(super::dir(home));
+    let _ = crate::safe::create_dir(&super::dir(home));
     let _ = crate::project::files::write_atomic(&path(home), (lines[from..].join("\n") + "\n").as_bytes());
 }
 

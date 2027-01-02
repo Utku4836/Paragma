@@ -172,7 +172,7 @@ fn start(project: &Project) {
 }
 
 fn lock_file(root: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join(".vectors.lock"))
+    crate::safe::lock_file(&root.join(".vectors.lock"))
 }
 
 /// One run on a computer at a time.

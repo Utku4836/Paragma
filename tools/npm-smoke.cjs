@@ -29,11 +29,12 @@ async function check(root) {
   const [packed] = Object.values(JSON.parse(npm(stage, ["pack", "--json"])));
   assert.equal(packed.version, version);
   assert.ok(packed.files.some(f => f.path === "SHA256SUMS"));
-  assert.ok(!packed.files.some(f => f.path.endsWith(".tmp") || f.path === "bin/" + name));
+  // only what stands in for the program, never one of somebody's own
+  assert.ok(packed.files.every(f => !f.path.endsWith(".tmp") && f.size < 1e5));
   fs.writeFileSync(path.join(root, "package.json"), '{"private":true}');
   npm(root, ["install", path.join(stage, packed.filename)]);
   const pkg = path.join(root, "node_modules", "paragma");
-  const { install, binaryPath } = require(path.join(pkg, "install.js"));
+  const { install, binaryPath, ready, direct } = require(path.join(pkg, "install.js"));
   const sums = path.join(pkg, "SHA256SUMS");
   const verified = fs.readFileSync(sums, "utf8");
   const get = https.get;
@@ -49,8 +50,8 @@ async function check(root) {
   try {
     const checkFailed = async (error) => {
       await assert.rejects(install({ quiet: true }), error);
-      assert.ok(!fs.existsSync(binaryPath()));
-      assert.deepEqual(fs.readdirSync(path.join(pkg, "bin")), ["pg"]);
+      assert.ok(!ready());
+      assert.ok(!fs.readdirSync(path.join(pkg, "bin")).some(f => f.endsWith(".tmp")));
     };
     fs.writeFileSync(sums, "");
     await checkFailed(/missing or invalid/);
@@ -61,9 +62,21 @@ async function check(root) {
     await checkFailed(/unexpected end/i);
     body = gzipSync(binary, { level: 1 });
     assert.equal(await install({ quiet: true }), binaryPath());
-    const result = execFileSync(path.join(root, "node_modules", ".bin", "pg"), ["--version"],
-      { cwd: root, encoding: "utf8", env });
-    assert.equal(result.trim(), "pg " + version);
+    // through Node's launcher, then straight to the program; where an
+    // earlier version's hooks look for it too
+    let result;
+    for (const run of ["launcher", "direct"]) {
+      if (run === "direct") {
+        direct(binaryPath()); // (the launcher did it on its first call)
+        for (const name of ["pg", "paragma"]) {
+          assert.equal(fs.realpathSync(path.join(root, "node_modules/.bin", name)), fs.realpathSync(binaryPath()));
+        }
+      }
+      for (const command of ["node_modules/.bin/pg", "node_modules/.bin/paragma", "node_modules/paragma/bin/" + name]) {
+        result = execFileSync(path.join(root, command), ["--version"], { cwd: root, encoding: "utf8", env });
+        assert.equal(result.trim(), "pg " + version, run + " " + command);
+      }
+    }
     console.log(packed.filename, packed.size, "bytes; offline install, checksum, truncated input, launcher:", result.trim());
   } finally {
     https.get = get;

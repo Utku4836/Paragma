@@ -10,7 +10,7 @@
 
 use super::{Context, NOT_FOUND, fail};
 use crate::index::Index;
-use crate::note::Note;
+use crate::note::{Kind, Note};
 use crate::output::{Budget, count, date, one_line};
 use crate::project::{Project, files, scan};
 use crate::state::links::Links;
@@ -446,7 +446,8 @@ fn list_folder(cx: &Context, project: &Project, folder: &str) -> Result<()> {
                 one_line(about.unwrap_or(&note.body), 70)
             })
             .unwrap_or_default();
-        let id = if row.id.is_empty() { "-".to_string() } else { row.id.clone() };
+        // (p and a number is a note about the user: this one is "project")
+        let id = if row.id.is_empty() || row.kind == Kind::Project { "-".to_string() } else { row.id.clone() };
         b.add(&format!("{}  {id} {}  {first}", name.trim_end_matches(".md"), row.kind.as_str()));
     }
     print!("{}", b.out);

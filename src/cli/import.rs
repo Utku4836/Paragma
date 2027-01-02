@@ -33,7 +33,7 @@ pub fn run(cx: &Context, from: &str) -> Result<()> {
             known |= crate::record::near(&index, kind, line, 1)?.first().is_some_and(|(_, near)| *near >= KNOWN);
         }
         if !known {
-            new.push((source, line));
+            new.push((*source, line));
         }
     }
     let names = sources.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", ");
@@ -50,14 +50,18 @@ pub fn run(cx: &Context, from: &str) -> Result<()> {
     let mut b = Budget::new(cx.budget);
     let mut shown = 0;
     let mut from = "";
-    for (source, line) in &new {
-        if *source != &from {
-            from = source;
-            b.add(&format!("{from}:"));
-        }
-        if !b.add(&format!("- {}", one_line(line, 300))) {
+    for &(source, line) in &new {
+        // A new source and its first item are indivisible. Keep the usual
+        // per-line rounding, but never leave a heading without its item.
+        let start = b.out.len();
+        if source != from && !b.add(&format!("{source}:")) {
             break;
         }
+        if !b.add(&format!("- {}", one_line(line, 300))) {
+            b.out.truncate(start);
+            break;
+        }
+        from = source;
         shown += 1;
     }
     print!("{}", b.out);
@@ -92,19 +96,19 @@ fn sources(cx: &Context, from: &str) -> Result<Vec<(String, String)>> {
         std::io::stdin().read_to_string(&mut s)?;
         return Ok(vec![("the pasted text".into(), s)]);
     }
-    let mut files: Vec<PathBuf> = Vec::new();
+    let mut files = Vec::new();
     if from.is_empty() {
-        for name in ["CLAUDE.md", "AGENTS.md", ".claude/CLAUDE.md"] {
-            let p = cx.cwd.join(name);
+        for (folder, name) in [("", "CLAUDE.md"), ("", "AGENTS.md"), (".claude", "CLAUDE.md")] {
+            let p = cx.cwd.join(folder).join(name);
             if p.is_file() {
-                files.push(p);
+                files.push((folder, p));
             }
         }
         // Claude Code's own memory of this folder
         let enc: String =
             cx.cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
         let mem = crate::agents::claude_home().join("projects").join(enc).join("memory");
-        files.extend(md_files(&mem));
+        files.extend(md_files(&mem).into_iter().map(|p| ("agent memory", p)));
         if files.is_empty() {
             return Err(fail(
                 USAGE,
@@ -114,25 +118,42 @@ fn sources(cx: &Context, from: &str) -> Result<Vec<(String, String)>> {
     } else {
         let p = PathBuf::from(from);
         if p.is_dir() {
-            files.extend(md_files(&p));
+            files.extend(md_files(&p).into_iter().map(|p| ("", p)));
         } else if p.is_file() {
-            files.push(p);
+            files.push(("", p));
         } else {
             return Err(fail(USAGE, format!("no file {from}")));
         }
     }
     let mut read = Vec::new();
-    for path in files {
+    for (folder, path) in files {
         let Some(name) = path.file_name() else { continue };
         match std::fs::read_to_string(&path) {
-            Ok(text) => read.push((name.to_string_lossy().into_owned(), text)),
+            Ok(text) => read.push((folder, name.to_string_lossy().into_owned(), text)),
             Err(e) => eprintln!("import: skipped {}: {e}", name.to_string_lossy()),
         }
     }
     if read.is_empty() {
         return Err(fail(USAGE, "no readable sources: give a Markdown file or a folder of .md files"));
     }
-    Ok(read)
+    // Keep the short label for unique names. Only readable, auto-discovered
+    // sources can collide across folders; never print the user's home path.
+    let mut repeated = HashSet::new();
+    if from.is_empty() {
+        let mut seen = HashSet::new();
+        for (_, name, _) in &read {
+            if !seen.insert(name) {
+                repeated.insert(name.clone());
+            }
+        }
+    }
+    Ok(read
+        .into_iter()
+        .map(|(folder, name, text)| {
+            let label = if !folder.is_empty() && repeated.contains(&name) { format!("{folder}/{name}") } else { name };
+            (label, text)
+        })
+        .collect())
 }
 
 fn md_files(dir: &Path) -> Vec<PathBuf> {

@@ -3,6 +3,7 @@
 //! selectors and metadata never cause a file to execute or leave the device.
 mod intake;
 mod motion;
+pub(super) use intake::payload;
 pub(crate) use intake::{apply_import, import_many, preview_import, revise_text, revise_text_checked};
 pub(crate) use motion::move_plan;
 
@@ -171,7 +172,7 @@ pub(super) fn owner_directory(project: &Project, rel: &str) -> Result<()> {
                 meta.is_dir() && !meta.is_symlink() && dir.canonicalize()?.starts_with(&root),
                 "owner folder is not a regular project directory"
             ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::safe::create_dir(&dir)?,
             Err(e) => return Err(e.into()),
         }
     }
@@ -541,7 +542,7 @@ fn relocate_inner(
         parent.push(component);
         match parent.symlink_metadata() {
             Ok(m) => ensure!(m.is_dir() && !m.is_symlink(), "choose an ordinary destination folder"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&parent)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::safe::create_dir(&parent)?,
             Err(e) => return Err(e.into()),
         }
         ensure!(parent.canonicalize()?.starts_with(&base), "destination outside project");
@@ -556,7 +557,7 @@ fn relocate_inner(
     let mut tmp = tempfile::NamedTempFile::new_in(&parent)?;
     tmp.write_all(&bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(&target).map_err(|e| e.error)?;
+    crate::safe::persist(tmp, &target)?;
     cards[i].name = name.to_owned();
     let d = details(&mut cards[i], &asset)?;
     d.rel = Some(destination.to_owned());
@@ -570,15 +571,16 @@ fn relocate_inner(
     // it in that case; otherwise retire only the bytes actually copied.
     if reclaim && !retains_path(project, &index, &asset.rel).unwrap_or(true) && fs::read(&source)? == fs::read(&target)?
     {
-        fs::remove_file(source)?;
+        crate::safe::remove(&source)?;
     }
     Ok(())
 }
 
-/// A historical revision in any owner is a reference too. On any uncertainty
+/// A historical revision in any owner is a reference too, also in one
+/// without an id (rules.md). On any uncertainty
 /// the caller leaves the old bytes alone rather than removing someone's copy.
 fn retains_path(project: &Project, index: &Index, target: &str) -> Result<bool> {
-    let mut q=index.db.prepare("SELECT DISTINCT n.id,n.path FROM notes n JOIN chunks c ON c.path=n.path WHERE n.id IS NOT NULL AND (c.heading='Attachments' OR instr(c.text,'## Attachments')>0) UNION SELECT id,path FROM notes WHERE kind='rule' AND id IS NOT NULL")?;
+    let mut q=index.db.prepare("SELECT DISTINCT COALESCE(n.id,'legacy'),n.path FROM notes n JOIN chunks c ON c.path=n.path WHERE c.heading='Attachments' OR instr(c.text,'## Attachments')>0 UNION SELECT COALESCE(id,'legacy'),path FROM notes WHERE kind='rule'")?;
     let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     for row in rows {
         let (owner, rel) = row?;

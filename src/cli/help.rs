@@ -65,13 +65,17 @@ How to use it:
 
 pub const UNDO: &str = "\
 How to use it:
-  pg changes little by itself: the commands that pass here, kept in the project note. Each is listed with a number,
-  and pg undo <number> takes it back.";
+  pg undo              takes back the last change: its files, folder links and skill copies come back together
+  pg undo --list       the changes with their numbers, what pg did by itself among them
+  pg undo <number>     takes that one back; taking one back is a change too, so it can be undone
+  A file changed again since stops it, with both versions shown. What was overwritten or removed is kept in the
+  trash (pg trash), 30 days and 200 MB unless set otherwise. Only the user removes a whole project.";
 
 pub const MV: &str = "\
 How to use it:
   pg mv <from> <to>       ids stay, links to it follow; <folder>/ moves into it
-  pg mv .archive/<path> <path>   brings back what pg rm took out";
+  pg mv .archive/<path> <path>   brings back what pg rm took out
+  pg undo                        takes back the last change (a whole project pg rm took out, too)";
 
 pub const SYNC: &str = "\
 How to use it:

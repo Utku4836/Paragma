@@ -198,6 +198,8 @@ pub enum Act {
     RestoreGo(String, bool),
     /// A project sent from this computer, or kept here only.
     ToggleProject(String, bool),
+    /// The decision models of a provider, by its id, to choose from.
+    Models(&'static str),
 }
 
 /// What is done with a background pg command's answer.
@@ -280,6 +282,14 @@ pub enum Modal {
     Palette {
         text: String,
         items: Vec<PItem>,
+        cur: usize,
+    },
+    /// One of many, found by typing a part of its name.
+    Pick {
+        title: String,
+        text: String,
+        /// Its name, what is said of it, what it does.
+        all: Vec<(String, String, Act)>,
         cur: usize,
     },
     /// The memory searched as the words are typed.
@@ -476,6 +486,8 @@ pub enum JobDone {
     FileApplied(Batch, Result<usize, String>),
     /// The GitHub account, its repositories, and a memory found in one.
     Account(Result<Option<Accounted>, String>, bool),
+    /// The decision models a provider offers the key.
+    Models(&'static crate::advisor::Provider, Result<Vec<crate::advisor::Model>, String>),
     /// A git repository read for the folder picker (None: empty).
     Opened(Result<Option<(crate::sync::browse::Source, String)>, String>, super::folders::For),
 }
@@ -721,8 +733,18 @@ impl App {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let settings = crate::settings::Settings::load(&self.home);
+        let home = crate::project::Home { root: self.home.root.clone() };
         std::thread::spawn(move || {
-            let _ = tx.send(data::setup_rows(settings.mode, settings.advisor));
+            let off = settings.advisor == "off";
+            let advisor = match settings.advisor_model.is_empty() || off {
+                true => settings.advisor,
+                false => settings.advisor_model,
+            };
+            let advisor = match crate::advisor::pace(&home) {
+                Some(pace) if !off => format!("{advisor} \u{b7} {pace}"),
+                _ => advisor,
+            };
+            let _ = tx.send(data::setup_rows(settings.mode, advisor));
         });
         self.setup_rx = Some(rx);
     }
@@ -1893,8 +1915,9 @@ impl App {
             return self.say("could not merge (no temporary folder): reload or keep yours", true);
         };
         let (b, m, t) = (dir.path().join("base"), dir.path().join("mine"), dir.path().join("theirs"));
-        let ok =
-            std::fs::write(&b, base).is_ok() && std::fs::write(&m, &mine).is_ok() && std::fs::write(&t, them).is_ok();
+        let ok = crate::safe::write_plain(&b, base).is_ok()
+            && crate::safe::write_plain(&m, &mine).is_ok()
+            && crate::safe::write_plain(&t, them).is_ok();
         let out = ok.then(|| {
             std::process::Command::new("git")
                 .args(["merge-file", "-p", "-L", "yours", "-L", "before", "-L", "outside"])
@@ -2064,7 +2087,7 @@ impl App {
                 KeyCode::Esc => self.modal = None,
                 _ => {}
             },
-            Modal::Palette { .. } | Modal::Search { .. } => self.finder_key(k),
+            Modal::Palette { .. } | Modal::Pick { .. } | Modal::Search { .. } => self.finder_key(k),
         }
     }
 
@@ -2101,6 +2124,9 @@ impl App {
                 if let Some(e) = rel.split('/').find_map(|part| crate::project::check_name(part).err()) {
                     return self.say(e.to_string(), true);
                 }
+                if let Err(e) = crate::safe::check_new(&p.dir, &format!("{rel}.md")) {
+                    return self.say(e.to_string(), true);
+                }
                 match crate::index::update_note(&p, &format!("{rel}.md"), |n, exists, _| {
                     if !exists {
                         n.props.set_text("type", crate::note::Kind::Note.as_str());
@@ -2128,7 +2154,10 @@ impl App {
                 if let Some(e) = f.split('/').find_map(|part| crate::project::check_name(part).err()) {
                     return self.say(e.to_string(), true);
                 }
-                match std::fs::create_dir_all(p.dir.join(&f)) {
+                let made = crate::safe::Inside::new(&p, &f)
+                    .and_then(|at| crate::safe::check_new(&p.dir, &at.rel).map(|()| at.path))
+                    .and_then(|path| crate::safe::create_dir(&path));
+                match made {
                     Ok(()) => {
                         self.expanded.insert(format!("{f}/"));
                         self.reload();
@@ -2344,10 +2373,8 @@ impl App {
         match what {
             Confirm::FileChange(edit, text) => self.apply_file_input(edit, &text),
             Confirm::FileBatch(b, receipt) => self.commit_batch(b, receipt),
-            Confirm::Archive(rel) => {
-                let what = rel.trim_end_matches(".md").trim_end_matches('/').to_string();
-                self.act(pg(&["rm", &what]));
-            }
+            // (with its .md or '/': a note and a folder may share a name)
+            Confirm::Archive(rel) => self.act(pg(&["rm", &rel])),
             Confirm::DropStep(n) => self.act(pg(&["steps", "--drop", &n.to_string()])),
             Confirm::CloseUnsaved => self.close_note(true),
             Confirm::QuitUnsaved => {
@@ -2361,7 +2388,7 @@ impl App {
                 project: false,
                 then: Then::Status,
             }),
-            Confirm::Undo(n) => self.act(pg(&["undo", &n.to_string()])),
+            Confirm::Undo(n) => self.act(pg(&["undo", "--event", &n.to_string()])),
             Confirm::MoveInto(from, folder) => {
                 let name = from.trim_end_matches('/').trim_end_matches(".md");
                 let leaf = name.rsplit('/').next().unwrap_or(name);
@@ -2465,6 +2492,10 @@ impl App {
                     Hit::Row(i) => match self.modal.clone() {
                         Some(Modal::Palette { text, items, .. }) => {
                             self.modal = Some(Modal::Palette { text, items, cur: i });
+                            self.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                        }
+                        Some(Modal::Pick { title, text, all, .. }) => {
+                            self.modal = Some(Modal::Pick { title, text, all, cur: i });
                             self.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                         }
                         Some(Modal::Search { text, results, note, .. }) => {

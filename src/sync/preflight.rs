@@ -82,10 +82,10 @@ pub fn folder(dir: &Path, need: u64) -> Vec<Line> {
     let mut out = Vec::new();
     let probe = dir.join(format!(".paragma-probe-{}", std::process::id()));
     let made = !dir.exists();
-    let writes = std::fs::create_dir_all(dir).is_ok() && std::fs::write(&probe, b"paragma").is_ok();
-    let _ = std::fs::remove_file(&probe);
+    let writes = crate::safe::create_dir(dir).is_ok() && crate::safe::write_plain(&probe, b"paragma").is_ok();
+    let _ = crate::safe::remove(&probe);
     if made {
-        let _ = std::fs::remove_dir(dir);
+        crate::safe::remove_empty_dir(dir);
     }
     out.push(if writes {
         (format!("{} can be written to", dir.display()), true)

@@ -22,16 +22,18 @@ pub fn read_optional(p: impl AsRef<Path>) -> Result<Option<Vec<u8>>> {
 
 pub fn write(p: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<()> {
     let p = p.as_ref();
-    if p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(".env")) {
-        return crate::project::files::write_atomic(p, bytes.as_ref());
+    let env = p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(".env"));
+    if env || crate::safe::is_memory(p) {
+        return crate::safe::write(p, bytes.as_ref());
     }
-    std::fs::write(p, bytes).with_context(|| format!("write {}", p.display()))
+    crate::safe::write_plain(p, bytes).with_context(|| format!("write {}", p.display()))
 }
 
 /// Makes `to` a copy of `from` that shares its bytes on the disk where the
 /// file system can (Btrfs, XFS, APFS); each stays its own file. Made at
 /// `scratch` and checked against `bytes`, what was read of `from`, before
 /// it takes its place. False: nothing changed, write the bytes instead.
+#[allow(clippy::disallowed_methods, reason = "a copy into the sync's own clone, not memory")]
 pub fn share(from: &Path, to: &Path, scratch: &Path, bytes: &[u8]) -> bool {
     let made = std::fs::copy(from, scratch).is_ok()
         && ordinary(scratch, to)
@@ -57,13 +59,11 @@ fn ordinary(_: &Path, _: &Path) -> bool {
 }
 
 pub fn create_dir_all(p: impl AsRef<Path>) -> Result<()> {
-    let p = p.as_ref();
-    std::fs::create_dir_all(p).with_context(|| format!("make the folder {}", p.display()))
+    crate::safe::create_dir(p.as_ref())
 }
 
 pub fn remove_file(p: impl AsRef<Path>) -> Result<()> {
-    let p = p.as_ref();
-    std::fs::remove_file(p).with_context(|| format!("remove {}", p.display()))
+    crate::safe::remove(p.as_ref())
 }
 
 pub fn metadata(p: impl AsRef<Path>) -> Result<std::fs::Metadata> {
@@ -78,9 +78,10 @@ pub fn read_dir(p: impl AsRef<Path>) -> Result<std::fs::ReadDir> {
 
 /// Removes a file; one already gone (taken out meanwhile) is no error.
 pub fn remove_gone(p: impl AsRef<Path>) -> Result<()> {
-    let p = p.as_ref();
-    match std::fs::remove_file(p) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("remove {}", p.display())),
-        _ => Ok(()),
+    match crate::safe::remove(p.as_ref()) {
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
+            Ok(())
+        }
+        done => done,
     }
 }

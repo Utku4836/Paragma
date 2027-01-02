@@ -85,8 +85,8 @@ pub fn due_of(given: &str) -> Option<String> {
         }
         return Some(crate::output::date(now() + days * 86_400));
     }
-    parse_date(g)?;
-    Some(g[..10].to_string())
+    // the whole of it, nothing after
+    (g.len() == 10 && parse_date(g).is_some()).then(|| g.to_string())
 }
 
 /// Days from today to a due date (negative: past).

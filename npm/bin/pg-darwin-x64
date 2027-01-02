@@ -1,0 +1,5 @@
+#!/bin/sh
+# In place of the program until it is downloaded: hooks set up by Paragma
+# 2.0.7 and earlier run this path, also right after an update with install
+# scripts turned off. install.js puts the program here.
+exec node "$(dirname "$0")/pg" "$@"

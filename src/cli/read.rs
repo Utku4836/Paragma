@@ -55,6 +55,16 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         print!("{done}");
         return Ok(());
     }
+    // pages of a PDF: brief.pdf#2, brief.pdf#page=2-4
+    if let Some((file, part)) = a.target.split_once('#')
+        && std::path::Path::new(file).extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    {
+        let pages = part.chars().all(|c| c.is_ascii_digit() || c == '-');
+        return match pages {
+            true => read_attachment(cx, &format!("{file}#page={part}")),
+            false => read_attachment(cx, &a.target),
+        };
+    }
     // p3 is given to agents as a personal note: that one, not the note of
     // the project that has the same number (pg read project)
     if super::personal::has(&cx.home, &a.target) {
@@ -244,15 +254,24 @@ fn read_attachment(cx: &Context, target: &str) -> Result<()> {
 }
 
 fn preview_attachment(cx: &Context, file: &std::path::Path, selector: &str, reference: Option<&str>) -> Result<()> {
-    let result = crate::docs::local::inspect(file, selector)?;
+    // a workbook, a document, a deck: its parts, as by its path
+    let office = crate::docs::Kind::of(file).is_some();
+    let result = if office { None } else { Some(crate::docs::local::inspect(file, selector)?) };
     let name = preview_text(file.file_name().and_then(|x| x.to_str()).unwrap_or("attachment"), false);
     let label = if name.trim().is_empty() { "attachment" } else { name.trim() };
     let mut b = Budget::new(cx.budget);
-    b.add(&format!("[{label}] {} · explicit local preview", result.kind));
+    let kind = result.as_ref().map_or("document".into(), |r| r.kind.to_string());
+    b.add(&format!("[{label}] {kind} · explicit local preview"));
     if let Some(handle) = reference {
-        b.add(&format!("Source: {}", preview_text(handle, false)));
+        // what is quoted from here has to name it
+        b.must(&format!("Source: {}", preview_text(handle, false)));
     }
     b.add(&format!("File: {} (to look at, not to change)", preview_text(&file.display().to_string(), false)));
+    let Some(result) = result else {
+        document(&mut b, file, reference.unwrap_or(label), Some(selector).filter(|s| !s.is_empty()))?;
+        print!("{}", b.out);
+        return Ok(());
+    };
     for row in result.text.lines() {
         if !b.add(&preview_text(row, true)) {
             b.add("(cut to the budget; choose a smaller part or raise --budget)");
@@ -316,9 +335,15 @@ fn read_document(cx: &Context, target: &str) -> Result<Option<String>> {
             .and_then(|s| s.record(crate::state::journal::Did::ReadFile { file: abs.display().to_string() }));
     }
     let mut b = Budget::new(cx.budget);
+    document(&mut b, &file, path, part)?;
+    Ok(Some(b.out))
+}
+
+/// A workbook, document or deck called `path`: its parts listed, or one.
+fn document(b: &mut Budget, file: &std::path::Path, path: &str, part: Option<&str>) -> Result<()> {
     match part {
         Some(which) => {
-            let p = crate::docs::part(&file, which).map_err(|e| fail(NOT_FOUND, e.to_string()))?;
+            let p = crate::docs::part(file, which).map_err(|e| fail(NOT_FOUND, e.to_string()))?;
             b.add(&format!("[{path}#{}]", p.name));
             for line in p.text.lines() {
                 if !b.add(line) {
@@ -328,8 +353,8 @@ fn read_document(cx: &Context, target: &str) -> Result<Option<String>> {
             }
         }
         None => {
-            let parts = crate::docs::parts(&file).map_err(|e| fail(NOT_FOUND, e.to_string()))?;
-            let what = match crate::docs::Kind::of(&file) {
+            let parts = crate::docs::parts(file).map_err(|e| fail(NOT_FOUND, e.to_string()))?;
+            let what = match crate::docs::Kind::of(file) {
                 Some(crate::docs::Kind::Xlsx) => "sheets",
                 Some(crate::docs::Kind::Docx) => "sections",
                 _ => "slides",
@@ -341,7 +366,7 @@ fn read_document(cx: &Context, target: &str) -> Result<Option<String>> {
             }
         }
     }
-    Ok(Some(b.out))
+    Ok(())
 }
 
 /// Later searches in this conversation show it as one line, while it does
@@ -368,11 +393,19 @@ fn body(b: &mut Budget, text: &str, target: &str, budget: usize) -> bool {
     let mut n = 0;
     for l in text.lines() {
         if !b.add(l) {
+            // a line longer than what is left: its start, not nothing
+            if n == 0 {
+                b.add_start(l);
+            }
             break;
         }
         n += 1;
     }
-    b.out.push_str(&format!("... more below line {n}: pg read {target} --budget {}\n", budget * 2));
+    b.out.push_str(&format!(
+        "... more below line {n}: pg read {} --budget {}\n",
+        crate::output::word(target),
+        budget * 2
+    ));
     false
 }
 

@@ -39,6 +39,17 @@ const SHELLS: &[&str] = &[
 /// The variables agents name their conversation in: (agent, variable).
 const AGENT_SESSIONS: &[(&str, &str)] = &[("claude", "CLAUDE_CODE_SESSION_ID"), ("codex", "CODEX_THREAD_ID")];
 
+/// What agents set in the commands they run (and pg's own MCP server in
+/// its).
+const AGENT_MARKS: &[&str] =
+    &["CLAUDECODE", "CODEX_SANDBOX", "GEMINI_CLI", "OPENCODE", "AI_AGENT", "PARAGMA_SESSION", "PARAGMA_PROJECT_MCP"];
+
+/// Whether an agent runs this pg.
+pub fn agent_session() -> bool {
+    let set = |var: &str| std::env::var_os(var).is_some_and(|v| !v.is_empty());
+    AGENT_SESSIONS.iter().any(|(_, var)| set(var)) || AGENT_MARKS.iter().any(|var| set(var))
+}
+
 /// The processes running now, to ask whether one still is.
 pub struct Running(process::Table);
 
