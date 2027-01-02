@@ -183,7 +183,7 @@ impl App {
                 let all = rows.into_iter().take(200).map(|(n, what)| (what, n.to_string(), take(n))).collect();
                 self.modal = Some(Modal::Pick { title: "Take back a change".into(), text: String::new(), all, cur: 0 });
             }
-            Err(e) => self.say(&crate::output::error_text(&e), true),
+            Err(e) => self.say(crate::output::error_text(&e), true),
         }
     }
 
@@ -239,7 +239,7 @@ impl App {
             0 => "all stay in force".to_string(),
             n => format!("{} archived (u takes it back)", count(n as i64, "decision")),
         };
-        self.say(&what, false);
+        self.say(what, false);
         self.reload();
         true
     }
