@@ -291,6 +291,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     for line in keys_out_of_place(cx, project) {
         println!("{line}");
     }
+    for line in crate::damage::lines(&cx.home, Some(project)) {
+        println!("{line}");
+    }
     for problem in crate::settings::Settings::load(&cx.home).problems {
         println!("config.toml, not read: {problem}");
     }
@@ -311,6 +314,11 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     if without_id > 0 {
         let verb = if without_id == 1 { "is" } else { "are" };
         println!("{} without an id (written outside pg) {verb} found by path", count(without_id, "note"));
+    }
+    if crate::advisor::chosen(&crate::settings::Settings::load(&cx.home)).is_some()
+        && let Some(pace) = crate::advisor::pace(&cx.home)
+    {
+        println!("advisor: {pace}");
     }
     if let Some(provider) = crate::advisor::chosen(&crate::settings::Settings::load(&cx.home))
         && crate::advisor::without_a_key(&cx.home).contains(&project.name)

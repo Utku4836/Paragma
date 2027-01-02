@@ -46,7 +46,13 @@ impl Manifest {
 }
 
 /// A backup's file name for a moment.
-pub fn name(prefix: &str, at: i64) -> String {
+/// A file for a backup in `folder` that is not there yet: two in one minute
+/// are two files.
+pub fn place(folder: &Path, prefix: &str, at: i64) -> PathBuf {
+    folder.join(free(folder, &name(prefix, at)))
+}
+
+fn name(prefix: &str, at: i64) -> String {
     let d = crate::output::date(at);
     let s = at.rem_euclid(86_400);
     let t = format!("{:02}{:02}", s / 3600, s % 3600 / 60);
@@ -283,7 +289,7 @@ pub struct Restored {
 pub fn restore(home: &Home, path: &Path, mode: Mode) -> Result<Restored> {
     let (m, entries) = read_checked(path)?;
     let _lock = super::SyncLock::take(home, std::time::Duration::from_secs(120))?;
-    let safety = super::dir(home).join(name("before-restore-", crate::output::now()));
+    let safety = place(&super::dir(home), "before-restore-", crate::output::now());
     write(home, &safety, true).context("copy the memory before restoring")?;
     let result = apply(home, &entries, mode, m.env).and_then(|r| {
         check(home, &entries, mode)?;

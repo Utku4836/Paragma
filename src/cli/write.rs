@@ -51,12 +51,15 @@ pub struct Args {
     /// With --user: what you concluded yourself, not the user's own word; asked about later, not followed as a rule
     #[arg(long, requires = "user", conflicts_with = "origin")]
     guess: bool,
-    /// With --user: bring it right before a command that holds this word (commit, push, publish; several: a,b)
-    #[arg(long, requires = "user", value_name = "WORD")]
+    /// With --user: bring it right before this command ("git push", "npm publish"; several: a,b)
+    #[arg(long, requires = "user", value_name = "COMMAND")]
     before: Option<String>,
     /// With --before: the user called it very important; the command stops once until the note is read
     #[arg(long, requires = "before")]
     must: bool,
+    /// With --before: the command waits until the user has written again (it sees what a line runs, not what a script does: no firewall)
+    #[arg(long, requires = "before", conflicts_with = "must")]
+    ask_first: bool,
     /// Where a User note comes from, in a few words (default: said in a conversation)
     #[arg(long, requires = "user")]
     source: Option<String>,
@@ -210,7 +213,11 @@ impl Args {
                 category: self.category,
                 origin: if self.guess { Some(crate::project::personal::Origin::Inferred) } else { self.origin },
                 before: self.before,
-                must: self.must,
+                force: match (self.ask_first, self.must) {
+                    (true, _) => crate::project::personal::recall::Force::Ask,
+                    (_, true) => crate::project::personal::recall::Force::Stop,
+                    _ => crate::project::personal::recall::Force::Say,
+                },
                 why: self.why,
                 title: self.title,
                 file: self.file.into_iter().next(),
@@ -307,6 +314,9 @@ fn mute(cx: &Context, id: &str, on: bool) -> Result<()> {
 
 pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     if let Some(reference) = a.path.as_deref().filter(|s| s.starts_with("file:")) {
+        if a.due.is_some() {
+            return Err(fail(USAGE, "a due date belongs to a note, not to a file"));
+        }
         if a.description.is_none() && a.title.is_none() {
             return Err(fail(USAGE, "say what the file is: --description \"...\" or --title \"...\""));
         }
@@ -325,6 +335,16 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
         return Err(fail(USAGE, "User memory is local; use the explicit --user scope"));
     }
     one_thing(&a)?;
+    // refused before anything is written
+    if let Some(given) = &a.due {
+        let due = crate::project::items::due_of(given).ok_or_else(|| {
+            fail(USAGE, format!("give the date as 2026-12-01, +7d or +2w (none takes it off), not {given:?}"))
+        })?;
+        if a.path.as_deref().is_some_and(|p| p.ends_with('/')) {
+            return Err(fail(USAGE, "a due date belongs to a note, not to a folder"));
+        }
+        a.due = Some(if due.is_empty() { "none".into() } else { due });
+    }
     // words after it are the rest of what is said, or more of the same
     let rest = a.path.iter().chain(&a.text).cloned().collect::<Vec<_>>();
     if let Some(text) = &a.tell {
@@ -348,6 +368,20 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
     if !a.check.is_empty() {
         return check(cx, &[&a.check[..], &rest[..]].concat());
+    }
+    // several details of a note that is there: each is kept
+    let several = [a.title.is_some(), !a.asked.is_empty(), a.due.is_some() || a.description.is_some()];
+    if !a.is_record()
+        && a.secret.is_none()
+        && a.text.is_empty()
+        && a.file.is_empty()
+        && several.iter().filter(|given| **given).count() > 1
+        && let Some(path) = a.path.clone()
+    {
+        if let Some(title) = a.title.take() {
+            retitle(cx, &path, &title)?;
+        }
+        return note_details(cx, &a, &path);
     }
     if !a.asked.is_empty() && !a.is_record() && a.text.is_empty() && a.file.is_empty() {
         return match a.path.as_deref() {

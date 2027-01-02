@@ -3,6 +3,7 @@
 //! selectors and metadata never cause a file to execute or leave the device.
 mod intake;
 mod motion;
+pub(super) use intake::payload;
 pub(crate) use intake::{apply_import, import_many, preview_import, revise_text, revise_text_checked};
 pub(crate) use motion::move_plan;
 
@@ -575,10 +576,11 @@ fn relocate_inner(
     Ok(())
 }
 
-/// A historical revision in any owner is a reference too. On any uncertainty
+/// A historical revision in any owner is a reference too, also in one
+/// without an id (rules.md). On any uncertainty
 /// the caller leaves the old bytes alone rather than removing someone's copy.
 fn retains_path(project: &Project, index: &Index, target: &str) -> Result<bool> {
-    let mut q=index.db.prepare("SELECT DISTINCT n.id,n.path FROM notes n JOIN chunks c ON c.path=n.path WHERE n.id IS NOT NULL AND (c.heading='Attachments' OR instr(c.text,'## Attachments')>0) UNION SELECT id,path FROM notes WHERE kind='rule' AND id IS NOT NULL")?;
+    let mut q=index.db.prepare("SELECT DISTINCT COALESCE(n.id,'legacy'),n.path FROM notes n JOIN chunks c ON c.path=n.path WHERE c.heading='Attachments' OR instr(c.text,'## Attachments')>0 UNION SELECT COALESCE(id,'legacy'),path FROM notes WHERE kind='rule'")?;
     let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     for row in rows {
         let (owner, rel) = row?;

@@ -280,7 +280,8 @@ fn write_json(path: &Path, before: &Value, after: &Value) -> Result<Change> {
     if before == after {
         return Ok(Change::Unchanged);
     }
-    crate::project::files::write_settings(path, (serde_json::to_string_pretty(after)? + "\n").as_bytes())?;
+    let text = super::layout::apply(&std::fs::read_to_string(path).unwrap_or_default(), before, after);
+    crate::project::files::write_settings(path, text.as_bytes())?;
     Ok(Change::Written)
 }
 

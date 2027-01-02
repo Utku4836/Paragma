@@ -313,6 +313,10 @@ fn instructions(cx: &Context, hooked: bool) -> String {
     let how = crate::skills::MCP;
     let brief = match &cx.project {
         Some(_) if hooked => "\n\nParagma's hooks give this conversation the project's brief at its start.".to_string(),
+        // (nothing unasked in manual mode)
+        Some(project) if crate::settings::Settings::load(&cx.home).mode == "manual" => {
+            format!("\n\nThis folder's project is {}: pg_open gives its brief.", project.name)
+        }
         Some(project) => {
             let (code, text) = pg(&cx.cwd, &["--project".into(), project.name.clone(), "open".into()]);
             if code == 0 { format!("\n\nThe brief of this folder's project (pg open):\n{text}") } else { String::new() }

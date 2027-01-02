@@ -18,7 +18,7 @@
 //! What a sync does not do by itself, and the folder it syncs from, are in
 //! sync/guard.rs.
 //!
-//! How: pg keeps its own clone in `<home>/git/checkout/` and never touches
+//! How: pg keeps its own clone outside memory (`checkout`) and never touches
 //! the user's code folders. A sync copies the projects into the clone,
 //! commits, fetches and merges what other computers sent, copies their
 //! changes back into the projects, and pushes. A command that may change
@@ -140,8 +140,29 @@ pub fn dir(home: &crate::project::Home) -> PathBuf {
     home.root.join("git")
 }
 
+/// pg's clone of the memory's repository. Not in memory: git runs what a
+/// clone's own settings and hooks name, and an agent may write to memory.
+/// By the memory's folder, so a copy of it has no clone.
 pub fn checkout(home: &crate::project::Home) -> PathBuf {
+    let root = std::fs::canonicalize(&home.root).unwrap_or_else(|_| home.root.clone());
+    let name = crate::project::files::digest(root.to_string_lossy().as_bytes());
+    state_dir().join("sync").join(name).join("checkout")
+}
+
+/// Where the clone was until 2.0.7.
+pub(super) fn checkout_in_memory(home: &crate::project::Home) -> PathBuf {
     dir(home).join("checkout")
+}
+
+/// This computer's folder for what programs keep between runs and nobody
+/// else needs.
+fn state_dir() -> PathBuf {
+    let set = |var: &str| std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute());
+    let base = match cfg!(windows) {
+        true => set("LOCALAPPDATA"),
+        false => set("XDG_STATE_HOME"),
+    };
+    base.unwrap_or_else(|| crate::agents::home().join(".local").join("state")).join("paragma")
 }
 
 impl Config {
@@ -350,7 +371,12 @@ pub fn forget_place(home: &crate::project::Home) -> Result<()> {
     let _ = crate::safe::remove(&dir(home).join("base.json"));
     let _ = crate::safe::remove(&dir(home).join("keys.json"));
     let _ = crate::safe::remove_tree(&dir(home).join("base"));
-    remove_clone(&checkout(home))
+    remove_clone(&checkout_in_memory(home))?;
+    remove_clone(&checkout(home))?;
+    if let Some(own) = checkout(home).parent() {
+        crate::safe::remove_empty_dir(own);
+    }
+    Ok(())
 }
 
 impl Status {

@@ -5,7 +5,7 @@ use crate::index::update_note;
 use crate::output::{date, now};
 use std::io::{Read, Write};
 
-fn payload(project: &Project, key: &str, name: &str, bytes: &[u8]) -> Result<(String, String)> {
+pub(in crate::project) fn payload(project: &Project, key: &str, name: &str, bytes: &[u8]) -> Result<(String, String)> {
     safe_leaf(name)?;
     ensure!(valid_key(key), "invalid file identity");
     let hash = attach::hash(bytes);

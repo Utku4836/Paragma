@@ -5,7 +5,7 @@
 //! rather than late. No message or payload is kept or logged.
 mod agents;
 pub(super) mod guard;
-mod say;
+pub(super) mod say;
 
 use super::Context;
 use crate::output::now;
@@ -27,7 +27,9 @@ pub use agents::Agent;
 use say::Said;
 
 /// An oversized notification is ignored, not partly accepted.
-const MAX_FRAME: usize = 256 * 1024;
+const MAX_FRAME: usize = 64 * 1024 * 1024;
+/// ... and of one that is not looked at for keys on their way into a file.
+const MAX_OTHER: usize = 256 * 1024;
 const LOG_SIZE: u64 = 200_000;
 /// Earlier runs of a command looked at, to see what it fixed.
 const HISTORY: usize = 20;
@@ -164,6 +166,9 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
     let event = agent.event(serde_json::from_str(input)?);
     let Some(name) = event["hook_event_name"].as_str() else { return Ok(None) };
     let Some(kind) = Event::parse(name) else { return Ok(None) };
+    if kind != Event::BeforeTool && input.len() > MAX_OTHER {
+        return Ok(None);
+    }
     let Some(cwd) = event["cwd"]
         .as_str()
         .map(Path::new)
@@ -184,12 +189,61 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
     if crate::project::personal::ProjectBoundary::new(&home.root).excludes(&cwd) {
         return Ok(None);
     }
-    let Some(project) = unique_project(&home, &cwd) else {
+    // what the agent's program says to it is no message of the user's
+    if kind == Event::Message && from_the_program(event["prompt"].as_str().unwrap_or("")) {
+        return Ok(None);
+    }
+    let here = unique_project(&home, &cwd);
+    if kind == Event::Message
+        && let Some(session) = id(&event["session_id"])
+    {
+        let _ = crate::state::held::message(&home, &conversation::of_agent(agent.id(), session));
+    }
+    // in a folder of no project, or of several: the one this conversation
+    // opened by name
+    let followed = here.is_none();
+    let opened = || {
+        let follows = kind == Event::Message || kind == Event::Open && event["source"] == "compact";
+        let session = id(&event["session_id"]).filter(|_| follows)?;
+        home.project(&crate::state::opened::of(&home, &conversation::of_agent(agent.id(), session))?)
+    };
+    let Some(project) = here.or_else(opened) else {
         // no project here: the owner is still the owner
         let settings = crate::settings::Settings::load(&home);
+        if let Some(session) = id(&event["session_id"]) {
+            let conversation = conversation::of_agent(agent.id(), session);
+            let (say, stop) = ruled(&home, &settings, kind, &event, &conversation, &cwd);
+            if let Some(s) = stop {
+                return Ok(Some(agent.stop(&s.text)));
+            }
+            if let Some(s) = say.filter(|_| agent.hears_tools()) {
+                return Ok(Some(agent.reply(name, &s.text, None)));
+            }
+            let message = event["prompt"].as_str().unwrap_or("").trim().to_string();
+            if kind == Event::Message && !message.is_empty() && say::Room::of(&settings.mode).is_some() {
+                let (root, personal) = (home.root.clone(), settings.personal);
+                let told = crate::state::held::given(&home, &conversation);
+                let near = in_time(move || {
+                    let home = Home { root };
+                    let own = if personal { say::personal(&home, &told, &message).unwrap_or(None) } else { None };
+                    Ok(join(own, say::from_anywhere(&home, &told, &message)?))
+                });
+                let Some(s) = near else { return Ok(None) };
+                crate::state::held::give(&home, &conversation, &s.ids)?;
+                let shown = settings.show_given.then(|| s.shown());
+                return Ok(Some(agent.reply(name, &s.text, shown.as_deref())));
+            }
+        }
         let fresh = kind == Event::Open && event["source"] != "resume";
         let lines = match say::Room::of(&settings.mode) {
-            Some(_) if fresh && settings.personal => super::personal::card_of(&home, super::personal::CARD),
+            Some(_) if fresh => {
+                let mut lines = match settings.personal {
+                    true => super::personal::card_of(&home, super::personal::CARD),
+                    false => Vec::new(),
+                };
+                lines.extend(elsewhere(&home, &cwd));
+                lines
+            }
             _ => Vec::new(),
         };
         return Ok((!lines.is_empty()).then(|| agent.reply(name, &format!("Paragma: {}", lines.join("\n")), None)));
@@ -232,16 +286,14 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
         .flatten();
     // the owner's rule for a command, right before it runs
     let mut rule = None;
-    if kind == Event::BeforeTool && stopped.is_none() && personal && room.is_some() && event["tool_name"] == "Bash" {
-        let command = event["tool_input"]["command"].as_str().unwrap_or("");
-        if let Ok(Some((s, must))) = say::before(&cx.home, &told()?, command) {
-            if must {
-                state.give(&s.ids)?;
-                state.log_given(&s.ids.iter().cloned().zip(s.why.iter().cloned()).collect::<Vec<_>>())?;
-                stopped = Some(s.text);
-            } else if agent.hears_tools() {
-                rule = Some(s);
-            }
+    if stopped.is_none() {
+        let (say, stop) = ruled(&cx.home, &settings, kind, &event, conversation::key(), &cx.cwd);
+        if let Some(s) = stop {
+            state.give(&s.ids)?;
+            state.log_given(&s.ids.iter().cloned().zip(s.why.iter().cloned()).collect::<Vec<_>>())?;
+            stopped = Some(s.text);
+        } else if agent.hears_tools() {
+            rule = say;
         }
     }
     let said = match (kind, room) {
@@ -261,8 +313,11 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
                 state.forget_given()?; // what was given is gone from its context
             }
             cx.budget = room.brief;
-            super::copy_skills(&cx, &project);
-            let mut text = session_start(&cx, &project, source == "compact")?;
+            if !followed {
+                super::copy_skills(&cx, &project);
+            }
+            crate::advisor::settle(&cx.home, &project, &cx.code_dirs(&project), &settings);
+            let mut text = session_start(&cx, &project, source == "compact", followed)?;
             if source == "compact" && personal {
                 text.push_str(&format!("\n{}", super::personal::AFTER_SUMMARY));
             }
@@ -280,16 +335,26 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
                 let keys = crate::project::env::everywhere(&project, &cx.code_dirs(&project));
                 provider.key(&keys).map(|key| (provider, key.clone()))
             });
+            let advisor = advisor.filter(|_| !crate::advisor::resting(&cx.home));
             let wait = if advisor.is_some() { ADVISED } else { std::time::Duration::ZERO };
             let (home, project) = (Home { root: cx.home.root.clone() }, project.clone());
-            let near = in_time_and(wait, move || {
+            let near = in_time_and(wait, move |so_far| {
                 let files: Vec<String> = files.iter().flat_map(|f| as_noted(&project, f)).collect();
                 let edits = if files.is_empty() { None } else { say::for_files(&project, &told, room, &files, "")? };
                 if !new {
                     return Ok(edits);
                 }
                 let own = if personal { say::personal(&home, &told, &message).unwrap_or(None) } else { None };
-                Ok(join(join(own, say::for_message(&home, &project, &told, room, &message, advisor.as_ref())?), edits))
+                let all = |near: Option<Said>| join(join(own.clone(), near), edits.clone());
+                let near = all(say::for_message(&home, &project, &told, room, &message, None)?);
+                let Some(advisor) = advisor else { return Ok(near) };
+                // what the search found by itself holds until the advisor
+                // has answered, and when it does not
+                so_far(near.clone());
+                match say::weighed(&home, &project, &advisor, &message) {
+                    Some(advice) => Ok(all(say::for_message(&home, &project, &told, room, &message, Some(advice))?)),
+                    None => Ok(near),
+                }
             });
             join(near, ask.map(|text| Said { text, ..Said::default() }))
         }
@@ -351,8 +416,8 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
 /// The longest an agent waits for memory: later than this, pg is silent.
 const PATIENCE: std::time::Duration = std::time::Duration::from_millis(750);
 
-/// What an answer of the advisor may take on top.
-const ADVISED: std::time::Duration = std::time::Duration::from_millis(2600);
+/// What the advisor may take on top (advisor.rs gives it a little less).
+const ADVISED: std::time::Duration = std::time::Duration::from_millis(1300);
 
 fn patience() -> std::time::Duration {
     // a busy test machine needs longer
@@ -362,19 +427,112 @@ fn patience() -> std::time::Duration {
         .map_or(PATIENCE, std::time::Duration::from_millis)
 }
 
+/// The owner's rules for the command about to run: what is said, and why it
+/// stops. In a mode where nothing is said unasked, only what stops.
+fn ruled(
+    home: &Home,
+    settings: &crate::settings::Settings,
+    kind: Event,
+    event: &Value,
+    conversation: &str,
+    here: &Path,
+) -> (Option<Said>, Option<Said>) {
+    if kind != Event::BeforeTool || !settings.personal || !runs_a_line(event["tool_name"].as_str().unwrap_or("")) {
+        return (None, None);
+    }
+    let line = event["tool_input"]["command"].as_str().unwrap_or("");
+    let only_stops = say::Room::of(&settings.mode).is_none();
+    say::before(home, conversation, line, here, only_stops).unwrap_or((None, None))
+}
+
+/// Whether a tool runs a command line.
+fn runs_a_line(tool: &str) -> bool {
+    matches!(tool, "Bash" | "PowerShell")
+}
+
 /// What `look` finds, when it finds it in time. The process ends right
 /// after: a late look ends with it.
 fn in_time(look: impl FnOnce() -> Result<Option<Said>> + Send + 'static) -> Option<Said> {
-    in_time_and(std::time::Duration::ZERO, look)
+    in_time_and(std::time::Duration::ZERO, |_| look())
 }
 
+/// The same for a look in two steps: what it hands over on the way has to be
+/// there in time, the rest may take `more`. Late, the first step counts.
 fn in_time_and(
     more: std::time::Duration,
-    look: impl FnOnce() -> Result<Option<Said>> + Send + 'static,
+    look: impl FnOnce(&dyn Fn(Option<Said>)) -> Result<Option<Said>> + Send + 'static,
 ) -> Option<Said> {
     let (send, answer) = std::sync::mpsc::channel();
-    std::thread::spawn(move || send.send(look()));
-    answer.recv_timeout(patience() + more).ok()?.ok()?
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let found = look(&|so_far| {
+            let _ = send.send((false, Ok(so_far)));
+        });
+        send.send((true, found))
+    });
+    let (last, first) = answer.recv_timeout(patience()).ok()?;
+    let first = first.ok()?;
+    if last {
+        return first;
+    }
+    match answer.recv_timeout((patience() + more).saturating_sub(started.elapsed())) {
+        Ok((_, Ok(whole))) => whole,
+        _ => first,
+    }
+}
+
+/// Whether a message is only what the agent's program put in, by its form:
+/// nothing but blocks in tags of two or more words, as
+/// `<task-notification>...</task-notification>`.
+fn from_the_program(message: &str) -> bool {
+    let mut rest = message.trim();
+    if rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        let block = || {
+            let (tag, _) = rest.strip_prefix('<')?.split_once('>')?;
+            let name = tag.split_whitespace().next()?;
+            let word = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+            if !name.contains('-') || !name.split('-').all(word) {
+                return None;
+            }
+            let end = format!("</{name}>");
+            Some(rest[rest.find(&end)? + end.len()..].trim_start())
+        };
+        match block() {
+            Some(after) => rest = after,
+            None => return false,
+        }
+    }
+    true
+}
+
+/// What an agent in a folder of no project is told: memory is there all the
+/// same, also for work that is no code.
+fn elsewhere(home: &Home, cwd: &Path) -> Option<String> {
+    let mut here = Links::load(home).projects_of(cwd);
+    here.retain(|p| home.project(p).is_some());
+    if let [one] = &here[..] {
+        return Some(format!("this folder is linked to project {one}: pg open gives its brief"));
+    }
+    if here.len() > 1 {
+        return Some(format!(
+            "several projects are linked to this folder: {}. None is taken for the work here: pg open <name> with the one it is, and its notes come",
+            here.join(", ")
+        ));
+    }
+    let mut names: Vec<String> = home.projects().into_iter().map(|p| p.name).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let more = names.len().saturating_sub(super::NAMED);
+    names.truncate(super::NAMED);
+    Some(format!(
+        "this folder belongs to no project. When the user speaks of earlier work, or there is something to keep: pg find \"<topic>\" looks in all, pg open <name> takes up one or makes a new one, and what you write next goes there. Projects: {}{}",
+        names.join(", "),
+        if more > 0 { format!(" (+{more}: pg ls)") } else { String::new() }
+    ))
 }
 
 fn join(a: Option<Said>, b: Option<Said>) -> Option<Said> {
@@ -444,10 +602,11 @@ fn unique_project(home: &Home, cwd: &Path) -> Option<Project> {
     }
 }
 
-fn session_start(cx: &Context, project: &Project, compacted: bool) -> Result<String> {
+fn session_start(cx: &Context, project: &Project, compacted: bool, followed: bool) -> Result<String> {
     let brief = super::open::brief_at_start(cx, project, compacted)?;
+    let whose = if followed { "this conversation opened" } else { "this folder belongs to" };
     Ok(format!(
-        "Paragma: this folder belongs to project {}. Its brief, as `pg open` gives it (no need to run it again):\n{brief}",
+        "Paragma: {whose} project {}. Its brief, as `pg open` gives it (no need to run it again):\n{brief}",
         project.name
     ))
 }

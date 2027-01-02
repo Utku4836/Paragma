@@ -5,22 +5,26 @@
 
 use crate::code::notes::CodeNotes;
 use crate::index::Index;
-use crate::note::Kind;
-use crate::output::one_line;
+use crate::note::{Kind, Note};
+use crate::output::{flat, one_line};
 use crate::project::env::Secret;
-use crate::project::personal::recall;
+use crate::project::personal::recall::{self, Force};
 use crate::project::{Home, Project, bridges, skills};
 use crate::search::bearing;
+use crate::state::held;
 use anyhow::Result;
 use std::collections::HashSet;
 
 /// Characters of a note given; the rest is a `pg read` away.
 const CHARS: usize = 280;
-/// Characters of a rule in a subagent's list.
-const RULE_CHARS: usize = 160;
+/// Characters of a rule: a rule or a wish cut short is not followed.
+pub const RULE_CHARS: usize = 400;
+/// Characters of a decision's reason and of an error's fix, after it.
+const WHY_CHARS: usize = 100;
+const FIX_CHARS: usize = 160;
 
 /// Text for the agent and the notes in it.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Said {
     pub text: String,
     pub ids: Vec<String>,
@@ -75,9 +79,26 @@ impl Said {
 fn line(id: &str, kind: Kind, title: &str, text: &str) -> String {
     // a rule's title is only the group it is in
     let title = if kind == Kind::Rule { String::new() } else { one_line(title.trim(), 80) };
-    let text = one_line(text.trim(), CHARS);
+    let text = one_line(text.trim(), if kind == Kind::Rule { RULE_CHARS } else { CHARS });
     let title = if title.is_empty() || text.starts_with(&title) { String::new() } else { format!("{title}: ") };
     format!("- {id} ({}): {title}{text}", kind.as_str())
+}
+
+/// A record as a line, with what makes it of use: why it was decided, or
+/// what fixed the error. `text`: the piece of it that was close.
+fn record_line(project: &Project, id: &str, kind: Kind, path: &str, title: &str, text: &str) -> String {
+    let (says, more, label, most) = match kind {
+        Kind::Decision => ("Decision", "Why", "why", WHY_CHARS),
+        Kind::Error => ("Symptom", "Fix", "fix", FIX_CHARS),
+        _ => return line(id, kind, title, text),
+    };
+    let note = crate::project::files::read_text(&project.note_file(path)).map(|t| Note::parse(&t)).ok();
+    let part = |name: &str| note.as_ref().and_then(|n| n.section(name)).filter(|s| !s.trim().is_empty());
+    let mut out = line(id, kind, title, part(says).as_deref().unwrap_or(text));
+    if let Some(more) = part(more) {
+        out.push_str(&format!(" | {label}: {}", flat(&more, most)));
+    }
+    out
 }
 
 /// A skill is steps to follow: what it is for, and to open it first.
@@ -97,21 +118,36 @@ pub fn personal(home: &Home, told: &HashSet<String>, message: &str) -> Result<Op
     ))
 }
 
-/// The owner's notes to read before a command, and whether one of them
-/// must be read first.
-pub fn before(home: &Home, told: &HashSet<String>, command: &str) -> Result<Option<(Said, bool)>> {
-    let found = recall::before(home, told, command)?;
-    let must = found.iter().any(|(_, _, must)| *must);
-    let notes = found
-        .into_iter()
-        .map(|(id, line, _)| Given { id, line, why: "your own rule for a command like this".into() })
-        .collect();
-    let head = if must {
-        "Paragma: the user called this very important. Check it, then run the command again:"
-    } else {
-        "Paragma: the user's own rule for this command:"
+/// The owner's rules for the commands a line runs: what is said beside it,
+/// or why it stops. Each is told once in a conversation by its command; one
+/// that asks the owner first stops until they have written.
+pub fn before(
+    home: &Home,
+    conversation: &str,
+    line: &str,
+    here: &std::path::Path,
+    only_stops: bool,
+) -> Result<(Option<Said>, Option<Said>)> {
+    let (mut say, mut stop, mut ask) = (Vec::new(), Vec::new(), Vec::new());
+    for r in recall::before(home, line, here)? {
+        let key = format!("{} {}", r.id, r.command);
+        let list = match r.force {
+            Force::Ask if held::waits(home, conversation, &key)? => &mut ask,
+            Force::Stop if held::first(home, conversation, &key)? => &mut stop,
+            Force::Say if !only_stops && held::first(home, conversation, &key)? => &mut say,
+            _ => continue,
+        };
+        list.push(Given { id: r.id, line: r.line, why: format!("your own rule for {}", r.command) });
+    }
+    let say = Said::new("Paragma: the user's own rule for this command:".into(), say);
+    let head = match ask.is_empty() {
+        true => "Paragma: the user called this very important. Check it, then run the command again:",
+        false => {
+            "Paragma: the user wants to be asked before this command. Ask them now, in a message of its own; it runs once they have answered:"
+        }
     };
-    Ok(Said::new(head.into(), notes).map(|s| (s, must)))
+    ask.extend(stop);
+    Ok((say, Said::new(head.into(), ask)))
 }
 
 /// The provider chosen, and the project's key for it.
@@ -128,24 +164,30 @@ const SURE: f32 = 1.00;
 /// How sure the advisor is that the user stated something lasting.
 const STATED: f32 = 0.6;
 
-/// The notes near a message that the advisor keeps, the surest first, and
-/// whether the user stated something to keep about them. None:
+/// What the advisor kept of the notes near a message, the surest first, and
+/// whether the user stated something to keep about them.
+pub struct Advice {
+    kept: Vec<bearing::Bearing>,
+    stated: bool,
+}
+
+/// The advisor's word on the notes near a message. None: nothing is near, or
 /// it did not answer.
-fn weighed(
-    home: &Home,
-    index: &Index,
-    (provider, key): &Advisor,
-    message: &str,
-) -> Option<(Vec<bearing::Bearing>, bool)> {
-    let mut near = bearing::pool(index, message, WEIGHED).ok()?;
+pub fn weighed(home: &Home, project: &Project, (provider, key): &Advisor, message: &str) -> Option<Advice> {
+    let mut near = bearing::pool(&Index::open(project).ok()?, message, WEIGHED).ok()?;
     near.retain(|b| b.close >= FAR);
+    // (it is asked about the user too, unless nothing is kept of them)
+    if near.is_empty() && !crate::settings::Settings::load(home).personal {
+        return None;
+    }
     let texts: Vec<String> = near.iter().map(|b| format!("{}\n{}", b.heading, b.text)).collect();
+    // (there since the conversation began, but for one chosen meanwhile)
     let model = crate::advisor::model(home, provider, key).ok()?;
-    let advice = provider.weigh(key, &model, message, &texts).ok()?;
+    let advice = crate::advisor::timed(home, || provider.weigh(key, &model, message, &texts)).ok()?;
     let mut kept: Vec<(f32, bearing::Bearing)> =
         near.into_iter().zip(advice.notes).map(|(b, p)| (p + b.close, b)).filter(|(s, _)| *s >= SURE).collect();
     kept.sort_by(|a, b| b.0.total_cmp(&a.0));
-    Some((kept.into_iter().map(|(_, b)| b).collect(), advice.lasting >= STATED))
+    Some(Advice { kept: kept.into_iter().map(|(_, b)| b).collect(), stated: advice.lasting >= STATED })
 }
 
 /// Notes that bear on what the user just wrote: the project's own, and in
@@ -156,7 +198,7 @@ pub fn for_message(
     told: &HashSet<String>,
     room: Room,
     message: &str,
-    advisor: Option<&Advisor>,
+    advice: Option<Advice>,
 ) -> Result<Option<Said>> {
     let mut given: Vec<Given> = Vec::new();
     let mut add = |found: Vec<bearing::Bearing>, from: &str, project: &Project| {
@@ -165,7 +207,7 @@ pub fn for_message(
             given.push(Given {
                 line: match skills::is_skill(project, &b.path) {
                     true => skill_line(project, &id, &b.path),
-                    false => line(&id, b.kind, &b.heading, &bearing::part_about(&b.text, message)),
+                    false => record_line(project, &id, b.kind, &b.path, &b.heading, &b.text),
                 },
                 why: format!("close to a message in meaning ({:.2})", b.close),
                 id,
@@ -174,10 +216,9 @@ pub fn for_message(
         given.len()
     };
     let index = Index::open(project)?;
-    let weighed = advisor.and_then(|key| weighed(home, &index, key, message));
-    let stated = weighed.as_ref().is_some_and(|w| w.1) && crate::settings::Settings::load(home).personal;
-    let found = match weighed {
-        Some((kept, _)) => kept.into_iter().filter(|b| !told.contains(&b.id)).take(room.message).collect(),
+    let stated = advice.as_ref().is_some_and(|a| a.stated) && crate::settings::Settings::load(home).personal;
+    let found = match advice {
+        Some(a) => a.kept.into_iter().filter(|b| !told.contains(&b.id)).take(room.message).collect(),
         // no advisor, or no answer from it in time
         None => bearing::on(&index, message, told, room.message)?,
     };
@@ -207,6 +248,35 @@ pub fn for_message(
     }
     said.text.push_str(KEEP_IT);
     Ok(Some(said))
+}
+
+/// In a folder of no project: the note closest to the message in all of
+/// memory, when it is clearly about it, and how to go on in its project.
+pub fn from_anywhere(home: &Home, told: &HashSet<String>, message: &str) -> Result<Option<Said>> {
+    let mut best: Option<(Project, bearing::Bearing)> = None;
+    for project in home.projects() {
+        let Ok(index) = Index::open(&project) else { continue };
+        if let Some(b) = bearing::clear(&index, message)?
+            && !told.contains(&format!("{}:{}", project.name, b.id))
+            && best.as_ref().is_none_or(|(_, was)| b.close > was.close)
+        {
+            best = Some((project, b));
+        }
+    }
+    let Some((project, b)) = best else { return Ok(None) };
+    let id = format!("{}:{}", project.name, b.id);
+    let line = match skills::is_skill(&project, &b.path) {
+        true => skill_line(&project, &id, &b.path),
+        false => record_line(&project, &id, b.kind, &b.path, &b.heading, &b.text),
+    };
+    let why = format!("close to a message in meaning ({:.2}), in a folder of no project", b.close);
+    let name = crate::output::word(&project.name);
+    Ok(Said::new(
+        format!(
+            "Paragma: from project {name}, close to this message (whole: pg read <id>; to go on with that work and keep what comes of it: pg open {name}):"
+        ),
+        vec![Given { id, line, why }],
+    ))
 }
 
 /// Said with the very message in which the user stated it.

@@ -129,6 +129,7 @@ fn lines<'a>(base: Option<&[&'a str]>, here: &[&'a str], there: &[&'a str]) -> (
     if here == there {
         return (here.to_vec(), false);
     }
+    let known_base = base.is_some();
     let common: Vec<&str>;
     let base = match base {
         Some(b) => b,
@@ -149,14 +150,47 @@ fn lines<'a>(base: Option<&[&'a str]>, here: &[&'a str], there: &[&'a str]) -> (
         }
         let put = |s: &Side<'a>| -> Vec<&'a str> { s.put[i..=j].concat() };
         let (x, y) = (put(&a), put(&b));
-        // a line one side changed and the other took out: the change stays
-        out.extend_from_slice(&x);
-        if x != y {
-            // the same step or rule added on both sides is there once
-            out.extend(y.iter().filter(|l| !(l.starts_with("- ") && x.contains(l))));
-        }
+        let same_stretch = x == y;
         let both_rewrote = (i..j).any(|k| !a.kept[k] && !b.kept[k]);
-        clash |= both_rewrote && !x.is_empty() && !y.is_empty() && x != y;
+        // A stretch can contain adjacent, independent replacements: each
+        // side kept the lines the other replaced, but neither kept all of
+        // them. Its replacements are anchored before its next kept base
+        // line. Preserve that order instead of putting this side's whole
+        // stretch before the other side's (or losing equal replacement
+        // text at different anchors). A true overlap, a single side's
+        // replacement, or a join without a known base uses the old policy.
+        if known_base
+            && !both_rewrote
+            && !x.is_empty()
+            && !y.is_empty()
+            && a.kept[i..j].contains(&false)
+            && b.kept[i..j].contains(&false)
+            // If the whole stretches agree but divide that text
+            // differently at a shared anchor, do not infer distinct
+            // replacement lines from that ambiguous alignment.
+            && (!same_stretch
+                || (i..=j).all(|k| a.put[k].is_empty() || b.put[k].is_empty() || a.put[k] == b.put[k]))
+        {
+            for k in i..=j {
+                let (mine, theirs) = (&a.put[k], &b.put[k]);
+                out.extend_from_slice(mine);
+                if !same_stretch || mine != theirs {
+                    // Keep the existing duplicate step/rule rule and this
+                    // side first for insertions at the same anchor. Equal
+                    // stretches still collapse equal text at one anchor,
+                    // not equal replacements at distinct anchors.
+                    out.extend(theirs.iter().filter(|l| !(l.starts_with("- ") && x.contains(l))));
+                }
+            }
+        } else {
+            // a line one side changed and the other took out: the change stays
+            out.extend_from_slice(&x);
+            if !same_stretch {
+                // the same step or rule added on both sides is there once
+                out.extend(y.iter().filter(|l| !(l.starts_with("- ") && x.contains(l))));
+            }
+        }
+        clash |= both_rewrote && !x.is_empty() && !y.is_empty() && !same_stretch;
         if j < base.len() {
             out.push(base[j]);
         }

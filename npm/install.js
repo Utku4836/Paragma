@@ -29,6 +29,16 @@ function binaryPath() {
   return name && path.join(__dirname, "bin", name);
 }
 
+/** Whether the binary is there, and not the script that stands in for it. */
+function ready() {
+  const file = binaryPath();
+  try {
+    return Boolean(file) && fs.statSync(file).size > 1e6;
+  } catch {
+    return false;
+  }
+}
+
 function expectedSum(name) {
   const file = path.join(__dirname, "SHA256SUMS");
   if (!fs.existsSync(file)) return null;
@@ -63,7 +73,7 @@ async function install({ quiet = false } = {}) {
   const name = assetName();
   if (!name) throw new Error(`no pg build for ${process.platform}/${process.arch}`);
   const dest = binaryPath();
-  if (fs.existsSync(dest)) return dest;
+  if (ready()) return dest;
   const version = require("./package.json").version;
   const url = `https://github.com/${REPO}/releases/download/v${version}/${name}.gz`;
   if (!quiet) process.stderr.write(`paragma: downloading pg ${version} for ${process.platform}/${process.arch}...\n`);
@@ -93,6 +103,9 @@ async function install({ quiet = false } = {}) {
   if (!quiet) process.stderr.write("paragma: ready. Connect your coding agents with: pg setup\n");
   return dest;
 }
+
+/** What npm calls it: paragma, where pg is another program. */
+const COMMANDS = ["pg", "paragma"];
 
 const MARK = "written by paragma (install.js): runs pg itself, not through Node";
 
@@ -164,11 +177,11 @@ function shims(exe) {
       "exit $LASTEXITCODE",
       "",
     ].join("\n");
-    const files = [
-      ["pg", `"$basedir/${slash(launcher)}" "$@"`, sh],
-      ["pg.cmd", `"%dp0%\\${back(launcher)}" %*`, cmd],
-      ["pg.ps1", `"$basedir/${slash(launcher)}" $args`, ps1],
-    ];
+    const files = COMMANDS.flatMap((name) => [
+      [name, `"$basedir/${slash(launcher)}" "$@"`, sh],
+      [`${name}.cmd`, `"%dp0%\\${back(launcher)}" %*`, cmd],
+      [`${name}.ps1`, `"$basedir/${slash(launcher)}" $args`, ps1],
+    ]);
     for (const [name, viaNode, text] of files) {
       const file = path.join(dir, name);
       let now;
@@ -194,8 +207,8 @@ function relink(exe) {
   const launcher = fs.realpathSync(path.join(__dirname, "bin", "pg"));
   const dirs = [path.resolve(__dirname, "..", "..", "..", "bin"), path.resolve(__dirname, "..", ".bin")];
   let changed = 0;
-  for (const dir of dirs) {
-    const link = path.join(dir, "pg");
+  for (const link of dirs.flatMap((dir) => COMMANDS.map((name) => path.join(dir, name)))) {
+    const dir = path.dirname(link);
     const tmp = `${link}.${process.pid}.tmp`;
     try {
       if (!fs.lstatSync(link).isSymbolicLink() || fs.realpathSync(link) !== launcher) continue;
@@ -212,7 +225,7 @@ function relink(exe) {
 
 /** Points npm's pg command at the binary; how many files were changed. */
 function direct(exe) {
-  if (!exe || !fs.existsSync(exe)) return 0;
+  if (!exe || !ready()) return 0;
   if (process.platform !== "win32") return relink(exe);
   let changed = 0;
   for (const { file, text } of shims(exe)) {
@@ -228,7 +241,7 @@ function direct(exe) {
   return changed;
 }
 
-module.exports = { install, binaryPath, assetName, direct };
+module.exports = { install, binaryPath, assetName, direct, ready };
 
 if (require.main === module) {
   install()

@@ -111,3 +111,7 @@ Paragma (`pg`) keeps what one conversation should tell the next: this project's 
 - Keep what the code does not say with `pg write`, when it happens: `--decision "<one sentence>" --why "..."`, `--rule "..."`, `--error "<line>" --cause "..." --fix "..."`, or a note: `<folder>/<name> "..."`.
 - The moment they state a lasting wish, correct how you work or tell something true beyond this project, keep it, without asking, and say so in one line: `pg write --user "<one sentence>" --why "..."`. For this project alone it is a project rule. What you only conclude: `--guess`.
 - What they want, what is kept about them, their taste before you design or word something: `pg find --user "<topic>"`; all of it: `pg ls --user`; one in full: `pg read p2`.
+- `--before commit` brings a note right before such a command; `--must` only when they call it very important. Never keep credentials, health, or what they ask you not to.
+- In a folder already linked to a project, `pg open`; read the brief and take the next step. A new project: `pg open <name> --goal "..." --step "..."`.
+- Before work on a topic: `pg find "<topic>"`, then `pg read <id>` for a result in full; `pg find "<topic>" --summary` is where it stands, on one page. Before you change a function: `pg read <function>` shows its callers and tests. `api:n3` is a note of a linked project (`pg link --with <project>`). Send independent lookups together.
+**The user** (personal memory: `p` notes, the same in every project and for every agent; what they say now comes first)

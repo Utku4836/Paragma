@@ -9,6 +9,37 @@ struct Rewrite {
 }
 pub(crate) struct MovePlan(Vec<Rewrite>);
 
+// A live folder can be recreated while its predecessor is archived. Only
+// outside owners need disambiguation; restoring the folder isn't a reason
+// to inspect every managed file in the project.
+enum Edition {
+    Missing,
+    Present(String),
+    Unknown,
+}
+
+fn disk_edition(root: &Path, rel: &str, boundary: Option<&ProjectBoundary>) -> Edition {
+    use std::io::{Error, ErrorKind, Read};
+    let path = match checked_relative(root, rel) {
+        Ok(path) => path,
+        Err(e) if e.downcast_ref::<Error>().is_some_and(|e| e.kind() == ErrorKind::NotFound) => {
+            return Edition::Missing;
+        }
+        Err(_) => return Edition::Unknown,
+    };
+    if boundary.is_some_and(|b| b.excludes(&path)) {
+        return Edition::Unknown;
+    }
+    // Same local, regular-file and size limits as a pinned read. Don't
+    // adopt an unverified destination if an edition is unreadable or grows.
+    let Ok((file, meta)) = crate::docs::local::open_regular(&path) else { return Edition::Unknown };
+    let mut bytes = Vec::new();
+    match file.take(meta.len() + 1).read_to_end(&mut bytes) {
+        Ok(n) if n as u64 == meta.len() => Edition::Present(attach::hash(&bytes)),
+        _ => Edition::Unknown,
+    }
+}
+
 /// Under both project write locks, before any filesystem rename.
 pub(crate) fn move_plan(project: &Project, from: &str, to: &str, folder: bool, cross: bool) -> Result<MovePlan> {
     let prefix = format!("{}/", from.trim_end_matches('/'));
@@ -48,6 +79,17 @@ pub(crate) fn move_plan(project: &Project, from: &str, to: &str, folder: bool, c
             mapped(p)
         }
     };
+    let restoring = folder && from.starts_with(".archive/");
+    let archive = if restoring {
+        let path = project.dir.canonicalize()?.join(".archive");
+        ensure!(path.canonicalize()? == path, "the project archive must be a local folder");
+        Some((path, ProjectBoundary::for_project(&project.dir)))
+    } else {
+        None
+    };
+    // Several owners or editions may share a path. Compare each of its
+    // live and archived payloads at most once under the project write lock.
+    let mut observed = std::collections::HashMap::new();
     let mut rewrites = Vec::new();
     for rel in owners {
         let p = project.dir.join(&rel);
@@ -64,11 +106,30 @@ pub(crate) fn move_plan(project: &Project, from: &str, to: &str, folder: bool, c
         let owner = note.id().context("managed owner note has no stable identity; cannot move safely")?.to_owned();
         let next_note = mapped(&rel);
         let note_moves = next_note != rel;
+        let mut physical = |path: &str, revision: &str| -> String {
+            let target = moved_file(path);
+            if target == path || note_moves || cross {
+                return target;
+            }
+            let Some((archived, boundary)) = &archive else { return target };
+            let key = |in_archive: bool| (in_archive, path.to_owned());
+            let old = observed.entry(key(true)).or_insert_with(|| disk_edition(archived, path, boundary.as_ref()));
+            if !matches!(old, Edition::Present(hash) if hash == revision) {
+                return path.to_owned();
+            }
+            let live =
+                observed.entry(key(false)).or_insert_with(|| disk_edition(&project.dir, path, boundary.as_ref()));
+            if matches!(live, Edition::Missing) || matches!(live, Edition::Present(hash) if hash != revision) {
+                target
+            } else {
+                path.to_owned()
+            }
+        };
         let mut changed = false;
         for card in &mut cards {
             let visible_owner = rel.strip_prefix(".archive/").unwrap_or(&rel);
             let a = from_card(&owner, visible_owner, card).context("unreadable managed file card; move cancelled")?;
-            let next = moved_file(&a.rel);
+            let next = physical(&a.rel, &a.revision);
             let version_paths = card
                 .versions
                 .iter()
@@ -81,13 +142,23 @@ pub(crate) fn move_plan(project: &Project, from: &str, to: &str, folder: bool, c
                             .to_string_lossy()
                             .replace('\\', "/")
                     });
-                    let dest = moved_file(&path);
+                    let dest = physical(&path, rev);
                     (rev.clone(), path, dest)
                 })
                 .collect::<Vec<_>>();
-            let path_moves = moved_file(&a.display_rel) != a.display_rel
-                || next != a.rel
-                || version_paths.iter().any(|(_, old, new)| old != new);
+            // A revised file may live in the immutable store while its
+            // original visible path is represented by one historical pin.
+            // Follow that label only when its own matching physical edition
+            // actually moves, not merely another pin from the same folder.
+            let display_moves_with_history =
+                version_paths.iter().any(|(_, old, new)| old == &a.display_rel && old != new);
+            let display = if !restoring || note_moves || cross || next != a.rel || display_moves_with_history {
+                moved_file(&a.display_rel)
+            } else {
+                a.display_rel.clone()
+            };
+            let path_moves =
+                display != a.display_rel || next != a.rel || version_paths.iter().any(|(_, old, new)| old != new);
             if !(note_moves || path_moves) {
                 continue;
             }
@@ -97,7 +168,7 @@ pub(crate) fn move_plan(project: &Project, from: &str, to: &str, folder: bool, c
             );
             let d = details(card, &a)?;
             d.rel = Some(next);
-            d.logical = Some(moved_file(&a.display_rel));
+            d.logical = Some(display);
             for (rev, _, target) in version_paths {
                 d.history.insert(rev, target);
             }

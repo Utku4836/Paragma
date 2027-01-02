@@ -215,7 +215,7 @@ fn handle(
     let now = crate::output::now();
     Ok(match there {
         There::Replace => {
-            let zip = zips().join(backup::name("paragma-backup-there-", now));
+            let zip = backup::place(&zips(), "paragma-backup-there-", now);
             backup::write_files(&zip, theirs, (ops.read_all)()?).context("zip what was there before replacing it")?;
             out.push(format!("ok zipped what was there first: {}", zip.display()));
             let o = (ops.replace)()?;
@@ -223,7 +223,7 @@ fn handle(
             o
         }
         There::Take => {
-            let zip = zips().join(backup::name("paragma-backup-here-", now));
+            let zip = backup::place(&zips(), "paragma-backup-here-", now);
             backup::write(home, &zip, true).context("zip this computer's memory before replacing it")?;
             out.push(format!("ok zipped this computer's memory first: {}", zip.display()));
             let o = (ops.take)()?;
@@ -242,7 +242,7 @@ fn handle(
 /// connected. What happened, for people.
 pub fn remove_there(home: &Home, c: &Config) -> Result<Vec<String>> {
     let _lock = super::SyncLock::take(home, std::time::Duration::from_secs(120))?;
-    let zip = zips().join(backup::name("paragma-backup-there-", crate::output::now()));
+    let zip = backup::place(&zips(), "paragma-backup-there-", crate::output::now());
     let mut out = Vec::new();
     if c.files() {
         let s = store_of(home, c)?;
@@ -254,7 +254,7 @@ pub fn remove_there(home: &Home, c: &Config) -> Result<Vec<String>> {
         out.push(format!("ok zipped it first: {}", zip.display()));
         m.remove_all()?;
     } else {
-        let dir = dir(home).join("old-checkout");
+        let dir = super::checkout(home).with_file_name("old-checkout");
         let _ = super::remove_clone(&dir);
         let r = (|| -> Result<()> {
             let m = repo::Mirror::at(home, c, dir.clone())?;
@@ -330,7 +330,7 @@ pub fn transfer(home: &Home, old: &Config, new: &Config, remove_old: bool, there
         return Err(e.context("the memory was not moved"));
     }
     super::progress::set(home, "copying the memory first", 0, 0);
-    let safety = dir(home).join(backup::name("before-transfer-", crate::output::now()));
+    let safety = backup::place(&dir(home), "before-transfer-", crate::output::now());
     backup::write(home, &safety, true).context("copy the memory before moving it")?;
     out.push("ok copied the memory first".to_string());
     // 2. the new place
@@ -437,7 +437,7 @@ fn leave_note(home: &Home, old: &Config, new: &Config, remove: bool) -> Result<(
         let s = store_of(home, old)?;
         return store::Mirror::new(home, old, s.as_ref()).moved(new.place_json(), remove);
     }
-    let dir = dir(home).join("old-checkout");
+    let dir = super::checkout(home).with_file_name("old-checkout");
     let _ = super::remove_clone(&dir);
     let r = repo::Mirror::at(home, old, dir.clone()).and_then(|m| m.moved(new, remove));
     let _ = super::remove_clone(&dir);

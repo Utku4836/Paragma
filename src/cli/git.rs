@@ -893,7 +893,7 @@ fn backup_cmd(
         return Ok(());
     }
     let dir = std::path::absolute(folder.unwrap_or_else(downloads))?;
-    let path = dir.join(backup::name(backup::PREFIX, crate::output::now()));
+    let path = backup::place(&dir, backup::PREFIX, crate::output::now());
     let m = backup::write(&cx.home, &path, env)?;
     println!(
         "ok backed up: {} ({} of {}, {})",

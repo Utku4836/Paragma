@@ -471,9 +471,9 @@ a file of pg's own is damaged: pg doctor finds it and makes it again",
 /// What to do when pg may not read or write a file it needs.
 fn not_let_in(home: &Home) -> String {
     format!(
-        "pg was not let in. It keeps memory in {} and writes there on most commands: \
-         an agent's sandbox may keep it out (allow writing there, or run pg outside the sandbox), \
-         or set PARAGMA_HOME to a folder pg may write. A file kept read-only does the same",
+        "pg was not let in, and nothing was changed. It keeps memory in {} and writes there on most commands. \
+         An agent in a sandbox: run this command outside it, or ask the user to let pg write there; do not point \
+         pg at another folder, that is an empty memory. Else a file or folder there is read-only",
         home.root.display()
     )
 }
@@ -624,7 +624,16 @@ fn dispatch(cli: Cli) -> Result<()> {
     }
     // the commands agents call as they work: the code expert looks in the
     // background at what their changes left behind (said at the next one)
+    let writes = matches!(cli.command, Command::Write(_) | Command::Finish(_) | Command::Rm(_) | Command::Mv(_));
     let result = run_command(&cx, cli.command, cli.project.is_some());
+    // where it went, when nothing in the command or the folder says so
+    if writes
+        && result.is_ok()
+        && cli.project.is_none()
+        && let Some(p) = cx.project.as_ref().filter(|_| follows(&cx))
+    {
+        println!("in project {}, which this conversation opened", p.name);
+    }
     // the skills an agent finds by itself follow the ones in memory
     if syncs && let Some(p) = &cx.project {
         copy_skills(&cx, p);
@@ -737,7 +746,8 @@ fn run_command(cx: &Context, command: Command, explicit_project: bool) -> Result
 }
 
 /// The project: --project, else $PARAGMA_PROJECT, else the one linked to
-/// this folder.
+/// this folder; in a folder of none, the one this agent's conversation opened
+/// by name.
 fn context(flag: Option<&str>, budget: usize) -> Result<Context> {
     let home = Home::locate();
     let cwd = std::env::current_dir()?;
@@ -748,7 +758,12 @@ fn context(flag: Option<&str>, budget: usize) -> Result<Context> {
             .projects_of(&cwd)
             .into_iter()
             .find(|p| home.project(p).is_some())
-            .or_else(|| memory_folder_project(&home, &cwd)),
+            .or_else(|| memory_folder_project(&home, &cwd))
+            .or_else(|| {
+                let agent = crate::state::conversation::agent_session();
+                let opened = || crate::state::opened::of(&home, crate::state::conversation::key());
+                opened().filter(|p| agent && home.project(p).is_some())
+            }),
     };
     let project = match name {
         Some(n) => Some(match home.project(&n) {
@@ -761,6 +776,14 @@ fn context(flag: Option<&str>, budget: usize) -> Result<Context> {
         None => None,
     };
     Ok(Context { home, project, budget, cwd })
+}
+
+/// Whether the project at work is the one the conversation opened, the folder
+/// being none's.
+fn follows(cx: &Context) -> bool {
+    std::env::var_os("PARAGMA_PROJECT").is_none_or(|p| p.is_empty())
+        && Links::load(&cx.home).projects_of(&cx.cwd).iter().all(|p| cx.home.project(p).is_none())
+        && memory_folder_project(&cx.home, &cx.cwd).is_none()
 }
 
 /// In a project's own folder in memory (~/.paragma/projects/shop, or a
@@ -818,6 +841,9 @@ pub fn mask_all<'a>(texts: impl IntoIterator<Item = &'a mut String>) -> Option<S
     crate::record::secrets::warning(&found)
 }
 
+/// Projects named when none is here.
+pub(crate) const NAMED: usize = 20;
+
 impl Context {
     /// The code folders linked to a project.
     pub fn code_dirs(&self, project: &Project) -> Vec<PathBuf> {
@@ -832,7 +858,23 @@ impl Context {
 
     /// The command's project, or an error saying how to pick one.
     pub fn need_project(&self) -> Result<&Project> {
-        self.project.as_ref().ok_or_else(|| fail(USAGE, "no project here: pass --project <name> (projects: pg ls)"))
+        self.project.as_ref().ok_or_else(|| {
+            let names: Vec<String> = self.home.projects().into_iter().map(|p| p.name).collect();
+            let there = match names.len() {
+                0 => String::new(),
+                n => format!(
+                    "one that fits: --project <name> ({}{}); none fits: ",
+                    names[..n.min(NAMED)].join(", "),
+                    if n > NAMED { ", ... pg ls" } else { "" }
+                ),
+            };
+            fail(
+                USAGE,
+                format!(
+                    "no project here, nothing was done. {there}pg open <name> --goal \"...\" makes one, and your next commands work on it"
+                ),
+            )
+        })
     }
 }
 

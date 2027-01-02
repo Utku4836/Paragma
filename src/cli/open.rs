@@ -23,6 +23,7 @@ use crate::project::names::{self, Match};
 use crate::project::{Project, files, plan};
 use crate::search;
 use crate::state::State;
+use crate::state::conversation;
 use crate::state::journal::Did;
 use crate::state::links::Links;
 use crate::testrun;
@@ -135,6 +136,9 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     }
     state.touch_session(&work_folder(cx, &project.name))?;
     state.record(Did::Open)?;
+    if conversation::agent_session() {
+        let _ = crate::state::opened::note(&cx.home, conversation::key(), &project.name);
+    }
     let mut recorded = Vec::new();
     for d in &a.decisions {
         let input = crate::record::DecisionInput {
@@ -170,7 +174,13 @@ pub fn brief_at_start(cx: &Context, project: &Project, compacted: bool) -> Resul
     let state = State::open(project)?;
     state.touch_session(&work_folder(cx, &project.name))?;
     state.record(Did::Open)?;
-    brief(cx, project, &state, &first_line(&project.name, &How::Continued), &How::Continued, &[], compacted)
+    // other projects of this very folder: named, the one used last is this
+    let others: Vec<String> = Links::load(&cx.home)
+        .projects_of(&cx.cwd)
+        .into_iter()
+        .filter(|p| *p != project.name && cx.home.project(p).is_some())
+        .collect();
+    brief(cx, project, &state, &first_line(&project.name, &How::Continued), &How::Continued, &others, compacted)
 }
 
 /// The project a name means (see project/names.rs).
@@ -292,6 +302,9 @@ fn brief(
         b.add(&line);
     }
     crate::upgrade::latest::check_latest_later(&cx.home);
+    for line in crate::damage::lines(&cx.home, Some(project)) {
+        b.add(&line);
+    }
     // a sync that stopped, or did not spread something (said once)
     for line in crate::sync::guard::brief_lines(&cx.home) {
         b.add(&line);
@@ -411,10 +424,14 @@ fn brief(
     }
     let handoffs = plan::handoffs(&note);
     if let Some(h) = handoffs.first() {
-        b.add(&format!("last handoff ({}):\n{}", h.heading, h.text));
-    }
-    for h in handoffs.iter().skip(1).take(EARLIER_HANDOFFS) {
-        b.add(&format!("earlier ({}): {}", h.heading, one_line(&h.text, 90)));
+        let more = format!("whole: pg read {}", crate::output::word(&format!("{}:project", project.name)));
+        // an earlier one only beside the whole last one: alone it reads as
+        // what holds now
+        if b.add_both_ends(&format!("last handoff ({})", h.heading), &h.text, &more) {
+            for h in handoffs.iter().skip(1).take(EARLIER_HANDOFFS) {
+                b.add(&format!("earlier ({}): {}", h.heading, one_line(&h.text, 90)));
+            }
+        }
     }
     for line in &advice {
         b.add(line);
@@ -510,7 +527,7 @@ fn brief(
                 };
                 let said = match &from {
                     Some(s) => format!("(from {s}; pg read {})", h.id),
-                    None => one_line(&h.text, if h.kind == Kind::Rule { 240 } else { 110 }),
+                    None => one_line(&h.text, if h.kind == Kind::Rule { super::hook::say::RULE_CHARS } else { 110 }),
                 };
                 b.add(&format!("{} {}{place}: {said}{changed}", h.id, h.kind.as_str()));
             }

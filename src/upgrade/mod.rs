@@ -60,8 +60,6 @@ pub fn run(home: &Home) {
     if !home.root.is_dir() {
         return; // nothing set up yet: the first command that needs a home makes it
     }
-    // 0.7.0's timer (the system's scheduler) is gone
-    remove_timer();
     remove_left_over(home, found_version);
     crate::settings::Settings::drop_unknown(home);
     ask_before_sharing(home, found_version);
@@ -93,50 +91,6 @@ fn ask_before_sharing(home: &Home, from: &str) {
         eprintln!(
             "pg: agents can now get your personal notes when they matter. Yours were kept before that, so it is off: pg setup --personal on turns it on"
         );
-    }
-}
-
-/// 0.7.0 put `pg tend --all` in the system's scheduler (every 15 minutes)
-/// when the mode was turned on; the user did not want a timer: taken out
-/// once, when a newer pg first runs (upgrade/). Nothing when it is not there.
-fn remove_timer() {
-    // a memory somewhere else (tests, a second memory): the system is left alone
-    if std::env::var_os("PARAGMA_HOME").is_some_and(|h| !h.is_empty()) {
-        return;
-    }
-    if cfg!(windows) {
-        let _ = std::process::Command::new("schtasks")
-            .args(["/Delete", "/F", "/TN", "Paragma tend"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        return;
-    }
-    let mark = "# paragma-tend";
-    let Ok(o) = std::process::Command::new("crontab").arg("-l").stderr(std::process::Stdio::null()).output() else {
-        return;
-    };
-    let old = String::from_utf8_lossy(&o.stdout).to_string();
-    if !old.contains(mark) {
-        return;
-    }
-    let kept: Vec<&str> = old.lines().filter(|l| !l.contains(mark)).collect();
-    if let Ok(mut child) = std::process::Command::new("crontab").arg("-").stdin(std::process::Stdio::piped()).spawn() {
-        if let Some(mut input) = child.stdin.take() {
-            use std::io::Write;
-            let _ = input.write_all(
-                format!(
-                    "{}
-",
-                    kept.join(
-                        "
-"
-                    )
-                )
-                .as_bytes(),
-            );
-        }
-        let _ = child.wait();
     }
 }
 
@@ -225,7 +179,7 @@ pub fn update(home: &Home) -> Vec<Done> {
     }
 
     // the hooks and the servers run this pg, wherever this version was put
-    let Ok(exe) = std::env::current_exe() else { return out };
+    let Ok(exe) = crate::program::to_run() else { return out };
     for (agent, file) in with_hooks.into_iter().filter(|(_, f)| hooks::installed(f)) {
         let outcome = match hooks::install(&agent, &file, &exe) {
             Ok(hooks::Change::Unchanged) => Outcome::Unchanged,

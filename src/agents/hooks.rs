@@ -28,7 +28,7 @@ fn events(agent: &str) -> &'static [(&'static str, Option<&'static str>)] {
             ("SessionStart", Some("startup|resume|clear|compact")),
             ("UserPromptSubmit", None),
             ("SubagentStart", None),
-            ("PreToolUse", Some("Bash|Edit|Write|MultiEdit|NotebookEdit")),
+            ("PreToolUse", Some("Bash|PowerShell|Edit|Write|MultiEdit|NotebookEdit")),
             ("PostToolUse", Some("Bash|Edit|Write|MultiEdit|NotebookEdit")),
             ("PostToolUseFailure", Some("Bash")),
             ("Stop", None),
@@ -324,7 +324,7 @@ fn write_if_changed(path: &Path, before: &Value, after: &Value) -> Result<Change
     if before == after {
         return Ok(Change::Unchanged);
     }
-    let text = serde_json::to_string_pretty(after)? + "\n";
+    let text = super::layout::apply(&std::fs::read_to_string(path).unwrap_or_default(), before, after);
     crate::project::files::write_settings(path, text.as_bytes())?;
     Ok(Change::Written)
 }

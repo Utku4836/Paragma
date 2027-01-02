@@ -1,5 +1,5 @@
 //! The advisor: a decision model that reads what the local search found near
-//! a message and says which of it the agent needs. Off unless the user turns
+//! a message and says which of it the agent needs. Off unless the user
 //! chooses a provider (`pg setup --set memory.advisor=google`) and the
 //! project has a key for it. What leaves the computer: the message, and the start of at most
 //! ten notes near it. Never personal memory, never a key. Late, refused or
@@ -114,7 +114,9 @@ pub struct Model {
 }
 
 /// Seconds an answer may take: the message waits for it.
-const WAIT: &str = "2.5";
+const ANSWER: &str = "1.2";
+/// Seconds a list of models may take: nothing but a window waits for it.
+const LIST: &str = "2.5";
 /// Characters of a message and of a note that are sent.
 const MESSAGE: usize = 2000;
 const NOTE: usize = 420;
@@ -213,6 +215,70 @@ pub fn model(home: &Home, provider: &Provider, key: &Secret) -> Result<String> {
     Ok(newest)
 }
 
+/// When a conversation starts: a model is there before its first message, so
+/// that no message waits for the provider's list.
+pub fn settle(
+    home: &Home,
+    project: &crate::project::Project,
+    folders: &[std::path::PathBuf],
+    settings: &crate::settings::Settings,
+) {
+    if let Some(provider) = chosen(settings)
+        && settings.advisor_model.is_empty()
+        && provider.one_family
+        && let Some(key) = provider.key(&crate::project::env::everywhere(project, folders))
+    {
+        let _ = model(home, provider, key);
+    }
+}
+
+// ---- how fast it answers
+
+/// The advisor's last answers, in `<home>/advisor`: when, and the
+/// milliseconds each took ("-": none in time).
+const FILE: &str = "advisor";
+const KEPT: usize = 20;
+/// After this many in a row without an answer it is not asked for a while.
+const LATE: usize = 3;
+const REST: i64 = 10 * 60;
+
+fn answers(home: &Home) -> (i64, Vec<Option<u32>>) {
+    let text = std::fs::read_to_string(home.root.join(FILE)).unwrap_or_default();
+    let mut words = text.split_whitespace();
+    let at = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+    (at, words.map(|w| w.parse().ok()).collect())
+}
+
+/// Asks, and keeps how long the answer took.
+pub fn timed<T>(home: &Home, ask: impl FnOnce() -> Result<T>) -> Result<T> {
+    let started = std::time::Instant::now();
+    let answer = ask();
+    let took = answer.is_ok().then(|| u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
+    let (_, mut all) = answers(home);
+    all.push(took);
+    let all = all.split_off(all.len().saturating_sub(KEPT));
+    let words: Vec<String> = all.iter().map(|a| a.map_or("-".into(), |ms| ms.to_string())).collect();
+    let _ =
+        crate::safe::write(&home.root.join(FILE), format!("{} {}\n", crate::output::now(), words.join(" ")).as_bytes());
+    answer
+}
+
+/// Whether it was late so often just now that messages do without it.
+pub fn resting(home: &Home) -> bool {
+    let (at, all) = answers(home);
+    all.len() >= LATE && all.iter().rev().take(LATE).all(Option::is_none) && crate::output::now() - at < REST
+}
+
+/// "in time 14 of 20, median 640 ms"; None: not asked yet.
+pub fn pace(home: &Home) -> Option<String> {
+    let (_, all) = answers(home);
+    let mut took: Vec<u32> = all.iter().flatten().copied().collect();
+    took.sort_unstable();
+    let median = took.get(took.len() / 2).map(|ms| format!(", median {ms} ms")).unwrap_or_default();
+    let rest = if resting(home) { "; not asked for 10 minutes" } else { "" };
+    (!all.is_empty()).then(|| format!("in time {} of {}{median}{rest}", took.len(), all.len()))
+}
+
 /// Whether a text can be a model's name (it is written to config.toml).
 pub fn is_a_name(name: &str) -> bool {
     !name.is_empty()
@@ -309,7 +375,7 @@ impl Provider {
             config.push_str(&format!("data-raw = {}\n", quoted(&body.to_string())));
         }
         let mut child = Command::new("curl")
-            .args(["--config", "-", "--max-time", WAIT])
+            .args(["--config", "-", "--max-time", if body.is_some() { ANSWER } else { LIST }])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

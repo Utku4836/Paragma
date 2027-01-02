@@ -80,10 +80,23 @@ pub struct Mirror<'a> {
     /// Whether the .env files go: one setting for every computer, kept in
     /// the marker; the one changed last counts.
     env: std::cell::Cell<bool>,
+    /// GitHub's program, when it signs in: the one of this computer, whatever
+    /// path the settings name (they are in memory, and it is run).
+    gh: Option<PathBuf>,
     /// What the owner said about files gone from one side.
     removals: Removals,
     /// Key files gone here that stay in the repository (sync/guard.rs).
     stay: RefCell<BTreeSet<String>>,
+}
+
+/// A folder only its owner may look into (it holds copies of private notes),
+/// with those on the way to it.
+fn private_dir(dir: &Path) -> Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    crate::sync::fsx::create_dir_all(dir.parent().context("a folder to make it in")?)?;
+    crate::safe::create_private_dir(dir).with_context(|| format!("make the folder {}", dir.display()))
 }
 
 /// A file's bytes as one number: whether it changed.
@@ -110,9 +123,11 @@ impl<'a> Mirror<'a> {
             config,
             dir,
             env: std::cell::Cell::new(config.env && !config.public),
+            gh: Some(&config.gh).filter(|gh| !gh.is_empty()).and_then(|_| super::github::gh_path()),
             removals: Removals::default(),
             stay: Default::default(),
         };
+        m.move_out()?;
         let ours = m.dir.join(".git").is_dir()
             && !m.pending(SETUP).exists()
             && m.git(&["config", "--get", "remote.origin.url"]).map(|u| u.trim() == config.remote).unwrap_or(false)
@@ -142,11 +157,54 @@ impl<'a> Mirror<'a> {
         self.dir.join(".git").join(what)
     }
 
+    /// The clone an earlier pg kept in memory comes to its place. Its files
+    /// are taken; its settings and hooks are written anew, as git would run
+    /// what they name.
+    fn move_out(&self) -> Result<()> {
+        let old = super::checkout_in_memory(self.home);
+        if !old.exists() || self.dir != checkout(self.home) {
+            return Ok(());
+        }
+        if self.dir.exists() {
+            return super::remove_clone(&old);
+        }
+        private_dir(self.dir.parent().context("a folder for the clone")?)?;
+        // (on another disk: made anew, and joined)
+        if !old.join(".git").is_dir() || crate::safe::rename(&old, &self.dir).is_err() {
+            return super::remove_clone(&old);
+        }
+        for own in ["config", "config.worktree", "commondir"] {
+            crate::sync::fsx::remove_gone(self.pending(own))?;
+        }
+        let hooks = self.pending("hooks");
+        if hooks.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            crate::safe::remove_tree(&hooks)?;
+        } else {
+            crate::sync::fsx::remove_gone(hooks)?;
+        }
+        self.configure()
+    }
+
     fn setup(&self) -> Result<()> {
+        private_dir(self.dir.parent().context("a folder for the clone")?)?;
         crate::sync::fsx::create_dir_all(&self.dir)?;
         let c = self.config;
         self.git(&["init", "-q"])?;
         crate::sync::fsx::write(self.pending(SETUP), "")?;
+        self.configure()?;
+        if self.fetch()? {
+            self.git(&["checkout", "-q", "-B", &c.branch, &format!("origin/{}", c.branch)])?;
+        } else {
+            self.git(&["checkout", "-q", "--orphan", &c.branch])?;
+        }
+        crate::safe::rename(&self.pending(SETUP), &self.pending(JOIN)).context("finish pg's clone")?;
+        Ok(())
+    }
+
+    /// The clone's settings.
+    fn configure(&self) -> Result<()> {
+        let c = self.config;
+        self.git(&["init", "-q"])?;
         for (k, v) in [
             // the files are copied byte for byte: git changes nothing in them
             ("core.autocrlf", "false"),
@@ -167,14 +225,7 @@ impl<'a> Mirror<'a> {
             }
             self.git(&["sparse-checkout", "set", "--no-cone", &format!("/{}/", c.prefix)])?;
         }
-        self.attributes()?;
-        if self.fetch()? {
-            self.git(&["checkout", "-q", "-B", &c.branch, &format!("origin/{}", c.branch)])?;
-        } else {
-            self.git(&["checkout", "-q", "--orphan", &c.branch])?;
-        }
-        crate::safe::rename(&self.pending(SETUP), &self.pending(JOIN)).context("finish pg's clone")?;
-        Ok(())
+        self.attributes()
     }
 
     /// What two computers changed in one file, pg joins (join.rs), not git.
@@ -245,8 +296,11 @@ impl<'a> Mirror<'a> {
 
     fn git_output(&self, args: &[&str]) -> Result<std::process::Output> {
         let mut c = Command::new("git");
-        if !self.config.gh.is_empty() {
-            let helper = format!("credential.helper=!'{}' auth git-credential", self.config.gh.replace('\\', "/"));
+        // nothing but git itself runs: no hook, no file watcher
+        c.args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]);
+        if let Some(gh) = &self.gh {
+            let helper =
+                format!("credential.helper=!'{}' auth git-credential", gh.display().to_string().replace('\\', "/"));
             c.args(["-c", "credential.helper=", "-c", &helper]);
         }
         c.args(args)

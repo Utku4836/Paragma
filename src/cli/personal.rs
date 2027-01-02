@@ -366,7 +366,7 @@ pub(super) struct UserWrite {
     pub origin: Option<Origin>,
     /// Commands it comes right before.
     pub before: Option<String>,
-    pub must: bool,
+    pub force: recall::Force,
     pub why: Option<String>,
     pub title: Option<String>,
     pub file: Option<PathBuf>,
@@ -374,10 +374,10 @@ pub(super) struct UserWrite {
 
 pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
     ensure_local()?;
-    let UserWrite { target, words, source, category, origin, before, must, why, mut title, file } = spec;
+    let UserWrite { target, words, source, category, origin, before, force, why, mut title, file } = spec;
     let id_target = target.as_ref().is_some_and(|s| parse_id(s).is_ok());
     if id_target {
-        let details = before.is_some() || must || category.is_some() || why.is_some();
+        let details = before.is_some() || force != recall::Force::Say || category.is_some() || why.is_some();
         ensure!(
             details || file.is_some() || !words.is_empty() || title.is_some() || source.is_some(),
             "say what changes in it: pg write --user p2 \"the new text\" (or --why, --before, --title)"
@@ -403,7 +403,7 @@ pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
             },
             category.as_deref(),
             before.as_deref(),
-            must,
+            force,
         )?;
         println!("Updated p{id}.");
         return Ok(());
@@ -435,7 +435,8 @@ pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
         let word = old.origin == Origin::Inferred && origin == Origin::Stated;
         // all but the same words may say the opposite: the newer ones hold
         let said = same.is_none().then(|| old.text.clone());
-        let details = before.is_some() || must || why.is_some() || title.is_some() || category.is_some();
+        let details =
+            before.is_some() || force != recall::Force::Say || why.is_some() || title.is_some() || category.is_some();
         if let Some(before) = &said {
             crate::project::personal::store::keep_replaced(home, old.id, before)?;
         }
@@ -453,7 +454,7 @@ pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
                 },
                 category.as_deref(),
                 before.as_deref(),
-                must,
+                force,
             )?;
         }
         match said {
@@ -471,11 +472,11 @@ pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
     }
     let category = category.unwrap_or_else(|| {
         let of = if origin == Origin::Inferred { "Observations" } else { "Preferences" };
-        if must || before.is_some() { "Rules".into() } else { of.to_string() }
+        if force != recall::Force::Say || before.is_some() { "Rules".into() } else { of.to_string() }
     });
     let id = Personal::change(home, |p| {
         let category = self::category(p, &category)?;
-        let tags = recall::tags(p, before.as_deref(), must)?;
+        let tags = recall::tags(p, before.as_deref(), force)?;
         let t = now();
         p.add(Preference {
             id: 0,
@@ -517,15 +518,15 @@ fn change_note(
     change: impl FnOnce(&mut Preference),
     category: Option<&str>,
     before: Option<&str>,
-    must: bool,
+    force: recall::Force,
 ) -> Result<()> {
     Personal::change(home, |p| {
         let category = category.map(|c| self::category(p, c)).transpose()?;
         let mut tags = p.get(id)?.tags.clone();
-        if before.is_some() || must {
+        if before.is_some() || force != recall::Force::Say {
             // when it comes is said anew; other tags stay
-            tags.retain(|t| !t.starts_with(recall::BEFORE) && t != recall::MUST);
-            tags.extend(recall::tags(p, before, must)?);
+            tags.retain(|t| !t.starts_with(recall::BEFORE) && t != recall::MUST && t != recall::ASK);
+            tags.extend(recall::tags(p, before, force)?);
         }
         let r = p.get_mut(id)?;
         change(r);

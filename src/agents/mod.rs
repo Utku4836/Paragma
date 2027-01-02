@@ -4,6 +4,7 @@
 
 mod conversations;
 pub mod hooks;
+pub(crate) mod layout;
 pub mod mcp;
 
 pub use conversations::Conversation;
@@ -50,7 +51,7 @@ fn on_path(names: &[&str]) -> bool {
         .any(|dir| names.iter().any(|n| exts.iter().any(|e| dir.join(format!("{n}{e}")).is_file())))
 }
 
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_default()
 }
 

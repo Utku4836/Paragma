@@ -733,10 +733,16 @@ impl App {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let settings = crate::settings::Settings::load(&self.home);
+        let home = crate::project::Home { root: self.home.root.clone() };
         std::thread::spawn(move || {
-            let advisor = match settings.advisor_model.is_empty() || settings.advisor == "off" {
+            let off = settings.advisor == "off";
+            let advisor = match settings.advisor_model.is_empty() || off {
                 true => settings.advisor,
                 false => settings.advisor_model,
+            };
+            let advisor = match crate::advisor::pace(&home) {
+                Some(pace) if !off => format!("{advisor} \u{b7} {pace}"),
+                _ => advisor,
             };
             let _ = tx.send(data::setup_rows(settings.mode, advisor));
         });

@@ -2,7 +2,7 @@
 //! or general search receives its material.
 use super::app::{Act, App, Ask, Focus, Modal, Section};
 use crate::output::{now, one_line};
-use crate::project::personal::{DEFAULT_CATEGORY, Label, Origin, Personal, Preference, fold};
+use crate::project::personal::{DEFAULT_CATEGORY, Label, Origin, Personal, Preference, fold, recall};
 
 #[derive(Default)]
 pub struct View {
@@ -133,6 +133,8 @@ impl App {
                     lines.extend(note.text.lines().map(str::to_string));
                     lines.push(String::new());
                     lines.push(format!("Source: {}", note.source));
+                    let settings = crate::settings::Settings::load(&self.home);
+                    lines.push(format!("Agents get it: {}", recall::when(&note, &settings)));
                     self.modal = Some(Modal::Message { title, lines });
                     self.message_scroll = 0;
                 }

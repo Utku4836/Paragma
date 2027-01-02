@@ -350,7 +350,10 @@ pub fn create_dir(path: &Path) -> Result<()> {
 /// A folder only its owner may look into.
 pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     if matches!(guard(path, false), Ok(Some(_))) {
-        trash::made(&missing(path)).map_err(std::io::Error::other)?;
+        trash::made(&missing(path)).map_err(|e| {
+            let kind = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>().map(std::io::Error::kind));
+            std::io::Error::new(kind.unwrap_or(std::io::ErrorKind::Other), e)
+        })?;
     }
     let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]

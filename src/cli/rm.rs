@@ -181,9 +181,8 @@ pub(crate) fn prune_empty(project_dir: &std::path::Path, rel: &str) {
 /// Where what was taken out is, as the archive named it, and how it comes back.
 fn kept_note(project: &Project, rel: &str, archived: Option<String>) -> String {
     let Some(at) = archived else { return String::new() };
-    let word = |p: String| if p.contains(char::is_whitespace) { format!("\"{p}\"") } else { p };
-    let from = word(format!("{}/{}", project.name, at.trim_end_matches(".md").trim_end_matches('/')));
-    format!(" (kept in .archive: pg mv {from} {} brings it back)", word(rel.trim_end_matches('/').to_string()))
+    let from = crate::output::word(&format!("{}/{}", project.name, at.trim_end_matches(".md").trim_end_matches('/')));
+    format!(" (kept in .archive: pg mv {from} {} brings it back)", crate::output::word(rel.trim_end_matches('/')))
 }
 
 fn name_of(p: &Path) -> String {

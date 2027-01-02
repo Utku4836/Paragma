@@ -157,6 +157,16 @@ pub fn check(cx: &Context, style: &Style, only: Option<&str>, as_json: bool) -> 
             said: if ok { "this version's" } else { "of another version: pg setup --update" }.into(),
         });
     }
+    for (_, file) in places.hooks.iter().filter(|(a, _)| wanted(a)) {
+        if let Some(why) = crate::damage::bad_json(file) {
+            found.push(Found { what: format!("hooks {}", agents::short(file)), ok: false, said: why });
+        }
+    }
+    if only.is_none_or(|o| o == "all") {
+        for (ok, said) in crate::program::state() {
+            found.push(Found { what: "program".into(), ok, said });
+        }
+    }
     let trial = Trial::new()?;
     for (agent, file) in places.hooks.iter().filter(|(a, f)| wanted(a) && hooks::installed(f)) {
         let tried = hooks::command(agent, file).context("no command of pg in it").and_then(|c| trial.hook(agent, &c));

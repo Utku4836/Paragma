@@ -16,7 +16,7 @@ use super::Project;
 use crate::index::update_note;
 use crate::note::Note;
 use crate::output::{date, now};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -265,50 +265,84 @@ pub fn keep(project: &Project, rel: &str, source: &Path) -> Result<Kept> {
     let from = std::path::absolute(source).unwrap_or_else(|_| source.to_path_buf()).display().to_string();
     let today = date(now());
     let title = Path::new(&rel).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let (_, kept) = update_note(project, &rel, |n, exists, _| {
+    let (_, kept) = update_note(project, &rel, |n, exists, index| {
         if !exists {
             n.props.set_text("type", crate::note::Kind::Note.as_str());
             n.props.set_text("title", title.clone());
         }
         let mut all = cards(n);
-        let kept = match all
-            .iter_mut()
-            .find(|c| c.name == name && c.details.as_ref().is_none_or(|d| d.rel.is_none() && d.opaque.is_none()))
-        {
-            Some(c) if c.hash == h => {
-                let kept = super::assets::checked_relative(
-                    &project.dir,
-                    &folder.join(&c.name).to_string_lossy().replace('\\', "/"),
-                )?;
-                ensure!(std::fs::read(kept)? == bytes, "kept file differs from this input; nothing overwritten");
-                Kept::Same { name: name.clone() }
-            }
+        ensure!(
+            all.iter().filter(|c| c.name == name).count() < 2,
+            "this note keeps several files of that name: give the one you mean another name first (pg mv)"
+        );
+        let kept = match all.iter_mut().find(|c| c.name == name) {
             Some(c) => {
-                // the one there becomes a version, named by its number
-                let k = c.versions.len() + 1;
-                let old = match name.rsplit_once('.') {
-                    Some((stem, ext)) => format!("{stem}.v{k}.{ext}"),
-                    None => format!("{name}.v{k}"),
-                };
-                ensure!(!dir.join(&old).exists(), "version destination already exists; not overwriting it");
-                let current = dir.join(&c.name);
-                ensure!(std::fs::symlink_metadata(&current)?.is_file(), "not a regular attachment");
-                if crate::safe::hard_link(&current, &dir.join(&old)).is_err() {
-                    crate::safe::create_new(&dir.join(&old), &std::fs::read(&current)?)?;
+                // where it is now: its note may have moved, or an edit put it
+                // in pg's own store
+                let owner = n.id().context("the note has no id")?;
+                let asset = super::assets::from_card(owner, &rel, c).context("the file's card cannot be read")?;
+                let current = super::assets::checked_relative(&project.dir, &asset.rel)
+                    .context("the file kept before is not there; look for it before a new one takes its place")?;
+                let there = std::fs::read(&current)?;
+                if c.hash == h {
+                    ensure!(there == bytes, "kept file differs from this input; nothing overwritten");
+                    Kept::Same { name: name.clone() }
+                } else {
+                    // else a wrong file would be cited as the earlier version
+                    ensure!(
+                        hash(&there) == c.hash,
+                        "the kept file was changed outside pg, so it is not the version on its card; nothing overwritten"
+                    );
+                    let twin = index.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM notes WHERE id = ?1 AND path != ?2)",
+                        (owner, &rel),
+                        |r| r.get::<_, bool>(0),
+                    )?;
+                    ensure!(!twin, "two notes have the id {owner}: settle which one keeps the file first");
+                    let (old, old_rel, said) = if asset.rel.starts_with(".pg-files/") {
+                        ensure!(
+                            bytes.len() <= 24 * 1024 * 1024 && c.versions.len() < 24,
+                            "over the limit of a file edited through pg (24 MB, 24 versions): keep it under another name"
+                        );
+                        let d = c.details.as_mut().context("the file's card has no key")?;
+                        d.rel = Some(super::assets::payload(project, &d.key, &name, &bytes)?.0);
+                        (name.clone(), asset.rel.clone(), format!("the version @{}", c.hash))
+                    } else {
+                        // the one there becomes a version beside it, named by its number
+                        let k = c.versions.len() + 1;
+                        let leaf = current.file_name().and_then(|f| f.to_str()).context("the kept file's name")?;
+                        let old = match leaf.rsplit_once('.') {
+                            Some((stem, ext)) => format!("{stem}.v{k}.{ext}"),
+                            None => format!("{leaf}.v{k}"),
+                        };
+                        let beside = current.with_file_name(&old);
+                        ensure!(
+                            beside.symlink_metadata().is_err(),
+                            "version destination already exists; not overwriting it"
+                        );
+                        if crate::safe::hard_link(&current, &beside).is_err() {
+                            crate::safe::create_new(&beside, &there)?;
+                        }
+                        super::files::write_atomic(&current, &bytes)?;
+                        c.source = from.clone();
+                        let at = Path::new(&asset.rel).with_file_name(&old).to_string_lossy().replace('\\', "/");
+                        (old.clone(), at, old)
+                    };
+                    if let Some(d) = c.details.as_mut().filter(|d| d.rel.is_some()) {
+                        d.history.insert(c.hash.clone(), old_rel);
+                    }
+                    c.versions.push((old, c.size, c.date.clone(), c.hash.clone()));
+                    c.size = bytes.len() as u64;
+                    c.date = today.clone();
+                    c.hash = h.clone();
+                    Kept::Version { name: name.clone(), size: bytes.len() as u64, old: said }
                 }
-                c.versions.push((old.clone(), c.size, c.date.clone(), c.hash.clone()));
-                super::files::write_atomic(&dir.join(&name), &bytes)?;
-                c.size = bytes.len() as u64;
-                c.date = today.clone();
-                c.source = from.clone();
-                c.hash = h.clone();
-                Kept::Version { name: name.clone(), size: bytes.len() as u64, old }
             }
             None => {
                 // a file of that name beside the note, not one pg kept: another name
                 let mut file = name.clone();
                 let mut k = 2;
-                while dir.join(&file).symlink_metadata().is_ok() {
+                while dir.join(&file).symlink_metadata().is_ok() || all.iter().any(|c| c.name == file) {
                     file = match name.rsplit_once('.') {
                         Some((stem, ext)) => format!("{stem}-{k}.{ext}"),
                         None => format!("{name}-{k}"),
