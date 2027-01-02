@@ -626,3 +626,119 @@ fn setup_lists_local_hook_configuration_without_claiming_client_acceptance() {
     assert!(original.contains("Owner example: keep terminal text readable."));
     assert!(pg(&["setup", "--list"]).lines().any(|l| l.contains("Codex") && l.contains("hooks not detected")));
 }
+
+#[test]
+fn a_short_brief_never_replaces_the_latest_handoff_with_old_instructions() {
+    let c = Checkout::new();
+    let sibling = c.0.path().join("sibling");
+    fs::create_dir(&sibling).unwrap();
+    c.pg_at(&sibling, "sibling-start", &["open", "other"], true);
+    c.pg_at(&sibling, "sibling-work", &["finish", "SIBLING_VIOLET: keep its boxes."], true);
+    for (session, command) in [("a0", "OLD_JADE"), ("a1", "OLD_RED"), ("a2", "OLD_TULIP")] {
+        c.pg(session, &["finish", command], true);
+    }
+    let latest = format!("Güncel: {} KİRAZ — do not deliver the old boxes.", "İzmir deposu incelendi. ".repeat(360));
+    c.pg("latest", &["finish", &latest], true);
+    let start = |budget| c.pg("reader", &["open", "--budget", budget], true);
+    let small = start("300");
+    assert!(small.contains("latest handoff omitted: pg read shop:project"), "{small}");
+    for old in ["OLD_JADE", "OLD_RED", "OLD_TULIP"] {
+        assert!(!small.contains(old), "{small}");
+    }
+    assert!(!small.contains("Güncel:") && !small.contains("KİRAZ"), "{small}");
+    assert!(!start("0").contains("OLD_"));
+    let wide = start("7500");
+    assert!(wide.contains(&latest) && wide.contains("OLD_RED") && wide.contains("OLD_TULIP"));
+    assert!(!wide.contains("OLD_JADE") && !wide.contains("handoff omitted"));
+    // The printed target still means the initiating project when followed from a different checkout.
+    let selected = c.pg_at(&sibling, "read-source", &["read", "shop:project", "--budget", "7500"], true);
+    assert!(selected.contains(&latest) && !selected.contains("SIBLING_VIOLET"), "{selected}");
+    c.pg("rename", &["mv", "shop", "Antep's Depo"], true);
+    let renamed = start("300");
+    assert!(renamed.contains("pg read -- \"Antep's Depo:project\""));
+    assert!(!renamed.contains("pg read Antep") && !renamed.contains("OLD_"));
+    // The source pointer's default read does not fit; the next displayed
+    // command must keep its argument and put global flags before --.
+    let default = c.pg_at(&sibling, "quoted", &["read", "--", "Antep's Depo:project"], true);
+    assert!(default.contains(r#"pg read --budget 2400 -- "Antep's Depo:project""#));
+    assert!(!default.contains("pg read Antep's Depo"));
+    let next = c.pg_at(&sibling, "quoted", &["read", "--budget", "2400", "--", "Antep's Depo:project"], true);
+    assert!(!next.contains("SIBLING_VIOLET"));
+    let exact = c.pg_at(&sibling, "quoted", &["read", "--budget", "7500", "--", "Antep's Depo:project"], true);
+    assert!(exact.contains(&latest) && !exact.contains("SIBLING_VIOLET"));
+    #[cfg(unix)]
+    {
+        // Execute the exact printed shell commands, not pre-split target
+        // arguments, from the sibling project, until the complete source fits.
+        let run_printed = |command: &str| {
+            let x = c
+                .child("sh")
+                .env("PARAGMA_HOME", c.0.path().join("memory"))
+                .env("PARAGMA_SESSION", "quoted-printed")
+                .env("PARAGMA_NO_USAGE", "1")
+                .env("PARAGMA_NO_SYNC", "1")
+                .env("PARAGMA_SLEEP", "off")
+                .env("PARAGMA_VECTORS", "now")
+                .env("PARAGMA_AUTONOMY", "off")
+                .env("PG_FIXTURE_EXE", env!("CARGO_BIN_EXE_pg"))
+                .current_dir(&sibling)
+                .args(["-c", &format!(r#"pg() {{ "$PG_FIXTURE_EXE" "$@"; }}{nl}{command}"#, nl = "\n")])
+                .output()
+                .unwrap();
+            assert!(x.status.success(), "{command}: {}", String::from_utf8_lossy(&x.stderr));
+            String::from_utf8(x.stdout).unwrap()
+        };
+        let mut command = renamed.lines().find_map(|l| l.strip_prefix("latest handoff omitted: ")).unwrap().to_string();
+        let mut completed = false;
+        for _ in 0..8 {
+            let shown = run_printed(&command);
+            assert!(!shown.contains("SIBLING_VIOLET"));
+            if shown.contains(&latest) {
+                completed = true;
+                break;
+            }
+            command = shown
+                .lines()
+                .filter(|l| l.starts_with("... more below line "))
+                .find_map(|l| l.split_once(": ").map(|(_, cmd)| cmd.to_string()))
+                .unwrap();
+        }
+        assert!(completed, "did not reach the complete latest handoff through the printed commands");
+    }
+    c.pg("rename", &["mv", "Antep's Depo", "Antep & Co"], true);
+    let unusual = start("300");
+    assert!(unusual.contains("read Handoffs in the selected project's project.md"));
+    assert!(!unusual.contains("pg read Antep") && !unusual.contains("OLD_"));
+    let direct = c.pg_at(&sibling, "unusual", &["read", "--budget", "300", "--", "Antep & Co:project"], true);
+    assert!(direct.contains("repeat this read of the same selected project with --budget 600"));
+    assert!(!direct.contains("pg read Antep & Co"));
+    let exact = c.pg_at(&sibling, "unusual", &["read", "--budget", "7500", "--", "Antep & Co:project"], true);
+    assert!(exact.contains(&latest) && !exact.contains("SIBLING_VIOLET"));
+}
+
+#[test]
+fn a_brief_reads_recent_handoffs_with_original_heading_and_fence_rules() {
+    let c = Checkout::new();
+    let note_path = c.0.path().join("memory/projects/shop/project.md");
+    let body = fs::read_to_string(&note_path).unwrap();
+    // A hand-edited section can contain fenced headings, outer section
+    // boundaries, Unicode, and different line endings. Only actual entries
+    // determine the three newest; none of the source text is rewritten.
+    let additions = "\n## Handoffs\n   ### latest\n  Türkçe START\n```md\n### FENCED\n## NOT_A_SECTION\n```\n  END  \n\n### earlier two\n  IMMUTABLE_TWO\n\n### earlier one\n IMMUTABLE_ONE\n\n### fourth\n HIDDEN_FOURTH\n\n## following\n NOT_A_HANDOFF\n";
+    let stored = format!("{body}{additions}").replace('\n', "\r\n");
+    fs::write(&note_path, &stored).unwrap();
+    let brief = c.pg("observer", &["open", "--budget", "5000"], true);
+    assert!(
+        brief.contains("last handoff (latest):\nTürkçe START\n```md\n### FENCED\n## NOT_A_SECTION\n```\n  END"),
+        "{brief}"
+    );
+    assert!(
+        brief.contains("earlier (earlier two): IMMUTABLE_TWO")
+            && brief.contains("earlier (earlier one): IMMUTABLE_ONE"),
+        "{brief}"
+    );
+    assert!(!brief.contains("HIDDEN_FOURTH") && !brief.contains("NOT_A_HANDOFF"), "{brief}");
+    let read = c.pg("reader", &["read", "shop:project", "--budget", "5000"], true);
+    assert!(read.contains("HIDDEN_FOURTH") && read.contains("NOT_A_HANDOFF"), "{read}");
+    assert_eq!(fs::read_to_string(&note_path).unwrap(), stored);
+}

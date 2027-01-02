@@ -519,6 +519,53 @@ pub fn handoffs(note: &Note) -> Vec<Handoff> {
     read_handoffs(note).1
 }
 
+/// Select the same recent entries for a brief, but reuse the marked source
+/// instead of joining and marking the entire Handoffs section a second time.
+/// Mutating callers still read every entry and the original preface.
+pub(crate) fn recent_handoffs(note: &Note, count: usize) -> Vec<Handoff> {
+    let Some(lines) = note.marked_section("Handoffs") else { return Vec::new() };
+    // Note::section joins its lines, trims both ends, then the full parser
+    // reads them again. Mirror those boundary operations on borrowed lines.
+    let Some(first) = lines.iter().position(|(l, _)| !l.trim().is_empty()) else { return Vec::new() };
+    let last = lines.iter().rposition(|(l, _)| !l.trim().is_empty()).unwrap();
+    let mut out: Vec<Handoff> = Vec::new();
+    for (i, (raw, plain)) in lines.iter().enumerate().take(last + 1).skip(first) {
+        let mut line = *raw;
+        if i == first {
+            line = line.trim_start();
+        }
+        if i == last {
+            line = line.trim_end();
+        } else {
+            // A second lines() pass over joined lines strips one CR before
+            // each inserted LF, including an imported doubled CR.
+            line = line.strip_suffix('\r').unwrap_or(line);
+        }
+        if let Some(h) = line.strip_prefix("### ").filter(|_| *plain) {
+            if out.len() == count {
+                break;
+            }
+            out.push(Handoff { heading: h.trim().to_string(), text: String::new() });
+        } else if let Some(h) = out.last_mut() {
+            if h.text.is_empty() {
+                // A long single-line handoff need not grow again just for
+                // the trailing newline.
+                h.text.reserve(line.len().saturating_add(1));
+            }
+            h.text.push_str(line);
+            h.text.push('\n');
+        }
+    }
+    for h in &mut out {
+        let start = h.text.len() - h.text.trim_start().len();
+        if start > 0 {
+            h.text.drain(..start);
+        }
+        h.text.truncate(h.text.trim_end().len());
+    }
+    out
+}
+
 /// Takes out the handoff with this heading (pg undo of one pg wrote).
 pub fn remove_handoff(note: &mut Note, heading: &str) {
     let (above, mut all) = read_handoffs(note);

@@ -105,6 +105,15 @@ impl Note {
         Some(text.join("\n").trim().to_string())
     }
 
+    /// Borrow the same section before its lines are joined and trimmed.
+    /// Start with the original marked pass, without a second existence scan
+    /// over an unrelated preface or fenced lookalike.
+    pub(crate) fn marked_section(&self, name: &str) -> Option<Vec<(&str, bool)>> {
+        let mut lines = marked(&self.body).skip_while(|(l, plain)| !(*plain && is_heading(l, name)));
+        lines.next()?;
+        Some(lines.take_while(|(l, plain)| !(*plain && l.starts_with("## "))).collect())
+    }
+
     /// Replaces the "## name" section's text, adding the section at the end
     /// when the note has none. A heading in the text that would end the
     /// section goes a level down.

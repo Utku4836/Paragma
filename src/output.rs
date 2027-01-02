@@ -21,6 +21,39 @@ impl Budget {
         tokens(block) <= self.left
     }
 
+    /// Reserve the same room as adding a block, without emitting its contents.
+    pub fn reserve(&mut self, block: &str) -> Option<usize> {
+        let t = tokens(block);
+        self.left = self.left.checked_sub(t)?;
+        Some(t)
+    }
+
+    /// Return room previously reserved on this budget.
+    pub fn release(&mut self, reserved: usize) {
+        self.left += reserved;
+    }
+
+    /// Add a header and body as one atomic block, without first copying a
+    /// potentially long body into a formatted temporary.
+    pub(crate) fn add_prefixed(&mut self, prefix: &str, body: &str) -> bool {
+        // Even four-byte UTF-8 scalars cannot fit more than 14 bytes per
+        // estimated token. Avoid counting a huge omitted body at all.
+        if body.len() > self.left.saturating_mul(14) {
+            return false;
+        }
+        let t = ((prefix.chars().count() + body.chars().count()) * 2).div_ceil(7);
+        if t > self.left {
+            return false;
+        }
+        self.left -= t;
+        self.out.push_str(prefix);
+        self.out.push_str(body);
+        if !(body.ends_with('\n') || body.is_empty() && prefix.ends_with('\n')) {
+            self.out.push('\n');
+        }
+        true
+    }
+
     /// Adds the block if it fits; false when it does not.
     pub fn add(&mut self, block: &str) -> bool {
         let t = tokens(block);

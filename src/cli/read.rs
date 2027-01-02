@@ -372,7 +372,23 @@ fn body(b: &mut Budget, text: &str, target: &str, budget: usize) -> bool {
         }
         n += 1;
     }
-    b.out.push_str(&format!("... more below line {n}: pg read {target} --budget {}\n", budget * 2));
+    if let Some(project) = target.strip_suffix(":project") {
+        let next = budget.saturating_mul(2).max(1);
+        // A fresh-open source pointer may select a renamed project across
+        // workspaces. Keep that exact target through every larger read.
+        // In particular a flag after -- would itself become a positional.
+        if !project.starts_with('-') && project.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) {
+            b.out.push_str(&format!("... more below line {n}: pg read {target} --budget {next}\n"));
+        } else if project.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '\'' | '.' | '-' | '_')) {
+            b.out.push_str(&format!("... more below line {n}: pg read --budget {next} -- \"{target}\"\n"));
+        } else {
+            b.out.push_str(&format!(
+                "... more below line {n}: repeat this read of the same selected project with --budget {next} (before -- if used)\n"
+            ));
+        }
+    } else {
+        b.out.push_str(&format!("... more below line {n}: pg read {target} --budget {}\n", budget * 2));
+    }
     false
 }
 

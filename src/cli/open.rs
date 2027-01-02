@@ -396,12 +396,23 @@ fn brief(
             b.add(&format!("+{} more: pg skill", skills.len() - SKILLS_SHOWN));
         }
     }
-    let handoffs = plan::handoffs(&note);
-    if let Some(h) = handoffs.first() {
-        b.add(&format!("last handoff ({}):\n{}", h.heading, h.text));
-    }
-    for h in handoffs.iter().skip(1).take(EARLIER_HANDOFFS) {
-        b.add(&format!("earlier ({}): {}", h.heading, one_line(&h.text, 90)));
+    let handoffs = plan::recent_handoffs(&note, 1 + EARLIER_HANDOFFS);
+    let mut handoff_room = None;
+    if let Some((latest, earlier)) = handoffs.split_first() {
+        let shown = b.add_prefixed(&format!("last handoff ({}):\n", latest.heading), &latest.text);
+        let mut reserved = 0;
+        for h in earlier.iter().take(EARLIER_HANDOFFS) {
+            let line = format!("earlier ({}): {}", h.heading, one_line(&h.text, 90));
+            if shown {
+                b.add(&line);
+            } else {
+                // Keep the rest of the brief's choices unchanged, without exposing stale instructions.
+                reserved += b.reserve(&line).unwrap_or(0);
+            }
+        }
+        if !shown {
+            handoff_room = Some(reserved);
+        }
     }
     for line in &advice {
         b.add(line);
@@ -522,7 +533,19 @@ fn brief(
         count(of("error"), "error"),
         count(of("note"), "note")
     ));
-    // its size, kept a day at a time: what the upkeep saves, in numbers
+    if let Some(room) = handoff_room {
+        b.release(room);
+        let name = project.name.as_str();
+        if !name.starts_with('-') && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) {
+            b.add(&format!("latest handoff omitted: pg read {name}:project"));
+        } else if name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '\'' | '.' | '-' | '_')) {
+            b.add(&format!("latest handoff omitted: pg read -- \"{name}:project\""));
+        } else {
+            // A renamed/synced project can contain shell syntax. Its selected memory, not any linked
+            // checkout's current project, is the source. Do not print an unsafe command.
+            b.add("latest handoff omitted: read Handoffs in the selected project's project.md");
+        }
+    }
     Ok(b.out)
 }
 
