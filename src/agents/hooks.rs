@@ -295,7 +295,7 @@ fn take_out(hooks: &mut Map<String, Value>) {
     hooks.retain(|_, list| list.as_array().is_none_or(|a| !a.is_empty()));
 }
 
-fn read(path: &Path) -> Result<Value> {
+pub(super) fn read(path: &Path) -> Result<Value> {
     match std::fs::read_to_string(path) {
         Ok(text) if text.trim().is_empty() => Ok(json!({})),
         Ok(text) => {
@@ -320,7 +320,7 @@ fn hooks_object<'a>(doc: &'a mut Value, path: &Path) -> Result<&'a mut Map<Strin
     }
 }
 
-fn write_if_changed(path: &Path, before: &Value, after: &Value) -> Result<Change> {
+pub(super) fn write_if_changed(path: &Path, before: &Value, after: &Value) -> Result<Change> {
     if before == after {
         return Ok(Change::Unchanged);
     }

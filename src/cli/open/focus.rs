@@ -35,11 +35,7 @@ pub(super) fn write(b: &mut Budget, f: Input<'_>) {
         r.exit != 0 && (!r.failing.is_empty() || !r.errors.is_empty()) && f.facts.now.saturating_sub(r.at) < RECENT
     });
     if let Some((i, question)) = f.questions.first() {
-        b.add(&format!(
-            "Focus · waiting for input: question {}: {} [project.md#Questions]",
-            i + 1,
-            one_line(&question.text, 100)
-        ));
+        b.add(&format!("Focus · waiting for input: question {}: {}", i + 1, one_line(&question.text, 100)));
     } else if owned.is_some() && failed.is_some() {
         b.add("Focus · blocked on a check in this conversation");
     } else if f.first_open {
@@ -60,7 +56,10 @@ pub(super) fn write(b: &mut Budget, f: Input<'_>) {
         } else {
             "After the question"
         };
-        b.add(&format!("{label}: {n}. {} [project.md#Steps]", one_line(&step.text, 112)));
+        // (the first of the steps listed right below is not said twice)
+        if label != "Next available step" || ordered.first().is_none_or(|(first, _)| first != n) {
+            b.add(&format!("{label}: {n}. {}", one_line(&step.text, 112)));
+        }
     } else if !ordered.is_empty() {
         b.add("No open step is currently unclaimed.");
     }
@@ -83,11 +82,11 @@ pub(super) fn write(b: &mut Budget, f: Input<'_>) {
                 Some(from) => format!("(from {from}; pg read {})", d.id),
                 None => one_line(&d.statement, 105),
             };
-            b.add(&format!("Recent recorded decision: {} · {title} [{}#Decision]", d.id, d.path));
+            b.add(&format!("Recent recorded decision: {} · {title}", d.id));
             match d.why {
                 Some(_) if d.from.is_some() => {}
                 Some(why) => {
-                    b.add(&format!("Why: {} [{}#Why]", one_line(&why, 100), d.path));
+                    b.add(&format!("Why: {}", one_line(&why, 100)));
                 }
                 None => {
                     b.add("Why: not recorded; do not infer it from the title.");
@@ -116,7 +115,6 @@ pub(super) fn write(b: &mut Budget, f: Input<'_>) {
 
 struct DecisionSource {
     id: String,
-    path: String,
     statement: String,
     why: Option<String>,
     /// Where its text came from, when that is outside the project.
@@ -263,7 +261,6 @@ fn decision_window(f: &Input<'_>, hints: &mut Vec<LegacyHint>, more: &mut bool) 
             subject = n.title();
             selected = Some(DecisionSource {
                 id: id.clone(),
-                path: path.clone(),
                 statement,
                 why: n.section("Why").filter(|s| !s.is_empty()),
                 from: n.props.text("from").filter(|f| crate::record::outside(f)).and_then(crate::record::known_source),

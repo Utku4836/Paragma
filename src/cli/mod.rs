@@ -44,9 +44,11 @@ use crate::safe;
 use crate::state::links::Links;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+pub use hook::last_ran as hook_ran;
 pub use ls::without_a_question;
 use std::path::PathBuf;
 use std::process::ExitCode;
+pub use undo::changes_of;
 
 /// pg --help: the commands by what they do. Looking changes nothing;
 /// changing memory is write, mv, rm and undo.
@@ -135,7 +137,7 @@ enum Command {
     #[command(after_help = help::READ)]
     Read(read::Args),
     /// Write a note or folder/, a rule, decision or error (--rule, --decision, --error), or a secret (--secret)
-    #[command(after_help = help::WRITE)]
+    #[command(override_help = help::WRITE)]
     Write(Box<write::Args>),
     /// Run the tests or a build: what fails, what is new, flaky or fixed, and the known fix
     #[command(after_help = help::RUN)]
@@ -302,7 +304,6 @@ const REMOVED: &[(&str, &str)] = &[
     ("--orchestration", AUTONOMY),
     ("--job-off", AUTONOMY),
     ("--job-on", AUTONOMY),
-    ("--allow", AUTONOMY),
     ("--provider", AUTONOMY),
     ("--model", AUTONOMY),
     ("--token-cap", AUTONOMY),
@@ -318,6 +319,17 @@ const REMOVED: &[(&str, &str)] = &[
     ("--table", TABLE),
     ("--under", TABLE),
     ("--uncheck", "open the note and put [ ] back"),
+];
+/// Options agents tried that never were: the command for it.
+const ELSEWHERE: &[(&str, &str)] = &[
+    ("--delete", "pg rm <id> takes a note or record out; pg undo brings it back"),
+    ("--search", "pg find \"<topic>\""),
+    (
+        "--type",
+        "a folder says what a note is: pg write <folder>/<name> \"...\"; a record has its own option (--rule, --decision, --error)",
+    ),
+    ("--note", "pg write <folder>/<name> \"...\""),
+    ("--personal", "pg write --user \"...\", pg find --user \"...\", pg ls --user; on or off: pg setup --personal on"),
     ("--answers", "pg write --answer <number> \"...\" for each, together in one pg batch"),
 ];
 const FILES: &str = "pg write <note> --file <path> --file <path> keeps them all";
@@ -333,7 +345,10 @@ fn removed(error: &clap::Error) -> Option<String> {
     }
     let Some(ContextValue::String(arg)) = error.get(ContextKind::InvalidArg) else { return None };
     let name = arg.split(['=', ' ']).next()?;
-    REMOVED.iter().find(|(gone, _)| *gone == name).map(|(gone, now)| format!("{gone} is gone: {now}"))
+    let of = |list: &[(&'static str, &'static str)]| list.iter().find(|(option, _)| *option == name).copied();
+    of(REMOVED)
+        .map(|(gone, now)| format!("{gone} is gone: {now}"))
+        .or_else(|| of(ELSEWHERE).map(|(option, now)| format!("no {option} here: {now}")))
 }
 
 impl Cli {
@@ -589,6 +604,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         command => command,
     };
     let cli = Parsed { project: cli.project, budget: cli.budget, command };
+    if cli.command.only_looks() {
+        crate::db::only_looks();
+    }
     let home = Home::locate();
     crate::upgrade::run(&home);
     // the daily backup, when it is on and none was made today
@@ -626,6 +644,11 @@ fn dispatch(cli: Cli) -> Result<()> {
     // background at what their changes left behind (said at the next one)
     let writes = matches!(cli.command, Command::Write(_) | Command::Finish(_) | Command::Rm(_) | Command::Mv(_));
     let result = run_command(&cx, cli.command, cli.project.is_some());
+    if crate::db::copied() && result.is_ok() {
+        eprintln!(
+            "pg: memory is read-only from here: this is what it holds; to write, run pg outside the sandbox (Codex: pg setup codex --allow, when the user wants it)"
+        );
+    }
     // where it went, when nothing in the command or the folder says so
     if writes
         && result.is_ok()
@@ -642,6 +665,18 @@ fn dispatch(cli: Cli) -> Result<()> {
         crate::sync::trigger(&cx.home);
     }
     result
+}
+
+impl Command {
+    /// Whether it changes nothing the user would miss.
+    fn only_looks(&self) -> bool {
+        match self {
+            Command::Find(_) | Command::Read(_) | Command::Ls(_) | Command::Tree(_) => true,
+            Command::Open(a) => a.only_looks(),
+            Command::Steps(a) => a.only_looks(),
+            _ => false,
+        }
+    }
 }
 
 /// Whose change what a command does in memory is.

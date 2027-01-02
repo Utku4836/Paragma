@@ -53,15 +53,26 @@ How to use it:
   pg ls --code, pg ls <code folder or file>   the map of the code with its functions
   pg ls --changed             what changed since the last commit, the callers left as they were, the tests to run";
 
+/// All of it: the generated list was most of what an agent read.
 pub const WRITE: &str = "\
-How to use it:
-  A rule holds always; a decision was chosen and has a why; an error has a cause and a fix; a note is one topic, named
-  for it, in its folder. A way of doing something is a skill: pg write <project>-skills/<topic>/<name> \"...\" with when it
-  applies, the steps, the trap, and the records it comes from.
-  Tie a rule to code by ending it with (applies: payments/, pricing/vat.go).
-  Say where the words came from when they are not yours: --from user, web or tool.
-  Written again, the same rule, decision or error updates the one there is; one that replaces another: --supersedes <id>.
-  What code, git or the docs already say needs no note. Keys never go into notes: --secret.";
+Keeps what the next conversation needs, in the project linked to this folder (another: -p <name>).
+
+  pg write --decision \"<one sentence>\" --why \"...\"       what was chosen      (--alternatives \"...\", --supersedes d3)
+  pg write --rule \"<one sentence>\"                       what always holds    (--group <name>, --supersedes r3)
+  pg write --error \"<line>\" --cause \"...\" --fix \"...\"    what went wrong      (--files a.go,b.go)
+  pg write <folder>/<name> \"...\"                         a note on one topic  (--append, --file <path>, --due +7d)
+  pg write <project>-skills/<topic>/<name> \"...\"         how a piece of work is done: when, steps, traps, the check
+  pg write --user \"<one sentence>\" --why \"...\"           about the user, in every project
+                                                         (--guess, --category <name>, --before \"git push\" [--must | --ask-first])
+  pg write --secret \"<title>\"                            a window where the user pastes a key (--to shop,engine: one kept here
+                                                         goes to those projects too)
+  pg write --tell \"...\" | --ask \"...\" | --answer 2 \"...\"  to the others at work here; a question for the user; their answer
+With a record, twice:  --asked \"<how the user would bring it up, in their words>\"    (for one there is: pg write d4 --asked \"...\")
+Also:  --title, --description, --from user|web|tool, --attach, --replace, --check n4.2, --confirm d4, --mute r4, --unmute r4,
+       --only-on windows, --as-said, --source, --origin; \"-\" as the text reads stdin
+
+The same rule, decision or error again updates the one there is. Tie a rule to code with (applies: payments/, vat.go) at
+its end. What code, git or the docs say needs no note. Keys never go into notes.";
 
 pub const UNDO: &str = "\
 How to use it:

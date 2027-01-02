@@ -292,6 +292,13 @@ pub enum Modal {
         all: Vec<(String, String, Act)>,
         cur: usize,
     },
+    /// The subjects with several decisions in force, one after the other:
+    /// each decision is kept or archived by itself.
+    Settle {
+        groups: Vec<Vec<super::data::InForce>>,
+        at: usize,
+        cur: usize,
+    },
     /// The memory searched as the words are typed.
     Search {
         text: String,
@@ -373,23 +380,32 @@ pub enum HomeRow {
     Question(usize, String),
     /// Something memory holds: its file, what it says, its id, when.
     Record(String, String, String, i64),
-    Stats(usize, usize),
     Jump(Section, String),
+    /// How memory stands: a name, what is said of it, whether it needs the
+    /// user, the page it opens.
+    Link(String, String, bool, Section),
+    /// So many subjects have several decisions in force.
+    Settle(usize),
+    /// So many notes about the user wait for a yes.
+    Guesses(usize),
+    /// So many records do not come with the user's messages yet.
+    Unasked(usize),
+    /// What changed in memory, to take back.
+    Undo,
+    /// In a wide window what follows stands in a second column.
+    Column,
     Due(String, String, i64),
     /// A note opened lately: its path and its title.
     Recent(String, String),
     Agent(String, String),
-    Sync(String, bool),
-    Handoff(String, String),
+    /// A line of the last handoff.
+    Handoff(String),
     Projects,
 }
 
 impl HomeRow {
     pub fn acts(&self) -> bool {
-        !matches!(
-            self,
-            HomeRow::Title(_) | HomeRow::Line(_) | HomeRow::Blank | HomeRow::Version(..) | HomeRow::Stats(..)
-        )
+        !matches!(self, HomeRow::Title(_) | HomeRow::Line(_) | HomeRow::Blank | HomeRow::Version(..) | HomeRow::Column)
     }
 }
 
@@ -2088,6 +2104,7 @@ impl App {
                 _ => {}
             },
             Modal::Palette { .. } | Modal::Pick { .. } | Modal::Search { .. } => self.finder_key(k),
+            Modal::Settle { groups, at, cur } => self.settle_key(k.code, groups, at, cur),
         }
     }
 
@@ -2490,6 +2507,9 @@ impl App {
                         }
                     }
                     Hit::Row(i) => match self.modal.clone() {
+                        Some(Modal::Settle { groups, at, .. }) => {
+                            self.settle_key(KeyCode::Char(' '), groups, at, i);
+                        }
                         Some(Modal::Palette { text, items, .. }) => {
                             self.modal = Some(Modal::Palette { text, items, cur: i });
                             self.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));

@@ -2,10 +2,12 @@
 //! a global file read in every conversation, and a file it reads from a
 //! conversation's folder.
 
+pub mod allow;
 mod conversations;
 pub mod hooks;
 pub(crate) mod layout;
 pub mod mcp;
+pub mod said;
 
 pub use conversations::Conversation;
 

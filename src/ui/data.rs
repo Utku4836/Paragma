@@ -1117,25 +1117,91 @@ pub fn given(project: &Project, most: usize) -> Vec<Held> {
     held(project, state.given_log().into_iter().rev().map(|(at, id, _)| (id, at)), most)
 }
 
-/// What only the user can settle, as lines: how many, and where.
-pub fn to_settle(home: &Home, project: &Project) -> Vec<String> {
-    use crate::output::count;
+/// How memory stands with one agent.
+pub struct Link {
+    pub name: String,
+    pub says: String,
+    /// The user has something to do.
+    pub alert: bool,
+}
+
+/// Whether the agents get the memory: when each one's hooks ran here.
+pub fn connected(project: &Project) -> Vec<Link> {
+    use crate::agents::hooks;
+    let Ok(state) = crate::state::State::open(project) else { return Vec::new() };
+    let now = crate::output::now();
     let mut out = Vec::new();
-    let guesses = crate::project::personal::recall::upkeep(home, crate::output::now()).map_or(0, |l| l.len());
-    if guesses > 0 {
-        out.push(format!("{} about you to confirm or forget: Memory", count(guesses as i64, "note")));
+    for a in crate::agents::known().into_iter().filter(|a| hooks::AGENTS.contains(&a.id)) {
+        let set_up = hooks::installed(&hooks::file(a.id, None));
+        let (says, alert) = match crate::cli::hook_ran(&state, a.id) {
+            Some(at) => (format!("hooks ran {}", crate::output::ago(at, now)), false),
+            None if set_up && a.id == "codex" => {
+                ("hooks have not run here: allow them with /hooks in Codex".into(), true)
+            }
+            None if set_up => ("hooks are set up and have not run here yet".into(), false),
+            None => continue,
+        };
+        out.push(Link { name: a.name.into(), says, alert });
     }
+    if out.is_empty() {
+        out.push(Link { name: "Agents".into(), says: "none gets this memory by itself yet".into(), alert: true });
+    }
+    out
+}
+
+/// What memory holds, in a few words.
+pub fn holds(project: &Project) -> String {
+    use crate::output::count;
+    let Ok(index) = crate::index::Index::open(project) else { return String::new() };
+    let of = |sql: &str| index.db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+    let records =
+        |kind: &str| of(&format!("SELECT COUNT(DISTINCT ref) FROM chunks WHERE kind = '{kind}' AND ref <> ''"));
+    [("rule", "rule"), ("decision", "decision"), ("error", "error"), ("note", "note")]
+        .map(|(kind, name)| count(records(kind), name))
+        .join(" · ")
+}
+
+/// A decision of a subject that has several in force.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InForce {
+    pub id: String,
+    pub text: String,
+    /// "2026-12-12"
+    pub date: String,
+    /// The user chose to archive it.
+    pub archive: bool,
+}
+
+/// The subjects with more than one decision in force, for the user to settle.
+pub fn subjects(project: &Project) -> Vec<Vec<InForce>> {
+    let found = || -> anyhow::Result<Vec<Vec<InForce>>> {
+        let index = crate::index::Index::open(project)?;
+        let all = index.pieces_of(crate::note::Kind::Decision)?;
+        let groups = crate::record::current::one_subject(&index, &crate::state::State::open(project)?)?;
+        Ok(groups
+            .iter()
+            .map(|g| {
+                g.id.split(',')
+                    .filter_map(|id| all.iter().find(|p| p.id == id))
+                    .map(|p| InForce {
+                        id: p.id.clone(),
+                        text: crate::output::one_line(&crate::record::plain(crate::note::Kind::Decision, &p.text), 200),
+                        date: index.props_at(&p.path)["date"].as_str().unwrap_or("").to_string(),
+                        archive: false,
+                    })
+                    .collect()
+            })
+            .collect())
+    };
+    found().unwrap_or_default()
+}
+
+/// What waits for the user: notes about them to confirm, subjects with
+/// several decisions in force, records their messages do not bring yet.
+pub fn to_settle(home: &Home, project: &Project) -> [usize; 3] {
+    let guesses = crate::project::personal::recall::upkeep(home, crate::output::now()).map_or(0, |l| l.len());
     let same = crate::index::Index::open(project)
         .and_then(|i| crate::record::current::one_subject(&i, &crate::state::State::open(project)?))
         .map_or(0, |l| l.len());
-    if same > 0 {
-        let what = count(same as i64, "subject");
-        out.push(format!("{what} with several decisions in force: ask your agent for pg ls --review"));
-    }
-    let unasked = crate::cli::without_a_question(project).map_or(0, |l| l.len());
-    if unasked > 0 {
-        let what = count(unasked as i64, "record");
-        out.push(format!("{what} your messages do not bring yet: ask your agent for pg ls --unasked"));
-    }
-    out
+    [guesses, same, crate::cli::without_a_question(project).map_or(0, |l| l.len())]
 }

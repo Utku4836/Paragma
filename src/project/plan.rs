@@ -541,6 +541,41 @@ pub fn muted(note: &Note) -> Vec<String> {
     note.props.list(MUTED)
 }
 
+/// Notes and rules for one system only (`pg write --only-on`), as
+/// "r4=windows" in the project note: on another they are not given unasked.
+const ONLY_ON: &str = "only_on";
+/// The systems one can be for, as Rust names them.
+pub const SYSTEMS: [&str; 3] = ["linux", "macos", "windows"];
+
+/// The system each such note is for.
+pub fn only_on(note: &Note) -> Vec<(String, String)> {
+    let all = note.props.list(ONLY_ON);
+    all.iter().filter_map(|l| l.rsplit_once('=')).map(|(id, on)| (id.to_string(), on.to_string())).collect()
+}
+
+/// Ties a note to a system, or (none) to every one; whether that changed
+/// anything.
+pub fn tie_to_system(note: &mut Note, id: &str, system: Option<&str>) -> bool {
+    let before = note.props.list(ONLY_ON);
+    let mut all = before.clone();
+    all.retain(|l| l.rsplit_once('=').is_none_or(|(i, _)| i != id));
+    all.extend(system.map(|s| format!("{id}={s}")));
+    if all == before {
+        return false;
+    }
+    match all.is_empty() {
+        true => note.props.remove(ONLY_ON),
+        false => note.props.set(ONLY_ON, crate::note::Value::List(all)),
+    };
+    true
+}
+
+/// What is not given unasked here: muted, or for another system.
+pub fn kept_back(note: &Note) -> Vec<String> {
+    let others = only_on(note).into_iter().filter(|(_, on)| on != std::env::consts::OS).map(|(id, _)| id);
+    muted(note).into_iter().chain(others).collect()
+}
+
 /// Mutes a note, or lets it speak again; whether that changed anything.
 pub fn mute(note: &mut Note, id: &str, on: bool) -> bool {
     let mut all = muted(note);

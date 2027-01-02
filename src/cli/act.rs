@@ -41,10 +41,21 @@ pub fn handoffs_for_stopped(
 ) -> Result<Vec<String>> {
     use crate::output::{ago, date_time};
     let mut said = Vec::new();
-    if !crate::kernel::gate::may_write(facts, "handoff") {
+    if crate::db::copied() || !crate::kernel::gate::may_write(facts, "handoff") {
         return Ok(said);
     }
-    for s in crate::kernel::conversations::stopped(facts) {
+    let index = std::cell::OnceCell::new();
+    let title = |id: &str| {
+        let index = index.get_or_init(|| crate::index::Index::open(project).ok()).as_ref()?;
+        if id.starts_with('r') {
+            return index.pieces_of(crate::note::Kind::Rule).ok()?.into_iter().find(|p| p.id == id).map(|p| p.text);
+        }
+        let note = index.note_by_ref(id).ok()??;
+        let text = crate::project::files::read_text(&project.dir.join(&note.path)).ok()?;
+        let title = Note::parse(&text).props.text("title").filter(|t| !t.trim().is_empty()).map(str::to_string);
+        Some(title.unwrap_or_else(|| note.path.trim_end_matches(".md").to_string()))
+    };
+    for s in crate::kernel::conversations::stopped(facts, title) {
         let key = format!("auto-handoff:{}", s.conversation);
         if state.get(&key).and_then(|v| v.parse::<i64>().ok()).is_some_and(|seq| seq >= s.last_seq) {
             continue; // written already for what it did

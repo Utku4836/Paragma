@@ -67,7 +67,7 @@ const STEPS_ASKED: usize = 3;
 const BEHIND_SHOWN: usize = 3;
 const STEPS_SHOWN: usize = 10;
 /// Characters of a step shown in the brief.
-const STEP_CHARS: usize = 160;
+const STEP_CHARS: usize = 110;
 /// Open questions listed in full.
 const QUESTIONS_SHOWN: usize = 8;
 /// Handoffs before the last one, listed as one line each.
@@ -94,6 +94,12 @@ const RELEVANT_RULES: usize = 6;
 const RELEVANT_RATIO: f64 = 0.5;
 /// Decisions and errors listed as matching the goal and the steps.
 const RELEVANT: usize = 8;
+
+impl Args {
+    pub(super) fn only_looks(&self) -> bool {
+        self.goal.is_none() && self.steps.is_empty() && self.decisions.is_empty() && !self.new
+    }
+}
 
 pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     let warning = super::mask_all(a.goal.iter_mut().chain(a.steps.iter_mut()).chain(a.decisions.iter_mut()));
@@ -131,7 +137,7 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
             state.record(Did::Step { text: s.clone() })?;
         }
     }
-    if linkable(cx) {
+    if linkable(cx) && !crate::db::copied() {
         Links::link(&cx.home, &cx.cwd, &project.name)?;
     }
     state.touch_session(&work_folder(cx, &project.name))?;
@@ -380,13 +386,17 @@ fn brief(
             if deferred > 0 { format!(", {deferred} deferred (pg steps --all)") } else { String::new() }
         ));
         // numbered as pg finish --done takes them, the nearest version's first
+        let mut cut = false;
         for (n, s) in plan::in_order(&steps).into_iter().take(STEPS_SHOWN) {
-            // a long step in full: pg steps
+            cut |= s.text.chars().count() > STEP_CHARS;
             let taken = crate::kernel::conversations::claim_mark(&facts, &claims, n);
             b.add(&format!("- [ ] {n}. {}{taken}", one_line(&s.text, STEP_CHARS)));
         }
         if open.len() > STEPS_SHOWN {
             b.add(&format!("+{} more: pg steps", open.len() - STEPS_SHOWN));
+        }
+        if cut {
+            b.add("(a step cut short, whole: pg read project)");
         }
     }
     // what the releases and the code have moved past: shown, not changed

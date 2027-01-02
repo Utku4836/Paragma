@@ -173,7 +173,8 @@ impl<'a> Seen<'a> {
         }
     }
 
-    fn list(&self) {
+    /// What can be taken back, the newest first: number, what it was.
+    fn rows(&self) -> Vec<(u64, String)> {
         let mut rows: Vec<(i64, u64, String)> = self
             .changes
             .iter()
@@ -193,13 +194,18 @@ impl<'a> Seen<'a> {
                 )
             }))
             .collect();
+        rows.sort_by_key(|(at, n, _)| std::cmp::Reverse((*at, *n)));
+        rows.into_iter().map(|(_, n, line)| (n, line)).collect()
+    }
+
+    fn list(&self) {
+        let rows = self.rows();
         if rows.is_empty() {
             println!("nothing to undo");
             return;
         }
-        rows.sort_by_key(|(at, n, _)| std::cmp::Reverse((*at, *n)));
         println!("changes to memory ({}), newest first:", rows.len());
-        for (_, n, line) in rows.iter().take(LISTED) {
+        for (n, line) in rows.iter().take(LISTED) {
             println!("{n}. {line}");
         }
         if rows.len() > LISTED {
@@ -207,6 +213,17 @@ impl<'a> Seen<'a> {
         }
         println!("take one back: pg undo <number>");
     }
+}
+
+/// The changes of a project's business that can be taken back, for the screen.
+pub fn changes_of(home: &Home, project: &Project) -> Result<Vec<(u64, String)>> {
+    let cx = Context {
+        home: Home { root: home.root.clone() },
+        project: Some(project.clone()),
+        budget: 0,
+        cwd: std::env::current_dir()?,
+    };
+    Ok(Seen::new(&cx)?.rows())
 }
 
 fn takeable(e: &Entry) -> bool {

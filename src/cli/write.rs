@@ -33,20 +33,9 @@ use anyhow::Result;
 use std::io::Read;
 
 #[derive(clap::Args)]
-#[command(after_help = "Examples:
-  pg write setup/dev-server \"Run npm start\"      # replace the note body
-  pg write setup/dev-server --append \"Port 3000\"
-  pg write --rule \"Tests run with --release\" --group Tests
-  pg write --decision \"Use Postgres\" --why \"Several writers\"
-  pg write --error \"catalog checksum mismatch\" --cause \"CRLF\" --fix \"Normalize to LF\"
-  pg write --secret \"Build key\"                  # the user pastes it into a window; you never see it
-  pg write --secret \"Build key\" -                # read from stdin
-  pg write --tell \"I am changing refund.go\"
-  pg write --ask \"Which address goes on invoices?\"
-  pg write --answer 2 \"The registered office\"")]
 pub struct Args {
     /// Keep something about the user in personal memory, the same in every project (or edit a note there by its id)
-    #[arg(long, conflicts_with_all = ["append","attach","secret","rule","group","decision","alternatives","supersedes","from","error","cause","fix","files","confirm","due","check","tell","ask","answer","mute","unmute","asked"])]
+    #[arg(long, conflicts_with_all = ["append","attach","secret","rule","group","decision","alternatives","supersedes","from","error","cause","fix","files","confirm","due","check","tell","ask","answer","mute","unmute","only_on"])]
     pub(super) user: bool,
     /// With --user: what you concluded yourself, not the user's own word; asked about later, not followed as a rule
     #[arg(long, requires = "user", conflicts_with = "origin")]
@@ -97,6 +86,11 @@ pub struct Args {
     #[arg(long, value_name = "TITLE", conflicts_with_all = ["rule", "decision", "error"], help_heading = "Project secrets")]
     secret: Option<String>,
 
+    /// With --secret: put a key this project has into the env files of these projects too (shop,engine); its value
+    /// is never shown
+    #[arg(long, value_name = "PROJECTS", value_delimiter = ',', requires = "secret", help_heading = "Project secrets")]
+    to: Vec<String>,
+
     /// Record a rule (to rules.md)
     #[arg(long, value_name = "TEXT", conflicts_with_all = ["decision", "error"], allow_hyphen_values = true, help_heading = "Rules and decisions")]
     rule: Option<String>,
@@ -114,6 +108,10 @@ pub struct Args {
         help_heading = "Rules and decisions"
     )]
     decision: Option<String>,
+
+    /// Keep a decision in the words as they were typed
+    #[arg(long, requires = "decision", help_heading = "Rules and decisions")]
+    as_said: bool,
 
     /// Why it was decided
     #[arg(long, allow_hyphen_values = true, help_heading = "Rules and decisions")]
@@ -180,6 +178,10 @@ pub struct Args {
     #[arg(long, value_name = "ID", conflicts_with_all = ["unmute", "tell"], help_heading = "Conversations")]
     mute: Option<String>,
 
+    /// Give this note or rule unasked on one system only (any: on all again)
+    #[arg(long, value_name = "SYSTEM", value_parser = ["linux", "macos", "windows", "any"], conflicts_with_all = ["rule", "decision", "error", "secret", "tell", "mute"], help_heading = "Conversations")]
+    only_on: Option<String>,
+
     /// Let a muted note or rule be given again
     #[arg(long, value_name = "ID", conflicts_with = "tell", help_heading = "Conversations")]
     unmute: Option<String>,
@@ -219,6 +221,7 @@ impl Args {
                     _ => crate::project::personal::recall::Force::Say,
                 },
                 why: self.why,
+                asked: self.asked,
                 title: self.title,
                 file: self.file.into_iter().next(),
             },
@@ -271,13 +274,13 @@ impl Args {
     }
     /// A key named without its value: the user is asked for it.
     pub(super) fn asks_for_a_key(&self) -> bool {
-        self.secret.is_some() && self.path.is_none() && self.text.is_empty()
+        self.secret.is_some() && self.to.is_empty() && self.path.is_none() && self.text.is_empty()
     }
 }
 
-fn mute(cx: &Context, id: &str, on: bool) -> Result<()> {
-    let project = cx.need_project()?;
-    // "api:n1" came over a bridge: looked up there, muted here
+/// Whether a note or rule of this name is here, or over a bridge ("api:n1").
+fn known_here(cx: &Context, project: &Project, id: &str) -> Result<()> {
+    // "api:n1" came over a bridge: looked up there, kept here
     let (from, own) = match id.split_once(':') {
         Some((name, rest)) => {
             match crate::project::bridges::heard(&cx.home, project).into_iter().find(|p| p.name == name) {
@@ -292,7 +295,12 @@ fn mute(cx: &Context, id: &str, on: bool) -> Result<()> {
     if !known {
         return Err(fail(NOT_FOUND, format!("no note or rule {id} here (pg ls --given lists what was given)")));
     }
-    drop(index);
+    Ok(())
+}
+
+fn mute(cx: &Context, id: &str, on: bool) -> Result<()> {
+    let project = cx.need_project()?;
+    known_here(cx, project, id)?;
     let (_, changed) = update_note(project, crate::project::plan::FILE, |n, exists, _| {
         if !exists {
             n.props.set_text("type", Kind::Project.as_str());
@@ -309,6 +317,26 @@ fn mute(cx: &Context, id: &str, on: bool) -> Result<()> {
             (false, false) => "it was not muted".into(),
         }
     );
+    Ok(())
+}
+
+/// Ties a note or rule to one system, or to every one again.
+fn only_on(cx: &Context, id: &str, system: &str) -> Result<()> {
+    use crate::project::plan;
+    let project = cx.need_project()?;
+    known_here(cx, project, id)?;
+    let system = plan::SYSTEMS.contains(&system).then_some(system);
+    update_note(project, plan::FILE, |n, exists, _| {
+        if !exists {
+            n.props.set_text("type", Kind::Project.as_str());
+            n.props.set_text("title", project.name.clone());
+        }
+        Ok(plan::tie_to_system(n, id, system))
+    })?;
+    match system {
+        Some(s) => println!("ok {id}: given unasked on {s} only (pg write {id} --only-on any takes that back)"),
+        None => println!("ok {id}: given on every system"),
+    }
     Ok(())
 }
 
@@ -355,6 +383,12 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
             mute(cx, id.trim(), a.mute.is_some())?;
         }
         return Ok(());
+    }
+    if let Some(system) = &a.only_on {
+        if rest.is_empty() {
+            return Err(fail(USAGE, "say which: pg write r4 --only-on windows"));
+        }
+        return rest.iter().flat_map(|ids| ids.split(',')).try_for_each(|id| only_on(cx, id.trim(), system));
     }
     if let Some(q) = &a.ask {
         return super::ask::keep(cx, &[std::slice::from_ref(q), &rest[..]].concat().join(" "));
@@ -587,6 +621,7 @@ fn one_thing(a: &Args) -> Result<()> {
         ("--answer", a.answer.is_some()),
         ("--mute", a.mute.is_some()),
         ("--unmute", a.unmute.is_some()),
+        ("--only-on", a.only_on.is_some()),
         ("--confirm", a.confirm.is_some()),
         ("--check", !a.check.is_empty()),
     ];
@@ -983,6 +1018,12 @@ pub fn plain_note(text: &str) -> bool {
 /// A secret to the project's env file, by its title.
 fn write_secret(cx: &Context, title: &str, a: &Args) -> Result<()> {
     let project = cx.need_project()?;
+    if !a.to.is_empty() {
+        if a.path.is_some() || !a.text.is_empty() {
+            return Err(fail(USAGE, "--to takes a key this project has; it goes without a value"));
+        }
+        return copy_secret(cx, project, title, &a.to);
+    }
     let given: Vec<String> = a.path.iter().chain(a.text.iter()).cloned().collect();
     let value = if given.len() == 1 && given[0] == "-" {
         let mut s = String::new();
@@ -1008,6 +1049,36 @@ fn write_secret(cx: &Context, title: &str, a: &Args) -> Result<()> {
         s.name,
         s.name
     );
+    Ok(())
+}
+
+/// Puts a key of this project into others' env files, unseen. One that has
+/// another key of that name keeps its own.
+fn copy_secret(cx: &Context, project: &Project, title: &str, to: &[String]) -> Result<()> {
+    use crate::project::env;
+    let is = |s: &env::Secret| s.title.eq_ignore_ascii_case(title.trim()) || s.name.eq_ignore_ascii_case(title.trim());
+    let key = env::load(project).into_iter().find(is).ok_or_else(|| {
+        fail(
+            NOT_FOUND,
+            format!("{} keeps no key {title:?}: pg write --secret \"{title}\" asks the user for it", project.name),
+        )
+    })?;
+    // every name is known before anything is written
+    let others = to
+        .iter()
+        .map(|name| cx.home.project(name.trim()).ok_or_else(|| fail(NOT_FOUND, format!("no project {name:?} (pg ls)"))))
+        .collect::<Result<Vec<_>>>()?;
+    for other in others.iter().filter(|o| o.name != project.name) {
+        match env::load(other).into_iter().find(is) {
+            Some(has) if has.value == key.value => println!("ok {}: has it already", other.name),
+            Some(has) => println!("{}: has another {}, which stays", other.name, has.name),
+            None => {
+                let (s, new) = env::set(other, &key.title, &key.value)?;
+                State::open(other)?.record(crate::state::journal::Did::Secret { title: s.title.clone(), new })?;
+                println!("ok {}: {} kept in its env file", other.name, s.name);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1040,6 +1111,12 @@ fn write_record(cx: &Context, a: &Args) -> Result<()> {
             None => ("rule", record::rule(project, &text, a.group.as_deref())?),
         }
     } else if let Some(text) = &a.decision {
+        if !a.as_said && crate::search::bearing::as_typed(text) {
+            return Err(fail(
+                USAGE,
+                "not kept yet: this reads like what somebody typed. Say what was decided in one plain sentence, as a statement with a full stop, in the user's language; it is found much better then. To keep these very words: --as-said",
+            ));
+        }
         let d = DecisionInput {
             text,
             title: a.title.as_deref(),

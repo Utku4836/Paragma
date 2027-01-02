@@ -57,7 +57,9 @@ pg write d5 --asked "what colour was it"      # for a record that is there
 pg ls --unasked                               # records that still lack it, 25 at a time
 ```
 
-Your agent writes these two sentences with every record, in your language. They are searched and never shown. `pg ls --unasked` helps it catch up on older records.
+Your agent writes these two sentences with every record, in your language. They are searched and never shown. To catch up on older records, tell it "prepare my old records": `pg ls --unasked` lists them part by part, and it can stop and go on later. A note about you takes them too: `pg write --user p3 --asked "..."`.
+
+`pg write r4 --only-on windows` gives a note or rule on one system only; a search finds it on all.
 
 **The advisor** is optional and off. A decision model reads your message and the start of up to ten notes near it, and says which of them the agent needs. It also tells when you state something lasting, such as "from now on, short answers", so that your agent keeps it at once. That means fewer wrong notes, at the price of a short wait, 1.2 seconds at most, and of sending those texts to the provider you choose. Personal notes and keys are never sent. Without a network or an answer in time, the search on your computer decides alone. After three late answers in a row it is not asked for ten minutes; `pg doctor` says how fast it answers.
 
@@ -95,7 +97,7 @@ Run `pg` on its own. You and your agents share the same project files. Changes f
 
 | Tab | What to do |
 | --- | --- |
-| Home (**1**) | The goal and the next steps, what waits for you to settle, what your agents learned lately and what they got from memory. Its pages: **Projects** to switch, **Agents** to see who took a step and leave a message, **Activity** for the full entry of a change. In Activity, **w** summarizes agent writes from the past 14 days, **r** drafts release notes from completed steps and **c** copies the text; neither publishes anything. |
+| Home (**1**) | The goal; whether your agents are connected; what waits for you; the next steps; what your agents learned and what they got from memory. Several decisions on one subject are settled in a window, each kept or archived by itself. **u** takes back a change of the last 30 days. Its pages: **Projects** to switch, **Agents** to see who took a step and leave a message, **Activity** for the full entry of a change. In Activity, **w** summarizes agent writes from the past 14 days, **r** drafts release notes from completed steps and **c** copies the text; neither publishes anything. |
 | Notes (**2**) | Follow backlinks, drag a note to another folder or drop a file into the window to attach it. Drag the divider to resize the panes. If a file has changed, keep the draft and merge the edits or choose a version. Its page **Files** lists every attachment: **Enter** opens it, **d** says what it is, **g** goes to its note. |
 | Plan (**3**) | Track open, deferred and completed steps. Prefix a step with a version such as `0.8.0` to group it under that version. |
 | Memory (**4**) | Your own notes, in every project: read, correct, confirm or forget them. |

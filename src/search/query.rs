@@ -56,7 +56,9 @@ fn has_camel_case(s: &str) -> bool {
     })
 }
 
-/// Words that carry no topic, in English and Turkish.
+/// Words that carry no topic, in English and Turkish. (Without them what memory has
+/// nothing on came back with notes that share an "is" or an "on": of 16 such
+/// questions 2, and no more right ones of 155.)
 const STOP_WORDS: &[&str] = &[
     "a", "an", "the", "and", "or", "of", "to", "in", "on", "at", "for", "with", "by", "from", "is", "are", "was",
     "were", "be", "been", "do", "does", "did", "how", "what", "which", "when", "where", "why", "who", "can", "could",

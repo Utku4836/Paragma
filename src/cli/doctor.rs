@@ -323,14 +323,17 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
     if let Some(provider) = crate::advisor::chosen(&crate::settings::Settings::load(&cx.home))
         && crate::advisor::without_a_key(&cx.home).contains(&project.name)
     {
-        println!("the advisor is on, but this project keeps no key for it: {}", provider.give_a_key());
+        println!(
+            "the advisor is on, but this project keeps no key for it: {} (one another project has: pg -p <project> write --secret <name> --to <this one>)",
+            provider.give_a_key()
+        );
     }
     for line in crate::record::secrets::in_notes_lines(project) {
         println!("{line}");
     }
     {
         let hooks = super::hook::seen_lines(&crate::state::State::open(project)?);
-        for line in hooks {
+        for line in hooks.into_iter().chain(super::hook::failures(&cx.home)) {
             println!("{line}");
         }
     }

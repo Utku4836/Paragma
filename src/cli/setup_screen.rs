@@ -18,11 +18,8 @@ const SCOPES: [&str; 4] = ["Every conversation", "One conversation", "This folde
 
 /// The choices on the first screen: (name, what it does).
 const MODES: [(&str, &str); 4] = [
-    ("Instructions", "a short section in the agent's instructions file; the agent calls pg when it needs it"),
-    (
-        "Hooks",
-        "the same, and the agent runs Paragma by itself: the brief, known fixes, the handoff, also when it forgets to",
-    ),
+    ("Recommended", "instructions and hooks: the brief, the right notes and known fixes come by themselves"),
+    ("Instructions", "only a short section in the agent's instructions file; the agent calls pg when it thinks of it"),
     (
         "MCP",
         "the app starts Paragma as a server: the brief at the start, pg's commands as tools; for apps without a shell or hooks",
@@ -417,7 +414,7 @@ impl Setup<'_> {
                     self.go(Screen::Agents, 0);
                 } else if enter {
                     self.mcp = false;
-                    self.hooks = self.cur == 1;
+                    self.hooks = self.cur == 0;
                     let hooks = self.hooks;
                     self.agents = agents::known()
                         .into_iter()
@@ -431,7 +428,7 @@ impl Setup<'_> {
                 if k == Key::Char('q') {
                     self.quit = true;
                 } else if back {
-                    let mode = if self.mcp { 2 } else { usize::from(self.hooks) };
+                    let mode = if self.mcp { 2 } else { usize::from(!self.hooks) };
                     self.message = None;
                     self.go(Screen::Mode, mode);
                 } else if enter && n > 0 && self.mcp {

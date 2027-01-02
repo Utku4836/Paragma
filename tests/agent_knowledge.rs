@@ -153,9 +153,9 @@ fn brief_finds_imported_decision_and_names_its_reason_and_open_step() {
         fs::write(p.join(format!("{file}.md")),format!("---\nid: {id}\ntype: decision\ntitle: Ferry maps\ndate: 2025-01-01\nstatus: {status}\n---\n## Decision\nKeep maps local\n\n## Why\n{basis}\n")).unwrap();
     }
     let brief = c.pg("orchard", &["open"], true);
-    assert!(brief.contains("d5 · Keep maps local [decisions/active.md#Decision]"), "{brief}");
-    assert!(brief.contains("Why: The island has no cell service [decisions/active.md#Why]"), "{brief}");
-    assert!(brief.contains("check the local ferry [project.md#Steps]"), "{brief}");
+    assert!(brief.contains("d5 · Keep maps local"), "{brief}");
+    assert!(brief.contains("Why: The island has no cell service"), "{brief}");
+    assert!(brief.contains("check the local ferry"), "{brief}");
     assert!(!brief.contains("Bad historical reason") && !brief.contains("Use a future ferry instead"), "{brief}");
     c.pg(
         "orchard",
@@ -195,8 +195,8 @@ fn partial_imports(c: &Case, first: usize, end: usize) {
 
 fn assert_cargo(c: &Case) {
     let out = c.pg("orchard", &["open"], true);
-    assert!(out.contains("d2 · Hold cargo for 45 days [decisions/d2.md#Decision]"), "{out}");
-    assert!(out.contains("Why: The ferry is late [decisions/d2.md#Why]"), "{out}");
+    assert!(out.contains("d2 · Hold cargo for 45 days"), "{out}");
+    assert!(out.contains("Why: The ferry is late"), "{out}");
     assert!(out.contains("Possible conflict: d2 and d1"), "{out}");
     assert!(!out.contains("Duplicate heading is not the first statement"), "{out}");
 }

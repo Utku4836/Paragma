@@ -124,8 +124,12 @@ pub fn pool(index: &Index, message: &str, max: usize) -> Result<Vec<Bearing>> {
 /// no full stop at its end and no "subject:" at its start. Such a one is near
 /// many messages and tells little; a search still finds it.
 fn raw_words(text: &str) -> bool {
+    crate::note::Note::parse(text).section("Decision").is_some_and(|said| as_typed(&said))
+}
+
+/// The same of the words alone.
+pub fn as_typed(said: &str) -> bool {
     const SUBJECT: usize = 60;
-    let Some(said) = crate::note::Note::parse(text).section("Decision") else { return false };
     let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
     said.starts_with(|c: char| c.is_lowercase() || matches!(c, '"' | '\'' | '\u{201c}' | '\u{2018}'))
         && !said.ends_with('.')

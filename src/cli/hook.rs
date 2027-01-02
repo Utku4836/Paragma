@@ -77,7 +77,12 @@ pub fn run(a: Args) -> Result<()> {
                 "said"
             }
             Ok(None) => "quiet",
-            Err(_) => "ignored",
+            // the agent goes on without it; pg doctor says why it was so
+            Err(e) => {
+                let (why, _) = crate::record::secrets::mask(&crate::output::error_text(&e));
+                log(&format!("{} {FAILED}{}", agent.id(), crate::output::one_line(&why, 300)));
+                "ignored"
+            }
         }
     } else {
         "ignored"
@@ -272,7 +277,7 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
     let told = || -> Result<std::collections::HashSet<String>> {
         let mut told = state.given()?;
         if let Ok(text) = crate::project::files::read_text(&project.note_file(crate::project::plan::FILE)) {
-            told.extend(crate::project::plan::muted(&crate::note::Note::parse(&text)));
+            told.extend(crate::project::plan::kept_back(&crate::note::Note::parse(&text)));
         }
         Ok(told)
     };
@@ -922,6 +927,11 @@ fn hook_seen(state: &State, agent: &str, event: &str, ms: u64) {
     }
 }
 
+/// When a hook of this agent ran last in the project.
+pub fn last_ran(state: &State, agent: &str) -> Option<i64> {
+    state.get(&format!("hooks:{agent}"))?.split_whitespace().next()?.parse().ok()
+}
+
 /// How the hooks fare, a line for each agent.
 pub(super) fn seen_lines(state: &State) -> Vec<String> {
     let now = crate::output::now();
@@ -940,6 +950,24 @@ pub(super) fn seen_lines(state: &State) -> Vec<String> {
         ));
     }
     out
+}
+
+/// What stands before the reason in the log of a hook that failed.
+const FAILED: &str = "failed: ";
+
+/// The last hooks that failed in a week, as lines to print.
+pub(super) fn failures(home: &Home) -> Vec<String> {
+    const SHOWN: usize = 5;
+    const WEEK: i64 = 7 * 86_400;
+    let text = std::fs::read_to_string(home.root.join("hook.log")).unwrap_or_default();
+    let line = |l: &str| {
+        let (at, rest) = l.split_once(' ')?;
+        let (agent, why) = rest.split_once(FAILED)?;
+        let at: i64 = at.parse().ok().filter(|at| now() - at < WEEK)?;
+        Some(format!("a hook of {} failed {}: {why}", agent.trim(), crate::output::ago(at, now())))
+    };
+    let all: Vec<String> = text.lines().filter_map(line).collect();
+    all[all.len().saturating_sub(SHOWN)..].to_vec()
 }
 
 /// Appends to `<home>/hook.log`, starting it again when it grew too big.

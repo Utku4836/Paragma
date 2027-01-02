@@ -136,7 +136,7 @@ pub fn run(home: &Home, budget: usize, args: Args) -> Result<()> {
     command(home, budget, action)
 }
 
-fn ensure_local() -> Result<()> {
+pub(super) fn ensure_local() -> Result<()> {
     ensure!(std::env::var_os(PROJECT_MCP).is_none(), "User is available through the local CLI, not project MCP");
     Ok(())
 }
@@ -368,16 +368,22 @@ pub(super) struct UserWrite {
     pub before: Option<String>,
     pub force: recall::Force,
     pub why: Option<String>,
+    /// How the user would bring it up.
+    pub asked: Vec<String>,
     pub title: Option<String>,
     pub file: Option<PathBuf>,
 }
 
 pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
     ensure_local()?;
-    let UserWrite { target, words, source, category, origin, before, force, why, mut title, file } = spec;
+    let UserWrite { target, words, source, category, origin, before, force, why, asked, mut title, file } = spec;
+    let asked = (!asked.is_empty())
+        .then(|| asked.iter().map(|q| crate::output::one_line(q.trim(), 200)).collect::<Vec<_>>().join("\n"));
+    refuse_keys(asked.as_deref().unwrap_or_default())?;
     let id_target = target.as_ref().is_some_and(|s| parse_id(s).is_ok());
     if id_target {
-        let details = before.is_some() || force != recall::Force::Say || category.is_some() || why.is_some();
+        let details =
+            before.is_some() || force != recall::Force::Say || category.is_some() || why.is_some() || asked.is_some();
         ensure!(
             details || file.is_some() || !words.is_empty() || title.is_some() || source.is_some(),
             "say what changes in it: pg write --user p2 \"the new text\" (or --why, --before, --title)"
@@ -398,6 +404,7 @@ pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
                 r.text = text.unwrap_or(std::mem::take(&mut r.text));
                 r.title = title.or(r.title.take());
                 r.reason = why.or(r.reason.take());
+                r.example = asked.or(r.example.take());
                 r.source = source.unwrap_or(std::mem::take(&mut r.source));
                 r.origin = origin.unwrap_or(r.origin);
             },
@@ -435,8 +442,12 @@ pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
         let word = old.origin == Origin::Inferred && origin == Origin::Stated;
         // all but the same words may say the opposite: the newer ones hold
         let said = same.is_none().then(|| old.text.clone());
-        let details =
-            before.is_some() || force != recall::Force::Say || why.is_some() || title.is_some() || category.is_some();
+        let details = before.is_some()
+            || force != recall::Force::Say
+            || why.is_some()
+            || title.is_some()
+            || category.is_some()
+            || asked.is_some();
         if let Some(before) = &said {
             crate::project::personal::store::keep_replaced(home, old.id, before)?;
         }
@@ -448,6 +459,7 @@ pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
                     r.origin = if word { origin } else { r.origin };
                     r.title = title.or(r.title.take());
                     r.reason = why.or(r.reason.take());
+                    r.example = asked.or(r.example.take());
                     if said.is_some() {
                         r.text = text;
                     }
@@ -487,7 +499,7 @@ pub(super) fn scoped_write(home: &Home, spec: UserWrite) -> Result<()> {
             origin,
             source,
             reason: why,
-            example: None,
+            example: asked,
             created: t,
             updated: t,
         })

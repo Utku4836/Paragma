@@ -62,6 +62,15 @@ struct Options {
     #[arg(long)]
     no_hooks: bool,
 
+    /// Let the agent use pg without asking each time (Claude Code: the commands that look, note and plan; Codex: its
+    /// sandbox may write to pg's memory). Only when the user wants it
+    #[arg(long, conflicts_with_all = ["no_allow", "global", "dir", "hooks", "no_hooks", "mcp", "no_mcp"])]
+    allow: bool,
+
+    /// Let it ask again
+    #[arg(long, conflicts_with_all = ["global", "dir", "hooks", "no_hooks", "mcp", "no_mcp"])]
+    no_allow: bool,
+
     /// Paragma as an MCP server in the app, for every conversation (Claude Code, Claude Desktop, Codex,
     /// Antigravity, Cursor): the app starts it, gets the brief and pg's commands as tools
     #[arg(long, conflicts_with_all = ["no_mcp", "hooks", "no_hooks", "dir"])]
@@ -244,6 +253,9 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         list(&style);
         return Ok(());
     };
+    if a.allow || a.no_allow {
+        return allow_setup(&cx.home, &style, id, a.allow, a.preview);
+    }
     if a.mcp || a.no_mcp {
         if a.preview {
             let all = mcp::clients().into_iter().filter(|c| c.id == id || (id == "all" && c.installed));
@@ -311,6 +323,33 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         for line in connect(&cx.home, &style, agent, &path, with_hooks.as_deref())? {
             println!("{line}");
         }
+    }
+    Ok(())
+}
+
+/// Lets an agent use pg without asking, or lets it ask again.
+fn allow_setup(home: &Home, style: &Style, id: &str, on: bool, preview: bool) -> Result<()> {
+    use crate::agents::allow;
+    if !allow::AGENTS.contains(&id) {
+        return Err(fail(
+            USAGE,
+            format!(
+                "--allow is for {}; OpenCode does not ask, and the others have no such setting pg knows",
+                allow::AGENTS.join(" and ")
+            ),
+        ));
+    }
+    let path = allow::file(id);
+    let what = if on { allow::says(id, &home.root) } else { "it asks again".to_string() };
+    if preview {
+        println!("  would change {}: {what}", agents::short(&path));
+        return Ok(());
+    }
+    let change = if on { allow::set(id, &path, &home.root)? } else { allow::remove(id, &path, &home.root)? };
+    let unchanged = if change == hooks::Change::Unchanged { " (it was so already)" } else { "" };
+    println!("  {} {what}{unchanged}  {}", style.ok("✓"), style.dim(&agents::short(&path)));
+    if on {
+        println!("  New conversations have it. Back: pg setup {id} --no-allow");
     }
     Ok(())
 }
