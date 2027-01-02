@@ -272,7 +272,7 @@ fn answer(agent: Agent, input: &str) -> Result<Option<String>> {
     let told = || -> Result<std::collections::HashSet<String>> {
         let mut told = state.given()?;
         if let Ok(text) = crate::project::files::read_text(&project.note_file(crate::project::plan::FILE)) {
-            told.extend(crate::project::plan::muted(&crate::note::Note::parse(&text)));
+            told.extend(crate::project::plan::kept_back(&crate::note::Note::parse(&text)));
         }
         Ok(told)
     };

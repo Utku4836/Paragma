@@ -135,7 +135,7 @@ enum Command {
     #[command(after_help = help::READ)]
     Read(read::Args),
     /// Write a note or folder/, a rule, decision or error (--rule, --decision, --error), or a secret (--secret)
-    #[command(after_help = help::WRITE)]
+    #[command(override_help = help::WRITE)]
     Write(Box<write::Args>),
     /// Run the tests or a build: what fails, what is new, flaky or fixed, and the known fix
     #[command(after_help = help::RUN)]
@@ -318,6 +318,17 @@ const REMOVED: &[(&str, &str)] = &[
     ("--table", TABLE),
     ("--under", TABLE),
     ("--uncheck", "open the note and put [ ] back"),
+];
+/// Options agents tried that never were: the command for it.
+const ELSEWHERE: &[(&str, &str)] = &[
+    ("--delete", "pg rm <id> takes a note or record out; pg undo brings it back"),
+    ("--search", "pg find \"<topic>\""),
+    (
+        "--type",
+        "a folder says what a note is: pg write <folder>/<name> \"...\"; a record has its own option (--rule, --decision, --error)",
+    ),
+    ("--note", "pg write <folder>/<name> \"...\""),
+    ("--personal", "pg write --user \"...\", pg find --user \"...\", pg ls --user; on or off: pg setup --personal on"),
     ("--answers", "pg write --answer <number> \"...\" for each, together in one pg batch"),
 ];
 const FILES: &str = "pg write <note> --file <path> --file <path> keeps them all";
@@ -333,7 +344,10 @@ fn removed(error: &clap::Error) -> Option<String> {
     }
     let Some(ContextValue::String(arg)) = error.get(ContextKind::InvalidArg) else { return None };
     let name = arg.split(['=', ' ']).next()?;
-    REMOVED.iter().find(|(gone, _)| *gone == name).map(|(gone, now)| format!("{gone} is gone: {now}"))
+    let of = |list: &[(&'static str, &'static str)]| list.iter().find(|(option, _)| *option == name).copied();
+    of(REMOVED)
+        .map(|(gone, now)| format!("{gone} is gone: {now}"))
+        .or_else(|| of(ELSEWHERE).map(|(option, now)| format!("no {option} here: {now}")))
 }
 
 impl Cli {

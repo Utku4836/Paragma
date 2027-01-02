@@ -14,9 +14,12 @@
 use super::{Context, NOT_FOUND, USAGE, fail};
 use crate::index::update_note;
 use crate::note::Kind;
-use crate::output::count;
+use crate::output::{Budget, count, one_line};
 use crate::project::{files, plan};
 use anyhow::Result;
+
+/// Characters of a step in the list.
+const STEP: usize = 110;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -247,7 +250,10 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         visible.iter().filter(|(_, s)| s.done).count(),
         if deferred > 0 { format!(", {deferred} deferred") } else { String::new() }
     );
-    for (i, s) in visible.into_iter().filter(|(_, s)| a.all || s.open()) {
+    let shown: Vec<_> = visible.into_iter().filter(|(_, s)| a.all || s.open()).collect();
+    let (all, mut listed, mut cut) = (shown.len(), 0, false);
+    let mut b = Budget::new(cx.budget);
+    for (i, s) in shown {
         let mark = if s.done {
             "x"
         } else if s.deferred {
@@ -257,7 +263,19 @@ pub fn run(cx: &Context, a: Args) -> Result<()> {
         };
         let taken =
             if s.open() { crate::kernel::conversations::claim_mark(&facts, &claims, i + 1) } else { String::new() };
-        println!("- [{mark}] {}. {}{}{taken}", i + 1, s.text, if s.deferred { " (deferred)" } else { "" });
+        let text = one_line(&s.text, STEP);
+        cut |= text.len() < s.text.len();
+        if !b.add(&format!("- [{mark}] {}. {text}{}{taken}", i + 1, if s.deferred { " (deferred)" } else { "" })) {
+            break;
+        }
+        listed += 1;
+    }
+    print!("{}", b.out);
+    if listed < all {
+        println!("+{} more: pg steps{} --budget {}", all - listed, if a.all { " --all" } else { "" }, cx.budget * 3);
+    }
+    if cut {
+        println!("(a step cut short, whole: pg read project)");
     }
     if deferred > 0 && !a.all {
         println!("(deferred ones: pg steps --all; back to the work: pg steps --resume <number>)");

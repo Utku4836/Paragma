@@ -34,7 +34,8 @@ pub struct Stopped {
 
 /// The other conversations quiet for `QUIET` after changing the project,
 /// without `pg finish`: pg writes their handoff (cli/act.rs).
-pub fn stopped(f: &Facts) -> Vec<Stopped> {
+/// `title` says what a record is, for a reader who does not know its number.
+pub fn stopped(f: &Facts, title: impl Fn(&str) -> Option<String>) -> Vec<Stopped> {
     let mut by: HashMap<&str, Vec<&Entry>> = HashMap::new();
     for e in f.journal.iter().filter(|e| e.conversation != f.me && e.conversation != INTERFACE) {
         by.entry(e.conversation.as_str()).or_default().push(e);
@@ -50,7 +51,7 @@ pub fn stopped(f: &Facts) -> Vec<Stopped> {
             if f.now - last.at < QUIET || !after.iter().any(|e| e.did.changes()) {
                 return None;
             }
-            let what = summary(after);
+            let what = summary_with(after, &title);
             (!what.is_empty()).then(|| Stopped {
                 conversation: conversation.to_string(),
                 folder: f.folders.get(conversation).cloned().unwrap_or_default(),
@@ -304,6 +305,10 @@ pub fn told(f: &Facts) -> Vec<Hint> {
 /// What a stretch of the log did, in one line: "wrote r3, n5; added 2
 /// steps; ran cargo test 4x (last: 2 failing); edited src/a.rs, src/b.rs".
 pub fn summary(entries: &[&Entry]) -> String {
+    summary_with(entries, |_| None)
+}
+
+fn summary_with(entries: &[&Entry], title: impl Fn(&str) -> Option<String>) -> String {
     let mut written: Vec<&str> = Vec::new();
     let mut steps = 0;
     let mut runs: Vec<(&str, usize, &Did)> = Vec::new(); // command, times, last
@@ -330,7 +335,8 @@ pub fn summary(entries: &[&Entry]) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !written.is_empty() {
         let more = written.len().saturating_sub(8);
-        let ids = written.iter().take(8).copied().collect::<Vec<_>>().join(", ");
+        let named = |id: &&str| title(id).map_or_else(|| id.to_string(), |t| format!("{id} \"{}\"", one_line(&t, 60).trim_end_matches('.')));
+        let ids = written.iter().take(8).map(named).collect::<Vec<_>>().join(", ");
         parts.push(format!("wrote {ids}{}", if more > 0 { format!(" (+{more})") } else { String::new() }));
     }
     if steps > 0 {

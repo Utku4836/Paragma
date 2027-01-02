@@ -368,6 +368,14 @@ pub fn remove(cx: &Context, style: &Style, only: Option<&str>, preview: bool) ->
             act(format!("instructions in {}", agents::short(file)), &|| skills::uninstall(file));
         }
     }
+    for agent in agents::allow::AGENTS.into_iter().filter(|a| wanted(a)) {
+        let file = agents::allow::file(agent);
+        if agents::allow::is_set(agent, &file, &cx.home.root) {
+            act(format!("what {agent} may do without asking, in {}", agents::short(&file)), &|| {
+                agents::allow::remove(agent, &file, &cx.home.root).map(drop)
+            });
+        }
+    }
     for c in mcp::clients().iter().filter(|c| wanted(c.id) && mcp::installed(c)) {
         act(format!("MCP server in {}", c.name), &|| mcp::remove(c).map(drop));
     }

@@ -289,7 +289,29 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
             }
         }
     };
+    if folder.trim_end_matches(".md") == crate::record::RULES_FILE.trim_end_matches(".md") {
+        return list_rules(cx, &project);
+    }
     list_folder(cx, &project, &folder)
+}
+
+/// Every rule in force, a line each.
+fn list_rules(cx: &Context, project: &Project) -> Result<()> {
+    let rules = Index::open(project)?.pieces_of(Kind::Rule)?;
+    println!("ok {}: {}", project.name, count(rules.len() as i64, "rule"));
+    let lines = rules.iter().map(|r| format!("{}  {}", r.id, one_line(&r.text, 150))).collect();
+    print_within(cx, lines, &format!("pg ls {}/rules", project.name));
+    Ok(())
+}
+
+/// The lines that fit, and how many more there are with the way to them.
+fn print_within(cx: &Context, lines: Vec<String>, command: &str) {
+    let mut b = Budget::new(cx.budget);
+    let shown = lines.iter().take_while(|l| b.add(l)).count();
+    print!("{}", b.out);
+    if shown < lines.len() {
+        println!("+{} more: {command} --budget {}", lines.len() - shown, cx.budget * 3);
+    }
 }
 
 /// Whether a path is a folder or file of the project's code.
@@ -432,11 +454,17 @@ fn list_folder(cx: &Context, project: &Project, folder: &str) -> Result<()> {
             b.add(&format!("{sub}/  {}", count(n as i64, "note")));
         }
     }
+    let rules = index.pieces_of(Kind::Rule)?.len();
+    let mut notes = Vec::new();
     for row in index.notes()? {
         let Some(name) = row.path.strip_prefix(&prefix) else {
             continue;
         };
         if name.contains('/') {
+            continue;
+        }
+        if row.path == crate::record::RULES_FILE && rules > 0 {
+            notes.push(format!("rules  {} (each: pg ls rules)", count(rules as i64, "rule")));
             continue;
         }
         let first = files::read_text(&project.dir.join(&row.path))
@@ -448,8 +476,12 @@ fn list_folder(cx: &Context, project: &Project, folder: &str) -> Result<()> {
             .unwrap_or_default();
         // (p and a number is a note about the user: this one is "project")
         let id = if row.id.is_empty() || row.kind == Kind::Project { "-".to_string() } else { row.id.clone() };
-        b.add(&format!("{}  {id} {}  {first}", name.trim_end_matches(".md"), row.kind.as_str()));
+        notes.push(format!("{}  {id} {}  {first}", name.trim_end_matches(".md"), row.kind.as_str()));
     }
+    let fit = notes.iter().take_while(|l| b.add(l)).count();
     print!("{}", b.out);
+    if fit < notes.len() {
+        println!("+{} more: pg ls {here} --budget {}", notes.len() - fit, cx.budget * 3);
+    }
     Ok(())
 }

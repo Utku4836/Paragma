@@ -61,14 +61,30 @@ fn said(r: &Preference) -> String {
     }
 }
 
+/// How the user would bring a note up (`--asked`), a line each.
+pub fn questions(r: &Preference) -> impl Iterator<Item = &str> {
+    r.example.iter().flat_map(|e| e.lines()).map(str::trim).filter(|l| !l.is_empty())
+}
+
 /// How close each note is to a text, closest first.
 pub fn near<'a>(home: &Home, p: &'a Personal, text: &str) -> Result<Vec<(f32, &'a Preference)>> {
     if p.records.is_empty() || text.trim().is_empty() {
         return Ok(Vec::new());
     }
     let mine = embed::ask(text);
-    let all = vectors(home, &p.records.iter().map(said).collect::<Vec<_>>())?;
-    let mut out: Vec<_> = p.records.iter().zip(&all).map(|(r, v)| (embed::similarity(&mine, v), r)).collect();
+    // each by what it says and by how the user would bring it up
+    let (mut of, mut texts) = (Vec::new(), Vec::new());
+    for (i, r) in p.records.iter().enumerate() {
+        for t in std::iter::once(said(r)).chain(questions(r).map(str::to_string)) {
+            of.push(i);
+            texts.push(t);
+        }
+    }
+    let mut best = vec![f32::MIN; p.records.len()];
+    for (i, v) in of.into_iter().zip(&vectors(home, &texts)?) {
+        best[i] = best[i].max(embed::similarity(&mine, v));
+    }
+    let mut out: Vec<_> = best.into_iter().zip(&p.records).collect();
     out.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
     Ok(out)
 }
