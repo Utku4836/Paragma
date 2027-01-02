@@ -56,9 +56,21 @@ fn has_camel_case(s: &str) -> bool {
     })
 }
 
-/// The words to search for, lower case; the ones that carry no topic are
-/// told by how many notes have them (rank.rs), not by a list of some
-/// languages. (On 155 real questions a list found no more.) Code names also split into their parts (ErrRefundWindow -> err
+/// Words that carry no topic, in English and Turkish. (Without them what memory has
+/// nothing on came back with notes that share an "is" or an "on": of 16 such
+/// questions 2, and no more right ones of 155.)
+const STOP_WORDS: &[&str] = &[
+    "a", "an", "the", "and", "or", "of", "to", "in", "on", "at", "for", "with", "by", "from", "is", "are", "was",
+    "were", "be", "been", "do", "does", "did", "how", "what", "which", "when", "where", "why", "who", "can", "could",
+    "should", "would", "will", "we", "you", "it", "its", "this", "that", "these", "those", "our", "my", "your",
+    "their", "there", "get", "has", "have", "had", "not", "no", "as", "if", "then", "than", "so", "about", "into",
+    "after", "before", "any", "some", "all", "ve", "ile", "bir", "bu", "şu", "da", "de", "mi", "mı", "mu", "mü", "ne",
+    "nasıl", "neden", "hangi", "hangisi", "için", "gibi", "daha", "çok", "en", "kaç", "nerede", "ya", "veya", "ama",
+    "sonra", "önce", "içinde", "olan", "olarak",
+];
+
+/// The words to search for: the query's words that carry a topic, lower
+/// case, code names also split into their parts (ErrRefundWindow -> err
 /// refund window).
 pub fn words(q: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -66,7 +78,7 @@ pub fn words(q: &str) -> Vec<String> {
         // Dotted capital I lowercases with a combining mark; SQLite and
         // the literal glossary use its ordinary lowercase spelling.
         let w = if w.contains('İ') { w.replace('İ', "i").to_lowercase() } else { w.to_lowercase() };
-        if w.chars().count() >= 2 && !out.contains(&w) {
+        if w.chars().count() >= 2 && !STOP_WORDS.contains(&w.as_str()) && !out.contains(&w) {
             out.push(w);
         }
     };
