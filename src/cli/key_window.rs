@@ -331,7 +331,7 @@ fn open_window(pg: &Path, args: &[String], answer: &Path) -> bool {
     let home =
         std::env::var("PARAGMA_HOME").map(|h| format!("export PARAGMA_HOME={}\n", quoted(&h))).unwrap_or_default();
     let text = format!("#!/bin/sh\nrm -f \"$0\"\n{home}{}\nexit\n", line.join(" "));
-    std::fs::write(&script, text).is_ok()
+    crate::safe::write_plain(&script, text).is_ok()
         && std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).is_ok()
         && Command::new("open")
             .args(["-a", "Terminal"])
