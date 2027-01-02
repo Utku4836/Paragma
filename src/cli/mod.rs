@@ -603,6 +603,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         command => command,
     };
     let cli = Parsed { project: cli.project, budget: cli.budget, command };
+    if cli.command.only_looks() {
+        crate::db::only_looks();
+    }
     let home = Home::locate();
     crate::upgrade::run(&home);
     // the daily backup, when it is on and none was made today
@@ -640,6 +643,11 @@ fn dispatch(cli: Cli) -> Result<()> {
     // background at what their changes left behind (said at the next one)
     let writes = matches!(cli.command, Command::Write(_) | Command::Finish(_) | Command::Rm(_) | Command::Mv(_));
     let result = run_command(&cx, cli.command, cli.project.is_some());
+    if crate::db::copied() && result.is_ok() {
+        eprintln!(
+            "pg: memory is read-only from here: this is what it holds; to write, run pg outside the sandbox (Codex: pg setup codex --allow, when the user wants it)"
+        );
+    }
     // where it went, when nothing in the command or the folder says so
     if writes
         && result.is_ok()
@@ -656,6 +664,18 @@ fn dispatch(cli: Cli) -> Result<()> {
         crate::sync::trigger(&cx.home);
     }
     result
+}
+
+impl Command {
+    /// Whether it changes nothing the user would miss.
+    fn only_looks(&self) -> bool {
+        match self {
+            Command::Find(_) | Command::Read(_) | Command::Ls(_) | Command::Tree(_) => true,
+            Command::Open(a) => a.only_looks(),
+            Command::Steps(a) => a.only_looks(),
+            _ => false,
+        }
+    }
 }
 
 /// Whose change what a command does in memory is.

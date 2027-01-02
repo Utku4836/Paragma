@@ -49,6 +49,16 @@ the hook has to bring a note back. Each MCP server has to start and list its
 tools. If something fails, `pg setup --update` writes it again; then check
 once more. In Codex, ask the user to allow the hooks in `/hooks`.
 
+An agent that asks before every command asks for pg too. Offer to end that, and
+do it only when the user says yes:
+
+```sh
+pg setup claude --allow     # the commands that look, note and plan
+pg setup codex --allow      # its sandbox may also write to ~/.paragma, and nowhere else more
+```
+
+`--no-allow` takes it back.
+
 ## 5. Start the project, and get to know the user
 
 `pg open <name> --goal "..."` in the project's folder. If instructions or notes
@@ -60,8 +70,15 @@ like answers, what they work on, what they never want done without asking.
 Keep each answer with `pg write --user "<one sentence>"`. If they would rather
 not, leave it: agents keep such things as they come up.
 
-Then tell the user what was set up, and to start a new conversation: the
-project's brief should be there.
+They may have said all that before. `pg setup --import conversations` lists what
+they typed to Claude Code and Codex on this computer, part by part. Offer it;
+then show them the lasting wishes you find in it as a numbered list, and keep
+only the ones they choose.
+
+Show that it works: `pg ls --user` prints what every new conversation gets.
+
+Then tell the user what was set up, and to start a new conversation and ask
+"what do you know about me?": the answer and the project's brief should be there.
 
 ## Only when the user wants it
 
@@ -69,7 +86,8 @@ project's brief should be there.
 | --- | --- |
 | The same memory on several computers | `pg setup sync`; choose the place and what goes there with the user |
 | One project hearing another | `pg link --with <project>` |
-| A key for a command | `pg write --secret "<title>"` opens a window; the user pastes it, you never see it |
+| A key for a command | `pg write --secret "<title>"` opens a window; the user pastes it, you never see it. `--to <projects>` puts it in others too |
+| Records from before come with their messages | `pg ls --unasked`, part by part, until none is left |
 | Other settings | `pg setup settings`, then `pg setup --set <key>=<value>` |
 
 Keys never go into the chat or a command.

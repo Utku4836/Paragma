@@ -4,14 +4,27 @@
 
 <h3 align="center">Stop explaining your project to your agent twice.</h3>
 
-```sh
-npm install -g paragma
-```
-
 <p align="center">
   Paragma is a memory for Claude Code, Codex and other coding agents. It knows your project, and it knows you.<br>
-  Install it yourself, or ask your agent to follow <a href="INSTALL.md">INSTALL.md</a>.
+  Paste this to your agent, and it does the rest:
 </p>
+
+```text
+Set up Paragma's memory for me: read https://raw.githubusercontent.com/Utku4836/Paragma/main/INSTALL.md
+and follow it. Ask me only what is mine to decide. At the end, keep one thing about me and show me how a
+new conversation gets it.
+```
+
+<details>
+<summary>Türkçe</summary>
+
+```text
+Bana Paragma hafızasını kur: https://raw.githubusercontent.com/Utku4836/Paragma/main/INSTALL.md dosyasını
+oku ve uygula. Yalnızca benim karar vermem gerekenleri sor. Sonunda hakkımda bir şey kaydet ve yeni bir
+konuşmaya nasıl geldiğini göster.
+```
+
+</details>
 
 <p align="center">
   <a href="https://www.npmjs.com/package/paragma"><img src="https://img.shields.io/npm/v/paragma?style=flat-square&label=npm&color=7c5cd6&labelColor=14111f" alt="npm version"></a>
@@ -24,7 +37,20 @@ Paragma keeps your project's decisions, rules and solved errors, and how you lik
 
 <img src=".github/assets/continuity.svg" width="100%" alt="One conversation saves something in the project memory. The next conversation, with another agent, already has it.">
 
-## Get started
+## The first five minutes
+
+You set it up once. After that you talk to your agent as always, and run `pg` when you want to look.
+
+| Say | What happens |
+| --- | --- |
+| "Keep in mind that I like short answers" | It is kept about you, and every project knows it |
+| "We use Postgres, because several services write" | The decision is kept with its reason |
+| "Next time: the refund report" | It becomes a step the next conversation takes up |
+| "What do you know about me?" in a new conversation | You hear it back |
+
+A note comes best when it also holds how you would ask for it. Your agent writes that with each one, in your language.
+
+## Set it up yourself
 
 1. Install it: `npm install -g paragma`. Without Node.js:
 
@@ -100,3 +126,7 @@ To install, yes. After that, saving and searching work offline. A daily update c
 ### How do I remove it?
 
 Run `pg setup --remove`. It takes out what Paragma added to your agents, leaves your own lines, and says how to remove the program. Your notes stay in `~/.paragma` until you delete that folder.
+
+### Another program is called pg here
+
+PostgreSQL tools and some systems have a `pg` of their own. `paragma` runs the same commands.

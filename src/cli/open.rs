@@ -95,6 +95,12 @@ const RELEVANT_RATIO: f64 = 0.5;
 /// Decisions and errors listed as matching the goal and the steps.
 const RELEVANT: usize = 8;
 
+impl Args {
+    pub(super) fn only_looks(&self) -> bool {
+        self.goal.is_none() && self.steps.is_empty() && self.decisions.is_empty() && !self.new
+    }
+}
+
 pub fn run(cx: &Context, mut a: Args) -> Result<()> {
     let warning = super::mask_all(a.goal.iter_mut().chain(a.steps.iter_mut()).chain(a.decisions.iter_mut()));
     let names: Vec<String> = cx.home.projects().into_iter().map(|p| p.name).collect();
@@ -131,7 +137,7 @@ pub fn run(cx: &Context, mut a: Args) -> Result<()> {
             state.record(Did::Step { text: s.clone() })?;
         }
     }
-    if linkable(cx) {
+    if linkable(cx) && !crate::db::copied() {
         Links::link(&cx.home, &cx.cwd, &project.name)?;
     }
     state.touch_session(&work_folder(cx, &project.name))?;

@@ -22,8 +22,16 @@ pub(super) const OVERVIEW: &str = "Paragma setup · pg setup guide · for the ag
 3. Prove it: each hook has to bring a trial note back.
    pg setup --check                           repair: pg setup --update
    In Codex the user allows the hooks once in /hooks.
+   An agent that asks before each pg command: pg setup claude --allow, pg setup
+   codex --allow, only when the user wants it (--no-allow takes it back).
 4. pg open <name> --goal \"...\" in the project's folder, then a new conversation.
    pg doctor checks a linked project.
+
+When the user asks for it:
+"prepare my old records"        pg ls --unasked, part by part, until none is left
+"learn from what I said before" pg setup --import conversations; keep what they choose
+"what do you know about me?"    pg ls --user
+"tidy this memory"              pg ls --review; each one is theirs to decide
 
 Topics, help only       pg setup hooks    pg setup mcp    pg setup sync    pg setup import
 Every setting           pg setup settings     change: pg setup --set <key>=<value>

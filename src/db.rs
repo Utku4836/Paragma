@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use rusqlite::{Connection, ErrorCode};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long a call waits for another process holding the file.
@@ -63,6 +64,46 @@ pub fn denied(e: &anyhow::Error) -> bool {
     })
 }
 
+/// The command only looks at memory: where pg may not write (the sandbox of
+/// an agent), it works on copies in this process and forgets them.
+static LOOKS: AtomicBool = AtomicBool::new(false);
+static COPIED: AtomicBool = AtomicBool::new(false);
+
+pub fn only_looks() {
+    LOOKS.store(true, Ordering::Relaxed);
+}
+
+/// Whether this command works on copies: nothing it would note is kept.
+pub fn copied() -> bool {
+    COPIED.load(Ordering::Relaxed)
+}
+
+/// The file's content in memory; empty when there is no file.
+fn copy(path: &Path) -> Result<Connection> {
+    use rusqlite::OpenFlags;
+    let mut own = Connection::open_in_memory()?;
+    if path.is_file() {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
+        let whole = |db: &Connection| db.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(())).is_ok();
+        // with what its log holds when SQLite may look at it, else the file alone
+        let file = match Connection::open_with_flags(path, flags).ok().filter(whole) {
+            Some(db) => db,
+            None => {
+                let name: String = path
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .chars()
+                    .map(|c| if matches!(c, '?' | '#' | '%') { format!("%{:02x}", c as u32) } else { c.to_string() })
+                    .collect();
+                Connection::open_with_flags(format!("file:{name}?immutable=1"), flags)?
+            }
+        };
+        rusqlite::backup::Backup::new(&file, &mut own)?.run_to_completion(1000, Duration::ZERO, None)?;
+    }
+    COPIED.store(true, Ordering::Relaxed);
+    Ok(own)
+}
+
 /// Opens one of pg's own databases that can be made again (the indexes,
 /// from the notes and the code) or started anew (`state.db`), and gets it
 /// ready with `prepare` (its tables, brought up to date). When the file
@@ -71,6 +112,7 @@ pub fn denied(e: &anyhow::Error) -> bool {
 /// instead of every command failing on it.
 pub fn open_or_renew<T>(path: &Path, mut prepare: impl FnMut(Connection) -> Result<T>) -> Result<T> {
     match open(path).and_then(&mut prepare) {
+        Err(e) if LOOKS.load(Ordering::Relaxed) && denied(&e) && !may_write(path) => copy(path).and_then(prepare),
         Err(e) if broken(&e) => {
             // the new file is made and made ready while the lock is held:
             // another pg that met the damaged one looks at it only when it
@@ -87,6 +129,16 @@ pub fn open_or_renew<T>(path: &Path, mut prepare: impl FnMut(Connection) -> Resu
         }
         other => other,
     }
+}
+
+/// Whether a file can be made next to this one.
+fn may_write(path: &Path) -> bool {
+    let probe = path.with_extension(format!("probe-{}", std::process::id()));
+    let made = crate::safe::lock_file(&probe).is_ok();
+    if made {
+        let _ = crate::safe::remove(&probe);
+    }
+    made
 }
 
 /// Errors met while another pg moves the file aside and makes it anew.

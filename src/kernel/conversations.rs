@@ -335,7 +335,9 @@ fn summary_with(entries: &[&Entry], title: impl Fn(&str) -> Option<String>) -> S
     let mut parts: Vec<String> = Vec::new();
     if !written.is_empty() {
         let more = written.len().saturating_sub(8);
-        let named = |id: &&str| title(id).map_or_else(|| id.to_string(), |t| format!("{id} \"{}\"", one_line(&t, 60).trim_end_matches('.')));
+        let named = |id: &&str| {
+            title(id).map_or_else(|| id.to_string(), |t| format!("{id} \"{}\"", one_line(&t, 60).trim_end_matches('.')))
+        };
         let ids = written.iter().take(8).map(named).collect::<Vec<_>>().join(", ");
         parts.push(format!("wrote {ids}{}", if more > 0 { format!(" (+{more})") } else { String::new() }));
     }

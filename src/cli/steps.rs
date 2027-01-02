@@ -67,6 +67,12 @@ pub struct Args {
     force: bool,
 }
 
+impl Args {
+    pub(super) fn only_looks(&self) -> bool {
+        !self.changes() && self.take.is_none()
+    }
+}
+
 pub fn run(cx: &Context, a: Args) -> Result<()> {
     let project = cx.need_project()?;
     if !a.text.is_empty() && a.edit.is_none() {

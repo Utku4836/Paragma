@@ -57,7 +57,9 @@ pg write d5 --asked "what colour was it"      # for a record that is there
 pg ls --unasked                               # records that still lack it, 25 at a time
 ```
 
-Your agent writes these two sentences with every record, in your language. They are searched and never shown. `pg ls --unasked` helps it catch up on older records.
+Your agent writes these two sentences with every record, in your language. They are searched and never shown. To catch up on older records, tell it "prepare my old records": `pg ls --unasked` lists them part by part, and it can stop and go on later. A note about you takes them too: `pg write --user p3 --asked "..."`.
+
+`pg write r4 --only-on windows` gives a note or rule on one system only; a search finds it on all.
 
 **The advisor** is optional and off. A decision model reads your message and the start of up to ten notes near it, and says which of them the agent needs. It also tells when you state something lasting, such as "from now on, short answers", so that your agent keeps it at once. That means fewer wrong notes, at the price of a short wait, 1.2 seconds at most, and of sending those texts to the provider you choose. Personal notes and keys are never sent. Without a network or an answer in time, the search on your computer decides alone. After three late answers in a row it is not asked for ten minutes; `pg doctor` says how fast it answers.
 

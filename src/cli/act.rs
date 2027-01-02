@@ -41,7 +41,7 @@ pub fn handoffs_for_stopped(
 ) -> Result<Vec<String>> {
     use crate::output::{ago, date_time};
     let mut said = Vec::new();
-    if !crate::kernel::gate::may_write(facts, "handoff") {
+    if crate::db::copied() || !crate::kernel::gate::may_write(facts, "handoff") {
         return Ok(said);
     }
     let index = std::cell::OnceCell::new();
