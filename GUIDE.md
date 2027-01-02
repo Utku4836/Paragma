@@ -36,7 +36,7 @@ With hooks, Claude Code, Codex, Antigravity and OpenCode get from memory what th
 | When | What the agent gets |
 | --- | --- |
 | A conversation starts, or was compacted | The project's brief |
-| You send a message | Up to two notes close to it in meaning, in any language, each with the reason for a decision or the fix of an error; nothing when none is close. In a folder of no project: those of the project this conversation opened |
+| You send a message | Up to three notes close to it in meaning, in any language, each with the reason for a decision or the fix of an error; nothing when none is close. In a folder of no project: those of the project this conversation opened |
 | A file is about to change | Rules, decisions and errors recorded about that file or function |
 | A command fails | The recorded fix of that error |
 | A subagent starts | The project's rules |

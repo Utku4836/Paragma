@@ -11,8 +11,10 @@ use std::collections::{HashMap, HashSet};
 /// A note this close to the message is worth giving unasked. Measured on
 /// 100 messages: greetings, "go on" and talk about other things stay below.
 const SPEAK: f32 = 0.42;
-/// A second note must be nearly as close as the first.
-const NEXT: f32 = 0.08;
+/// The next ones must be nearly as close as the first. Measured on 259 real
+/// messages with the two before it: three notes this near brought the right
+/// one to 71 of 155, two within 0.08 to 67, and no more messages a wrong one.
+const NEXT: f32 = 0.10;
 /// So much closer a note of some other project has to be.
 const ELSEWHERE: f32 = 0.08;
 

@@ -54,7 +54,7 @@ impl Room {
         match mode {
             "manual" => None,
             "economical" => Some(Room { message: 1, files: 1, rules: 8, brief: 450 }),
-            _ => Some(Room { message: 2, files: 3, rules: 20, brief: 1200 }),
+            _ => Some(Room { message: 3, files: 3, rules: 20, brief: 1200 }),
         }
     }
 }
